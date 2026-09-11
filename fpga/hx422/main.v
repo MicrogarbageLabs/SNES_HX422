@@ -807,7 +807,41 @@ always @(posedge CLK2) begin
   end
 end
 
-assign SNES_DATA = (r213f_enable & ~SNES_PARD) ? (r213f_forceread ? 8'bZ : r213fr)
+// ============================================================
+//  HX-422 signature window. The only functional change from stock
+//  sd2snes_base: eight cartridge reads at $3F:F000-$F007 are answered by
+//  the fabric instead of PSRAM, so a probe ROM can tell this core from a
+//  stock one:
+//
+//      'H' 'X' '4' '2' '2'  <rev major> <rev minor>  $A5
+//
+//  Same shape as the HX-421 H2 window that passed on hardware: bank $3F
+//  only (the FXPak menu never touches it), combinational, and at the top of
+//  the SNES read priority chain so nothing overrides it. HX-422 ROMs must
+//  treat $3F:F000-$F007 as reserved.
+// ============================================================
+localparam [7:0] HX422_REV_MAJOR = 8'd0;
+localparam [7:0] HX422_REV_MINOR = 8'd1;
+
+wire HX_SIG_HIT = ~SNES_ROMSEL
+                & (SNES_ADDR[23:16] == 8'h3F)
+                & (SNES_ADDR[15:3]  == 13'h1E00);
+reg [7:0] HX_SIG_DATA;
+always @* begin
+  case (SNES_ADDR[2:0])
+    3'd0:    HX_SIG_DATA = 8'h48;           // 'H'
+    3'd1:    HX_SIG_DATA = 8'h58;           // 'X'
+    3'd2:    HX_SIG_DATA = 8'h34;           // '4'
+    3'd3:    HX_SIG_DATA = 8'h32;           // '2'
+    3'd4:    HX_SIG_DATA = 8'h32;           // '2'
+    3'd5:    HX_SIG_DATA = HX422_REV_MAJOR;
+    3'd6:    HX_SIG_DATA = HX422_REV_MINOR;
+    default: HX_SIG_DATA = 8'hA5;           // check byte
+  endcase
+end
+
+assign SNES_DATA = (~SNES_READ & HX_SIG_HIT) ? HX_SIG_DATA
+                   :(r213f_enable & ~SNES_PARD) ? (r213f_forceread ? 8'bZ : r213fr)
                    :(r2100_enable & ~SNES_PAWR & r2100_forcewrite) ? r2100r
                    :(((~SNES_READ & ((~SNES_SNOOPPAWR_DATA_OE & ~SNES_SNOOPPARD_DATA_OE) | ~SNES_ROMSEL_EARLY)))
                                 & ~(r2100_enable & ~SNES_PAWR & ~r2100_forcewrite & ~IS_ROM & ~IS_WRITABLE))

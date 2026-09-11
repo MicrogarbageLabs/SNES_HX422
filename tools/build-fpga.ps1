@@ -1,0 +1,92 @@
+<#
+  build-fpga.ps1 -- compile an FPGA core with Quartus and pack it into a .bi3.
+
+    .\tools\build-fpga.ps1              # the HX-422 core -> build\sd\sd2snes\fpga_hx422.bi3
+    .\tools\build-fpga.ps1 -Core mini   # stock sd2snes_mini -> build\firmware\verilog\sd2snes_mini\fpga_mini.bi3
+                                        # (the boot core the firmware embeds as cfgware)
+
+  Quartus rewrites project files as it runs, so it never compiles in the source
+  tree: sources are copied into build\fpga\<core>\ and compiled there. The
+  database is kept between runs, so rebuilds are incremental.
+
+  The FXPak MCU streams cores through rle_file_getc(), so a .bi3 is an RLE
+  container, not a raw .rbf. tools\rlepack.c decodes its own output and refuses
+  to write on any mismatch, because on hardware a bad core is a silent hang.
+
+  Needs Quartus Prime Lite 25.1std with Cyclone IV E (default C:\altera_lite\25.1std)
+  and a host gcc (MSYS2 mingw64).
+#>
+param(
+    [ValidateSet("hx422", "mini")] [string] $Core = "hx422",
+    [string] $QuartusBin = "C:\altera_lite\25.1std\quartus\bin64"
+)
+$ErrorActionPreference = "Stop"
+$repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+function Step($m) { Write-Host "build-fpga: $m" -ForegroundColor Cyan }
+
+switch ($Core) {
+    "hx422" {
+        $src     = Join-Path $repo "fpga\hx422"
+        $project = "sd2snes_base"
+        $bi3     = Join-Path $repo "build\sd\sd2snes\fpga_hx422.bi3"
+    }
+    "mini" {
+        $src     = Join-Path $repo "third_party\sd2snes\verilog\sd2snes_mini"
+        $project = "sd2snes_mini"
+        $bi3     = Join-Path $repo "build\firmware\verilog\sd2snes_mini\fpga_mini.bi3"
+    }
+}
+$work = Join-Path $repo "build\fpga\$Core"
+$quartus = Join-Path $QuartusBin "quartus_sh.exe"
+if (-not (Test-Path $quartus)) { throw "Quartus not found at $quartus (pass -QuartusBin)" }
+if (-not (Test-Path (Join-Path $src "main.qsf"))) { throw "no main.qsf in $src (submodule checked out?)" }
+
+# ---- stage sources into the work dir (Xilinx-only files are irrelevant here) ----
+New-Item -ItemType Directory -Force $work | Out-Null
+Get-ChildItem $src -File | Where-Object { $_.Extension -notin ".xise", ".ucf" } |
+    Copy-Item -Destination $work -Force
+Step "staged $src -> $work"
+
+# ---- compile ----
+$rbf = Join-Path $work "output_files\main.rbf"
+if (Test-Path $rbf) { Remove-Item $rbf }
+Step "quartus_sh --flow compile $project -c main (a few minutes)"
+Push-Location $work
+try {
+    $ErrorActionPreference = "Continue"      # Quartus logs to stderr; judge by exit code
+    & $quartus --flow compile $project -c main | Out-File -Encoding utf8 (Join-Path $work "compile.log")
+    $rc = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+} finally { Pop-Location }
+if ($rc -ne 0 -or -not (Test-Path $rbf)) {
+    throw "Quartus failed (exit $rc). See $work\compile.log and $work\output_files\*.rpt"
+}
+
+# ---- report fit + timing; refuse a core with failing timing ----
+$fit = Get-Content (Join-Path $work "output_files\main.fit.summary") -ErrorAction SilentlyContinue
+$fit | Where-Object { $_ -match "Total logic elements|Total memory bits|Embedded Multiplier|Total pins" } |
+    ForEach-Object { Step ("fit: " + $_.Trim()) }
+$sta = Get-Content (Join-Path $work "output_files\main.sta.summary") -ErrorAction SilentlyContinue
+$slacks = @($sta | Select-String -Pattern "^Slack\s*:\s*(-?[\d.]+)" | ForEach-Object { [double]$_.Matches[0].Groups[1].Value })
+if ($slacks.Count -gt 0) {
+    $worst = ($slacks | Measure-Object -Minimum).Minimum
+    Step ("timing: worst slack {0} ns over {1} checks" -f $worst, $slacks.Count)
+    if ($worst -lt 0) { throw "timing FAILS (worst slack $worst ns) -- do not flash; try a fitter seed" }
+}
+
+# ---- pack ----
+$packer = Join-Path $repo "build\tools\rlepack.exe"
+New-Item -ItemType Directory -Force (Split-Path $packer) | Out-Null
+$gcc = Get-Command gcc -ErrorAction SilentlyContinue
+$gcc = if ($gcc) { $gcc.Source } else { "C:\msys64\mingw64\bin\gcc.exe" }
+# MSYS2's native cc1 needs a Windows-style, writable TMP or it falls back to
+# C:\WINDOWS and fails with "Cannot create temporary file".
+New-Item -ItemType Directory -Force "C:\mgtmp" | Out-Null
+$env:TMP = "C:\mgtmp"; $env:TEMP = "C:\mgtmp"
+$env:PATH = (Split-Path $gcc) + ";" + $env:PATH
+& $gcc -O2 -std=c99 -o $packer (Join-Path $repo "tools\rlepack.c")
+if ($LASTEXITCODE -ne 0) { throw "rlepack build failed" }
+New-Item -ItemType Directory -Force (Split-Path $bi3) | Out-Null
+& $packer $rbf $bi3
+if ($LASTEXITCODE -ne 0) { throw "rlepack round-trip mismatch -- do NOT flash" }
+Step ("packed -> {0} ({1} B)" -f $bi3, (Get-Item $bi3).Length)
