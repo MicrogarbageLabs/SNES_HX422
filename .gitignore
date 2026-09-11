@@ -1,0 +1,29 @@
+# Everything generated lands under build/ (Quartus runs in a copy there,
+# firmware builds out-of-tree there, ROMs and the SD-card bundle too).
+build/
+
+# Quartus droppings if someone compiles in the source tree by mistake
+db/
+incremental_db/
+output_files/
+*.qws
+*.rpt
+*.summary
+*.pin
+*.sof
+*.pof
+*.jdi
+*.smsg
+*.done
+
+# Host tools and objects
+*.exe
+*.o
+*.log
+
+# Editors / OS
+.vscode/
+.idea/
+*~
+Thumbs.db
+desktop.ini

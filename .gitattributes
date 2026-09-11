@@ -1,0 +1,19 @@
+# Store text as LF in the repository, check out native.
+* text=auto
+
+# Must stay LF: make, bash, and ld65 treat a trailing CR as part of the token.
+*.sh        text eol=lf
+*.mk        text eol=lf
+Makefile    text eol=lf
+*.cfg       text eol=lf
+*.patch     text eol=lf
+
+# Windows-native tooling.
+*.ps1       text eol=crlf
+
+# Binary assets.
+*.sfc       binary
+*.bi3       binary
+*.rbf       binary
+*.bin       binary
+*.wav       binary
