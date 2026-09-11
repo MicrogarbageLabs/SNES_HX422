@@ -12,4 +12,18 @@ During FMV the SNES is parked in WRAM (the "cart release") and DMAs straight fro
   plus an autonomous multi-block FPGA engine with clock-stretch backpressure. It's required before
   SD can stream into PSRAM while the SNES runs from ROM.
 
+- [docs/bringup.md](docs/bringup.md) — build the HX-422 core, firmware, and probe ROM, and read the
+  on-cart result.
+
 Hardware: FXPak Pro mk3 (Cyclone IV EP4CE15, STM32F401RCT6, 16 MB PSRAM).
+
+## Layout
+
+| Path | What |
+|---|---|
+| `fpga/hx422/` | The HX-422 core. Stock `sd2snes_base` imported verbatim (commit `ceed1b4`), then the HX-422 delta on top. |
+| `firmware/` | `sd2snes-hx422.patch` (registers carttype `$E3` → `fpga_hx422.bi3`) and the out-of-tree build. |
+| `snes/` | Test ROMs (ca65). |
+| `tools/` | `build-fpga.ps1` (Quartus in a copy, then pack) and `rlepack.c` (self-verifying `.bi3` packer). |
+| `third_party/sd2snes` | Upstream sd2snes, pinned; never modified. |
+| `build/` | All output. `build/sd/` mirrors the SD card. |
