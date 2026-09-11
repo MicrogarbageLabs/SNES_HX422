@@ -1,0 +1,45 @@
+--- a/src/fpga.h
++++ b/src/fpga.h
+@@ -45,6 +45,9 @@
+ 
+ #define FPGA_CX4 ((const uint8_t*)"/sd2snes/fpga_cx4." FPGA_CONF_EXT)
+ #define FPGA_OBC1 ((const uint8_t*)"/sd2snes/fpga_obc1." FPGA_CONF_EXT)
++/* HX-422 core: its own registered slot, so the bitstream lives at
++ * /sd2snes/fpga_hx422.bi3 and no stock core file is replaced. */
++#define FPGA_HX422 ((const uint8_t*)"/sd2snes/fpga_hx422." FPGA_CONF_EXT)
+ #define FPGA_GSU ((const uint8_t*)"/sd2snes/fpga_gsu." FPGA_CONF_EXT)
+ #define FPGA_SA1 ((const uint8_t*)"/sd2snes/fpga_sa1." FPGA_CONF_EXT)
+ #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
+--- a/src/smc.h
++++ b/src/smc.h
+@@ -88,6 +88,7 @@
+   uint8_t has_sdd1;           /* S-DD1 presence flag */
+   uint8_t has_spc7110;        /* SPC7110 presence flag */
+   uint8_t has_combo;          /* Multi game presence flag */
++  uint8_t has_hx422;          /* HX-422 coprocessor presence flag */
+   uint32_t srambase;          /* saveram base address */
+   uint32_t sramsize_bytes;    /* saveram size in bytes */
+   uint16_t fpga_features;     /* feature/peripheral enable bits */
+--- a/src/smc.c
++++ b/src/smc.c
+@@ -78,6 +78,7 @@
+   props->has_sa1 = 0;
+   props->has_sdd1 = 0;
+   props->has_combo = 0;
++  props->has_hx422 = 0;
+   props->srambase = 0;
+   props->sramsize_bytes = 0;
+   props->fpga_features = 0;
+@@ -199,6 +200,12 @@
+         props->has_obc1 = 1;
+         props->fpga_conf = FPGA_OBC1;
+       }
++      /* HX-422 coprocessor LoROM (map 0x30, carttype 0xE3 = ROM + coprocessor,
++       * no cart RAM). Loads its own core, /sd2snes/fpga_hx422.bi3. */
++      else if (header->map == 0x30 && header->carttype == 0xe3) {
++        props->has_hx422 = 1;
++        props->fpga_conf = FPGA_HX422;
++      }
+       /* SuperFX LoROM */
+       else if (header->map == 0x20 && ((header->carttype >= 0x13 && header->carttype <= 0x15) ||
+           header->carttype == 0x1a)) {
