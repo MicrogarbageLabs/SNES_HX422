@@ -21,7 +21,8 @@ Hardware: FXPak Pro mk3 (Cyclone IV EP4CE15, STM32F401RCT6, 16 MB PSRAM).
 
 | Path | What |
 |---|---|
-| `fpga/hx422/` | The HX-422 core. Stock `sd2snes_base` imported verbatim (commit `ceed1b4`), then the HX-422 delta on top. |
+| `fpga/hx422_lean/` | **Lean core (rev 0.2), the default.** Fixed 8 MB map, SNES writes above 512 KB, 928 LE. |
+| `fpga/hx422/` | Reference core (rev 0.1): stock `sd2snes_base` imported verbatim (commit `ceed1b4`) plus a signature window. |
 | `firmware/` | `sd2snes-hx422.patch` (registers carttype `$E3` → `fpga_hx422.bi3`) and the out-of-tree build. |
 | `snes/` | Test ROMs (ca65). |
 | `tools/` | `build-fpga.ps1` (Quartus in a copy, then pack) and `rlepack.c` (self-verifying `.bi3` packer). |
