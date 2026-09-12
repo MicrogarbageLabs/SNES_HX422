@@ -43,3 +43,19 @@
        /* SuperFX LoROM */
        else if (header->map == 0x20 && ((header->carttype >= 0x13 && header->carttype <= 0x15) ||
            header->carttype == 0x1a)) {
+@@ -211,8 +218,14 @@
+ 
+     case 0x21: /* HiROM */
+       props->mapper_id = 0;
++      /* HX-422 coprocessor HiROM (map 0x31, carttype 0xE3). The lean core
++       * has a fixed HiROM-style map, so its ROMs use this layout. */
++      if (header->map == 0x31 && header->carttype == 0xe3) {
++        props->has_hx422 = 1;
++        props->fpga_conf = FPGA_HX422;
++      }
+       /* DSP1B HiROM */
+-      if((header->map & 0xef) == 0x21 && (header->carttype == 0x03 || header->carttype == 0x05)) {
++      else if((header->map & 0xef) == 0x21 && (header->carttype == 0x03 || header->carttype == 0x05)) {
+         props->has_dspx = 1;
+         props->dsp_fw = DSPFW_1B;
+         props->fpga_conf = FPGA_DSP;

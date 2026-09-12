@@ -48,8 +48,10 @@ git -C "$sub" -c core.autocrlf=false archive HEAD src utils | tar -x -C "$out"
 echo "=== apply sd2snes-hx422.patch ==="
 # build/firmware sits inside this repo's worktree; the ceiling stops git from
 # discovering it, so `git apply` acts as a plain patch tool relative to $out.
+# autocrlf off: outside a repo git still honours the user's global
+# core.autocrlf and would write the patched files back with CRLF.
 ( cd "$out" && GIT_CEILING_DIRECTORIES="$(cygpath -m "$repo/build")" \
-    git apply -v "$(cygpath -m "$here/sd2snes-hx422.patch")" )
+    git -c core.autocrlf=false apply -v "$(cygpath -m "$here/sd2snes-hx422.patch")" )
 
 echo "=== host helpers (bin2c for cfgware, genhdr for the firmware header) ==="
 gcc -O2 -o "$out/utils/bin2c" "$out/utils/bin2c.c"
