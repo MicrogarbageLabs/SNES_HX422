@@ -1,7 +1,9 @@
 <#
   build-fpga.ps1 -- compile an FPGA core with Quartus and pack it into a .bi3.
 
-    .\tools\build-fpga.ps1              # the HX-422 core -> build\sd\sd2snes\fpga_hx422.bi3
+    .\tools\build-fpga.ps1              # lean HX-422 core (rev 0.2) -> build\sd\sd2snes\fpga_hx422.bi3
+    .\tools\build-fpga.ps1 -Core ref    # rev 0.1 = stock base + signature -> build\cores\fpga_hx422_ref.bi3
+                                        # (known-good fallback: copy it over fpga_hx422.bi3 to use it)
     .\tools\build-fpga.ps1 -Core mini   # stock sd2snes_mini -> build\firmware\verilog\sd2snes_mini\fpga_mini.bi3
                                         # (the boot core the firmware embeds as cfgware)
 
@@ -17,7 +19,7 @@
   and a host gcc (MSYS2 mingw64).
 #>
 param(
-    [ValidateSet("hx422", "mini")] [string] $Core = "hx422",
+    [ValidateSet("lean", "ref", "mini")] [string] $Core = "lean",
     [string] $QuartusBin = "C:\altera_lite\25.1std\quartus\bin64"
 )
 $ErrorActionPreference = "Stop"
@@ -25,10 +27,15 @@ $repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 function Step($m) { Write-Host "build-fpga: $m" -ForegroundColor Cyan }
 
 switch ($Core) {
-    "hx422" {
+    "lean" {
+        $src     = Join-Path $repo "fpga\hx422_lean"
+        $project = "hx422_lean"
+        $bi3     = Join-Path $repo "build\sd\sd2snes\fpga_hx422.bi3"
+    }
+    "ref" {
         $src     = Join-Path $repo "fpga\hx422"
         $project = "sd2snes_base"
-        $bi3     = Join-Path $repo "build\sd\sd2snes\fpga_hx422.bi3"
+        $bi3     = Join-Path $repo "build\cores\fpga_hx422_ref.bi3"
     }
     "mini" {
         $src     = Join-Path $repo "third_party\sd2snes\verilog\sd2snes_mini"
