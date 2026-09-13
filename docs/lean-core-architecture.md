@@ -146,6 +146,79 @@ DONE             65816 leaves the spin; next frame's logic reads collision/metat
   - collision and metatile results: a few KB
   - total: about 30 KB, roughly half.
 
+## Actor collider (release engine)
+
+It covers actor against actor only, with no background. Tile collision stays on the 65816, or
+later goes to the metatile fetcher. **The FPGA keeps no actor state between frames.** Every frame
+it walks a table the 65816 wrote, and every entry is plain data plus a pointer, which is what
+keeps the logic small.
+
+### The 65816 owns the data
+
+The **actor table** sits in PSRAM (the writable region) and is written during game logic. The
+frame's job list carries its pointer and count. Entries are 16 bytes, power-of-two aligned:
+
+| Offset | Field | |
+|---|---|---|
+| 0–1 | x | world pixels, signed |
+| 2–3 | y | world pixels, signed |
+| 4–6 | frame pointer | 24-bit PSRAM address of the current animation frame's descriptor |
+| 7 | flags | bit 7 = active |
+| 8 | layer | what this actor is (player, enemy, projectile, ...) |
+| 9 | mask | which layers it collides with |
+| 10–15 | spare | the 65816's own use; ignored by the FPGA |
+
+Each **frame descriptor** sits in PSRAM and is emitted by the asset tool from the CHR. It's derived,
+never hand-authored: the HX-421 lesson was that authored masks drift from the art. The layout
+follows `hx421_mask.h`:
+
+| Offset | Field |
+|---|---|
+| 0, 1 | `w`, `h` in pixels (up to 64) |
+| 2 | `stride` = bytes per row; **0 means box-only**, with no mask test |
+| 3, 4 | `ox`, `oy`: the box's signed offset from the actor position |
+| 5… | `h × stride` mask bytes, MSB-first (pixel x = bit `7 − (x & 7)` of byte `x >> 3`) |
+
+**Flips are handled in data, not logic.** The tool emits the mirrored variants as extra frames and
+the 65816 points at the one it's drawing. At 8 MB that storage is free, and it removes the flip
+logic from the FPGA.
+
+Animation, spawning, despawning and reacting to contacts all stay on the 65816. Switching frames
+just means writing a different pointer.
+
+### Phases inside the release
+
+After the copy-prep phase, the collider runs during the NMI DMA. The numbers are for 64 actors:
+
+1. **Load.** Read the active entries, then each actor's descriptor header, into a small BRAM
+   table: about 1.3 KB of PSRAM reads, about 50 µs.
+2. **Broad phase.** Test every pair i < j: a layer/mask filter (same rule as the HX-421 model),
+   then an AABB overlap check. One pair per cycle, pipelined: 2,016 pairs is about 21 µs at 96 MHz.
+3. **Narrow phase** (only when both descriptors have masks). On the survivors (HX-421 measured
+   1.3%, about 27 pairs), fetch the overlapping rows, align B into A's columns with a 64-bit barrel
+   shift, AND the rows, and test for non-zero with an OR tree. At most about 432 row operations.
+   The first set bit gives the contact point.
+4. **Results** go into SNES-readable BRAM: a contact list of `{a, b, cx, cy}` (6 bytes each, up to
+   64) plus a count and an overflow flag.
+
+**Total: well under 0.2 ms**, alongside the mixer fill. Results describe the positions posted this
+frame and are read by next frame's logic, which is the usual one-frame latency.
+
+### Size
+
+This is an estimate from HX-421's measured siblings: `hx_actor` was 827 LE and `hx_actorq` 433 LE.
+
+| Part | Estimate |
+|---|---|
+| Table and descriptor fetch, AABB pipeline, pair walk, result writer | 350–450 LE |
+| Mask narrow phase: 64-bit barrel shifter, AND/OR tree, row FSM | 300–400 LE |
+| BRAM | 1–2 M9K |
+| DSP | 0 (no multiplies) |
+
+That's roughly **650–850 LE with masks, or about 400 box-only.** The narrow phase can be a build
+option. It gets co-simulated bit-exact against `runtime/hx421_mask.c` from the HX-421 tree, the same
+method that verified the HX-421 mixer and engines.
+
 ## Next steps
 
 1. Hardware: `hx422_memtest.sfc` on the lean core (see [bringup.md](bringup.md)).
@@ -157,4 +230,5 @@ DONE             65816 leaves the spin; next frame's logic reads collision/metat
    - test ROM: NMI-driven DMA from staging while the release is held, plus a `memload` of a known
      file verified by checksum.
 3. Mixer back in (it was 3,170 LE on the HX-421), fed from BRAM queues filled in the release.
-4. Collision and metatile engines on the NMI-DMA window.
+4. Actor collider (above): standalone RTL, co-simulated bit-exact against `hx421_mask.c`, with a
+   measured fit, then integrated into the release. The metatile fetcher follows the same pattern.
