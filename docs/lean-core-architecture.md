@@ -67,8 +67,32 @@ Rules:
 - **Two explicit sentinel values** (e.g. `BUSY=$A5`, `DONE=$5A`). Anything else means keep
   waiting, so open bus or a stale byte can never release the CPU early.
 - **The CPU leaves PSRAM before the bus is taken; the bus is returned before DONE is posted.**
-- Interrupts are off during a release, or the vectors must point into WRAM (they're read from
-  PSRAM `0x00FFxx`).
+- **Nothing the CPU touches during a release may be in PSRAM**, interrupt handling included. The
+  next section covers how vblank keeps working.
+
+## Interrupts during a release
+
+A release doesn't mask vblank. Everything the NMI touches moves off PSRAM:
+
+- **The vector table lives in BRAM.** The FPGA serves the native vectors `$00:FFE4-FFEF` (COP,
+  BRK, ABORT, NMI, IRQ) and the emulation-mode ones except RESET from a 32-byte BRAM table instead
+  of PSRAM `0x00FFxx`. The game writes the table at init and sets an **armed** bit. SNES reset
+  clears it, so a fresh boot always takes RESET and the ROM's own vectors from PSRAM.
+  - HX-421's reset-vector intercept passed on hardware.
+  - Its full-table intercept returned 0 before the table held anything valid, and crashed. The
+    armed bit prevents that.
+- **The ISR code lives in BRAM or WRAM, not ROM.** The `$2A00-$2FFF` window is in bank `$00` and
+  executes at 3.58 MHz. Stock sd2snes already does this: after a core reconfig the menu copies its
+  fade loop to `$00:2A10` and runs it there ("ROM not available").
+  - The HX-421 scene engine (`hx_scene.v`, 415 LE, co-sim verified) writes a frame's DMA body as
+    65816 code into BRAM. So the ISR can be FPGA-generated each frame.
+- **The DMA source is a BRAM staging window**, mapped where `/ROMSEL` is high and PSRAM isn't: for
+  example `$30-$37:6000-7FFF` (8 × 8 KB). GP-DMA reads it at 2.68 MHz.
+- **The ISR reads nothing from PSRAM**, because SD DMA may own the whole bus. Stack and direct page
+  are in WRAM.
+
+**Load time is unaffected.** The stock menu does `stz $4200` and `sei` before handing over to its
+WRAM loop (`snes/main.a65`, `game_handshake`), so no interrupt fires while a core is programmed.
 
 Releasing the bus also removes the hazard found during the HX-422 SD analysis: stock SD DMA into
 PSRAM seizes the bus and would corrupt a ROM-executing CPU. Inside a release that doesn't matter,
@@ -93,28 +117,44 @@ that failed on HX-421 silicon.
 
 ## Per-frame schedule
 
-One short release per frame lets fixed-function engines use PSRAM without contending with a
-ROM-executing CPU:
+One release per frame spans vblank. Game logic ends it by posting the frame's job list:
 
 ```
-|<------------------ frame ------------------>|
- vblank: NMI DMA from BRAM staging -> VRAM/OAM/CGRAM   (PSRAM free: engines run)
- release (~0.5 ms): FPGA copies PSRAM -> BRAM          (mixer queues, next frame's DMA staging)
- active display: 65816 game logic from ROM             (engines finished; results in BRAM)
+active display   65816 game logic from ROM; posts the job list, enters the release (WRAM spin)
+release begins   FPGA: this vblank's DMA data PSRAM -> BRAM staging, then sets STAGED
+                 FPGA: mixer queues PSRAM -> BRAM
+vblank NMI       vector from the BRAM table -> ISR in BRAM: GP-DMA BRAM staging -> VRAM/OAM/CGRAM
+  (in release)   meanwhile FPGA: mixer fill continues; collision solver and bulk metatile fetch
+                 run on PSRAM, results into BRAM
+DONE             65816 leaves the spin; next frame's logic reads collision/metatile results from BRAM
 ```
 
-- **Mixer:** during the release the FPGA fills per-channel BRAM queues from PSRAM. The mixer reads
-  only BRAM, so it never contends with the CPU. At 44.1 kHz, 8 mono channels × 735 samples × 2 B
-  is 11.8 KB per frame. PSRAM moves that in about 0.45 ms; the BRAM queues cost roughly 16 KB of
-  M9K for about 1.4 frames of cover per channel.
-- **Per-frame DMA data** gets staged into BRAM during the release. **The NMI DMA then reads BRAM**,
-  so it works while PSRAM belongs to the engines.
-- **While the NMI DMA runs**, the collision solver and the bulk metatile fetcher (the tiles around
-  each actor) run against PSRAM. Their results sit in BRAM, ready for next frame's game logic.
+- **Staging:** the measured budget is 6,064 B per vblank, about 0.25 ms to copy from PSRAM.
+- **Mixer:** 8 mono channels at 44.1 kHz need 735 samples × 2 B × 8 = 11.8 KB per frame, about
+  0.45 ms. The mixer only ever reads BRAM, so it never contends with the CPU.
+- **Overlap:** the SNES DMA reads the staging BRAM through one M9K port while the FPGA writes other
+  blocks (audio queues, results). Nothing collides, so everything runs alongside the DMA, which
+  itself takes the whole vblank (about 2.3 ms NTSC).
+- **Staging is single-buffered.** It finishes before the NMI within the same release. The ISR
+  checks **STAGED**: if logic overran and the release started too late, it skips the DMA (a lag
+  frame, as in any SNES game). Audio keeps playing, because the queues cover more than a frame.
+  Double-buffer only if staging ever has to overlap the DMA.
+- **BRAM budget** (about 56 KB of M9K):
+  - staging: 8 KB
+  - audio queues: about 16 KB, for about 1.4 frames per channel
+  - vector table, ISR, mailbox and sentinel: the 1 KB `$2A00` window
+  - collision and metatile results: a few KB
+  - total: about 30 KB, roughly half.
 
 ## Next steps
 
 1. Hardware: `hx422_memtest.sfc` on the lean core (see [bringup.md](bringup.md)).
-2. Bus release: BRAM sentinel plus a WRAM spin stub, then an ARM `memload` handler on snescmd.
+2. Lean core rev 0.3, the release plumbing:
+   - the BRAM vector table with its armed bit
+   - the ISR and sentinel in the `$2A00` window
+   - the staging window at `$30-$37:6000-7FFF`
+   - a WRAM spin stub, and an ARM `memload` handler on snescmd
+   - test ROM: NMI-driven DMA from staging while the release is held, plus a `memload` of a known
+     file verified by checksum.
 3. Mixer back in (it was 3,170 LE on the HX-421), fed from BRAM queues filled in the release.
 4. Collision and metatile engines on the NMI-DMA window.
