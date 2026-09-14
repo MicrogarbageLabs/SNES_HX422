@@ -16,6 +16,11 @@ output_files/
 *.smsg
 *.done
 
+# Co-sim scratch: generated vectors and Icarus executables
+fpga/cores/*/tb/vec/
+fpga/cores/*/tb/*_sim
+fpga/cores/*/tb/mut.v
+
 # Host tools and objects
 *.exe
 *.o

@@ -201,23 +201,38 @@ After the copy-prep phase, the collider runs during the NMI DMA. The numbers are
 4. **Results** go into SNES-readable BRAM: a contact list of `{a, b, cx, cy}` (6 bytes each, up to
    64) plus a count and an overflow flag.
 
-**Total: well under 0.2 ms**, alongside the mixer fill. Results describe the positions posted this
-frame and are read by next frame's logic, which is the usual one-frame latency.
+**Measured worst case: about 22.4k cycles** (64 actors, 1–12 cycle PSRAM latency), about 0.23 ms
+at 96 MHz. It runs alongside the mixer fill. Results describe the positions posted this frame and
+are read by next frame's logic, the usual one-frame latency.
 
-### Size
+### Built: `fpga/cores/collider/`
 
-This is an estimate from HX-421's measured siblings: `hx_actor` was 827 LE and `hx_actorq` 433 LE.
-
-| Part | Estimate |
+| | |
 |---|---|
-| Table and descriptor fetch, AABB pipeline, pair walk, result writer | 350–450 LE |
-| Mask narrow phase: 64-bit barrel shifter, AND/OR tree, row FSM | 300–400 LE |
-| BRAM | 1–2 M9K |
-| DSP | 0 (no multiplies) |
+| RTL | `hx_collider.v`, standalone core |
+| Golden model | `ref/collide_ref.c` on HX-421's `hx421_mask.c`, copied unchanged |
+| Co-sim | `tb/run-cosim.sh`: 28 scenes **bit-exact** |
+| Negative controls | `tb/run-negative.sh`: 7 deliberately broken RTL copies, **all caught** |
+| Fit | `synth/run-synth.ps1` (EP4CE15, virtual pins): **1,484 LE, 660 registers, 3 M9K, 0 DSP** |
+| Timing at 96 MHz | **Closed: +1.48 ns** worst setup slack |
 
-That's roughly **650–850 LE with masks, or about 400 box-only.** The narrow phase can be a build
-option. It gets co-simulated bit-exact against `runtime/hx421_mask.c` from the HX-421 tree, the same
-method that verified the HX-421 mixer and engines.
+The co-sim scenes use a garbage-filled 64 KB image with odd addresses, junk flag/layer/spare bits,
+dirty padding past `w`, box-only frames, 1- and 64-wide masks, negative coordinates, plus an empty
+table, a single actor, one-sided masks, and two overflow scenes.
+
+**The estimate was about twice too low** (I'd said 650–850 LE). The first cut was 1,693 LE and
+failed 96 MHz by 3.4 ns: block-RAM output fed arithmetic and next-state logic in one cycle.
+Fixing those paths one at a time kept exposing new ones. The fix for the whole class was to
+register the RAM output, which packs into the M9K, so reads take two cycles. Together with a
+single fetch pointer and latched per-pair row parameters, that gives the numbers above. What
+remains is mostly the two 64-bit row registers (load, shift, AND) and the address arithmetic.
+
+One mutant is deliberately not in the negative controls: making the box edges inclusive. Output
+comparison can't catch it, because the exact pixel test means boxes that only touch never produce
+a contact.
+
+**Optional LE lever:** a `ROW_W` parameter of 32 would roughly halve the row datapath, at the cost
+of limiting actor masks to 32 px wide.
 
 ## Next steps
 
