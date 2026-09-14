@@ -130,8 +130,22 @@ DONE             65816 leaves the spin; next frame's logic reads collision/metat
 ```
 
 - **Staging:** the measured budget is 6,064 B per vblank, about 0.25 ms to copy from PSRAM.
-- **Mixer:** 8 mono channels at 44.1 kHz need 735 samples × 2 B × 8 = 11.8 KB per frame, about
-  0.45 ms. The mixer only ever reads BRAM, so it never contends with the CPU.
+- **Mixer:** 8 channels, each mono with pan; a stereo stream is two hard-panned channels, as on
+  HX-421. The mixer only ever reads BRAM queues, so it never contends with the CPU. Per NTSC frame
+  (about 734 output samples at 44.1 kHz):
+
+  | Channels | Use | Source rate | Per frame | Queue (~2 frames) |
+  |---|---|---|---|---|
+  | 0–1 | stream A, stereo: music or FMV audio | 44.1 kHz | 2,936 B | ~5.9 KB |
+  | 2–3 | stream B, stereo | 22.05 kHz | 1,468 B | ~2.9 KB |
+  | 4–7 | one-shots, mono (the default voice) | 22.05 kHz | 4 × 734 B | 4 × ~1.5 KB |
+  | **Total** | | | **~7.3 KB** | **~14.7 KB** |
+
+  The fill takes about 0.3 ms of PSRAM time per frame. The 22.05 kHz channels are upsampled
+  through the mixer's cubic path at step 0.5. Streams come from SD into PSRAM rings via the ARM
+  stream command; one-shots play samples that `memload` put in PSRAM. The 65816 starts a one-shot
+  by writing the channel's source address and length, and the queue filler walks it to the end.
+  More one-shot voices means more mixer channels (see the open question in the notes below).
 - **Overlap:** the SNES DMA reads the staging BRAM through one M9K port while the FPGA writes other
   blocks (audio queues, results). Nothing collides, so everything runs alongside the DMA, which
   itself takes the whole vblank (about 2.3 ms NTSC).
@@ -249,11 +263,17 @@ have to fit in a per-frame slot.
 | PSRAM FIFO → BRAM | copy engine, job posted by the ISR | during active display | one band per vblank (≤ ~7.2 KB), plus audio |
 | BRAM → VRAM | ISR GP-DMA | vblank plus letterbox lines | one band |
 
-**1. SD → PSRAM FIFO.** The ARM keeps a ring of whole frames full ahead of a consumer index.
-- **Sizing:** the ring sits in writable PSRAM (e.g. 48 frames × ~38.8 KB ≈ 1.9 MB, about 3 s of
-  cover).
-- **Consumer index:** the ISR writes it into the `$2A00` window once per frame, and the ARM reads
-  it through the stock snescmd path.
+**1. SD → PSRAM FIFO.** The ARM keeps a ring full ahead of a consumer index, **a quarter
+sub-frame at a time.** The quarter is the unit every hop moves; nothing ever transfers a whole frame.
+- **Layout:** the ring sits in writable PSRAM, laid out as whole-frame slots (e.g. 48 slots ×
+  ~38.8 KB ≈ 1.9 MB, about 3 s of cover). Quarters sit at fixed offsets inside a slot, so none
+  straddles the wrap, and it's consumed and refilled per quarter.
+- **Container:** each quarter is stored contiguously (band CHR, tilemap quarter, its share of
+  audio), so refilling one is a single read. Padding quarters to 512-byte sectors avoids
+  partial-block transfers, although the stock firmware handles partial blocks anyway.
+- **Consumer index:** the ISR advances it one quarter per field and writes it into the `$2A00`
+  window; the ARM reads it through the stock snescmd path. When the ARM falls behind it batches
+  several quarters into one multi-block read.
 - **Firmware:** this is a small "stream" command rather than a `memload` per frame. HX-421's
   `firmware/audio/hx421_stream.c` is exactly that loop, already built and host-tested. Its
   `read_ptr` seam becomes the consumer index.
@@ -268,15 +288,25 @@ source is the ring offset of the next band, and the length is a constant from th
   band table. Anything per-frame the ISR needs (palette flag, flip) is copied into BRAM with the
   band.
 
-**3. BRAM → VRAM.** This is the same band plan HX-421 played on hardware: CHR runs
-{13,208} {221,188} {409,208} {617,164}, a tilemap quarter per band, the 13 contested tiles on band
-3, and an atomic BG12NBA/BG1SC flip. The letterbox gives a blank window of about 56 lines, room for
-about 9 KB against a ≤ 7.2 KB band.
+**3. BRAM → VRAM.** This is the band plan HX-421's `hxfmv.s` plays, 240×208 at 15 fps with
+extra-line (letterbox) blanking: CHR runs {13,208} {221,188} {409,208} {617,164}, a tilemap quarter
+per band, the 13 contested tiles on band 3, and an atomic BG12NBA/BG1SC flip.
+- **Tested in bsnes-plus, not yet on the cart.**
+- **The window should still hold on hardware.** The blank window is about 56 lines, and the DMA
+  rate per line it depends on (163.9 B/line) *was* measured on hardware in HX-421's H3 test. That's
+  room for about 9 KB against a band of at most ~7.2 KB.
 
 ### Audio
 
-The clip's audio feeds one mixer channel's BRAM queue, filled by the copy engine from the audio
-part of each frame.
+The clip's audio plays on **stream A** (channels 0–1, 44.1 kHz stereo). Its queue is filled by
+the copy engine from each quarter's audio.
+
+**Open: one-shot voice count.** With 8 mixer channels, the two stereo streams leave **4 mono
+one-shot voices**. More means more channels:
+- **As built:** HX-421's mixer keeps channel state in registers (2,904 registers for 8 channels),
+  so roughly +300 LE per extra voice.
+- **Rework:** move channel state into block RAM. The time-multiplexed sequencer then makes extra
+  voices nearly free in logic, since 8 channels use only about 185 of 2,177 cycles per sample.
 - **Clock drift:** the SNES field rate is about 60.1 Hz, so 44.1 kHz audio is about 733.8 samples
   per field, not 735.
 - **Correction:** the queue is filled to a level, not a fixed byte count per field, and the 65816
