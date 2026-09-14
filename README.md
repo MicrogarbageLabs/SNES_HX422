@@ -20,7 +20,8 @@ During FMV the SNES is parked in WRAM (the "cart release") and DMAs straight fro
 - [docs/mixer.md](docs/mixer.md) — the 16-channel mixer with channel state in block RAM: built,
   co-simulated, fit.
 - [docs/plan.md](docs/plan.md) — **the build order**: a bottom-up waterfall of tasks T0–T13, each
-  with its own gate.
+  with its own gate. [docs/plan.html](docs/plan.html) is the rendered companion: a lane diagram,
+  the task table, the file-handle byte map and the open questions. The Markdown stays canonical.
 - [docs/file-api.md](docs/file-api.md) — two file handles for the 65816: open / read / write /
   close between SD and PSRAM.
 

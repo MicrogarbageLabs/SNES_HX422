@@ -1,0 +1,479 @@
+<title>HX-422 Build Plan</title>
+<meta name="description" content="Bottom-up build order for the HX-422 lean core: tasks T0–T13 with their gates, dependencies and the file-handle design.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<style>
+  :root {
+    --ground: #F0EFF3;
+    --surface: #FFFFFF;
+    --sunken: #E6E4EC;
+    --ink: #1C1A23;
+    --muted: #5E5A6B;
+    --rule: #D5D2DD;
+    --wire: #8A8698;
+    --focus: #2F5BA6;
+    /* Lanes take the Super Famicom's four face-button colours. */
+    --red: #C4343F;    --red-ink: #A8232E;    --red-on: #FFFFFF;
+    --blue: #2F5BA6;   --blue-ink: #244C8F;   --blue-on: #FFFFFF;
+    --yellow: #D9A21B; --yellow-ink: #845C00; --yellow-on: #2A1F00;
+    --green: #2E8A4C;  --green-ink: #22703C;  --green-on: #FFFFFF;
+    --display: "Archivo", "Arial Narrow", system-ui, sans-serif;
+    --body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+    --mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --ground: #16151B;
+      --surface: #201E27;
+      --sunken: #2A2833;
+      --ink: #E9E7F0;
+      --muted: #A29EB0;
+      --rule: #37343F;
+      --wire: #7E7A8D;
+      --focus: #9AB8EE;
+      --red: #E0555F;    --red-ink: #F3848B;    --red-on: #16151B;
+      --blue: #6D95DC;   --blue-ink: #9AB8EE;   --blue-on: #16151B;
+      --yellow: #E6B73E; --yellow-ink: #F0CB68; --yellow-on: #16151B;
+      --green: #52B372;  --green-ink: #7DCC96;  --green-on: #16151B;
+    }
+  }
+  :root[data-theme="dark"] {
+    --ground: #16151B;
+    --surface: #201E27;
+    --sunken: #2A2833;
+    --ink: #E9E7F0;
+    --muted: #A29EB0;
+    --rule: #37343F;
+    --wire: #7E7A8D;
+    --focus: #9AB8EE;
+    --red: #E0555F;    --red-ink: #F3848B;    --red-on: #16151B;
+    --blue: #6D95DC;   --blue-ink: #9AB8EE;   --blue-on: #16151B;
+    --yellow: #E6B73E; --yellow-ink: #F0CB68; --yellow-on: #16151B;
+    --green: #52B372;  --green-ink: #7DCC96;  --green-on: #16151B;
+  }
+
+  .lane-bus { --lane: var(--red);    --lane-ink: var(--red-ink);    --lane-on: var(--red-on); }
+  .lane-eng { --lane: var(--blue);   --lane-ink: var(--blue-ink);   --lane-on: var(--blue-on); }
+  .lane-aud { --lane: var(--yellow); --lane-ink: var(--yellow-ink); --lane-on: var(--yellow-on); }
+  .lane-fmv { --lane: var(--green);  --lane-ink: var(--green-ink);  --lane-on: var(--green-on); }
+  .lane-none { --lane: var(--muted); --lane-ink: var(--muted);      --lane-on: var(--surface); }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  body {
+    background: var(--ground);
+    color: var(--ink);
+    font: 400 16px/1.6 var(--body);
+    padding-inline: 24px;
+    padding-block: 48px 72px;
+  }
+  @media (max-width: 480px) { body { padding-inline: 16px; padding-block: 32px 56px; } }
+
+  .page { max-width: 1000px; margin-inline: auto; display: flex; flex-direction: column; gap: 72px; }
+  section { display: flex; flex-direction: column; gap: 20px; scroll-margin-top: 24px; }
+
+  h1, h2 { font-family: var(--display); text-wrap: balance; margin: 0; }
+  h1 { font-size: clamp(2.4rem, 6vw, 3.6rem); font-weight: 780; font-stretch: 118%; line-height: 1.02; letter-spacing: -0.015em; }
+  h2 { font-size: 1.6rem; font-weight: 700; font-stretch: 112%; line-height: 1.15; }
+  h3 { font: 600 1.05rem/1.3 var(--body); margin: 0; text-wrap: balance; }
+  p { margin: 0; max-width: 66ch; }
+  a { color: inherit; text-decoration-color: var(--wire); text-underline-offset: 3px; }
+  a:hover { text-decoration-color: currentColor; }
+  a:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 2px; }
+  code { font-family: var(--mono); font-size: 0.86em; background: var(--sunken); padding: 0.08em 0.32em; border-radius: 3px; white-space: nowrap; }
+  .muted { color: var(--muted); }
+  .mono { font-family: var(--mono); }
+
+  .sec-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 24px; }
+  .src { font: 400 0.8rem var(--mono); color: var(--muted); }
+
+  /* Header */
+  header { display: flex; flex-direction: column; gap: 20px; }
+  .eyebrow { font: 500 0.78rem var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+  .lede { font-size: 1.12rem; line-height: 1.55; max-width: 62ch; }
+  .specs {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    margin: 8px 0 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule);
+  }
+  .specs > div { padding: 14px 16px 14px 0; display: flex; flex-direction: column; gap: 2px; }
+  .specs dt { font: 500 0.72rem var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+  .specs dd { margin: 0; font: 500 1.05rem var(--mono); font-variant-numeric: tabular-nums; }
+  .specs dd small { font: 400 0.8rem var(--body); color: var(--muted); }
+  .tally { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 0.94rem; }
+  .tally span { display: inline-flex; align-items: center; gap: 8px; }
+
+  /* Status glyph: hollow = not started, tinted = part built, solid = built */
+  .glyph { display: inline-block; flex: none; width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid var(--lane); background: var(--surface); }
+  .glyph.tint { background: color-mix(in srgb, var(--lane) 30%, var(--surface)); }
+  .glyph.full { background: var(--lane); }
+
+  /* How a task closes */
+  .gates { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }
+  .gates li { border-top: 2px solid var(--ink); padding-top: 12px; display: flex; flex-direction: column; gap: 6px; }
+  .gates .n { font: 600 0.8rem var(--mono); color: var(--muted); }
+  .gates p { font-size: 0.95rem; }
+  @media (max-width: 720px) { .gates { grid-template-columns: 1fr; } }
+
+  /* Waterfall diagram */
+  .diagram { background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; overflow-x: auto; padding: 16px 8px; }
+  .wf { display: block; width: 936px; height: auto; margin-inline: auto; }
+  .wf .band { fill: color-mix(in srgb, var(--lane) 8%, transparent); }
+  .wf .lane-label { font: 600 10.5px var(--mono); letter-spacing: 0.08em; fill: var(--lane-ink); }
+  .wf .lane-dot { fill: var(--lane); }
+  .wf .box { fill: var(--surface); stroke: var(--rule); stroke-width: 1; transition: stroke 120ms; }
+  .wf .node { outline: none; cursor: pointer; }
+  .wf .node:hover .box, .wf .node:focus-visible .box { stroke: var(--lane); stroke-width: 2; }
+  .wf .disc { stroke: var(--lane); stroke-width: 1.5; fill: var(--surface); }
+  .wf .disc.tint { fill: color-mix(in srgb, var(--lane) 30%, var(--surface)); }
+  .wf .disc.full { fill: var(--lane); }
+  .wf .did { font: 600 10.5px var(--mono); fill: var(--lane-ink); text-anchor: middle; dominant-baseline: central; }
+  .wf .disc.full + .did { fill: var(--lane-on); }
+  .wf .title { font: 600 13px var(--body); fill: var(--ink); }
+  .wf .sub { font: 400 11px var(--body); fill: var(--muted); }
+  .wf .edge { fill: none; stroke: var(--wire); stroke-width: 1.5; transition: opacity 120ms; }
+  .wf .joint { fill: var(--wire); transition: opacity 120ms; }
+  .wf .arrowhead { fill: var(--wire); }
+  .wf.tracing .edge, .wf.tracing .joint { opacity: 0.16; }
+  .wf.tracing .edge.hot, .wf.tracing .joint.hot { opacity: 1; }
+  .wf.tracing .edge.hot { stroke: var(--ink); }
+  .wf.tracing .joint.hot { fill: var(--ink); }
+  @media (prefers-reduced-motion: reduce) { .wf .box, .wf .edge, .wf .joint { transition: none; } }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 0.88rem; color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 8px; }
+  .legend svg { flex: none; }
+
+  /* Tables */
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.93rem; line-height: 1.5; }
+  th { font: 500 0.72rem var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); text-align: left; padding: 0 16px 8px 0; border-bottom: 1px solid var(--ink); }
+  td { padding: 12px 16px 12px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
+  .tasks { min-width: 820px; }
+  .tasks tr { scroll-margin-top: 24px; }
+  .tasks tr:target td { background: color-mix(in srgb, var(--lane) 10%, transparent); }
+  .tasks td:first-child { width: 150px; padding-left: 8px; }
+  .tasks th:first-child { padding-left: 8px; }
+  .tid { display: block; font: 600 0.95rem var(--mono); color: var(--lane-ink); }
+  .tname { display: block; font-weight: 600; line-height: 1.3; }
+  .needs { font-family: var(--mono); font-size: 0.86rem; white-space: nowrap; }
+  .status { display: inline-flex; align-items: flex-start; gap: 8px; }
+  .status .glyph { margin-top: 5px; }
+  .ops { min-width: 620px; }
+  .ops td:first-child { font: 600 0.9rem var(--mono); width: 90px; }
+
+  /* File handles */
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; align-items: start; }
+  @media (max-width: 760px) { .two { grid-template-columns: 1fr; } }
+  .block { display: flex; flex-direction: column; gap: 12px; }
+  .steps { margin: 0; padding-left: 1.4em; display: flex; flex-direction: column; gap: 8px; }
+  .steps li::marker { font-family: var(--mono); color: var(--muted); }
+  .rules { margin: 0; display: flex; flex-direction: column; gap: 12px; }
+  .rules dt { font-weight: 600; }
+  .rules dd { margin: 2px 0 0; color: var(--ink); max-width: 66ch; }
+
+  .bm-wrap { overflow-x: auto; padding-bottom: 4px; }
+  .bm { display: grid; grid-template-columns: 56px 1fr; min-width: 980px; font-family: var(--mono); }
+  .bm-ticks { display: grid; grid-template-columns: repeat(32, 1fr); font-size: 10px; color: var(--muted); padding-bottom: 4px; }
+  .bm-ticks span { grid-column: span 4; padding-left: 3px; border-left: 1px solid var(--rule); }
+  .bm-labels { display: grid; grid-auto-rows: 46px; gap: 1px; padding-block: 1px; font-size: 11px; color: var(--muted); }
+  .bm-labels span { align-self: center; }
+  .bm-grid { display: grid; grid-template-columns: repeat(32, 1fr); grid-auto-rows: 46px; gap: 1px; background: var(--rule); border: 1px solid var(--rule); }
+  .f { grid-column: span var(--n); background: var(--surface); display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; font-size: 10px; line-height: 1.25; overflow: hidden; }
+  .f b { font-weight: 500; color: var(--ink); white-space: nowrap; }
+  .f small { font-size: 9.5px; color: var(--muted); }
+  .f.out { background: color-mix(in srgb, var(--red) 13%, var(--surface)); }
+  .f.rsv { background: repeating-linear-gradient(135deg, var(--surface) 0 5px, var(--sunken) 5px 7px); }
+  .swatch { display: inline-block; width: 14px; height: 14px; border: 1px solid var(--rule); background: var(--surface); flex: none; }
+  .swatch.out { background: color-mix(in srgb, var(--red) 13%, var(--surface)); }
+  .swatch.rsv { background: repeating-linear-gradient(135deg, var(--surface) 0 3px, var(--sunken) 3px 5px); }
+
+  /* Open questions */
+  .qlist { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 14px; }
+  .qlist li { display: flex; flex-direction: column; gap: 2px; padding-left: 14px; border-left: 2px solid var(--rule); }
+  .qlist b { font-weight: 600; }
+
+  footer { border-top: 1px solid var(--rule); padding-top: 16px; font-size: 0.85rem; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+</style>
+
+<div class="page">
+  <header>
+    <div class="eyebrow">SNES_HX_422 &middot; FXPak Pro &middot; build order</div>
+    <h1>HX-422 Build Plan</h1>
+    <p class="lede">The 65816 runs the game from PSRAM at FastROM speed. A lean FPGA core gains fixed-function engines one task at a time. The ARM only services files and streams. The order is bottom-up: no task leans on anything an earlier task hasn't proven on the cart.</p>
+    <dl class="specs">
+      <div><dt>Lean core today</dt><dd>928 <small>of 15,408 LE</small></dd></div>
+      <div><dt>Full core, projected</dt><dd>7,000–7,800 <small>LE, 46–51%</small></dd></div>
+      <div><dt>Block RAM budget</dt><dd>36 <small>of 56 M9K</small></dd></div>
+      <div><dt>Timing target</dt><dd>96 <small>MHz</small></dd></div>
+    </dl>
+    <div class="tally" aria-label="Task status">
+      <span class="lane-bus"><i class="glyph full"></i>1 built, waiting for the cart (T0)</span>
+      <span class="lane-none"><i class="glyph tint"></i>3 part-built (T8, T10, T11)</span>
+      <span class="lane-none"><i class="glyph"></i>10 not started</span>
+    </div>
+  </header>
+
+  <section id="closing">
+    <div class="sec-head"><h2>How every task closes</h2></div>
+    <p>A task has to pass all three of these checks before the next one starts.</p>
+    <ol class="gates">
+      <li><span class="n">1</span><h3>Its own gate passes</h3><p>A test ROM on the cart. RTL that can be checked offline also gets a co-sim against the C golden model, plus negative controls: deliberately broken copies of the RTL that must fail.</p></li>
+      <li><span class="n">2</span><h3>RTL changes mean a whole-core refit</h3><p>LE, M9K and timing are compared against the budget, so any drift shows up at the task that caused it, not at T13.</p></li>
+      <li><span class="n">3</span><h3>Cleanup, then commit</h3><p>Scaffolding is removed or promoted, and the docs and the commit match what actually exists.</p></li>
+    </ol>
+  </section>
+
+  <section id="waterfall">
+    <div class="sec-head"><h2>Waterfall</h2><span class="src">docs/plan.md</span></div>
+    <p>Arrows point from a task to the tasks it unblocks. Hover over a task to trace its links, or select it to jump to its row. T0–T3 are mostly firmware and test ROMs with little or no RTL. They're quick, and they prove the command path and the bus release before any engine depends on them.</p>
+    <div class="diagram">
+      <svg class="wf" id="wf" viewBox="0 0 936 800" role="group" aria-label="Task dependency waterfall, T0 to T13"></svg>
+    </div>
+    <div class="legend lane-none">
+      <span><i class="glyph"></i>Not started</span>
+      <span><i class="glyph tint"></i>Part built (RTL co-simulated, or layout proven elsewhere)</span>
+      <span><i class="glyph full"></i>Built, waiting for the cart</span>
+      <span><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><line x1="0" y1="7" x2="14" y2="7" stroke="var(--wire)" stroke-width="1.5"/><circle cx="7" cy="7" r="3.5" fill="var(--wire)"/></svg>Lines join</span>
+      <span><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><line x1="0" y1="7" x2="14" y2="7" stroke="var(--wire)" stroke-width="1.5"/><line x1="7" y1="0" x2="7" y2="14" stroke="var(--wire)" stroke-width="1.5"/></svg>Lines cross without joining</span>
+    </div>
+  </section>
+
+  <section id="tasks">
+    <div class="sec-head"><h2>Tasks and gates</h2><span class="src">docs/plan.md</span></div>
+    <div class="scroll">
+      <table class="tasks">
+        <thead><tr><th scope="col">Task</th><th scope="col">Builds</th><th scope="col">Gate: what proves it</th><th scope="col">Needs</th><th scope="col">Status</th></tr></thead>
+        <tbody>
+          <tr id="t0" class="lane-bus"><td><span class="tid">T0</span><span class="tname">Lean core on the cart</span></td><td>Lean core rev 0.2 and the HX-422 firmware.</td><td><code>hx422_memtest.sfc</code> shows MEMTEST PASS on the cart.</td><td class="needs">—</td><td><span class="status"><i class="glyph full"></i>Built, waiting for the cart</span></td></tr>
+          <tr id="t1" class="lane-bus"><td><span class="tid">T1</span><span class="tname">Command window</span></td><td>A command block in the <code>$2A00</code> window, on the stock snescmd path, with no RTL. The firmware polls it from its in-game loop.</td><td>The test ROM sends PING with a payload. The ARM echoes it back changed, and the ROM checks it.</td><td class="needs"><a href="#t0">T0</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+          <tr id="t2" class="lane-bus"><td><span class="tid">T2</span><span class="tname">Bus release</span></td><td>The release protocol: the 65816 parks in a WRAM stub and polls a sentinel with two explicit values. Interrupts stay off for now.</td><td>The test ROM releases the bus, the ARM loads a known file SD&nbsp;→&nbsp;PSRAM, and the ROM checksums it after DONE.</td><td class="needs"><a href="#t1">T1</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+          <tr id="t3" class="lane-bus"><td><span class="tid">T3</span><span class="tname">File handles</span></td><td><a href="#files">Two slots</a>: OPEN, READ, WRITE and CLOSE, with a path sandbox.</td><td>Read a file, modify it in PSRAM, write it to a new file, then re-read and verify. The new file also checks out correct on a PC.</td><td class="needs"><a href="#t2">T2</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+          <tr id="t4" class="lane-eng"><td><span class="tid">T4</span><span class="tname">Vector + ISR block</span></td><td>RTL: the 1 KB vector and ISR block at <code>$3000–$33FF</code>, and the armed vector intercept.</td><td>An NMI handler in the block counts frames through a release. Reset still boots from the ROM's own vectors.</td><td class="needs"><a href="#t2">T2</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+          <tr id="t5" class="lane-eng"><td><span class="tid">T5</span><span class="tname">Copy engine + staging</span></td><td>RTL: the copy engine (PSRAM&nbsp;→&nbsp;BRAM, plus memcpy and memset) and the staging window.</td><td>During a release, the ISR DMAs a staged image into VRAM and it displays.</td><td class="needs"><a href="#t4">T4</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+          <tr id="t6" class="lane-eng"><td><span class="tid">T6</span><span class="tname">Engine arbiter</span></td><td>RTL: the engines' PSRAM arbiter. It's gated by the release plus <code>free_strobe</code>, and it cancels and re-issues reads when SD DMA takes the bus.</td><td>The copy engine and SD streaming run together for minutes, and the checksums stay clean.</td><td class="needs"><a href="#t5">T5</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+          <tr id="t7" class="lane-aud"><td><span class="tid">T7</span><span class="tname">DAC output</span></td><td>RTL: the DAC output stage (the back half of stock <code>dac.v</code>, as in HX-421's <code>dac_mix</code>) and a tone source.</td><td>A tone is audible on the cart with the APU unmuted, which was the lesson from HX-421.</td><td class="needs"><a href="#t0">T0</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+          <tr id="t8" class="lane-aud"><td><span class="tid">T8</span><span class="tname">Mixer + queue filler</span></td><td>RTL: <code>hx_mixer_bram</code>, the queue filler and a channel-config register window.</td><td>A one-shot loaded with T3's READ plays on cue from a ROM loop.</td><td class="needs"><a href="#t3">T3</a>, <a href="#t6">T6</a>, <a href="#t7">T7</a></td><td><span class="status"><i class="glyph tint"></i>Mixer RTL built and co-simulated</span></td></tr>
+          <tr id="t9" class="lane-aud"><td><span class="tid">T9</span><span class="tname">Streams</span></td><td>Stream slots: the ARM stream command (HX-421's <code>hx421_stream.c</code>), plus queue filling on <code>free_strobe</code>.</td><td>Music from SD plays under a ROM game loop. A test that forces lag frames gives no dropouts.</td><td class="needs"><a href="#t8">T8</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+          <tr id="t10" class="lane-fmv"><td><span class="tid">T10</span><span class="tname">FMV mode</span></td><td>Quarter sub-frames, ISR DMA, and audio on stream A.</td><td>A 240×208, 15&nbsp;fps clip plays on the cart with sound.</td><td class="needs"><a href="#t5">T5</a>, <a href="#t9">T9</a></td><td><span class="status"><i class="glyph tint"></i>Layout proven in an emulator (HX-421)</span></td></tr>
+          <tr id="t11" class="lane-eng"><td><span class="tid">T11</span><span class="tname">Collider integration</span></td><td>The collider in the core: a table pointer via the job list, plus a contacts window.</td><td>A test ROM with moving actors shows the right contacts.</td><td class="needs"><a href="#t6">T6</a></td><td><span class="status"><i class="glyph tint"></i>RTL built and co-simulated</span></td></tr>
+          <tr id="t12" class="lane-eng"><td><span class="tid">T12</span><span class="tname">Metatile fetcher</span></td><td>RTL, golden model and co-sim, then integration.</td><td>Tile queries around actors match a C model, both in co-sim and on the cart.</td><td class="needs"><a href="#t6">T6</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+          <tr id="t13" class="lane-fmv"><td><span class="tid">T13</span><span class="tname">Full-core fit</span></td><td>Everything together.</td><td>Whole-core fit with timing closed at 96&nbsp;MHz, and LE and M9K inside the budget.</td><td class="needs"><a href="#t10">T10</a>–<a href="#t12">T12</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="files">
+    <div class="sec-head"><h2>File handles (T3)</h2><span class="src">docs/file-api.md &middot; design draft</span></div>
+    <p>The 65816 opens up to two files and moves data between the SD card and PSRAM in either direction. The ARM only carries out the requests and holds no game logic. This replaces the one-shot memload (which is just OPEN + READ + CLOSE). It sits beside the ARM's own stream slots for music and FMV.</p>
+
+    <div class="scroll">
+      <table class="ops">
+        <thead><tr><th scope="col">Op</th><th scope="col">Arguments</th><th scope="col">What happens</th></tr></thead>
+        <tbody>
+          <tr><td>OPEN</td><td>Slot (0 or 1), path, mode: read, write, create or truncate</td><td><code>f_open</code> into that slot. It returns the status and the file size.</td></tr>
+          <tr><td>READ</td><td>Slot, file offset (32-bit), PSRAM destination (24-bit), length (24-bit)</td><td>SD&nbsp;→&nbsp;PSRAM through the stock SD-to-PSRAM DMA (<code>ff_sd_offload</code>, the same path <code>load_rom</code> uses).</td></tr>
+          <tr><td>WRITE</td><td>Slot, file offset, PSRAM source, length</td><td>PSRAM&nbsp;→&nbsp;SD. The ARM reads PSRAM in chunks over its FPGA link (the path stock firmware uses to save cart SRAM), then calls <code>f_write</code>.</td></tr>
+          <tr><td>CLOSE</td><td>Slot</td><td><code>f_close</code>, which flushes.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="two">
+      <div class="block">
+        <h3>Protocol</h3>
+        <ol class="steps">
+          <li>The 65816 fills the command block and bumps its sequence byte.</li>
+          <li>It enters a release: it parks in the WRAM stub with the sentinel set to BUSY.</li>
+          <li>The ARM's in-game loop sees the new sequence number. It checks the command, runs it, writes the result fields and sets the sentinel to DONE.</li>
+          <li>The 65816 leaves the release and reads the result.</li>
+        </ol>
+      </div>
+      <div class="block">
+        <h3>Results</h3>
+        <p>A FatFs <code>FRESULT</code> status (0&nbsp;=&nbsp;OK), the number of bytes transferred, and the file size after OPEN.</p>
+        <h3>Gate</h3>
+        <p>A test ROM opens a known file, reads it into PSRAM, checksums it, modifies a region, and writes the result to a new file. Then it closes, re-opens and reads that file back, and verifies it. The new file must also compare correctly on a PC.</p>
+      </div>
+    </div>
+
+    <div class="block">
+      <h3>Command block, proposed at <span class="mono">$2B00–$2B5F</span></h3>
+      <p>The block sits in the <code>$2A00</code> window, which the ARM already reads and writes through the stock snescmd path. The address is proposed, not settled: T1 has to confirm that the firmware's hook code (from <code>$2A10</code>) and its WRAM cheats (from <code>$2AD8</code>) both end below <code>$2B00</code>. The reservation runs to <code>$2B9F</code>; the fields below use the first 96 bytes.</p>
+      <div class="bm-wrap">
+        <div class="bm" role="img" aria-label="Command block byte map. Offset 0 sequence, 1 op, 2 slot, 3 mode, 4 to 7 file offset, 8 to 10 PSRAM address, 11 to 13 length, 14 status, 15 to 17 bytes transferred, 18 to 21 file size, 22 to 31 reserved, 32 to 95 path, NUL-terminated.">
+          <div></div>
+          <div class="bm-ticks"><span>+0</span><span>+4</span><span>+8</span><span>+12</span><span>+16</span><span>+20</span><span>+24</span><span>+28</span></div>
+          <div class="bm-labels"><span>$2B00</span><span>$2B20</span><span>$2B40</span></div>
+          <div class="bm-grid">
+            <div class="f" style="--n:1"><b>seq</b><small>0</small></div>
+            <div class="f" style="--n:1"><b>op</b><small>1</small></div>
+            <div class="f" style="--n:1"><b>slot</b><small>2</small></div>
+            <div class="f" style="--n:1"><b>mode</b><small>3</small></div>
+            <div class="f" style="--n:4"><b>file offset</b><small>4–7</small></div>
+            <div class="f" style="--n:3"><b>PSRAM addr</b><small>8–10</small></div>
+            <div class="f" style="--n:3"><b>length</b><small>11–13</small></div>
+            <div class="f out" style="--n:1"><b>stat</b><small>14</small></div>
+            <div class="f out" style="--n:3"><b>bytes moved</b><small>15–17</small></div>
+            <div class="f out" style="--n:4"><b>file size</b><small>18–21</small></div>
+            <div class="f rsv" style="--n:10"><b>reserved</b><small>22–31</small></div>
+            <div class="f" style="--n:32"><b>path, NUL-terminated (OPEN only)</b><small>32–63</small></div>
+            <div class="f" style="--n:32"><b>path, continued</b><small>64–95</small></div>
+          </div>
+        </div>
+      </div>
+      <div class="legend">
+        <span><i class="swatch"></i>Written by the 65816</span>
+        <span><i class="swatch out"></i>Written by the ARM (results)</span>
+        <span><i class="swatch rsv"></i>Reserved</span>
+      </div>
+    </div>
+
+    <div class="block">
+      <h3>Rules</h3>
+      <dl class="rules">
+        <div><dt>Only inside a release</dt><dd>READ's SD DMA takes the whole PSRAM bus, so the CPU must be parked in WRAM. WRITE doesn't strictly need a release, but one protocol is simpler.</dd></div>
+        <div><dt>The destination can be anywhere the ARM can write</dt><dd>That includes the SNES's read-only low 512 KB, so a game can load a code bank or overlay while it's parked. Only the SNES itself is barred from writing there.</dd></div>
+        <div><dt>Path sandbox</dt><dd>Paths resolve inside the game's own folder and <code>..</code> is rejected, so a game bug can't damage the rest of the card. HX-421's dev mode used the same pattern.</dd></div>
+        <div><dt>Two handles, separate from the stream slots</dt><dd>Music streams A and B and the FMV stream belong to the ARM's stream command and don't use these two slots.</dd></div>
+        <div><dt>Speed</dt><dd>READ runs at SD DMA speed, several MB/s. WRITE is slower because the ARM reads PSRAM over its link; that's fine for saves and logs. The ARM splits very long operations into chunks. The 65816 just waits on the sentinel and gives up after a frame-count watchdog.</dd></div>
+        <div><dt>Saves are files</dt><dd>That also covers HX-421's no-cart-RAM decision: the game serializes to PSRAM explicitly, then issues a WRITE.</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section id="open">
+    <div class="sec-head"><h2>Still to settle</h2></div>
+    <div class="two">
+      <div class="block">
+        <h3>Open questions</h3>
+        <ul class="qlist">
+          <li><b>Task order</b><span>T7 (DAC tone) needs only T0, so it could run alongside T1–T3 rather than waiting.</span></li>
+          <li><b>Path sandbox scope</b><span>Should it be the game's own folder or the whole card?</span></li>
+          <li><b>READ into the low 512 KB</b><span>The draft lets the ARM load code overlays into the SNES's read-only region. Keep that?</span></li>
+          <li><b>Command block address</b><span>Confirm <code>$2B00</code> against the firmware's own use of the window during T1.</span></li>
+        </ul>
+      </div>
+      <div class="block">
+        <h3>Left open on purpose</h3>
+        <ul class="qlist">
+          <li><b>Register and window addresses beyond T1–T4</b><span>Each task fixes its own, and later tasks inherit them.</span></li>
+          <li><b>The metatile fetcher's query shape</b><span>Point or box, and the result format. It's settled in T12 against a real game's needs.</span></li>
+          <li><b>Integration order inside the core</b><span>Beyond the dependencies above.</span></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>Companion to <span class="mono">docs/plan.md</span> and <span class="mono">docs/file-api.md</span> in SNES_HX_422. The Markdown files are canonical.</span>
+    <span>Hardware: FXPak Pro mk3, Cyclone IV EP4CE15, STM32F401RCT6, 16 MB PSRAM.</span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  var W = 196, H = 52, P = 236, L = 16, T = 48, R = 76;
+  function X(c) { return L + c * P; }
+  function CX(c) { return X(c) + W / 2; }
+  function RX(c) { return X(c) + W; }
+  function G(c) { return X(c) + W + (P - W) / 2; }   // gutter right of column c
+  function Y(r) { return T + r * R; }
+  function CY(r) { return Y(r) + H / 2; }
+  function BY(r) { return Y(r) + H; }
+  function GY(r) { return Y(r) + H + (R - H) / 2; }  // gap below row r
+
+  var lanes = [['bus', 'BUS AND FILES'], ['eng', 'ENGINES'], ['aud', 'AUDIO'], ['fmv', 'FMV AND FINAL FIT']];
+  // id: [column, row, title, subtitle, state]
+  var nodes = {
+    T0:  [0, 0, 'Lean core', 'memtest on the cart', 'full'],
+    T1:  [0, 1, 'Command window', '65816 ⇄ ARM ping', 'ring'],
+    T2:  [0, 2, 'Bus release', 'WRAM spin + sentinel', 'ring'],
+    T3:  [0, 3, 'File handles', '2 slots, SD ⇄ PSRAM', 'ring'],
+    T4:  [1, 3, 'Vector + ISR block', 'NMI through a release', 'ring'],
+    T5:  [1, 4, 'Copy engine', 'staged DMA from BRAM', 'ring'],
+    T6:  [1, 5, 'Engine arbiter', 'safe beside SD DMA', 'ring'],
+    T11: [1, 6, 'Collider', 'contacts on the cart', 'tint'],
+    T12: [1, 7, 'Metatile fetcher', 'matches the C model', 'ring'],
+    T7:  [2, 1, 'DAC output', 'tone on the cart', 'ring'],
+    T8:  [2, 6, 'Mixer + queue filler', 'one-shots from PSRAM', 'tint'],
+    T9:  [2, 7, 'Streams', 'SD music, lag-proof', 'ring'],
+    T10: [3, 8, 'FMV mode', '240×208 at 15 fps', 'tint'],
+    T13: [3, 9, 'Full-core fit', '96 MHz, in budget', 'ring']
+  };
+  // [from, to, points, arrowhead, junction point]
+  var edges = [
+    ['T0', 'T1', [[CX(0), BY(0)], [CX(0), Y(1)]], true],
+    ['T1', 'T2', [[CX(0), BY(1)], [CX(0), Y(2)]], true],
+    ['T2', 'T3', [[CX(0), BY(2)], [CX(0), Y(3)]], true],
+    ['T2', 'T4', [[RX(0), CY(2)], [CX(1), CY(2)], [CX(1), Y(3)]], true],
+    ['T4', 'T5', [[CX(1), BY(3)], [CX(1), Y(4)]], true],
+    ['T5', 'T6', [[CX(1), BY(4)], [CX(1), Y(5)]], true],
+    ['T0', 'T7', [[RX(0), CY(0)], [CX(2), CY(0)], [CX(2), Y(1)]], true],
+    ['T7', 'T8', [[CX(2), BY(1)], [CX(2), Y(6)]], true],
+    ['T3', 'T8', [[CX(0), BY(3)], [CX(0), GY(5)], [CX(2) - 32, GY(5)], [CX(2) - 32, Y(6)]], true],
+    ['T6', 'T8', [[RX(1), CY(5)], [G(1), CY(5)], [G(1), GY(5)]], false, [G(1), GY(5)]],
+    ['T8', 'T9', [[CX(2), BY(6)], [CX(2), Y(7)]], true],
+    ['T5', 'T10', [[RX(1), CY(4)], [CX(3), CY(4)], [CX(3), Y(8)]], true],
+    ['T9', 'T10', [[RX(2), CY(7)], [CX(3), CY(7)]], false, [CX(3), CY(7)]],
+    ['T6', 'T11', [[CX(1), BY(5)], [CX(1), Y(6)]], true],
+    ['T6', 'T12', [[X(1), CY(5)], [G(0), CY(5)], [G(0), CY(7)], [X(1), CY(7)]], true],
+    ['T10', 'T13', [[CX(3), BY(8)], [CX(3), Y(9)]], true],
+    ['T11', 'T13', [[RX(1), CY(6)], [G(1), CY(6)], [G(1), CY(9)], [X(3), CY(9)]], true],
+    ['T12', 'T13', [[CX(1), BY(7)], [CX(1), CY(9)], [X(3), CY(9)]], true, [G(1), CY(9)]]
+  ];
+
+  function rounded(pts, r) {
+    var d = 'M' + pts[0][0] + ',' + pts[0][1];
+    for (var i = 1; i < pts.length - 1; i++) {
+      var a = pts[i - 1], b = pts[i], c = pts[i + 1];
+      var d1 = Math.hypot(b[0] - a[0], b[1] - a[1]), d2 = Math.hypot(c[0] - b[0], c[1] - b[1]);
+      var k = Math.min(r, d1 / 2, d2 / 2);
+      var p = [b[0] + (a[0] - b[0]) * k / d1, b[1] + (a[1] - b[1]) * k / d1];
+      var q = [b[0] + (c[0] - b[0]) * k / d2, b[1] + (c[1] - b[1]) * k / d2];
+      d += ' L' + p[0] + ',' + p[1] + ' Q' + b[0] + ',' + b[1] + ' ' + q[0] + ',' + q[1];
+    }
+    var e = pts[pts.length - 1];
+    return d + ' L' + e[0] + ',' + e[1];
+  }
+  function laneOf(id) { return lanes[nodes[id][0]][0]; }
+
+  var s = '<defs><marker id="wf-arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="arrowhead" d="M0,0 L8,4 L0,8 z"/></marker></defs>';
+  lanes.forEach(function (ln, c) {
+    s += '<g class="lane-' + ln[0] + '">' +
+      '<rect class="band" x="' + (X(c) - 8) + '" y="34" width="' + (W + 16) + '" height="758" rx="4"/>' +
+      '<circle class="lane-dot" cx="' + (X(c) + 5) + '" cy="18" r="5"/>' +
+      '<text class="lane-label" x="' + (X(c) + 17) + '" y="22">' + ln[1] + '</text></g>';
+  });
+  edges.forEach(function (e) {
+    s += '<path class="edge" data-from="' + e[0] + '" data-to="' + e[1] + '" d="' + rounded(e[2], 7) + '"' +
+      (e[3] ? ' marker-end="url(#wf-arrow)"' : '') + '/>';
+    if (e[4]) s += '<circle class="joint" data-from="' + e[0] + '" data-to="' + e[1] + '" cx="' + e[4][0] + '" cy="' + e[4][1] + '" r="3.5"/>';
+  });
+  Object.keys(nodes).forEach(function (id) {
+    var n = nodes[id], x = X(n[0]), y = Y(n[1]);
+    s += '<a class="node lane-' + laneOf(id) + '" href="#' + id.toLowerCase() + '" data-id="' + id + '" aria-label="' + id + ': ' + n[2] + ', ' + n[3] + '">' +
+      '<rect class="box" x="' + x + '" y="' + y + '" width="' + W + '" height="' + H + '" rx="5"/>' +
+      '<circle class="disc ' + n[4] + '" cx="' + (x + 26) + '" cy="' + (y + H / 2) + '" r="15"/>' +
+      '<text class="did" x="' + (x + 26) + '" y="' + (y + H / 2 + 0.5) + '">' + id + '</text>' +
+      '<text class="title" x="' + (x + 50) + '" y="' + (y + 22) + '">' + n[2] + '</text>' +
+      '<text class="sub" x="' + (x + 50) + '" y="' + (y + 39) + '">' + n[3] + '</text></a>';
+  });
+
+  var svg = document.getElementById('wf');
+  svg.innerHTML = s;
+
+  function trace(id) {
+    svg.classList.toggle('tracing', !!id);
+    svg.querySelectorAll('.edge, .joint').forEach(function (el) {
+      el.classList.toggle('hot', !!id && (el.dataset.from === id || el.dataset.to === id));
+    });
+  }
+  function nodeOf(t) { return t && t.closest ? t.closest('.node') : null; }
+  svg.addEventListener('pointerover', function (ev) { var n = nodeOf(ev.target); trace(n ? n.dataset.id : null); });
+  svg.addEventListener('pointerleave', function () { trace(null); });
+  svg.addEventListener('focusin', function (ev) { var n = nodeOf(ev.target); trace(n ? n.dataset.id : null); });
+  svg.addEventListener('focusout', function () { trace(null); });
+})();
+</script>
