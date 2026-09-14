@@ -81,9 +81,17 @@ A release doesn't mask vblank. Everything the NMI touches moves off PSRAM:
   - HX-421's reset-vector intercept passed on hardware.
   - Its full-table intercept returned 0 before the table held anything valid, and crashed. The
     armed bit prevents that.
-- **The ISR code lives in BRAM or WRAM, not ROM.** The `$2A00-$2FFF` window is in bank `$00` and
-  executes at 3.58 MHz. Stock sd2snes already does this: after a core reconfig the menu copies its
-  fade loop to `$00:2A10` and runs it there ("ROM not available").
+- **The vector table and ISR code get their own always-mapped 1 KB block**, one M9K, proposed at
+  `$3000-$33FF` in the system banks (A22 = 0). That region is fast (3.58 MHz) and is neither PSRAM
+  nor the firmware's `$2A00` window.
+  - The block's top 32 bytes are the vector table the FPGA serves when armed. The rest is ISR/DMA
+    code the game writes at init.
+  - It's reserved in every budget. NMI and IRQ must always work while the cart is locked, so the
+    65816 can run DMA and WRAM routines.
+  - It isn't the `$2A00` window because the stock firmware writes its own hook code and command
+    bytes there at load time.
+  - Precedent for running code from FPGA BRAM: after a core reconfig, the stock menu copies its fade
+    loop to `$00:2A10` and runs it there ("ROM not available").
   - The HX-421 scene engine (`hx_scene.v`, 415 LE, co-sim verified) writes a frame's DMA body as
     65816 code into BRAM. So the ISR can be FPGA-generated each frame.
 - **The DMA source is a BRAM staging window**, mapped where `/ROMSEL` is high and PSRAM isn't: for
@@ -98,18 +106,19 @@ Releasing the bus also removes the hazard found during the HX-422 SD analysis: s
 PSRAM seizes the bus and would corrupt a ROM-executing CPU. Inside a release that doesn't matter,
 so **no new SD engine is needed for loads.**
 
-## `memload` and friends
+## File handles, memset and memcpy
 
-65816-side routines with one command-block shape each, all executed inside a release:
+65816-side calls, each one command block, all executed inside a release. No FPGA state survives a
+call.
 
 | Call | Does | Who |
 |---|---|---|
-| `memload(file, offset, dest, len)` | stream a file span into PSRAM | ARM: FatFs lookup + seek, stock SD DMA to `dest` |
-| `memset(dest, value, len)` | fill PSRAM | FPGA or ARM (ARM works today via MCU writes) |
-| `memcpy(dest, src, len)` | copy within PSRAM | FPGA copy engine (small) |
+| **File handles** ([file-api.md](file-api.md)): OPEN / READ / WRITE / CLOSE on 2 slots | READ moves SD → PSRAM (file offset, destination, length); WRITE moves PSRAM → SD | ARM. READ uses the stock SD DMA; WRITE reads PSRAM over the MCU link and calls `f_write` |
+| `memset(dest, value, len)` | fill PSRAM | FPGA copy engine (T5), or the ARM via MCU writes |
+| `memcpy(dest, src, len)` | copy within PSRAM | FPGA copy engine (T5) |
 
-`file` is a short path string in the block, or an asset id the firmware maps to a path. Dest and
-length are 24-bit PSRAM addresses. No FPGA state survives a call.
+The file handles replace the earlier single-shot `memload`, which is just OPEN + READ + CLOSE.
+Music and FMV streams use the ARM's own stream slots, not these two handles.
 
 The command block lives in snescmd BRAM. The SNES → snescmd → MCU path is the one the stock
 in-game hooks already use on every sd2snes, which is safer than the generic config-register path
@@ -130,16 +139,19 @@ DONE             65816 leaves the spin; next frame's logic reads collision/metat
 ```
 
 - **Staging:** the measured budget is 6,064 B per vblank, about 0.25 ms to copy from PSRAM.
-- **Mixer:** 8 channels, each mono with pan; a stereo stream is two hard-panned channels, as on
-  HX-421. The mixer only ever reads BRAM queues, so it never contends with the CPU. Per NTSC frame
-  (about 734 output samples at 44.1 kHz):
+- **Mixer: 16 channels, built** (see [mixer.md](mixer.md)). Each channel is mono with pan; a
+  stereo stream is two hard-panned channels, as on HX-421. The mixer only ever reads BRAM queues.
+  Per NTSC frame (about 734 output samples at 44.1 kHz), all channels busy:
 
-  | Channels | Use | Source rate | Per frame | Queue (~2 frames) |
+  | Channels | Use | Source rate | Per frame | Queue (~1.4 frames) |
   |---|---|---|---|---|
-  | 0–1 | stream A, stereo: music or FMV audio | 44.1 kHz | 2,936 B | ~5.9 KB |
-  | 2–3 | stream B, stereo | 22.05 kHz | 1,468 B | ~2.9 KB |
-  | 4–7 | one-shots, mono (the default voice) | 22.05 kHz | 4 × 734 B | 4 × ~1.5 KB |
-  | **Total** | | | **~7.3 KB** | **~14.7 KB** |
+  | 0–1 | stream A, stereo: music or FMV audio | 44.1 kHz | 2,936 B | 2 × 2 KB |
+  | 2–3 | stream B, stereo | 22.05 kHz | 1,468 B | 2 × 1 KB |
+  | 4–15 | 12 one-shots, mono (the default voice) | 22.05 kHz | 12 × 734 B | 12 × 1 KB |
+  | **Total** | | | **~13.2 KB** | **18 KB = 18 M9K** |
+
+  The filler also runs outside releases, on the CPU's non-ROM cycles, so a lag frame can't drain
+  the queues (see [mixer.md](mixer.md)).
 
   The fill takes about 0.3 ms of PSRAM time per frame. The 22.05 kHz channels are upsampled
   through the mixer's cubic path at step 0.5. Streams come from SD into PSRAM rings via the ARM
@@ -149,18 +161,17 @@ DONE             65816 leaves the spin; next frame's logic reads collision/metat
   **Channel roles are runtime data, not wiring.** Every channel already has its own rate, volume,
   pan and source, so the 65816 decides what each one is. A stream played mono takes one centred
   channel instead of two, freeing a one-shot voice. The only fixed constraint is queue size:
-  channels 0–1 have 44.1 kHz-sized queues, and channels 2–7 have 22 kHz-sized ones.
+  channels 0–1 have 44.1 kHz-sized queues, and channels 2–15 have 22 kHz-sized ones.
 
   | Setup | Streams | One-shot voices |
   |---|---|---|
-  | Default | A stereo 44.1 (0–1), B stereo 22 (2–3) | 4 (4–7) |
-  | B mono | A stereo 44.1 (0–1), B mono 22 (2) | 5 (3–7) |
-  | Both mono | A mono 44.1 (0), B mono 22 (2) | 6 (1, 3–7) |
-  | Cutscene or quiet scene | A only, stereo (0–1) | 6 (2–7) |
+  | Default | A stereo 44.1 (0–1), B stereo 22 (2–3) | 12 (4–15) |
+  | B mono | A stereo 44.1 (0–1), B mono 22 (2) | 13 (3–15) |
+  | Both mono | A mono 44.1 (0), B mono 22 (2) | 14 (1, 3–15) |
+  | Cutscene or quiet scene | A only, stereo (0–1) | 14 (2–15) |
 
   Author mono versions of streams in the asset tool rather than mixing L+R in hardware. A mono
-  stream also halves its SD rate and PSRAM ring. For more voices than this, see the open question
-  in the notes below.
+  stream also halves its SD rate and PSRAM ring.
 - **Overlap:** the SNES DMA reads the staging BRAM through one M9K port while the FPGA writes other
   blocks (audio queues, results). Nothing collides, so everything runs alongside the DMA, which
   itself takes the whole vblank (about 2.3 ms NTSC).
@@ -168,12 +179,18 @@ DONE             65816 leaves the spin; next frame's logic reads collision/metat
   checks **STAGED**: if logic overran and the release started too late, it skips the DMA (a lag
   frame, as in any SNES game). Audio keeps playing, because the queues cover more than a frame.
   Double-buffer only if staging ever has to overlap the DMA.
-- **BRAM budget** (about 56 KB of M9K):
-  - staging: 8 KB
-  - audio queues: about 16 KB, for about 1.4 frames per channel
-  - vector table, ISR, mailbox and sentinel: the 1 KB `$2A00` window
-  - collision and metatile results: a few KB
-  - total: about 30 KB, roughly half.
+- **Block RAM budget** (56 M9K of 1 KB each):
+
+  | Use | M9K | |
+  |---|---:|---|
+  | Lean base: the firmware's `$2A00` window, which also holds the command block | 1 | measured |
+  | **Vector table + ISR code, always mapped** | 1 | reserved |
+  | Mixer channel state (16 ch) | 3 | measured |
+  | Mixer queues (2 KB per 44.1 kHz lane, 1 KB per 22 kHz channel) | 18 | sizing |
+  | DMA / FMV staging | 8 | sizing |
+  | Collider | 3 | measured |
+  | Metatile fetcher | 2 | estimate |
+  | **Total** | **36 (64%)** | |
 
 ## Actor collider (release engine)
 
@@ -316,12 +333,10 @@ per band, the 13 contested tiles on band 3, and an atomic BG12NBA/BG1SC flip.
 The clip's audio plays on **stream A** (channels 0–1, 44.1 kHz stereo). Its queue is filled by
 the copy engine from each quarter's audio.
 
-**Open: one-shot voice count.** With 8 mixer channels, the two stereo streams leave **4 mono
-one-shot voices**. More means more channels:
-- **As built:** HX-421's mixer keeps channel state in registers (2,904 registers for 8 channels),
-  so roughly +300 LE per extra voice.
-- **Rework:** move channel state into block RAM. The time-multiplexed sequencer then makes extra
-  voices nearly free in logic, since 8 channels use only about 185 of 2,177 cycles per sample.
+**Voice count, resolved:** the mixer was rebuilt with channel state in block RAM and now has **16
+channels** (see [mixer.md](mixer.md)). The two stereo streams leave **12 one-shot voices**, and up
+to 14 with the streams played mono. The 16-channel version is smaller than HX-421's 8-channel one:
+2,300 LE against 3,170–4,197.
 - **Clock drift:** the SNES field rate is about 60.1 Hz, so 44.1 kHz audio is about 733.8 samples
   per field, not 735.
 - **Correction:** the queue is filled to a level, not a fixed byte count per field, and the 65816
@@ -349,14 +364,6 @@ one-shot voices**. More means more channels:
 
 ## Next steps
 
-1. Hardware: `hx422_memtest.sfc` on the lean core (see [bringup.md](bringup.md)).
-2. Lean core rev 0.3, the release plumbing:
-   - the BRAM vector table with its armed bit
-   - the ISR and sentinel in the `$2A00` window
-   - the staging window at `$30-$37:6000-7FFF`
-   - a WRAM spin stub, and an ARM `memload` handler on snescmd
-   - test ROM: NMI-driven DMA from staging while the release is held, plus a `memload` of a known
-     file verified by checksum.
-3. Mixer back in (it was 3,170 LE on the HX-421), fed from BRAM queues filled in the release.
-4. Actor collider (above): standalone RTL, co-simulated bit-exact against `hx421_mask.c`, with a
-   measured fit, then integrated into the release. The metatile fetcher follows the same pattern.
+The build order now lives in **[plan.md](plan.md)**: a bottom-up waterfall, T0–T13, where each
+task has its own gate and closes with a whole-core refit before the next starts. The first step is
+still T0, `hx422_memtest.sfc` on the cart ([bringup.md](bringup.md)).
