@@ -145,7 +145,22 @@ DONE             65816 leaves the spin; next frame's logic reads collision/metat
   through the mixer's cubic path at step 0.5. Streams come from SD into PSRAM rings via the ARM
   stream command; one-shots play samples that `memload` put in PSRAM. The 65816 starts a one-shot
   by writing the channel's source address and length, and the queue filler walks it to the end.
-  More one-shot voices means more mixer channels (see the open question in the notes below).
+
+  **Channel roles are runtime data, not wiring.** Every channel already has its own rate, volume,
+  pan and source, so the 65816 decides what each one is. A stream played mono takes one centred
+  channel instead of two, freeing a one-shot voice. The only fixed constraint is queue size:
+  channels 0–1 have 44.1 kHz-sized queues, and channels 2–7 have 22 kHz-sized ones.
+
+  | Setup | Streams | One-shot voices |
+  |---|---|---|
+  | Default | A stereo 44.1 (0–1), B stereo 22 (2–3) | 4 (4–7) |
+  | B mono | A stereo 44.1 (0–1), B mono 22 (2) | 5 (3–7) |
+  | Both mono | A mono 44.1 (0), B mono 22 (2) | 6 (1, 3–7) |
+  | Cutscene or quiet scene | A only, stereo (0–1) | 6 (2–7) |
+
+  Author mono versions of streams in the asset tool rather than mixing L+R in hardware. A mono
+  stream also halves its SD rate and PSRAM ring. For more voices than this, see the open question
+  in the notes below.
 - **Overlap:** the SNES DMA reads the staging BRAM through one M9K port while the FPGA writes other
   blocks (audio queues, results). Nothing collides, so everything runs alongside the DMA, which
   itself takes the whole vblank (about 2.3 ms NTSC).
