@@ -234,6 +234,74 @@ a contact.
 **Optional LE lever:** a `ROW_W` parameter of 32 would roughly halve the row datapath, at the cost
 of limiting actor masks to 32 px wide.
 
+## FMV mode
+
+During a cutscene the 65816 has no game logic that needs PSRAM, so **FMV mode is one long
+release.** The NMI and letterbox IRQs run from BRAM (vector table plus ISR), the pad is read through
+the CPU's own registers, and PSRAM belongs to the FPGA and ARM for the whole clip. SD refills don't
+have to fit in a per-frame slot.
+
+### Three hops
+
+| Hop | Who | When | Size |
+|---|---|---|---|
+| SD → PSRAM FIFO | ARM, stock SD DMA | continuously, in big multi-block bursts | whole frames |
+| PSRAM FIFO → BRAM | copy engine, job posted by the ISR | during active display | one band per vblank (≤ ~7.2 KB), plus audio |
+| BRAM → VRAM | ISR GP-DMA | vblank plus letterbox lines | one band |
+
+**1. SD → PSRAM FIFO.** The ARM keeps a ring of whole frames full ahead of a consumer index.
+- **Sizing:** the ring sits in writable PSRAM (e.g. 48 frames × ~38.8 KB ≈ 1.9 MB, about 3 s of
+  cover).
+- **Consumer index:** the ISR writes it into the `$2A00` window once per frame, and the ARM reads
+  it through the stock snescmd path.
+- **Firmware:** this is a small "stream" command rather than a `memload` per frame. HX-421's
+  `firmware/audio/hx421_stream.c` is exactly that loop, already built and host-tested. Its
+  `read_ptr` seam becomes the consumer index.
+- **Frames are fixed-size** (HX-421's uncompressed format), so the ring holds a whole number of
+  frames, nothing straddles the wrap, and any frame is one `f_lseek` away for seek and scrub.
+
+**2. PSRAM → BRAM staging.** After each vblank's DMA the ISR posts the next copy job: the
+source is the ring offset of the next band, and the length is a constant from the band table.
+- **Single buffer is enough.** The copy engine has all of active display (about 13 ms) to move
+  about 7 KB (about 0.3 ms), so staging is ready by the next NMI.
+- **The CPU can't read PSRAM here, so it never parses headers there.** Lengths come from the fixed
+  band table. Anything per-frame the ISR needs (palette flag, flip) is copied into BRAM with the
+  band.
+
+**3. BRAM → VRAM.** This is the same band plan HX-421 played on hardware: CHR runs
+{13,208} {221,188} {409,208} {617,164}, a tilemap quarter per band, the 13 contested tiles on band
+3, and an atomic BG12NBA/BG1SC flip. The letterbox gives a blank window of about 56 lines, room for
+about 9 KB against a ≤ 7.2 KB band.
+
+### Audio
+
+The clip's audio feeds one mixer channel's BRAM queue, filled by the copy engine from the audio
+part of each frame.
+- **Clock drift:** the SNES field rate is about 60.1 Hz, so 44.1 kHz audio is about 733.8 samples
+  per field, not 735.
+- **Correction:** the queue is filled to a level, not a fixed byte count per field, and the 65816
+  trims the FMV channel's mixer step by a few hundred ppm to keep the queue level steady. That's
+  HX-421's drift-PLL lesson: one authority, the ring fill.
+- **Video is the steady producer.** On hardware, 4 fields per frame is 15 fps natively, with no
+  wall-clock gate.
+
+### Rules
+
+- **Copy-engine reads must survive SD DMA.** Stock SD DMA takes the PSRAM address bus the moment
+  it starts. An engine read in flight at that instant would return data from the wrong address, so
+  the arbiter has to cancel and re-issue any engine access that SD DMA cut into.
+- **Bandwidth:** at about 580 KB/s the SD DMA holds the bus for about 5% of the time (about
+  1,130 blocks/s × 43 µs). The engines run in the gaps.
+- **Transport:**
+  - pause: the ISR stops advancing
+  - seek/scrub: the ARM flushes and refills the ring from the new frame, and the consumer holds
+    its last frame until data arrives (HX-421)
+  - stop: the ISR asks the ARM to stop streaming and waits for its acknowledgement that no SD
+    block is in flight, then leaves the release
+- **Watchdog:** a hung stream must not leave the console parked.
+- **20 fps** means three bands of about 8.3 KB plus tilemap. That needs roughly 10 KB of staging
+  and a longer letterbox window, the same trade HX-421's 20 fps notes describe.
+
 ## Next steps
 
 1. Hardware: `hx422_memtest.sfc` on the lean core (see [bringup.md](bringup.md)).
