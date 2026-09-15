@@ -32,6 +32,8 @@ multiply in the pixel loop.
   - The engine packs each 8-pixel row into bitplanes as it goes.
   - Tile rows are written back to back. The game uploads each tile row to its place in VRAM with
     `hx_vram`: 4 uploads for a 32×32 sprite, 8 for a 64×64.
+  - The destination can be PSRAM or the 2 KB BRAM scratch. Output in the scratch can be read straight
+    back by the 65816, even during a release.
 
 ## Setup
 

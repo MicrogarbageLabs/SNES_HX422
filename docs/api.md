@@ -65,7 +65,7 @@ Rules that follow from the compiler:
   - `HX_ADDR(bank, off)` builds one.
   - `HX_PTR(a)` turns one into a C pointer for access inside that bank. Casting a constant works;
     casting a variable still has to be checked at T1.
-- **Asm that touches the cart windows at `$00:2A00–$33FF` uses long addressing,** or sets DB and
+- **Asm that touches the cart windows at `$00:2A00–$3FFF` uses long addressing,** or sets DB and
   restores it. With DB = `$7E`, `sta $2B00` silently writes WRAM.
 
 ### What a call costs
@@ -175,9 +175,9 @@ variables are in WRAM. OAM therefore goes up at most once per frame.
 
 Rules:
 
-- **Keep HDMA tables and DMA sources in WRAM** (or BRAM), not ROM, whenever a release might be
-  running. A release takes PSRAM away from the SNES, and that includes HDMA reading its tables
-  during active display.
+- **Keep HDMA tables and DMA sources in WRAM or the BRAM scratch,** not ROM, whenever a release
+  might be running. A release takes PSRAM away from the SNES, and that includes HDMA reading its
+  tables during active display.
 - **The handler's uploads use general-purpose DMA channels** fixed at T5, which HDMA must not use.
 - **The game's callback is ROM code,** so it doesn't run during a release.
 
@@ -214,9 +214,14 @@ microseconds.
 | `$C0–$C7` (low 512 KB) | Read-only to the SNES. Code and constant data go here, protected from stray writes. |
 | `$C8–$FF` (0.5–4 MB) | Writable at FastROM speed. Whatever the ROM image doesn't use is game RAM. |
 | `$40–$7D` (4–8 MB) | Writable, but always SlowROM speed, since FastROM only applies at `$80` and up. For bulk data that the engines or DMA read, not the CPU. |
+| `$00:3400–$3BFF` (2 KB BRAM scratch, T5) | FPGA block RAM at 3.58 MHz, readable and writable any time, releases included. Every engine accepts it as a source or destination and reaches it at full speed. A good home for HDMA tables and small engine results. |
 | WRAM | Laid out by our crt0 the way PVSnesLib's is: `tcc__r*` registers at `$0000`, stack at `$1FFF`, bss from `$7E:2000`, heap in `$7F`. The handler's register page, `hx_oam` and the release stub live in RAM sections, so the linker places them. |
 
 C objects must each fit inside one 64 KB bank.
+
+**Using the scratch:** it's plain memory from C, and engines take the same addresses the 65816
+uses (`HX_SCRATCH`). The only rule is that the 65816 and an engine mustn't write the same bytes at
+the same moment. Engines mostly run while the CPU is parked, so in practice that rarely comes up.
 
 ## Sound
 
@@ -302,6 +307,10 @@ extern u16 hx_frames, hx_lag_frames;        /* counted by the vblank handler */
 extern u16 hx_pad_held[4], hx_pad_new[4];   /* read by the vblank handler */
 extern u8  hx_oam[544];                     /* OAM buffer, uploaded each frame unless hx_sort ran */
 
+/* BRAM scratch (T5): 2 KB the 65816 and every engine can use, releases included */
+#define HX_SCRATCH       HX_ADDR(0x00, 0x3400)
+#define HX_SCRATCH_SIZE  2048
+
 /* Time */
 typedef struct { u16 year, month, day, weekday, hour, minute, second; } hx_time;
 u16  hx_time_get(hx_time *t);               /* the ARM-published RTC time; returns 0 if it isn't valid */
@@ -317,7 +326,8 @@ u16  hx_write(u16 slot, u32 offset, hx_addr src, u32 len);
 u16  hx_close(u16 slot);
 u32  hx_size(u16 slot);
 
-/* Copy engine and staged PPU uploads: queued, committed by the next hx_frame() */
+/* Copy engine and staged PPU uploads: queued, committed by the next hx_frame().
+   Sources and destinations can be PSRAM or the BRAM scratch. */
 void hx_copy(hx_addr dst, hx_addr src, u16 len);
 void hx_fill(hx_addr dst, u16 value, u16 len);
 void hx_vram(u16 vaddr, hx_addr src, u16 len);
@@ -372,7 +382,7 @@ typedef struct {
     u16 src_w, src_h;         /* source size in pixels */
     u16 src_shift;            /* log2 of the source stride in pixels */
     s16 pivot_x, pivot_y;     /* rotation centre in the source */
-    hx_addr dst;              /* SNES tiles out, tile rows back to back */
+    hx_addr dst;              /* SNES tiles out (PSRAM or the BRAM scratch), tile rows back to back */
     u16 dst_tw, dst_th;       /* destination box in tiles; pixels outside the source come out transparent */
     u16 bpp;                  /* 4 or 8 */
     u16 angle;                /* 65536 = one turn */
@@ -395,7 +405,7 @@ loop point, rate) followed by mono sample data. That keeps the call to three arg
 | T2 | `hx_frame()`: the WRAM stub and the sentinel |
 | T3 | `hx_open`, `hx_read`, `hx_write`, `hx_close`, `hx_size` ([file-api.md](file-api.md)) |
 | T4 | The vblank handler in the BRAM ISR block (`hx_wait_vblank`, the frame and lag counters, the pads, the `hx_oam` upload, `hx_nmi_set`), and the tick counter (`hx_ticks`, `hx_ticks64`, `hx_vblank_ticks`) |
-| T5 | `hx_copy`, `hx_fill`, `hx_vram`, `hx_cgram`, and the handler's staged uploads |
+| T5 | `hx_copy`, `hx_fill`, `hx_vram`, `hx_cgram`, the handler's staged uploads, and the 2 KB BRAM scratch (`HX_SCRATCH`) |
 | T8 | `hx_load_sfx`, `hx_sfx_play`, `hx_voice_evict`, `hx_voice_mix`, `hx_mix_update`, and segment chains |
 | T9 | `hx_load_stream`, `hx_load_2ch`, `hx_stream_link`, `hx_stream_ring`, `hx_music`, `hx_music_stop` |
 | T10 | `hx_fmv` |
@@ -410,12 +420,14 @@ The T1–T3 test ROMs are C programs built this way. Before T4 they poll the vbl
 
 ## Decisions
 
-All from John: 2026-09-14, except the NMI and time decisions (2026-09-15) and the last item.
+All from John: 2026-09-14, except the NMI, time and scratch decisions (2026-09-15) and the last
+item.
 
 - **The game owns the NMI outright.** PVSnesLib is the development base (compiler, assembler,
   linker, helper libraries and asset tools), not the runtime.
 - **Time comes from two sources, with no FPGA RTC logic.** The ARM publishes the wall clock once a
   second. A 64-bit microsecond counter in the FPGA serves as the stopwatch.
+- **A 2 KB BRAM scratch** at `$3400–$3BFF` is shared by the 65816 and every engine.
 - **`hx_frame()` is the name.** It commits the frame's command buffer when anything is queued and
   returns at once when nothing is. Waiting for vblank is a separate call. Audio is never pumped.
 - **File calls block, one release per call.** Loads happen at scene changes, and PSRAM is big

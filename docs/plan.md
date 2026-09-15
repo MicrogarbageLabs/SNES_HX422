@@ -68,7 +68,7 @@ flowchart TD
 | **T2** | The release protocol: the 65816 parks in a WRAM stub polling a sentinel (two explicit values); interrupts off for now | Test ROM releases the bus, the ARM loads a known file SD → PSRAM, the ROM checksums it after DONE | T1 | Not started |
 | **T3** | File handles ([file-api.md](file-api.md)): 2 slots, OPEN / READ / WRITE / CLOSE, path sandbox | Test ROM reads a file, modifies it in PSRAM, writes it to a new file, re-reads and verifies; the file also checks correct on a PC | T2 | Not started |
 | **T4** | RTL: the 1 KB vector + ISR block at `$3000-$33FF`, the armed vector intercept, and a 64-bit microsecond tick counter. Plus the game's vblank handler, which runs from the block. | The handler counts frames through a release; reset still boots from the ROM's vectors; the tick counter advances 1,000,000 per RTC second, checked over a minute | T2 | Not started |
-| **T5** | RTL: the copy engine (PSRAM → BRAM, plus memcpy/memset) and the staging window | During a release, the ISR DMAs a staged image into VRAM and it displays | T4 | Not started |
+| **T5** | RTL: the copy engine (PSRAM → BRAM, plus memcpy/memset), the staging window, and a 2 KB BRAM scratch at `$3400–$3BFF` that the 65816 and every engine can use | During a release, the ISR DMAs a staged image into VRAM and it displays; data copied PSRAM → scratch → PSRAM, with the 65816 reading and writing the scratch in between, keeps its checksum | T4 | Not started |
 | **T6** | RTL: engine PSRAM arbiter. Release-gated plus `free_strobe`, and cancel/re-issue when SD DMA takes the bus | Copy engine and SD streaming run together for minutes; checksums stay clean | T5 | Not started |
 | **T7** | RTL: DAC output stage (stock `dac.v` back half, as HX-421's `dac_mix`) and a tone source | Tone audible on the cart, with the APU unmuted (HX-421's lesson) | T0 | Not started |
 | **T8** | RTL: `hx_mixer_bram` plus queue filler plus a channel-config register window | A one-shot loaded with T3's READ plays on cue from a ROM loop | T3, T6, T7 | **Mixer RTL built and co-simulated** |
@@ -84,7 +84,8 @@ flowchart TD
 ## Budget
 
 With the math unit, the actor sorter, the tick counter and the optional image scaler, the projected
-full core is roughly **9,700–12,100 LE (63–79% of the EP4CE15)** and **41 of 56 M9K**.
+full core is roughly **9,700–12,100 LE (63–79% of the EP4CE15)** and **43 of 56 M9K**, including the
+2 KB BRAM scratch.
 - **Without the scaler,** it's 9,100–11,100 LE (59–72%).
 - **The top of the range** is where fitting at 96 MHz gets hard. That's why the scaler waits for
   measured numbers.

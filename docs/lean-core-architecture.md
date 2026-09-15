@@ -108,6 +108,24 @@ Releasing the bus also removes the hazard found during the HX-422 SD analysis: s
 PSRAM seizes the bus and would corrupt a ROM-executing CPU. Inside a release that doesn't matter,
 so **no new SD engine is needed for loads.**
 
+## BRAM scratch
+
+A 2 KB block of FPGA block RAM at `$3400–$3BFF` in the system banks (A22 = 0). It sits next to the
+vector and ISR block, in the CPU's fast 3.58 MHz region.
+
+- **Always available.** It isn't PSRAM, so the 65816 and the vblank handler can read and write it at
+  any time, including during a release.
+- **Engines use it too.** The copy engine, the scaler and the other engines accept its addresses as
+  a source or a destination. They reach it directly at full clock speed, without waiting for PSRAM.
+- **DMA and HDMA can read it,** so HDMA tables kept here keep working through a release.
+- **Dual-ported:** one port for the SNES bus, one for the engines. The only rule is that the 65816
+  and an engine mustn't write the same bytes at the same moment.
+- **Cost and timing:** 2 M9K and about 50 LE for the address decode. It arrives with the copy
+  engine at T5.
+
+`$3C00–$3FFF` and `$2200–$27FF` stay free for engine registers: the math unit, the tick counter
+and the mixer's configuration.
+
 ## File handles, memset and memcpy
 
 65816-side calls, each one command block, all executed inside a release. No FPGA state survives a
@@ -196,7 +214,8 @@ DONE             65816 leaves the spin; next frame's logic reads collision/metat
   | Actor sorter ([sorter.md](sorter.md)) | 3 | estimate |
   | Math unit ([math-unit.md](math-unit.md)) | 0 | CORDIC needs no table |
   | Image scaler, optional ([scaler.md](scaler.md)) | 1 | estimate |
-  | **Total** | **41 (73%)** | |
+  | BRAM scratch, `$3400–$3BFF`, shared by the 65816 and the engines | 2 | reserved |
+  | **Total** | **43 (77%)** | |
 
 ## Actor collider (release engine)
 
