@@ -82,7 +82,17 @@ mono. Only channels 0–1 have queues sized for 44.1 kHz.
 
 ## Not yet built
 
-- the queue filler
+- the queue filler, which needs two features for the API ([api.md](api.md)):
+  - **A chain of up to four entries per voice,** played back to back with no software help. Each
+    entry is one of:
+    - a PSRAM span, played once, or repeated if it's the last entry;
+    - the slot's ring for N samples (0 = forever). The ring's read position carries across
+      entries.
+
+    That covers a primed head then its ring, and a seamless intro-to-loop handoff: intro head →
+    ring → loop head → ring. It lives in about one more M9K (estimate).
+  - **An underrun guard:** a per-ring write position, written by the ARM, which the filler never
+    reads past.
 - the DAC/I2S output stage (the back half of stock `dac.v`, as HX-421's `dac_mix.v`)
 - the control path from the 65816
 - integration into the lean core

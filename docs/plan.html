@@ -1,5 +1,5 @@
 <title>HX-422 Build Plan</title>
-<meta name="description" content="Bottom-up build order for the HX-422 lean core: tasks T0–T13 with their gates, dependencies and the file-handle design.">
+<meta name="description" content="Bottom-up build order for the HX-422 lean core: tasks T0–T16 with their gates, dependencies and the file-handle design.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap">
@@ -125,6 +125,7 @@
   .wf .box { fill: var(--surface); stroke: var(--rule); stroke-width: 1; transition: stroke 120ms; }
   .wf .node { outline: none; cursor: pointer; }
   .wf .node:hover .box, .wf .node:focus-visible .box { stroke: var(--lane); stroke-width: 2; }
+  .wf .node.optional .box { stroke-dasharray: 4 3; }
   .wf .disc { stroke: var(--lane); stroke-width: 1.5; fill: var(--surface); }
   .wf .disc.tint { fill: color-mix(in srgb, var(--lane) 30%, var(--surface)); }
   .wf .disc.full { fill: var(--lane); }
@@ -160,7 +161,7 @@
   .status { display: inline-flex; align-items: flex-start; gap: 8px; }
   .status .glyph { margin-top: 5px; }
   .ops { min-width: 620px; }
-  .ops td:first-child { font: 600 0.9rem var(--mono); width: 90px; }
+  .ops td:first-child { font: 600 0.9rem var(--mono); width: 110px; }
 
   /* File handles */
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; align-items: start; }
@@ -203,14 +204,14 @@
     <p class="lede">The 65816 runs the game from PSRAM at FastROM speed. A lean FPGA core gains fixed-function engines one task at a time. The ARM only services files and streams. The order is bottom-up: no task leans on anything an earlier task hasn't proven on the cart.</p>
     <dl class="specs">
       <div><dt>Lean core today</dt><dd>928 <small>of 15,408 LE</small></dd></div>
-      <div><dt>Full core, projected</dt><dd>7,000–7,800 <small>LE, 46–51%</small></dd></div>
-      <div><dt>Block RAM budget</dt><dd>36 <small>of 56 M9K</small></dd></div>
+      <div><dt>Full core, projected</dt><dd>9,700–12,100 <small>LE, 63–79%, with the scaler</small></dd></div>
+      <div><dt>Block RAM budget</dt><dd>41 <small>of 56 M9K</small></dd></div>
       <div><dt>Timing target</dt><dd>96 <small>MHz</small></dd></div>
     </dl>
     <div class="tally" aria-label="Task status">
       <span class="lane-bus"><i class="glyph full"></i>1 built, waiting for the cart (T0)</span>
       <span class="lane-none"><i class="glyph tint"></i>3 part-built (T8, T10, T11)</span>
-      <span class="lane-none"><i class="glyph"></i>10 not started</span>
+      <span class="lane-none"><i class="glyph"></i>13 not started, one of them optional (T15)</span>
     </div>
   </header>
 
@@ -219,21 +220,22 @@
     <p>A task has to pass all three of these checks before the next one starts.</p>
     <ol class="gates">
       <li><span class="n">1</span><h3>Its own gate passes</h3><p>A test ROM on the cart. RTL that can be checked offline also gets a co-sim against the C golden model, plus negative controls: deliberately broken copies of the RTL that must fail.</p></li>
-      <li><span class="n">2</span><h3>RTL changes mean a whole-core refit</h3><p>LE, M9K and timing are compared against the budget, so any drift shows up at the task that caused it, not at T13.</p></li>
+      <li><span class="n">2</span><h3>RTL changes mean a whole-core refit</h3><p>LE, M9K and timing are compared against the budget, so any drift shows up at the task that caused it, not at T16.</p></li>
       <li><span class="n">3</span><h3>Cleanup, then commit</h3><p>Scaffolding is removed or promoted, and the docs and the commit match what actually exists.</p></li>
     </ol>
   </section>
 
   <section id="waterfall">
     <div class="sec-head"><h2>Waterfall</h2><span class="src">docs/plan.md</span></div>
-    <p>Arrows point from a task to the tasks it unblocks. Hover over a task to trace its links, or select it to jump to its row. T0–T3 are mostly firmware and test ROMs with little or no RTL. They're quick, and they prove the command path and the bus release before any engine depends on them.</p>
+    <p>Arrows point from a task to the tasks it unblocks. Hover over a task to trace its links, or select it to jump to its row. T0–T3 are mostly firmware and test ROMs with little or no RTL. They're quick, and they prove the command path and the bus release before any engine depends on them. T13, the math unit, only needs the core on the cart, so it can go wherever there's a gap. T15, the image scaler, is optional: it's built last, and only if the refit after T14 leaves room.</p>
     <div class="diagram">
-      <svg class="wf" id="wf" viewBox="0 0 936 800" role="group" aria-label="Task dependency waterfall, T0 to T13"></svg>
+      <svg class="wf" id="wf" viewBox="0 0 936 800" role="group" aria-label="Task dependency waterfall, T0 to T16"></svg>
     </div>
     <div class="legend lane-none">
       <span><i class="glyph"></i>Not started</span>
       <span><i class="glyph tint"></i>Part built (RTL co-simulated, or layout proven elsewhere)</span>
       <span><i class="glyph full"></i>Built, waiting for the cart</span>
+      <span><svg width="22" height="14" viewBox="0 0 22 14" aria-hidden="true"><rect x="1" y="2" width="20" height="10" rx="2" fill="none" stroke="var(--wire)" stroke-width="1.5" stroke-dasharray="4 3"/></svg>Optional</span>
       <span><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><line x1="0" y1="7" x2="14" y2="7" stroke="var(--wire)" stroke-width="1.5"/><circle cx="7" cy="7" r="3.5" fill="var(--wire)"/></svg>Lines join</span>
       <span><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><line x1="0" y1="7" x2="14" y2="7" stroke="var(--wire)" stroke-width="1.5"/><line x1="7" y1="0" x2="7" y2="14" stroke="var(--wire)" stroke-width="1.5"/></svg>Lines cross without joining</span>
     </div>
@@ -246,10 +248,10 @@
         <thead><tr><th scope="col">Task</th><th scope="col">Builds</th><th scope="col">Gate: what proves it</th><th scope="col">Needs</th><th scope="col">Status</th></tr></thead>
         <tbody>
           <tr id="t0" class="lane-bus"><td><span class="tid">T0</span><span class="tname">Lean core on the cart</span></td><td>Lean core rev 0.2 and the HX-422 firmware.</td><td><code>hx422_memtest.sfc</code> shows MEMTEST PASS on the cart.</td><td class="needs">—</td><td><span class="status"><i class="glyph full"></i>Built, waiting for the cart</span></td></tr>
-          <tr id="t1" class="lane-bus"><td><span class="tid">T1</span><span class="tname">Command window</span></td><td>A command block in the <code>$2A00</code> window, on the stock snescmd path, with no RTL. The firmware polls it from its in-game loop.</td><td>The test ROM sends PING with a payload. The ARM echoes it back changed, and the ROM checks it.</td><td class="needs"><a href="#t0">T0</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+          <tr id="t1" class="lane-bus"><td><span class="tid">T1</span><span class="tname">Command window</span></td><td>A command block in the <code>$2A00</code> window, on the stock snescmd path, with no RTL. The firmware polls it from its in-game loop and publishes the RTC time there once a second. Also the game-side skeleton on PVSnesLib's compiler: our own start-up code, <code>hdr.asm</code> and link rules.</td><td>The test ROM sends PING with a payload. The ARM echoes it back changed, and the ROM checks it and shows the published clock ticking.</td><td class="needs"><a href="#t0">T0</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
           <tr id="t2" class="lane-bus"><td><span class="tid">T2</span><span class="tname">Bus release</span></td><td>The release protocol: the 65816 parks in a WRAM stub and polls a sentinel with two explicit values. Interrupts stay off for now.</td><td>The test ROM releases the bus, the ARM loads a known file SD&nbsp;→&nbsp;PSRAM, and the ROM checksums it after DONE.</td><td class="needs"><a href="#t1">T1</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
           <tr id="t3" class="lane-bus"><td><span class="tid">T3</span><span class="tname">File handles</span></td><td><a href="#files">Two slots</a>: OPEN, READ, WRITE and CLOSE, with a path sandbox.</td><td>Read a file, modify it in PSRAM, write it to a new file, then re-read and verify. The new file also checks out correct on a PC.</td><td class="needs"><a href="#t2">T2</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
-          <tr id="t4" class="lane-eng"><td><span class="tid">T4</span><span class="tname">Vector + ISR block</span></td><td>RTL: the 1 KB vector and ISR block at <code>$3000–$33FF</code>, and the armed vector intercept.</td><td>An NMI handler in the block counts frames through a release. Reset still boots from the ROM's own vectors.</td><td class="needs"><a href="#t2">T2</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+          <tr id="t4" class="lane-eng"><td><span class="tid">T4</span><span class="tname">Vector + ISR block</span></td><td>RTL: the 1 KB vector and ISR block at <code>$3000–$33FF</code>, the armed vector intercept, and a 64-bit microsecond tick counter. Plus the game's vblank handler, which runs from the block.</td><td>The handler counts frames through a release. Reset still boots from the ROM's own vectors. The tick counter advances 1,000,000 per RTC second, checked over a minute.</td><td class="needs"><a href="#t2">T2</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
           <tr id="t5" class="lane-eng"><td><span class="tid">T5</span><span class="tname">Copy engine + staging</span></td><td>RTL: the copy engine (PSRAM&nbsp;→&nbsp;BRAM, plus memcpy and memset) and the staging window.</td><td>During a release, the ISR DMAs a staged image into VRAM and it displays.</td><td class="needs"><a href="#t4">T4</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
           <tr id="t6" class="lane-eng"><td><span class="tid">T6</span><span class="tname">Engine arbiter</span></td><td>RTL: the engines' PSRAM arbiter. It's gated by the release plus <code>free_strobe</code>, and it cancels and re-issues reads when SD DMA takes the bus.</td><td>The copy engine and SD streaming run together for minutes, and the checksums stay clean.</td><td class="needs"><a href="#t5">T5</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
           <tr id="t7" class="lane-aud"><td><span class="tid">T7</span><span class="tname">DAC output</span></td><td>RTL: the DAC output stage (the back half of stock <code>dac.v</code>, as in HX-421's <code>dac_mix</code>) and a tone source.</td><td>A tone is audible on the cart with the APU unmuted, which was the lesson from HX-421.</td><td class="needs"><a href="#t0">T0</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
@@ -258,7 +260,10 @@
           <tr id="t10" class="lane-fmv"><td><span class="tid">T10</span><span class="tname">FMV mode</span></td><td>Quarter sub-frames, ISR DMA, and audio on stream A.</td><td>A 240×208, 15&nbsp;fps clip plays on the cart with sound.</td><td class="needs"><a href="#t5">T5</a>, <a href="#t9">T9</a></td><td><span class="status"><i class="glyph tint"></i>Layout proven in an emulator (HX-421)</span></td></tr>
           <tr id="t11" class="lane-eng"><td><span class="tid">T11</span><span class="tname">Collider integration</span></td><td>The collider in the core: a table pointer via the job list, plus a contacts window.</td><td>A test ROM with moving actors shows the right contacts.</td><td class="needs"><a href="#t6">T6</a></td><td><span class="status"><i class="glyph tint"></i>RTL built and co-simulated</span></td></tr>
           <tr id="t12" class="lane-eng"><td><span class="tid">T12</span><span class="tname">Metatile fetcher</span></td><td>RTL, golden model and co-sim, then integration.</td><td>Tile queries around actors match a C model, both in co-sim and on the cart.</td><td class="needs"><a href="#t6">T6</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
-          <tr id="t13" class="lane-fmv"><td><span class="tid">T13</span><span class="tname">Full-core fit</span></td><td>Everything together.</td><td>Whole-core fit with timing closed at 96&nbsp;MHz, and LE and M9K inside the budget.</td><td class="needs"><a href="#t10">T10</a>–<a href="#t12">T12</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+          <tr id="t13" class="lane-eng"><td><span class="tid">T13</span><span class="tname">Math unit</span></td><td>RTL: the math unit (<code>math-unit.md</code>). CORDIC sin, cos, rotate, atan2 and magnitude, plus a 16×16 multiply and a 32÷16 divide, in FPGA registers the 65816 can use at any time.</td><td>Co-sim bit-exact to the C model across full sweeps. On the cart, a test ROM's results table matches the model's.</td><td class="needs"><a href="#t0">T0</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+          <tr id="t14" class="lane-eng"><td><span class="tid">T14</span><span class="tname">Actor sorter</span></td><td>RTL: the actor sorter (<code>sorter.md</code>). Depth-sorted OAM from the actor table, flickering only on overloaded scanlines, by leaving actors out rather than reordering.</td><td>Co-sim bit-exact to the C model. On the cart, a top-down scene with 48 actors keeps front and back right and flickers only on overloaded lines.</td><td class="needs"><a href="#t6">T6</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+          <tr id="t15" class="lane-eng"><td><span class="tid">T15</span><span class="tname">Image scaler (optional)</span></td><td>RTL: the image scaler (<code>scaler.md</code>). Scales and rotates a chunky source image from PSRAM into 4bpp or 8bpp tiles, nearest-neighbour, clipped to a destination box.</td><td>Co-sim bit-exact to the C model. On the cart, a sprite spins and zooms smoothly and its tiles match the model's.</td><td class="needs"><a href="#t6">T6</a></td><td><span class="status"><i class="glyph"></i>Not started; built last, if the budget allows</span></td></tr>
+          <tr id="t16" class="lane-fmv"><td><span class="tid">T16</span><span class="tname">Full-core fit</span></td><td>Everything together.</td><td>Whole-core fit with timing closed at 96&nbsp;MHz, and LE and M9K inside the budget.</td><td class="needs"><a href="#t10">T10</a>–<a href="#t15">T15</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
         </tbody>
       </table>
     </div>
@@ -276,6 +281,8 @@
           <tr><td>READ</td><td>Slot, file offset (32-bit), PSRAM destination (24-bit), length (24-bit)</td><td>SD&nbsp;→&nbsp;PSRAM through the stock SD-to-PSRAM DMA (<code>ff_sd_offload</code>, the same path <code>load_rom</code> uses).</td></tr>
           <tr><td>WRITE</td><td>Slot, file offset, PSRAM source, length</td><td>PSRAM&nbsp;→&nbsp;SD. The ARM reads PSRAM in chunks over its FPGA link (the path stock firmware uses to save cart SRAM), then calls <code>f_write</code>.</td></tr>
           <tr><td>CLOSE</td><td>Slot</td><td><code>f_close</code>, which flushes.</td></tr>
+          <tr><td>LOAD</td><td>Path, PSRAM destination, maximum length</td><td>OPEN + READ + CLOSE in one release. Used by <code>hx_load_sfx</code>.</td></tr>
+          <tr><td>SPLIT_READ</td><td>Slot, file offset, two PSRAM destinations, block size, length per destination</td><td>Reads block-interleaved stereo, sending alternate blocks to the two destinations. Used by <code>hx_load_2ch</code> for primed heads.</td></tr>
         </tbody>
       </table>
     </div>
@@ -360,6 +367,7 @@
         <ul class="qlist">
           <li><b>Register and window addresses beyond T1–T4</b><span>Each task fixes its own, and later tasks inherit them.</span></li>
           <li><b>The metatile fetcher's query shape</b><span>Point or box, and the result format. It's settled in T12 against a real game's needs.</span></li>
+          <li><b>The sorter's piece format and draw groups</b><span>They're settled in T14 against a real top-down scene.</span></li>
           <li><b>Integration order inside the core</b><span>Beyond the dependencies above.</span></li>
         </ul>
       </div>
@@ -385,22 +393,25 @@
   function GY(r) { return Y(r) + H + (R - H) / 2; }  // gap below row r
 
   var lanes = [['bus', 'BUS AND FILES'], ['eng', 'ENGINES'], ['aud', 'AUDIO'], ['fmv', 'FMV AND FINAL FIT']];
-  // id: [column, row, title, subtitle, state]
+  // id: [column, row, title, subtitle, state, optional]
   var nodes = {
     T0:  [0, 0, 'Lean core', 'memtest on the cart', 'full'],
     T1:  [0, 1, 'Command window', '65816 ⇄ ARM ping', 'ring'],
     T2:  [0, 2, 'Bus release', 'WRAM spin + sentinel', 'ring'],
     T3:  [0, 3, 'File handles', '2 slots, SD ⇄ PSRAM', 'ring'],
-    T4:  [1, 3, 'Vector + ISR block', 'NMI through a release', 'ring'],
+    T13: [1, 1, 'Math unit', 'trig, multiply, divide', 'ring'],
+    T4:  [1, 3, 'Vector + ISR block', 'vblank handler, ticks', 'ring'],
     T5:  [1, 4, 'Copy engine', 'staged DMA from BRAM', 'ring'],
     T6:  [1, 5, 'Engine arbiter', 'safe beside SD DMA', 'ring'],
     T11: [1, 6, 'Collider', 'contacts on the cart', 'tint'],
     T12: [1, 7, 'Metatile fetcher', 'matches the C model', 'ring'],
+    T14: [1, 8, 'Actor sorter', 'depth order + flicker', 'ring'],
+    T15: [1, 9, 'Image scaler', 'optional: scale, rotate', 'ring', true],
     T7:  [2, 1, 'DAC output', 'tone on the cart', 'ring'],
     T8:  [2, 6, 'Mixer + queue filler', 'one-shots from PSRAM', 'tint'],
     T9:  [2, 7, 'Streams', 'SD music, lag-proof', 'ring'],
     T10: [3, 8, 'FMV mode', '240×208 at 15 fps', 'tint'],
-    T13: [3, 9, 'Full-core fit', '96 MHz, in budget', 'ring']
+    T16: [3, 9, 'Full-core fit', '96 MHz, in budget', 'ring']
   };
   // [from, to, points, arrowhead, junction point]
   var edges = [
@@ -411,6 +422,7 @@
     ['T4', 'T5', [[CX(1), BY(3)], [CX(1), Y(4)]], true],
     ['T5', 'T6', [[CX(1), BY(4)], [CX(1), Y(5)]], true],
     ['T0', 'T7', [[RX(0), CY(0)], [CX(2), CY(0)], [CX(2), Y(1)]], true],
+    ['T0', 'T13', [[RX(0), CY(0)], [CX(1), CY(0)], [CX(1), Y(1)]], true, [CX(1), CY(0)]],
     ['T7', 'T8', [[CX(2), BY(1)], [CX(2), Y(6)]], true],
     ['T3', 'T8', [[CX(0), BY(3)], [CX(0), GY(5)], [CX(2) - 32, GY(5)], [CX(2) - 32, Y(6)]], true],
     ['T6', 'T8', [[RX(1), CY(5)], [G(1), CY(5)], [G(1), GY(5)]], false, [G(1), GY(5)]],
@@ -419,9 +431,14 @@
     ['T9', 'T10', [[RX(2), CY(7)], [CX(3), CY(7)]], false, [CX(3), CY(7)]],
     ['T6', 'T11', [[CX(1), BY(5)], [CX(1), Y(6)]], true],
     ['T6', 'T12', [[X(1), CY(5)], [G(0), CY(5)], [G(0), CY(7)], [X(1), CY(7)]], true],
-    ['T10', 'T13', [[CX(3), BY(8)], [CX(3), Y(9)]], true],
-    ['T11', 'T13', [[RX(1), CY(6)], [G(1), CY(6)], [G(1), CY(9)], [X(3), CY(9)]], true],
-    ['T12', 'T13', [[CX(1), BY(7)], [CX(1), CY(9)], [X(3), CY(9)]], true, [G(1), CY(9)]]
+    ['T6', 'T14', [[X(1), CY(5)], [G(0), CY(5)], [G(0), CY(8)], [X(1), CY(8)]], true, [G(0), CY(7)]],
+    ['T6', 'T15', [[X(1), CY(5)], [G(0), CY(5)], [G(0), CY(9)], [X(1), CY(9)]], true, [G(0), CY(8)]],
+    ['T10', 'T16', [[CX(3), BY(8)], [CX(3), Y(9)]], true],
+    ['T11', 'T16', [[RX(1), CY(6)], [G(1), CY(6)], [G(1), CY(9)], [X(3), CY(9)]], true],
+    ['T12', 'T16', [[RX(1), CY(7)], [G(1), CY(7)]], false, [G(1), CY(7)]],
+    ['T14', 'T16', [[RX(1), CY(8)], [G(1), CY(8)]], false, [G(1), CY(8)]],
+    ['T15', 'T16', [[RX(1), CY(9)], [G(1), CY(9)]], false, [G(1), CY(9)]],
+    ['T13', 'T16', [[CX(1), BY(1)], [CX(1), GY(1)], [G(2), GY(1)], [G(2), CY(9)], [X(3), CY(9)]], true, [G(2), CY(9)]]
   ];
 
   function rounded(pts, r) {
@@ -453,7 +470,7 @@
   });
   Object.keys(nodes).forEach(function (id) {
     var n = nodes[id], x = X(n[0]), y = Y(n[1]);
-    s += '<a class="node lane-' + laneOf(id) + '" href="#' + id.toLowerCase() + '" data-id="' + id + '" aria-label="' + id + ': ' + n[2] + ', ' + n[3] + '">' +
+    s += '<a class="node lane-' + laneOf(id) + (n[5] ? ' optional' : '') + '" href="#' + id.toLowerCase() + '" data-id="' + id + '" aria-label="' + id + ': ' + n[2] + ', ' + n[3] + '">' +
       '<rect class="box" x="' + x + '" y="' + y + '" width="' + W + '" height="' + H + '" rx="5"/>' +
       '<circle class="disc ' + n[4] + '" cx="' + (x + 26) + '" cy="' + (y + H / 2) + '" r="15"/>' +
       '<text class="did" x="' + (x + 26) + '" y="' + (y + H / 2 + 0.5) + '">' + id + '</text>' +

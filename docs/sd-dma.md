@@ -1,6 +1,7 @@
 # HX-422: SD access rework (real DMA on both sides)
 
-Status: **design**. Nothing here is built. Facts cite the vendored sd2snes tree and the HX-421
+Status: **design, now optional** (see [arm-filestream-manager.md](arm-filestream-manager.md)).
+Nothing here is built. Facts cite the vendored sd2snes tree and the HX-421
 `fpga/build/h2_base` core.
 
 ## What's wrong today
@@ -23,9 +24,15 @@ Status: **design**. Nothing here is built. Facts cite the vendored sd2snes tree 
    stall, and **a SNES ROM fetch reads the wrong address.** Stock sd2snes only targets PSRAM while
    the SNES is held in reset (ROM loading). In-game streaming targets FPGA block RAM instead:
    `TGT=01` is the MSU DAC buffer and `TGT=10` is the MSU data buffer.
-   - **HX-422 consequence:** "SNES runs from ROM" plus "refill PSRAM rings during gameplay" (path B
-     in `arm-mixer-architecture.md`) **would corrupt the running game on every refill.** This
-     rework is a prerequisite for path B, not an optimization.
+   - **HX-422 consequence:** "SNES runs from ROM" plus "refill PSRAM rings during gameplay" with
+     the stock engine **would corrupt the running game on every refill.** HX-422 avoids that in two
+     ways:
+     - stock SD DMA only runs inside a bus release;
+     - in-game music refills bounce through ARM SRAM instead
+       ([arm-filestream-manager.md](arm-filestream-manager.md)).
+
+     This rework would make the direct path safe during gameplay too. It's optional unless the
+     bounce path turns out too slow.
    - **HX-421 heads-up:** the media firmware auto-plays `music1.wav` into a PSRAM ring. Any test ROM
      executing from ROM at the same time is exposed to this during each block.
 
@@ -114,8 +121,9 @@ metadata, saves, and the menu.
 | SD→PSRAM while the SNES runs from ROM | **corrupts SNES fetches** | safe; the burst just slows under contention |
 | Data CRC | off by default | hardware (MCU), RTL (FPGA) |
 
-The "resumable bit-bang wait" from `arm-mixer-architecture.md` is no longer needed. Nothing left
-in the SD path can stall the audio loop.
+Since the mixer moved back into the FPGA, the ARM has no real-time audio loop to protect. This
+rework is now about speed and CPU time, not correctness; see
+[arm-filestream-manager.md](arm-filestream-manager.md).
 
 ## Bench ladder
 

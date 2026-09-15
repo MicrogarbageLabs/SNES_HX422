@@ -1,8 +1,8 @@
 # HX-422 lean-core architecture
 
 Status: **direction set 2026-09-12; lean core rev 0.2 built, not yet on hardware.** This
-supersedes the ARM-mixer plan in [arm-mixer-architecture.md](arm-mixer-architecture.md), which
-stays as a record of the options considered.
+supersedes the earlier ARM-mixer plan, which is in git history (commit `65aaa3a`). The ARM's
+current job is described in [arm-filestream-manager.md](arm-filestream-manager.md).
 
 ## The pivot
 
@@ -10,10 +10,10 @@ stays as a record of the options considered.
   engine, no ARM-side game logic.
 - **The FPGA gets a minimal base** plus fixed-function engines added one at a time, starting with
   the audio mixer, which fits again once the base is small.
-- **The ARM only services load requests**: open a file, seek, and stream a span into PSRAM using
-  the stock SD DMA. No mixing, no stream arbiter, no management. Its in-game job is the stock loop
-  plus one command handler.
-- **No management logic in the FPGA.** Loads are 65816-driven `memload` calls; the 65816 decides
+- **The ARM only services files and streams**: two file handles for loads and saves, and stream
+  slots that keep the music and FMV rings in PSRAM filled. No mixing and no game logic
+  ([arm-filestream-manager.md](arm-filestream-manager.md)).
+- **No management logic in the FPGA.** Loads are 65816-driven file-handle calls; the 65816 decides
   what is resident. With 8 MB there's no need for a streaming sound-effect engine.
 
 ## Lean core (rev 0.2): measured
@@ -31,6 +31,8 @@ It keeps what the stock firmware needs to load and run a game: the SNES bus sync
 machine, and the `$2A00`–`$2FFF` snescmd BRAM. The firmware's `load_rom` waits on snescmd for the
 menu's reset handshake, so that BRAM is not optional. Everything else is gone: mappers, save RAM,
 BS-X, cheats, CTX, the DMA core, MSU-1 and the DAC, RTC/S-RTC, and the `$213F`/`$2100` patches.
+Games still get time: the ARM publishes its RTC into the snescmd window once a second, and a 64-bit
+microsecond tick counter comes back at T4 ([api.md](api.md)).
 
 ### Memory map (SNES address A → PSRAM byte P)
 
@@ -155,7 +157,7 @@ DONE             65816 leaves the spin; next frame's logic reads collision/metat
 
   The fill takes about 0.3 ms of PSRAM time per frame. The 22.05 kHz channels are upsampled
   through the mixer's cubic path at step 0.5. Streams come from SD into PSRAM rings via the ARM
-  stream command; one-shots play samples that `memload` put in PSRAM. The 65816 starts a one-shot
+  stream command; one-shots play samples that a file READ put in PSRAM. The 65816 starts a one-shot
   by writing the channel's source address and length, and the queue filler walks it to the end.
 
   **Channel roles are runtime data, not wiring.** Every channel already has its own rate, volume,
@@ -190,7 +192,11 @@ DONE             65816 leaves the spin; next frame's logic reads collision/metat
   | DMA / FMV staging | 8 | sizing |
   | Collider | 3 | measured |
   | Metatile fetcher | 2 | estimate |
-  | **Total** | **36 (64%)** | |
+  | Queue-filler segment chains | 1 | estimate |
+  | Actor sorter ([sorter.md](sorter.md)) | 3 | estimate |
+  | Math unit ([math-unit.md](math-unit.md)) | 0 | CORDIC needs no table |
+  | Image scaler, optional ([scaler.md](scaler.md)) | 1 | estimate |
+  | **Total** | **41 (73%)** | |
 
 ## Actor collider (release engine)
 
@@ -209,10 +215,11 @@ frame's job list carries its pointer and count. Entries are 16 bytes, power-of-t
 | 0–1 | x | world pixels, signed |
 | 2–3 | y | world pixels, signed |
 | 4–6 | frame pointer | 24-bit PSRAM address of the current animation frame's descriptor |
-| 7 | flags | bit 7 = active |
+| 7 | flags | bit 7 = active. The sorter also uses bit 6 (hidden) and bits 0–1 (draw group). |
 | 8 | layer | what this actor is (player, enemy, projectile, ...) |
 | 9 | mask | which layers it collides with |
-| 10–15 | spare | the 65816's own use; ignored by the FPGA |
+| 10–11 | z | height above the ground, used by the sorter ([sorter.md](sorter.md)); the collider ignores it |
+| 12–15 | spare | the 65816's own use; ignored by the FPGA |
 
 Each **frame descriptor** sits in PSRAM and is emitted by the asset tool from the CHR. It's derived,
 never hand-authored: the HX-421 lesson was that authored masks drift from the art. The layout
@@ -364,6 +371,6 @@ to 14 with the streams played mono. The 16-channel version is smaller than HX-42
 
 ## Next steps
 
-The build order now lives in **[plan.md](plan.md)**: a bottom-up waterfall, T0–T13, where each
+The build order now lives in **[plan.md](plan.md)**: a bottom-up waterfall, T0–T16, where each
 task has its own gate and closes with a whole-core refit before the next starts. The first step is
 still T0, `hx422_memtest.sfc` on the cart ([bringup.md](bringup.md)).

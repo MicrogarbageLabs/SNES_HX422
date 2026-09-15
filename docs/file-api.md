@@ -13,6 +13,8 @@ own stream slots for music and FMV.
 | **READ** | slot, file offset (32-bit), PSRAM destination (24-bit), length (24-bit) | SD → PSRAM via the stock SD-to-PSRAM DMA (`ff_sd_offload`, the path `load_rom` uses) |
 | **WRITE** | slot, file offset, PSRAM source, length | PSRAM → SD: the ARM reads PSRAM over its FPGA link in chunks (the path stock firmware uses to save cart SRAM), then `f_write` |
 | **CLOSE** | slot | `f_close`, which flushes |
+| **LOAD** | path, PSRAM destination, maximum length | OPEN + READ + CLOSE in one release. Used by `hx_load_sfx`. |
+| **SPLIT_READ** | slot, file offset, two PSRAM destinations, block size, length per destination | Reads block-interleaved stereo, sending alternate blocks to the two destinations. Used by `hx_load_2ch` for primed heads. |
 
 Results: a status code (FatFs `FRESULT`, 0 = OK), bytes transferred, and the file size after OPEN.
 

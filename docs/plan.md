@@ -17,10 +17,10 @@ Every task closes the same way before the next one starts:
 ```mermaid
 flowchart TD
   T0["T0 · Lean core on the cart<br/>memtest PASS"]
-  T1["T1 · Command window<br/>65816 ⇄ ARM ping"]
+  T1["T1 · Command window<br/>65816 ⇄ ARM ping, clock"]
   T2["T2 · Bus release<br/>WRAM spin + sentinel"]
   T3["T3 · File handles<br/>open / read / write / close"]
-  T4["T4 · Vector + ISR block<br/>NMI during a release"]
+  T4["T4 · Vector + ISR block<br/>vblank handler, tick counter"]
   T5["T5 · Copy engine + staging<br/>NMI DMA from BRAM"]
   T6["T6 · Engine arbiter<br/>safe alongside SD DMA"]
   T7["T7 · DAC output<br/>tone on the cart"]
@@ -29,7 +29,10 @@ flowchart TD
   T10["T10 · FMV mode"]
   T11["T11 · Collider integration"]
   T12["T12 · Metatile fetcher"]
-  T13["T13 · Full-core fit and timing"]
+  T13["T13 · Math unit<br/>trig, multiply, divide"]
+  T14["T14 · Actor sorter<br/>depth order + flicker"]
+  T15["T15 · Image scaler (optional)<br/>scale + rotate to tiles"]
+  T16["T16 · Full-core fit and timing"]
   T0 --> T1 --> T2 --> T3
   T2 --> T4 --> T5 --> T6
   T0 --> T7 --> T8
@@ -39,23 +42,32 @@ flowchart TD
   T5 --> T10
   T6 --> T11
   T6 --> T12
-  T10 --> T13
-  T11 --> T13
-  T12 --> T13
+  T6 --> T14
+  T6 --> T15
+  T0 --> T13
+  T10 --> T16
+  T11 --> T16
+  T12 --> T16
+  T13 --> T16
+  T14 --> T16
+  T15 --> T16
 ```
 
-T0–T3 are almost entirely firmware plus test ROMs, with little or no RTL, so they're quick. They
-also prove the command path and the release before any engine depends on them.
+- **T0–T3** are almost entirely firmware plus test ROMs, with little or no RTL, so they're quick.
+  They also prove the command path and the release before any engine depends on them.
+- **T13, the math unit,** needs only the core on the cart, so it can go wherever there's a gap.
+- **T15, the image scaler, is optional.** It's built last, and only if the refit after T14 leaves
+  room.
 
 ## Tasks
 
 | # | Builds | Gate (what proves it) | Needs | Status |
 |---|---|---|---|---|
 | **T0** | Lean core rev 0.2, HX-422 firmware | `hx422_memtest.sfc` shows MEMTEST PASS on the cart | — | **Built, waiting for the cart** |
-| **T1** | A command block in the `$2A00` window (stock snescmd path, no RTL). The firmware polls it in its in-game loop. | Test ROM sends PING with a payload; the ARM echoes it back changed; the ROM checks it | T0 | Not started |
+| **T1** | A command block in the `$2A00` window (stock snescmd path, no RTL); the firmware polls it in its in-game loop and publishes the RTC time there once a second. Also the game-side skeleton on PVSnesLib's compiler: our own crt0, `hdr.asm` and link rules ([api.md](api.md)). | Test ROM sends PING with a payload; the ARM echoes it back changed; the ROM checks it and shows the published clock ticking | T0 | Not started |
 | **T2** | The release protocol: the 65816 parks in a WRAM stub polling a sentinel (two explicit values); interrupts off for now | Test ROM releases the bus, the ARM loads a known file SD → PSRAM, the ROM checksums it after DONE | T1 | Not started |
 | **T3** | File handles ([file-api.md](file-api.md)): 2 slots, OPEN / READ / WRITE / CLOSE, path sandbox | Test ROM reads a file, modifies it in PSRAM, writes it to a new file, re-reads and verifies; the file also checks correct on a PC | T2 | Not started |
-| **T4** | RTL: the 1 KB vector + ISR block at `$3000-$33FF` and the armed vector intercept | NMI handler in the block counts frames through a release; reset still boots from the ROM's vectors | T2 | Not started |
+| **T4** | RTL: the 1 KB vector + ISR block at `$3000-$33FF`, the armed vector intercept, and a 64-bit microsecond tick counter. Plus the game's vblank handler, which runs from the block. | The handler counts frames through a release; reset still boots from the ROM's vectors; the tick counter advances 1,000,000 per RTC second, checked over a minute | T2 | Not started |
 | **T5** | RTL: the copy engine (PSRAM → BRAM, plus memcpy/memset) and the staging window | During a release, the ISR DMAs a staged image into VRAM and it displays | T4 | Not started |
 | **T6** | RTL: engine PSRAM arbiter. Release-gated plus `free_strobe`, and cancel/re-issue when SD DMA takes the bus | Copy engine and SD streaming run together for minutes; checksums stay clean | T5 | Not started |
 | **T7** | RTL: DAC output stage (stock `dac.v` back half, as HX-421's `dac_mix`) and a tone source | Tone audible on the cart, with the APU unmuted (HX-421's lesson) | T0 | Not started |
@@ -64,7 +76,21 @@ also prove the command path and the release before any engine depends on them.
 | **T10** | FMV mode: quarter sub-frames, ISR DMA, audio on stream A | A 240×208 at 15 fps clip plays on the cart with sound | T5, T9 | Emulator-proven layout (HX-421) |
 | **T11** | Collider in the core, table pointer via the job list, contacts window | Test ROM with moving actors shows the right contacts | T6 | **RTL built and co-simulated** |
 | **T12** | Metatile fetcher: RTL, golden model, co-sim, then integration | Tile queries around actors match a C model and on the cart | T6 | Not started |
-| **T13** | Everything together | Whole-core fit, timing closed at 96 MHz, LE/M9K against the budget | T10–T12 | — |
+| **T13** | RTL: the math unit ([math-unit.md](math-unit.md)). CORDIC sin/cos/rotate/atan2/magnitude, a 16×16 multiply and a 32÷16 divide, in FPGA registers the 65816 can use at any time | Co-sim bit-exact to the C model across full sweeps; on the cart, a test ROM's results table matches the model's | T0 | Not started |
+| **T14** | RTL: the actor sorter ([sorter.md](sorter.md)). Depth-sorted OAM from the actor table, flickering only on overloaded scanlines, by leaving actors out rather than reordering | Co-sim bit-exact to the C model; on the cart, a top-down scene with 48 actors keeps front/back right and flickers only on overloaded lines | T6 | Not started |
+| **T15** | RTL: the image scaler ([scaler.md](scaler.md)), **optional**. Scales and rotates a chunky source image from PSRAM into 4bpp or 8bpp tiles, nearest-neighbour, clipped to a destination box | Co-sim bit-exact to the C model; on the cart, a sprite spins and zooms smoothly and its tiles match the model's | T6 | Not started; built last, if the budget allows |
+| **T16** | Everything together | Whole-core fit, timing closed at 96 MHz, LE/M9K against the budget | T10–T15 | — |
+
+## Budget
+
+With the math unit, the actor sorter, the tick counter and the optional image scaler, the projected
+full core is roughly **9,700–12,100 LE (63–79% of the EP4CE15)** and **41 of 56 M9K**.
+- **Without the scaler,** it's 9,100–11,100 LE (59–72%).
+- **The top of the range** is where fitting at 96 MHz gets hard. That's why the scaler waits for
+  measured numbers.
+- **The 16-channel mixer stays:** it's built at 2,300 LE and closes timing at 96 MHz.
+- **Estimates run low:** my collider estimate came in at about twice too low, so treat the new
+  engines' figures as floors. Each task's refit replaces its estimate with a measured number.
 
 ## What's deliberately not decided yet
 
@@ -72,4 +98,6 @@ also prove the command path and the release before any engine depends on them.
   inherit them.
 - **The metatile fetcher's query shape** (point or box, results format). It's settled in T12
   against a real game's needs.
+- **The sorter's piece format and draw groups.** They're settled in T14 against a real top-down
+  scene.
 - **Integration order within the core** beyond the dependencies above.
