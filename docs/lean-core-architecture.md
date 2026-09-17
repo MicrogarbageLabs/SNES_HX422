@@ -371,6 +371,42 @@ to 14 with the streams played mono. The 16-channel version is smaller than HX-42
 - **Video is the steady producer.** On hardware, 4 fields per frame is 15 fps natively, with no
   wall-clock gate.
 
+### Interactive FMV
+
+A release parks the 65816 in WRAM; it doesn't stop it. WRAM-resident code keeps running through
+the whole clip, so a cutscene can carry an interactive layer: a mouse crosshair, sprites the
+player spawns, and sound effects.
+
+| The overlay can reach | It can't reach |
+|---|---|
+| WRAM: its own code and data, the OAM buffer, stack and direct page | PSRAM: ROM code, game data, samples |
+| FPGA registers: the mixer's voices, the math unit, the tick counter | Any routine that lives in ROM, which is all compiled C |
+| BRAM: the scratch, the job list, the vector and ISR block | File loads: the ARM is busy streaming the clip |
+
+How it fits together:
+
+- **The overlay is assembled for a WRAM address and copied there before the clip.** The release
+  stub calls it once per frame.
+- **It reads the mouse** from the variables the vblank handler fills, moves the crosshair and the
+  bullet-hole pool in the OAM buffer, and triggers sounds by writing mixer registers.
+- **The handler uploads OAM every frame,** so nothing else is needed to get the sprites on screen.
+- **Sound effects work during the release.** The mixer's controls are fabric registers, and its
+  queue filler is an FPGA engine reading PSRAM, which is exactly what a release hands it. A new
+  voice's queue fills in a fraction of a frame, so a gunshot fires on the frame it's asked for.
+  Panning is one store per frame per voice.
+- **Everything must be resident before the clip starts:** the overlay's sprite CHR in VRAM, its
+  samples in PSRAM. Loads can't run mid-clip.
+- **The API's own routines are ROM code,** so `hx_init` copies a small release-safe subset into
+  WRAM for the overlay to call ([api.md](api.md)).
+
+**The alternative: per-frame releases.** The long release exists only so SD refills can take the
+whole PSRAM bus. Run FMV on the ordinary per-frame release loop instead and the game's C keeps
+running between frames, with no overlay at all. That needs in-game streaming at about 580 KB/s,
+which is the path T9 builds for music: SD into ARM SRAM, then into PSRAM through the arbiter
+([arm-filestream-manager.md](arm-filestream-manager.md)). T9's measurement decides whether it's
+fast enough for FMV; if it isn't, the rework in [sd-dma.md](sd-dma.md) makes the direct path safe
+during gameplay.
+
 ### Rules
 
 - **Copy-engine reads must survive SD DMA.** Stock SD DMA takes the PSRAM address bus the moment

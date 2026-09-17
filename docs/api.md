@@ -181,6 +181,23 @@ Rules:
 - **The handler's uploads use general-purpose DMA channels** fixed at T5, which HDMA must not use.
 - **The game's callback is ROM code,** so it doesn't run during a release.
 
+## Code during a release
+
+A release parks the 65816 in WRAM rather than stopping it, so WRAM-resident code keeps running: an
+FMV overlay, a loading animation, or anything else that doesn't touch PSRAM.
+
+- **The routine has to be WRAM-resident,** assembled for its WRAM address and copied there before
+  the release. Compiled C lives in ROM, so it can't run.
+- **The release stub calls it once per frame.** `hx_fmv()` takes it as an argument.
+- **It can reach** WRAM (including `hx_oam` and the pad and mouse variables the handler fills), the
+  FPGA registers (mixer voices, math unit, tick counter) and BRAM (the scratch, the job list).
+- **It can't reach** PSRAM, anything in ROM, or the file API.
+- **Release-safe subset:** `hx_init()` copies a few routines into WRAM so the overlay can call them
+  instead of poking registers: `hx_w_sfx_play`, `hx_w_voice_mix`, `hx_w_ticks` and `hx_w_copy`.
+- **Sound works normally.** Triggers and panning are register writes, and the queue filler reads
+  PSRAM as an engine, which is what the release hands it. Samples must be loaded before the release
+  starts.
+
 ## Time
 
 **Wall clock (T1).**
@@ -306,6 +323,14 @@ void hx_nmi_set(void (*fn)(void));          /* the game's own vblank callback (o
 extern u16 hx_frames, hx_lag_frames;        /* counted by the vblank handler */
 extern u16 hx_pad_held[4], hx_pad_new[4];   /* read by the vblank handler */
 extern u8  hx_oam[544];                     /* OAM buffer, uploaded each frame unless hx_sort ran */
+extern s16 hx_mouse_dx[2], hx_mouse_dy[2];  /* mouse, read by the vblank handler, per port */
+extern u16 hx_mouse_buttons[2], hx_mouse_present[2];
+
+/* Release-safe subset: copied into WRAM by hx_init, for an overlay to call during a release */
+u16  hx_w_sfx_play(hx_addr sample, u16 vol, s16 pan);
+void hx_w_voice_mix(u16 voice, u16 vol, s16 pan);
+u32  hx_w_ticks(void);
+void hx_w_copy(hx_addr dst, hx_addr src, u16 len);
 
 /* BRAM scratch (T5): 2 KB the 65816 and every engine can use, releases included */
 #define HX_SCRATCH       HX_ADDR(0x00, 0x3400)
@@ -390,8 +415,9 @@ typedef struct {
 } hx_blit;
 void hx_scale_rotate(const hx_blit *b);
 
-/* FMV: runs until the clip ends or a button is pressed */
-u16  hx_fmv(const char *path, u16 flags);
+/* FMV: runs until the clip ends or a button is pressed.
+   overlay is a WRAM-resident routine called once per frame during the release, or 0 */
+u16  hx_fmv(const char *path, u16 flags, void (*overlay)(void));
 ```
 
 `hx_sfx_play`'s `sample` points at a loaded sound effect: the asset tool's small header (length,
@@ -404,11 +430,11 @@ loop point, rate) followed by mono sample data. That keeps the call to three arg
 | T1 | The game-side skeleton on PVSnesLib's compiler (our crt0, `hdr.asm` and link rules), the `hx_init()` signature check, the command block with a ping for the test ROM, and the published clock: `hx_time_get`, `hx_time_set` |
 | T2 | `hx_frame()`: the WRAM stub and the sentinel |
 | T3 | `hx_open`, `hx_read`, `hx_write`, `hx_close`, `hx_size` ([file-api.md](file-api.md)) |
-| T4 | The vblank handler in the BRAM ISR block (`hx_wait_vblank`, the frame and lag counters, the pads, the `hx_oam` upload, `hx_nmi_set`), and the tick counter (`hx_ticks`, `hx_ticks64`, `hx_vblank_ticks`) |
+| T4 | The vblank handler in the BRAM ISR block (`hx_wait_vblank`, the frame and lag counters, the pads, the mouse, the `hx_oam` upload, `hx_nmi_set`), and the tick counter (`hx_ticks`, `hx_ticks64`, `hx_vblank_ticks`) |
 | T5 | `hx_copy`, `hx_fill`, `hx_vram`, `hx_cgram`, the handler's staged uploads, and the 2 KB BRAM scratch (`HX_SCRATCH`) |
 | T8 | `hx_load_sfx`, `hx_sfx_play`, `hx_voice_evict`, `hx_voice_mix`, `hx_mix_update`, and segment chains |
 | T9 | `hx_load_stream`, `hx_load_2ch`, `hx_stream_link`, `hx_stream_ring`, `hx_music`, `hx_music_stop` |
-| T10 | `hx_fmv` |
+| T10 | `hx_fmv` with its WRAM overlay hook, and the release-safe subset (`hx_w_*`) |
 | T11 | `hx_collide`, `hx_contacts` |
 | T12 | The metatile fetcher; its shape is settled then |
 | T13 | The math macros: `HX_SIN`, `HX_COS`, `HX_ATAN2`, `HX_MAG`, plus rotate, multiply and divide ([math-unit.md](math-unit.md)) |
