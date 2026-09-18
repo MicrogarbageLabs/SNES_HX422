@@ -1,0 +1,119 @@
+<#
+  build-t1.ps1 -- build the HX-422 T1 ping ROM with PVSnesLib's compiler.
+
+    .\snes\build-t1.ps1
+
+  Produces build\sd\hx422\hx422_t1.sfc (HiROM, map $31, carttype $E3).
+
+  PVSnesLib is the development base only: its compiler, assembler and
+  linker, plus libtcc for the compiler's own helper routines. None of its
+  runtime is linked, so the ROM has our start-up code, our vectors and no
+  NMI handler beyond a stub (docs/api.md).
+
+  Everything runs from the repo root with RELATIVE paths on purpose:
+  PowerShell 5.1 mangles native arguments containing spaces, and this
+  repo lives under a path that has one. Absolute paths made wla fail with
+  INTERNAL_PHASE_1 while the same command worked from a shell.
+
+  Pass -PvsneslibHome to point at another install.
+#>
+param(
+    [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
+)
+$ErrorActionPreference = "Stop"
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repo = Split-Path -Parent $here
+function Step($m) { Write-Host "build-t1: $m" -ForegroundColor Cyan }
+
+$bin   = Join-Path $PvsneslibHome "devkitsnes\bin"
+$tools = Join-Path $PvsneslibHome "devkitsnes\tools"
+$tcc   = Join-Path $bin "816-tcc.exe"
+$wla   = Join-Path $bin "wla-65816.exe"
+$link  = Join-Path $bin "wlalink.exe"
+$opt   = Join-Path $tools "816-opt.exe"
+$ctf   = Join-Path $tools "constify.exe"
+$libtcc = Join-Path $PvsneslibHome "pvsneslib\lib\HiROM_FastROM\libtcc.obj"
+$pvinc  = Join-Path $PvsneslibHome "pvsneslib\include"
+foreach ($t in @($tcc, $wla, $link, $opt, $ctf, $libtcc)) {
+    if (-not (Test-Path $t)) { throw "missing: $t (pass -PvsneslibHome)" }
+}
+
+# Relative to the repo root, which is where every tool is run from.
+$obj = "build\snes\t1"
+$sd  = "build\sd\hx422"
+$rt  = "snes\hxrt"
+$src = "snes\t1_ping"
+
+# These tools print progress to stderr. Under $ErrorActionPreference Stop
+# PowerShell turns that into a fatal error record even when the tool
+# succeeded, so the exit code is what decides here.
+function Invoke-Tool($exe, $argv, $what) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { & $exe @argv } finally { $ErrorActionPreference = $prev }
+    if ($LASTEXITCODE -ne 0) { throw "$what failed ($exe)" }
+}
+
+# Captured rather than redirected: PowerShell's > adds a BOM, and wla
+# rejects a BOM on the first directive.
+function Invoke-ToolToFile($exe, $argv, $what, $path) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { $out = & $exe @argv } finally { $ErrorActionPreference = $prev }
+    if ($LASTEXITCODE -ne 0) { throw "$what failed ($exe)" }
+    [IO.File]::WriteAllLines((Join-Path $repo $path), [string[]]$out, [Text.Encoding]::ASCII)
+}
+
+Push-Location $repo
+try {
+    New-Item -ItemType Directory -Force $obj, $sd | Out-Null
+    $objs = @()
+
+    # libtcc comes from the install, whose path has spaces: stage a copy so
+    # the linkfile can name it relatively.
+    Copy-Item $libtcc (Join-Path $obj "libtcc.obj") -Force
+
+    # ---- C sources: tcc -> 816-opt -> constify -> wla ----
+    foreach ($name in @("main")) {
+        $c   = "$src\$name.c"
+        $ps  = "$obj\$name.ps"
+        $asp = "$obj\$name.asp"
+        $asm = "$obj\$name.asm"
+        $o   = "$obj\$name.obj"
+        Step "compiling $name.c"
+        Invoke-Tool $tcc @("-Wall", "-I", $rt, "-I", $pvinc, "-c", $c, "-H", "-F", "-o", $ps) "816-tcc"
+        Invoke-ToolToFile $opt @($ps) "816-opt" $asp
+        Invoke-Tool $ctf @($c, $asp, $asm) "constify"
+        # -I both: the generated assembly includes hdr.asm (project), which
+        # includes memmap.asm (runtime).
+        Invoke-Tool $wla @("-d", "-s", "-x", "-I", $src, "-I", $rt, "-o", $o, $asm) "wla-65816"
+        $objs += $o
+    }
+
+    # ---- runtime assembly ----
+    foreach ($a in @("crt0", "hxrt", "text")) {
+        $o = "$obj\$a.obj"
+        Step "assembling $a.asm"
+        Invoke-Tool $wla @("-d", "-s", "-x", "-I", $rt, "-o", $o, "$rt\$a.asm") "wla-65816"
+        $objs += $o
+    }
+
+    # ---- link ----
+    $linkfile = "$obj\linkfile"
+    $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
+    [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
+    $out = "$sd\hx422_t1.sfc"
+    Step "linking hx422_t1.sfc"
+    Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"
+
+    # ---- check the header the firmware matches on ----
+    $b = [IO.File]::ReadAllBytes((Join-Path $repo $out))
+    $hdr = 0xFFC0
+    Step ("{0} bytes, map {1:X2}, carttype {2:X2}" -f $b.Length, $b[$hdr + 0x15], $b[$hdr + 0x16])
+    if ($b[$hdr + 0x15] -ne 0x31) { throw ("map byte is {0:X2}, must be 31 (HiROM+FastROM)" -f $b[$hdr + 0x15]) }
+    if ($b[$hdr + 0x16] -ne 0xE3) { throw ("carttype is {0:X2}, must be E3" -f $b[$hdr + 0x16]) }
+    $rv = $b[0xFFFC] + 256 * $b[0xFFFD]
+    if ($b[$rv] -ne 0x78) { throw ("reset vector {0:X4} does not point at sei" -f $rv) }
+    Step "header 31/E3, reset -> sei"
+    Step "wrote $out"
+} finally { Pop-Location }

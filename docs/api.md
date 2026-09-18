@@ -198,6 +198,32 @@ FMV overlay, a loading animation, or anything else that doesn't touch PSRAM.
   PSRAM as an engine, which is what the release hands it. Samples must be loaded before the release
   starts.
 
+## The T1 blocks, as built
+
+Both live in the snescmd BRAM, which the ARM reaches through the stock path. The firmware keeps
+`$2B00-$2B9F` clear for HX-422 carts ([file-api.md](file-api.md)).
+
+**Command block, `$2B00`.** T3 extends this with the file operations.
+
+| Offset | Field |
+|---|---|
+| +0 | sequence: the 65816 bumps it to submit |
+| +1 | op (1 = PING) |
+| +2 | ack: the ARM echoes the sequence when the command is done |
+| +3 | status from the ARM: 0 = OK |
+| +4..5 | payload |
+| +6..7 | reply. PING returns the payload inverted with its bytes swapped, so a stale or echoed value can't pass for a real answer. |
+
+**Clock block, `$2B40`,** published once a second.
+
+| Offset | Field |
+|---|---|
+| +0 | sequence, bumped before and after the update: an odd value means a write is in flight |
+| +1 | valid: 0 when the RTC has never been set |
+| +2..3 | year |
+| +4..6 | month, day, weekday |
+| +7..9 | hour, minute, second |
+
 ## Time
 
 **Wall clock (T1).**

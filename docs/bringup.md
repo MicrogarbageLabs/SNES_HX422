@@ -34,7 +34,17 @@ HX-421 tree that's been running on the cart.
 `has_hx422` flag (cleared in `smc_id` with the others), and two detection branches:
 **map `$30` + `$E3`** (LoROM, for the probe) and **map `$31` + `$E3`** (HiROM, for the lean core).
 Every other ROM loads exactly as on stock. The firmware builds out-of-tree, so the submodule is
-never modified. Current build: **`20260912151700`**.
+never modified. Current build: **`20260918191617`**.
+
+T1 added two more changes, both only for carts the firmware has flagged as HX-422:
+
+- **The command window service.** `hx422_service()` runs at the top of the in-game loop, answers
+  the command block at `$2B00`, and publishes the clock at `$2B40` once a second. It sits at the
+  top of that loop rather than beside the stock command handling, which only runs every 25 ticks
+  (250 ms) and is far too slow for a command block.
+- **No in-game hook or cheat patching.** The lean core has neither engine, so neither could run,
+  and skipping them keeps `$2B00-$2B9F` clear: WRAM cheats grow six bytes per patch from `$2AD8`
+  and would otherwise reach it.
 
 Flashing it replaces the HX-421 media firmware: HX-421 ROMs (`$E4`) load the stock base core until
 you reflash an HX-421 build.
@@ -71,6 +81,29 @@ The progress line (`BANK`) walks `C8` to `FF` then `40` to `7D` in each of the f
 Emulator variants (`build\snes\hx422_memtest_emu_ok.sfc`, `_emu_fail.sfc`) exist to check the
 program's own logic in bsnes-plus. **They haven't been checked yet:** on 2026-09-12 bsnes-plus loaded
 them but its video surface couldn't be captured, even for ROMs that captured fine the day before.
+
+## Running the T1 ping (lean core)
+
+`.\snes\build-t1.ps1` builds `build\sd\hx422\hx422_t1.sfc` (128 KB, map `$31`, carttype `$E3`).
+It's the first ROM built the way the game will be: PVSnesLib's compiler with our own start-up code,
+header and vectors, and none of PVSnesLib's runtime linked ([api.md](api.md)).
+
+1. Copy `build\sd\sd2snes\firmware.stm` and `firmware.img` into `/sd2snes/`. Needs build
+   **20260918191617** or later, which adds the command-window service and the published clock, and
+   skips the sd2snes in-game hook and cheat patching for HX-422 carts.
+2. Copy `build\sd\hx422\hx422_t1.sfc` anywhere browsable. The core `.bi3` is unchanged from T0.
+3. Cold-boot, check the menu's firmware version, then run the ROM.
+
+| Screen | Meaning |
+|---|---|
+| `SIG 48 58 34 32 32 00 02 A5` and `LEAN CORE REV 0 2` | the signature reads back from fabric, as in T0 |
+| `SENT` climbing, `OK` climbing, `FAIL 0000` | **Pass.** The ARM sees each sequence bump, replies, and acks. |
+| `CLOCK` showing hh mm ss dd mm, ticking | the ARM publishes its RTC once a second |
+| `CLOCK NOT SET` | the command path works but the cart's clock has never been set (see the menu) |
+| `FAIL` climbing with status `01` | timed out: no ack. Wrong firmware build, or the block moved. |
+| `FAIL` climbing with status `02` | the ARM answered but reported an error: it didn't recognise the op |
+| `FAIL` climbing with status `00` | acked, but the reply was wrong: the payload didn't survive the round trip |
+| `NOT THE HX422 CORE STOPPED` | the firmware didn't load the lean core |
 
 ## Running the probe (ref core)
 

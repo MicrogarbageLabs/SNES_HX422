@@ -59,3 +59,115 @@
          props->has_dspx = 1;
          props->dsp_fw = DSPFW_1B;
          props->fpga_conf = FPGA_DSP;
+--- a/src/memory.c
++++ b/src/memory.c
+@@ -549,11 +549,17 @@
+ }
+ 
+ void init(uint8_t *filename) {
+-  snescmd_prepare_nmihook();
+-  if (CFG.reset_patch) snescmd_writebyte(0, SNESCMD_RESET_HOOK+1);
+-  cheat_yaml_load(filename);
++  /* HX-422: the lean core has no cheat or NMI-hook engine, so neither the
++   * hook code nor the WRAM cheat patches could ever run. Skipping them
++   * also keeps the command block at $2B00 clear: WRAM cheats grow upward
++   * from $2AD8, six bytes per patch, and would otherwise reach it. */
++  if (!romprops.has_hx422) {
++    snescmd_prepare_nmihook();
++    if (CFG.reset_patch) snescmd_writebyte(0, SNESCMD_RESET_HOOK+1);
++    cheat_yaml_load(filename);
+ // XXX    cheat_yaml_save(filename);
+-  cheat_program();
++    cheat_program();
++  }
+   savestate_program();
+   fpga_set_features(romprops.fpga_features);
+   fpga_reset_srtc_state();
+--- a/src/main.c
++++ b/src/main.c
+@@ -54,6 +54,75 @@
+ extern snes_romprops_t romprops;
+ extern volatile int reset_changed;
+ 
++/* ---- HX-422 command window -----------------------------------------
++ * The game posts a command at $2B00 and bumps the sequence byte; we run
++ * it and echo that sequence into the ack byte. The block lives in the
++ * snescmd BRAM, the path proven on every sd2snes, and for HX-422 carts
++ * the firmware leaves $2B00-$2B9F alone (see init() in memory.c).
++ *
++ *   +0 seq   +1 op   +2 ack   +3 status   +4..5 payload   +6..7 reply
++ *
++ * The clock at $2B40 is published once a second. Its sequence byte is
++ * bumped before and after the update, so an odd value tells the game a
++ * write is in flight and the read should be retried.
++ *
++ *   +0 seq   +1 valid   +2..3 year   +4 month   +5 day
++ *   +6 weekday   +7 hour   +8 minute   +9 second
++ */
++#define HX_CMD_BLOCK   0x2b00
++#define HX_CLOCK_BLOCK 0x2b40
++#define HX_OP_PING     1
++
++static uint8_t hx_last_seq;
++static tick_t hx_clock_ticks;
++
++static void hx422_service(void) {
++  uint8_t seq, op;
++  uint16_t payload, reply;
++
++  if (!romprops.has_hx422) return;
++
++  seq = snescmd_readbyte(HX_CMD_BLOCK + 0);
++  if (seq != hx_last_seq) {
++    hx_last_seq = seq;
++    op = snescmd_readbyte(HX_CMD_BLOCK + 1);
++    switch (op) {
++      case HX_OP_PING:
++        payload = snescmd_readshort(HX_CMD_BLOCK + 4);
++        /* bytes swapped and inverted, so a stale or echoed value can't
++         * pass for a real reply */
++        reply = (uint16_t)~payload;
++        reply = (uint16_t)((reply >> 8) | (reply << 8));
++        snescmd_writeshort(reply, HX_CMD_BLOCK + 6);
++        snescmd_writebyte(0, HX_CMD_BLOCK + 3);
++        break;
++      default:
++        snescmd_writebyte(1, HX_CMD_BLOCK + 3);   /* unknown op */
++        break;
++    }
++    /* ack last: the game waits on this byte */
++    snescmd_writebyte(seq, HX_CMD_BLOCK + 2);
++  }
++
++  if (getticks() - hx_clock_ticks >= HZ) {
++    struct tm t;
++    uint8_t s;
++    hx_clock_ticks = getticks();
++    read_rtc(&t);
++    s = snescmd_readbyte(HX_CLOCK_BLOCK + 0);
++    snescmd_writebyte(s + 1, HX_CLOCK_BLOCK + 0);        /* odd: update in flight */
++    snescmd_writebyte(rtc_state == RTC_OK ? 1 : 0, HX_CLOCK_BLOCK + 1);
++    snescmd_writeshort(t.tm_year, HX_CLOCK_BLOCK + 2);
++    snescmd_writebyte(t.tm_mon,  HX_CLOCK_BLOCK + 4);
++    snescmd_writebyte(t.tm_mday, HX_CLOCK_BLOCK + 5);
++    snescmd_writebyte(t.tm_wday, HX_CLOCK_BLOCK + 6);
++    snescmd_writebyte(t.tm_hour, HX_CLOCK_BLOCK + 7);
++    snescmd_writebyte(t.tm_min,  HX_CLOCK_BLOCK + 8);
++    snescmd_writebyte(t.tm_sec,  HX_CLOCK_BLOCK + 9);
++    snescmd_writebyte(s + 2, HX_CLOCK_BLOCK + 0);        /* even again */
++  }
++}
++
+ extern volatile cfg_t CFG;
+ extern volatile mcu_status_t STM;
+ extern volatile snes_status_t STS;
+@@ -481,6 +550,9 @@
+ // uint8_t snes_res;
+     while(fpga_test() == FPGA_TEST_TOKEN) {
+       cli_entrycheck();
++      /* HX-422: poll the command window on every pass. The 25-tick gate
++       * further down is 250 ms, far too slow for a command block. */
++      hx422_service();
+       //usb upload/boot/lock  
+       usb_cmd |= usbint_handler();
+       if (usb_cmd == SNES_CMD_GAMELOOP) usb_cmd = 0;

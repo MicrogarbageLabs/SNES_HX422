@@ -1,0 +1,383 @@
+; ============================================================
+;  text.asm — minimal BG1 text for HX-422 test ROMs.
+;
+;  Mode 0, BG1 2bpp, an 8x8 font covering space, 0-9 and A-Z: enough for
+;  labels and hex, which is the only diagnostic channel a sealed FXPak
+;  Pro has. Ported from the ca65 textmode.inc used by the memtest, with
+;  C-callable entry points.
+;
+;  BG1 tilemap at VRAM word $0000, CHR at word $1000, palette 0.
+;  Call tm_setup in forced blank, print, then tm_screen_on.
+;
+;  Two 65816 details this file has to respect:
+;    - stz has no long-addressing form, so every zero store through a
+;      bank is lda #0 + sta.l
+;    - everything lives in ONE section, so the jsr between routines can
+;      never end up crossing a bank boundary
+;
+;  Public domain (CC0). No warranty.
+; ============================================================
+
+.include "memmap.asm"
+
+.DEFINE TM_MAP_W $0000
+.DEFINE TM_CHR_W $1000
+.DEFINE TM_GLYPHS 37
+
+.BASE $00
+.RAMSECTION ".text_vars" BANK 0 SLOT 1
+tm_col      dsb 1
+tm_row      dsb 1
+tm_tmp      dsb 2
+.ENDS
+
+.BASE $C0
+.SECTION "hx_text" SEMIFREE ORG ORG_0
+
+; ---------------------------------------------------------------
+;  void tm_setup(void)   — forced blank required
+; ---------------------------------------------------------------
+tm_setup:
+        php
+        rep #$10
+        sep #$20
+.accu 8
+.index 16
+        lda #0
+        sta.l $2105                     ; BGMODE 0
+        sta.l $2107                     ; BG1SC: tilemap at word 0, 32x32
+        lda #$01
+        sta.l $210B                     ; BG1 CHR base = word $1000
+
+        lda #0
+        sta.l $2121                     ; CGRAM address 0
+        sta.l $2122                     ; colour 0, low
+        lda #$14
+        sta.l $2122                     ; colour 0, high: dark blue backdrop
+        lda #$FF
+        sta.l $2122                     ; colour 1, low
+        lda #$7F
+        sta.l $2122                     ; colour 1, high: white
+
+        lda #$80
+        sta.l $2115                     ; VRAM address increments after $2119
+        lda #0
+        sta.l $2116
+        sta.l $2117
+
+        rep #$20
+.accu 16
+        ldx #0
+        lda #0
+-       sta.l $2118                     ; clear the tilemap to tile 0
+        inx
+        cpx #1024
+        bne -
+
+        lda #TM_CHR_W
+        sta.l $2116
+        ldx #0
+-       sep #$20
+.accu 8
+        lda.l tm_font,x                 ; one 1bpp row
+        sta.l $2118                     ; plane 0
+        lda #0
+        sta.l $2119                     ; plane 1: set pixels become colour 1
+        rep #$20
+.accu 16
+        inx
+        cpx #(TM_GLYPHS * 8)
+        bne -
+
+        sep #$20
+.accu 8
+        lda #0
+        sta.l tm_col
+        sta.l tm_row
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void tm_screen_on(void)
+; ---------------------------------------------------------------
+tm_screen_on:
+        php
+        sep #$20
+.accu 8
+        lda #$01
+        sta.l $212C                     ; main screen: BG1
+        lda #0
+        sta.l $212D                     ; sub screen: nothing
+        lda #$0F
+        sta.l $2100                     ; screen on, full brightness
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void tm_print(u16 x, u16 y, const char *s)
+;    after php: 5,s x   7,s y   9,s string low word   11,s string bank
+; ---------------------------------------------------------------
+tm_print:
+        php
+        rep #$30
+.accu 16
+.index 16
+        lda 5,s                         ; x
+        sep #$20
+.accu 8
+        sta.l tm_col
+        rep #$20
+.accu 16
+        lda 7,s                         ; y
+        sep #$20
+.accu 8
+        sta.l tm_row
+        rep #$20
+.accu 16
+        lda 9,s                         ; string, low word
+        sta.b tcc__r9
+        lda 11,s                        ; string, bank
+        sta.b tcc__r9h
+
+        ldy #0
+-       sep #$20
+.accu 8
+        lda [tcc__r9],y
+        beq +
+        jsr tm_putc
+        rep #$20
+.accu 16
+        iny
+        bra -
++       plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void tm_hex16(u16 x, u16 y, u16 value)   four hex digits
+;  void tm_hex8 (u16 x, u16 y, u16 value)   two hex digits
+;  void tm_dec2 (u16 x, u16 y, u16 value)   two decimal digits
+;    after php: 5,s x   7,s y   9,s value
+; ---------------------------------------------------------------
+tm_hex16:
+        php
+        rep #$30
+.accu 16
+.index 16
+        lda 5,s
+        sep #$20
+.accu 8
+        sta.l tm_col
+        rep #$20
+.accu 16
+        lda 7,s
+        sep #$20
+.accu 8
+        sta.l tm_row
+        rep #$20
+.accu 16
+        lda 9,s
+        xba                             ; high byte first
+        sep #$20
+.accu 8
+        jsr tm_hexbyte
+        rep #$20
+.accu 16
+        lda 9,s
+        sep #$20
+.accu 8
+        jsr tm_hexbyte
+        plp
+        rtl
+
+tm_hex8:
+        php
+        rep #$30
+.accu 16
+.index 16
+        lda 5,s
+        sep #$20
+.accu 8
+        sta.l tm_col
+        rep #$20
+.accu 16
+        lda 7,s
+        sep #$20
+.accu 8
+        sta.l tm_row
+        rep #$20
+.accu 16
+        lda 9,s
+        sep #$20
+.accu 8
+        jsr tm_hexbyte
+        plp
+        rtl
+
+tm_dec2:
+        php
+        rep #$30
+.accu 16
+.index 16
+        lda 5,s
+        sep #$20
+.accu 8
+        sta.l tm_col
+        rep #$20
+.accu 16
+        lda 7,s
+        sep #$20
+.accu 8
+        sta.l tm_row
+        rep #$20
+.accu 16
+        lda 9,s
+        and #$00FF
+        ldx #0
+-       cmp #10
+        bcc +
+        sec
+        sbc #10
+        inx
+        bra -
++       sep #$20
+.accu 8
+        pha                             ; units
+        txa                             ; tens
+        clc
+        adc #'0'
+        jsr tm_putc
+        pla
+        clc
+        adc #'0'
+        jsr tm_putc
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  Internal: put one character.
+;    A (8 bit) = ASCII, at tm_col/tm_row. Advances tm_col, preserves A.
+; ---------------------------------------------------------------
+.accu 8
+.index 16
+tm_putc:
+        pha
+        jsr tm_char_to_tile             ; A = tile index
+        pha
+
+        lda #$80
+        sta.l $2115
+        rep #$20
+.accu 16
+        lda.l tm_row
+        and #$00FF
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a                           ; row * 32
+        sta.l tm_tmp
+        lda.l tm_col
+        and #$00FF
+        clc
+        adc.l tm_tmp
+        clc
+        adc #TM_MAP_W
+        sta.l $2116                     ; VRAM word address
+        sep #$20
+.accu 8
+        pla
+        sta.l $2118                     ; tile index
+        lda #0
+        sta.l $2119                     ; palette 0, no flip
+        lda.l tm_col
+        inc a
+        sta.l tm_col
+        pla
+        rts
+
+; ASCII -> tile: space 0, 0-9 1..10, A-Z 11..36, anything else a space.
+tm_char_to_tile:
+        cmp #'0'
+        bcc @space
+        cmp #'9'+1
+        bcs @alpha
+        sec
+        sbc #'0'
+        clc
+        adc #1
+        rts
+@alpha: cmp #'A'
+        bcc @space
+        cmp #'Z'+1
+        bcs @space
+        sec
+        sbc #'A'
+        clc
+        adc #11
+        rts
+@space: lda #0
+        rts
+
+; A (8 bit) = byte: prints two hex digits.
+tm_hexbyte:
+        pha
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        jsr tm_hexdigit
+        pla
+        and #$0F
+tm_hexdigit:
+        cmp #10
+        bcc +
+        clc
+        adc #'A'-10
+        bra ++
++       clc
+        adc #'0'
+++      jmp tm_putc                     ; its rts returns to our caller
+
+; ---------------------------------------------------------------
+;  8x8 1bpp font: space, 0-9, A-Z
+; ---------------------------------------------------------------
+tm_font:
+    .db $00,$00,$00,$00,$00,$00,$00,$00   ; space
+    .db $3C,$66,$6E,$7E,$76,$66,$3C,$00   ; 0
+    .db $18,$38,$18,$18,$18,$18,$7E,$00   ; 1
+    .db $3C,$66,$06,$0C,$18,$30,$7E,$00   ; 2
+    .db $3C,$66,$06,$1C,$06,$66,$3C,$00   ; 3
+    .db $0C,$1C,$3C,$6C,$7E,$0C,$0C,$00   ; 4
+    .db $7E,$60,$7C,$06,$06,$66,$3C,$00   ; 5
+    .db $1C,$30,$60,$7C,$66,$66,$3C,$00   ; 6
+    .db $7E,$06,$0C,$18,$30,$30,$30,$00   ; 7
+    .db $3C,$66,$66,$3C,$66,$66,$3C,$00   ; 8
+    .db $3C,$66,$66,$3E,$06,$0C,$38,$00   ; 9
+    .db $3C,$66,$66,$7E,$66,$66,$66,$00   ; A
+    .db $7C,$66,$66,$7C,$66,$66,$7C,$00   ; B
+    .db $3C,$66,$60,$60,$60,$66,$3C,$00   ; C
+    .db $78,$6C,$66,$66,$66,$6C,$78,$00   ; D
+    .db $7E,$60,$60,$7C,$60,$60,$7E,$00   ; E
+    .db $7E,$60,$60,$7C,$60,$60,$60,$00   ; F
+    .db $3C,$66,$60,$6E,$66,$66,$3C,$00   ; G
+    .db $66,$66,$66,$7E,$66,$66,$66,$00   ; H
+    .db $3C,$18,$18,$18,$18,$18,$3C,$00   ; I
+    .db $1E,$0C,$0C,$0C,$0C,$6C,$38,$00   ; J
+    .db $66,$6C,$78,$70,$78,$6C,$66,$00   ; K
+    .db $60,$60,$60,$60,$60,$60,$7E,$00   ; L
+    .db $63,$77,$7F,$6B,$63,$63,$63,$00   ; M
+    .db $66,$76,$7E,$6E,$66,$66,$66,$00   ; N
+    .db $3C,$66,$66,$66,$66,$66,$3C,$00   ; O
+    .db $7C,$66,$66,$7C,$60,$60,$60,$00   ; P
+    .db $3C,$66,$66,$66,$6E,$6C,$3A,$00   ; Q
+    .db $7C,$66,$66,$7C,$78,$6C,$66,$00   ; R
+    .db $3C,$66,$60,$3C,$06,$66,$3C,$00   ; S
+    .db $7E,$18,$18,$18,$18,$18,$18,$00   ; T
+    .db $66,$66,$66,$66,$66,$66,$3C,$00   ; U
+    .db $66,$66,$66,$66,$66,$3C,$18,$00   ; V
+    .db $63,$63,$63,$6B,$7F,$77,$63,$00   ; W
+    .db $66,$66,$3C,$18,$3C,$66,$66,$00   ; X
+    .db $66,$66,$3C,$18,$18,$18,$18,$00   ; Y
+    .db $7E,$06,$0C,$18,$30,$60,$7E,$00   ; Z
+
+.ENDS

@@ -27,9 +27,13 @@ Results: a status code (FatFs `FRESULT`, 0 = OK), bytes transferred, and the fil
 4. The 65816 leaves the release and reads the result.
 
 The command block lives in the `$2A00` window, which the ARM already reads and writes through the
-stock snescmd path (the one path proven on every sd2snes game). Proposed location: `$2B00–$2B9F`.
-That still has to be checked against the firmware's own use of the window. Its hook code starts at
-`$2A10` and its WRAM cheats at `$2AD8`, and both must end below `$2B00`.
+stock snescmd path (the one path proven on every sd2snes game). **Settled at T1: `$2B00–$2B9F`.**
+
+The firmware's own use of that window is dense: hook code at `$2A10` (240 bytes, to `$2AFF`), WRAM
+cheat patches growing upward from `$2AD8` at six bytes each, NMI variables at `$2BA0–$2BFF`, and
+the execute area at `$2C00`. Cheats alone would reach `$2B00` after about five patches. So for
+HX-422 carts the firmware now skips both the in-game hook and cheat programming: the lean core has
+no cheat or hook engine, so neither could ever run, and the window stays ours.
 
 | Offset | Field |
 |---|---|
