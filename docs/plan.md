@@ -63,7 +63,7 @@ flowchart TD
 
 | # | Builds | Gate (what proves it) | Needs | Status |
 |---|---|---|---|---|
-| **T0** | Lean core rev 0.2, HX-422 firmware | `hx422_memtest.sfc` shows MEMTEST PASS on the cart | — | **Built, waiting for the cart** |
+| **T0** | Lean core rev 0.2, HX-422 firmware | `hx422_memtest.sfc` shows MEMTEST PASS on the cart | — | **PASSED on the cart, 2026-09-18** |
 | **T1** | A command block in the `$2A00` window (stock snescmd path, no RTL); the firmware polls it in its in-game loop and publishes the RTC time there once a second. Also the game-side skeleton on PVSnesLib's compiler: our own crt0, `hdr.asm` and link rules ([api.md](api.md)). | Test ROM sends PING with a payload; the ARM echoes it back changed; the ROM checks it and shows the published clock ticking | T0 | Not started |
 | **T2** | The release protocol: the 65816 parks in a WRAM stub polling a sentinel (two explicit values); interrupts off for now | Test ROM releases the bus, the ARM loads a known file SD → PSRAM, the ROM checksums it after DONE | T1 | Not started |
 | **T3** | File handles ([file-api.md](file-api.md)): 2 slots, OPEN / READ / WRITE / CLOSE, path sandbox | Test ROM reads a file, modifies it in PSRAM, writes it to a new file, re-reads and verifies; the file also checks correct on a PC | T2 | Not started |

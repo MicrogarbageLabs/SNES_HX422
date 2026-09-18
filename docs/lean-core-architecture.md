@@ -1,6 +1,7 @@
 # HX-422 lean-core architecture
 
-Status: **direction set 2026-09-12; lean core rev 0.2 built, not yet on hardware.** This
+Status: **direction set 2026-09-12; lean core rev 0.2 PASSED on the cart 2026-09-18** (T0, see
+[bringup.md](bringup.md)). This
 supersedes the earlier ARM-mixer plan, which is in git history (commit `65aaa3a`). The ARM's
 current job is described in [arm-filestream-manager.md](arm-filestream-manager.md).
 

@@ -50,6 +50,11 @@ you reflash an HX-421 build.
 4. **Cold-boot.** Check the menu's firmware version reads **`20260912151700`**.
 5. Run `hx422_memtest.sfc` and wait about 90 seconds.
 
+**Result, 2026-09-18: PASS on the cart.** `SIG 48 58 34 32 32 00 02 A5`, `LEAN CORE REV 0 2`, range
+`080000`–`7DFFFF`, all tests pass, zero errors. So the firmware selects the lean core from the
+`$31` + `$E3` header, the ROM runs from PSRAM, SNES reads and writes are correct across the whole
+writable window, the low 512 KB rejects writes, and the HiROM mirror aliases. T0 is closed.
+
 | Screen | Meaning |
 |---|---|
 | `SIG 48 58 34 32 32 00 02 A5`, `LEAN CORE REV 0 2`, all six lines `OK`, `MEMTEST PASS` | **Pass.** The firmware loaded the lean core, the ROM runs from PSRAM, and SNES reads/writes over 7.375 MB are correct. The low 512 KB rejects writes and the HiROM mirror aliases correctly. |
