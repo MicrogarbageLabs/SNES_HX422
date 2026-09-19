@@ -1,9 +1,10 @@
 /* ============================================================
- *  hx422.h — HX-422 runtime, the T1 subset.
+ *  hx422.h — HX-422 runtime, the T1/T2 subset.
  *
- *  What exists at T1: the signature check, the command window ping and
- *  the clock the ARM publishes. Everything else in docs/api.md arrives
- *  with the task that builds the hardware under it.
+ *  What exists so far: the signature check, the command window ping,
+ *  the clock the ARM publishes, and the bus release with its first
+ *  command (LOAD). Everything else in docs/api.md arrives with the task
+ *  that builds the hardware under it.
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -18,15 +19,22 @@
 #define HX_CMD_ADDR    0x002B00   /* command block, in the firmware's snescmd BRAM */
 #define HX_CLOCK_ADDR  0x002B40   /* the clock the ARM publishes once a second */
 
-/* ---- command block, T1 ----
- *  +0 seq      SNES bumps this to submit
- *  +1 op       1 = PING
- *  +2 ack      ARM echoes seq when the command is done
- *  +3 status   ARM: 0 = OK
- *  +4..5 payload   SNES
- *  +6..7 reply     ARM (PING returns payload with both bytes swapped and inverted)
+/* ---- command block ----
+ *  +0 seq      the 65816 bumps this to submit
+ *  +1 op       1 = PING, 2 = LOAD
+ *  +2 ack      the ARM echoes seq when the command is done
+ *  +3 status   the ARM: 0 = OK
+ *  +4..7   PING: payload in +4..5, reply in +6..7.  LOAD: file offset
+ *  +8..10  LOAD: PSRAM destination
+ *  +11..13 LOAD: length
+ *  +14 sentinel  BUSY while the 65816 is parked, DONE when the ARM is finished
+ *  +15..17 bytes transferred (the ARM)
+ *  +32..95 path, NUL terminated
  */
 #define HX_OP_PING  1
+#define HX_OP_LOAD  2
+#define HX_BUSY     0xA5
+#define HX_DONE     0x5A
 
 /* ---- start-up ---- */
 void hx_init(void);            /* run by crt0 before main */
@@ -39,10 +47,15 @@ extern u8 hx_core_rev;         /* signature byte 6: core revision */
 u16 hx_ping(u16 payload);      /* returns the ARM's reply */
 extern u8 hx_cmd_status;       /* 0 = OK, 1 = timed out, 2 = the ARM reported an error */
 
-/* ---- clock, published once a second ----
- *  hx_time_poll() copies the block, retrying if it catches an update
- *  midway, and leaves the result in the fields below.
+/* ---- bus release (T2) ----
+ *  hx_load parks the 65816 in WRAM while the ARM copies a file into
+ *  PSRAM with the bus-seizing SD DMA, then returns once DONE is posted.
+ *  Interrupts are off for the duration: the vectors live in ROM until T4.
  */
+u16 hx_load(const char *path, u32 dst, u32 len);   /* 0 = OK */
+extern u8 hx_rel_timeout;      /* 1 = the ARM never posted DONE */
+
+/* ---- clock, published once a second ---- */
 void hx_time_poll(void);
 
 extern u8  hx_time_valid;      /* 0 when the RTC has never been set */

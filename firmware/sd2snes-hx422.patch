@@ -85,7 +85,7 @@
    fpga_reset_srtc_state();
 --- a/src/main.c
 +++ b/src/main.c
-@@ -54,6 +54,75 @@
+@@ -54,6 +54,134 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -107,20 +107,72 @@
 +#define HX_CMD_BLOCK   0x2b00
 +#define HX_CLOCK_BLOCK 0x2b40
 +#define HX_OP_PING     1
++#define HX_OP_LOAD     2
++#define HX_BUSY        0xa5
++#define HX_DONE        0x5a
 +
 +static uint8_t hx_last_seq;
 +static tick_t hx_clock_ticks;
 +
++/* LOAD: copy a span of a file into PSRAM with the bus-seizing SD DMA,
++ * the same path load_rom uses. That is only safe because the 65816 has
++ * parked itself in WRAM first, which is what the BUSY sentinel tells us. */
++static uint8_t hx422_load(void) {
++  uint8_t path[65];
++  uint32_t off, dst, len, done = 0;
++  UINT bytes;
++  int i;
++
++  for (i = 0; i < 64; i++) path[i] = snescmd_readbyte(HX_CMD_BLOCK + 32 + i);
++  path[64] = 0;
++
++  off = snescmd_readlong(HX_CMD_BLOCK + 4);
++  dst =  (uint32_t)snescmd_readbyte(HX_CMD_BLOCK + 8)
++      | ((uint32_t)snescmd_readbyte(HX_CMD_BLOCK + 9) << 8)
++      | ((uint32_t)snescmd_readbyte(HX_CMD_BLOCK + 10) << 16);
++  len =  (uint32_t)snescmd_readbyte(HX_CMD_BLOCK + 11)
++      | ((uint32_t)snescmd_readbyte(HX_CMD_BLOCK + 12) << 8)
++      | ((uint32_t)snescmd_readbyte(HX_CMD_BLOCK + 13) << 16);
++
++  printf("hx422 load %s -> %06lx, %lu bytes\n", path, dst, len);
++
++  file_open(path, FA_READ);
++  if (file_res) return 0x10 | (file_res & 0x0f);
++
++  set_mcu_addr(dst);
++  f_lseek(&file_handle, off);
++  while (done < len) {
++    /* re-armed every block: FatFs clears these as it goes */
++    ff_sd_offload = 1;
++    sd_offload_tgt = 0;
++    bytes = file_read();
++    if (file_res || !bytes) break;
++    done += bytes;
++  }
++  file_close();
++
++  snescmd_writebyte(done & 0xff, HX_CMD_BLOCK + 15);
++  snescmd_writebyte((done >> 8) & 0xff, HX_CMD_BLOCK + 16);
++  snescmd_writebyte((done >> 16) & 0xff, HX_CMD_BLOCK + 17);
++  return (done >= len) ? 0 : 0x20;
++}
++
 +static void hx422_service(void) {
-+  uint8_t seq, op;
++  uint8_t seq, op, status;
 +  uint16_t payload, reply;
 +
 +  if (!romprops.has_hx422) return;
 +
 +  seq = snescmd_readbyte(HX_CMD_BLOCK + 0);
 +  if (seq != hx_last_seq) {
-+    hx_last_seq = seq;
 +    op = snescmd_readbyte(HX_CMD_BLOCK + 1);
++
++    /* A command that takes the PSRAM bus may only run once the 65816 has
++     * parked itself in WRAM and posted BUSY. Until then leave the
++     * sequence byte alone and look again on the next pass. */
++    if (op == HX_OP_LOAD && snescmd_readbyte(HX_CMD_BLOCK + 14) != HX_BUSY) return;
++
++    hx_last_seq = seq;
 +    switch (op) {
 +      case HX_OP_PING:
 +        payload = snescmd_readshort(HX_CMD_BLOCK + 4);
@@ -131,12 +183,19 @@
 +        snescmd_writeshort(reply, HX_CMD_BLOCK + 6);
 +        snescmd_writebyte(0, HX_CMD_BLOCK + 3);
 +        break;
++      case HX_OP_LOAD:
++        status = hx422_load();
++        snescmd_writebyte(status, HX_CMD_BLOCK + 3);
++        break;
 +      default:
 +        snescmd_writebyte(1, HX_CMD_BLOCK + 3);   /* unknown op */
 +        break;
 +    }
-+    /* ack last: the game waits on this byte */
++    /* Ack, then hand the bus back last. The 65816 spins on the sentinel
++     * alone, so DONE must come after the results are already in the
++     * block and the SD DMA has finished with PSRAM. */
 +    snescmd_writebyte(seq, HX_CMD_BLOCK + 2);
++    if (op == HX_OP_LOAD) snescmd_writebyte(HX_DONE, HX_CMD_BLOCK + 14);
 +  }
 +
 +  if (getticks() - hx_clock_ticks >= HZ) {
@@ -161,7 +220,7 @@
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,6 +550,9 @@
+@@ -481,6 +609,9 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

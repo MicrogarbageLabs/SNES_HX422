@@ -90,6 +90,7 @@ hx_init:
         sta.l hx_core_rev
 
         plp
+        jsl hx_release_init             ; put the release stub in WRAM
         rtl
 
 hx_sig_expect:

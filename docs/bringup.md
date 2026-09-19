@@ -84,7 +84,8 @@ them but its video surface couldn't be captured, even for ROMs that captured fin
 
 ## Running the T1 ping (lean core)
 
-`.\snes\build-t1.ps1` builds `build\sd\hx422\hx422_t1.sfc` (128 KB, map `$31`, carttype `$E3`).
+`.\snes\build-rom.ps1 -Project t1_ping` builds `build\sd\hx422\hx422_t1.sfc` (128 KB, map `$31`,
+carttype `$E3`).
 It's the first ROM built the way the game will be: PVSnesLib's compiler with our own start-up code,
 header and vectors, and none of PVSnesLib's runtime linked ([api.md](api.md)).
 
@@ -115,6 +116,26 @@ gives `$C0`, not `$00`. Every absolute write in the PPU init landed in ROM space
 registers kept their power-on values: SETINI's interlace bit and the colour-math registers were
 never cleared. The text still drew because the text layer uses long addressing throughout. Rebuild
 with `.\snes\build-t1.ps1` and copy the ROM again to see it corrected.
+
+## Running the T2 release (lean core)
+
+`.\snes\build-rom.ps1 -Project t2_load` builds `build\sd\hx422\hx422_t2.sfc` and the file it
+loads, `build\sd\hx422\t2data.bin` (32 KB, where byte *i* is `(i * 13 + 7) & 0xFF`).
+
+1. Copy `build\sd\sd2snes\firmware.stm` and `firmware.img` into `/sd2snes/`. Needs build
+   **20260919113222** or later, which adds the LOAD command and the sentinel handshake.
+2. Copy `build\sd\hx422\hx422_t2.sfc` anywhere browsable, and `t2data.bin` into `/hx422/` on the
+   card. The ROM asks for `/hx422/t2data.bin` by that exact path.
+3. Cold-boot, check the menu's firmware version, then run the ROM.
+
+| Screen | Meaning |
+|---|---|
+| `STATUS 00`, `ERRS 0000`, `VERIFY OK`, and the frame counter climbing | **Pass.** The 65816 parked in WRAM off PSRAM, the ARM seized the bus with the stock SD DMA, handed it back, the CPU resumed from ROM, and all 32 KB arrived byte-exact. |
+| `STATUS 01 TIMEOUT` | the ARM never posted DONE and the stub's watchdog fired after about 13 seconds |
+| `STATUS 1x` | the ARM couldn't open the file: `x` is the FatFs result, so `14` is "no file" — check `/hx422/t2data.bin` |
+| `STATUS 20` | the file opened but fewer bytes arrived than were asked for |
+| `ERRS` non-zero, with `AT`/`GOT`/`WANT` | the data landed but is wrong: the first bad offset, the byte read, and the byte expected |
+| black screen or a frozen counter | the release never returned: the CPU is stuck off PSRAM, which is the failure this task exists to rule out |
 
 ## Running the probe (ref core)
 
