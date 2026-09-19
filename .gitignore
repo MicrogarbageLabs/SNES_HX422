@@ -32,3 +32,4 @@ fpga/cores/*/tb/mut.v
 *~
 Thumbs.db
 desktop.ini
+fpga/hx422_lean/tb/*_sim
