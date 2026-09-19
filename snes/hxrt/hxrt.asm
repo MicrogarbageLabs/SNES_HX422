@@ -63,11 +63,16 @@ hx_init:
         lda #0
         sta.l hx_sig_ok
         sta.l hx_cmd_status
-        ; Carry on from the block's sequence rather than restarting at 0:
-        ; the ARM remembers the last one it ran across game boots, and a
-        ; repeat would be ignored.
-        lda.l HX_CMD_ADDR+0
+        ; Start the block from a known state. The menu's own ROM is not an
+        ; HX-422 cart, so the firmware writes its hook and cheat bytes over
+        ; this window while the menu runs, and whatever is left could
+        ; otherwise read as a command. The ARM takes BUSY, not the
+        ; sequence, as the doorbell for a release, so restarting the
+        ; sequence at 0 is safe.
         sta.l hx_seq
+        sta.l HX_CMD_ADDR+0
+        sta.l HX_CMD_ADDR+1             ; op: none
+        sta.l HX_CMD_ADDR+14            ; sentinel: neither BUSY nor DONE
 
         ldx #0
 -       lda.l HX_SIG_ADDR,x

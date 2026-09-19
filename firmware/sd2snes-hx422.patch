@@ -85,7 +85,7 @@
    fpga_reset_srtc_state();
 --- a/src/main.c
 +++ b/src/main.c
-@@ -54,6 +54,403 @@
+@@ -54,6 +54,411 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -160,6 +160,7 @@
 +static uint8_t hx_last_seq;
 +static tick_t hx_clock_ticks;
 +static int hx_clock_sec = -1;
++static int hx_seq_valid;       /* 0 until this game has sent a PING */
 +static FIL hx_fil[HX_SLOTS];
 +static uint8_t hx_fil_open[HX_SLOTS];
 +static uint8_t hx_buf[512] __attribute__((aligned(4)));
@@ -401,21 +402,28 @@
 +
 +  if (!romprops.has_hx422) {
 +    /* back in the menu or another game: flush whatever the last HX-422
-+     * game left open */
++     * game left open, and forget the sequence — the next game starts its
++     * own, and a reconfigured FPGA hands it a zeroed block */
 +    if (hx_fil_open[0] | hx_fil_open[1]) hx_close_all();
++    hx_seq_valid = 0;
 +    return;
 +  }
 +
 +  seq = snescmd_readbyte(HX_CMD_BLOCK + 0);
-+  if (seq != hx_last_seq) {
-+    op = snescmd_readbyte(HX_CMD_BLOCK + 1);
++  op = snescmd_readbyte(HX_CMD_BLOCK + 1);
 +
-+    /* Everything but PING runs in a release, and may only start once the
-+     * 65816 has parked itself in WRAM and posted BUSY. Until then leave
-+     * the sequence byte alone and look again on the next pass. */
-+    if (op != HX_OP_PING && snescmd_readbyte(HX_B_SENTINEL) != HX_BUSY) return;
-+
++  /* Everything but PING runs in a release, and BUSY is its doorbell: the
++   * 65816 writes it from the WRAM stub, and we answer with DONE, so it is
++   * a fresh edge every time and the sequence byte doesn't come into it.
++   * (It did until T4, and went stale: returning to the menu reconfigures
++   * the FPGA, which zeroes the block, so the next game's first request
++   * could repeat a number we had already run and be ignored for ever.)
++   * PING has no release, so it still goes by the sequence. */
++  if (op == HX_OP_PING ? (hx_seq_valid && seq == hx_last_seq)
++                       : (snescmd_readbyte(HX_B_SENTINEL) != HX_BUSY)) return;
++  {
 +    hx_last_seq = seq;
++    hx_seq_valid = 1;
 +    if (op != HX_OP_PING) snescmd_writebyte(1, HX_B_STAGE);
 +    switch (op) {
 +      case HX_OP_PING:
@@ -489,7 +497,7 @@
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,6 +878,9 @@
+@@ -481,6 +886,9 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

@@ -274,3 +274,18 @@ Copy `build\cores\fpga_hx422_ref.bi3` over `/sd2snes/fpga_hx422.bi3` and run
 `hx422_probe.sfc`. A pass shows `READ 72 88 52 50 / 50 0 1 165`, `HX422 CORE LOADED`, `REV 0 1`,
 with FRAMES climbing and ERRS at 0. The probe's emulator twins were checked in bsnes-plus on
 2026-09-11.
+
+## Known issue fixed after T4: the stale sequence hang
+
+Symptom on the cart, 2026-09-19: with the sd2snes set to boot to its menu, running an HX-422 ROM
+after coming back from the menu hung on a **dark blue screen**. That blue is the release stub's
+"parked" colour, so the 65816 had handed the bus over and the ARM never answered (the stub's
+watchdog would have freed it after about 15 s, with `ST 01`).
+
+Returning to the menu reconfigures the FPGA, which zeroes the snescmd block, so the next game's
+sequence byte restarted at 1 — a number the ARM had already run in the previous session, and it
+ignored the request as a repeat. Firmware **20260919184619** takes the BUSY sentinel as the
+doorbell for every release instead, which the stub writes fresh each time; only PING still uses the
+sequence, and the ARM accepts the first PING after any game load. `hx_init` also clears the
+block's sequence, op and sentinel, since the menu is not an HX-422 cart and the firmware writes its
+hook and cheat bytes over that window while the menu runs.

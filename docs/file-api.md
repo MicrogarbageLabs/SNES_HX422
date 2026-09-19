@@ -54,9 +54,16 @@ stack offset odd.
 
 1. The 65816 fills the command block and bumps its sequence byte.
 2. It enters a release: parks in the WRAM stub, sentinel set to BUSY.
-3. The ARM's in-game loop sees the new sequence number. It checks and executes the command, writes
-   the result fields, then sets the sentinel to DONE.
+3. The ARM's in-game loop sees BUSY. It executes the command, writes the result fields, then sets
+   the sentinel to DONE.
 4. The 65816 leaves the release and reads the result.
+
+**BUSY is the doorbell, not the sequence byte.** The stub writes it from WRAM and the ARM answers
+with DONE, so it is a fresh edge every time. Going by the sequence instead was a bug, found on the
+cart at T4: returning to the sd2snes menu reconfigures the FPGA, which zeroes the block, so the
+next game's first request repeated a number the ARM had already run. It was ignored, and the 65816
+waited in the stub until its watchdog fired. PING has no release and still goes by the sequence,
+with the ARM accepting the first one after any game load.
 
 The command block lives in the `$2A00` window, which the ARM already reads and writes through the
 stock snescmd path (the one path proven on every sd2snes game). **Settled at T1: `$2B00–$2B9F`.**
