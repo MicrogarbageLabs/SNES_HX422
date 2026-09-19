@@ -85,7 +85,7 @@
    fpga_reset_srtc_state();
 --- a/src/main.c
 +++ b/src/main.c
-@@ -54,6 +54,411 @@
+@@ -54,6 +54,412 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -419,9 +419,10 @@
 +   * the FPGA, which zeroes the block, so the next game's first request
 +   * could repeat a number we had already run and be ignored for ever.)
 +   * PING has no release, so it still goes by the sequence. */
-+  if (op == HX_OP_PING ? (hx_seq_valid && seq == hx_last_seq)
-+                       : (snescmd_readbyte(HX_B_SENTINEL) != HX_BUSY)) return;
-+  {
++  /* Note the shape: no early return here. The clock below has to be
++   * published on every pass, whether or not a command is pending. */
++  if (op == HX_OP_PING ? (!hx_seq_valid || seq != hx_last_seq)
++                       : (snescmd_readbyte(HX_B_SENTINEL) == HX_BUSY)) {
 +    hx_last_seq = seq;
 +    hx_seq_valid = 1;
 +    if (op != HX_OP_PING) snescmd_writebyte(1, HX_B_STAGE);
@@ -497,7 +498,7 @@
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,6 +886,9 @@
+@@ -481,6 +887,9 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

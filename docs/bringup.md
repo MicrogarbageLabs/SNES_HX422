@@ -289,3 +289,11 @@ doorbell for every release instead, which the stub writes fresh each time; only 
 sequence, and the ARM accepts the first PING after any game load. `hx_init` also clears the
 block's sequence, op and sentinel, since the menu is not an HX-422 cart and the firmware writes its
 hook and cheat bytes over that window while the menu runs.
+
+A second bug came out of the same change and is worth remembering: moving the command check to an
+early `return` also skipped the clock publishing at the end of `hx422_service`, so the published
+second stopped changing. T1 still pinged and T3 still passed (neither reads the clock), but T4 sat
+for ever in its tight wait for a second edge — after a *successful* release, which is why the
+backdrop went blue then black before it froze. Firmware **20260919190132** keeps the command
+handling inside an `if` so the clock always runs, and T4's edge waits now give up after 4 s and
+report `CLOCK STOPPED` rather than hanging.

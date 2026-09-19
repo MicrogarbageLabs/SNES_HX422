@@ -142,7 +142,18 @@ int main(void) {
     tm_print(1, 15, "RTC 60 S");
     tm_print(10, 15, "SYNC");
     s = CLOCK_SEC;
-    while (CLOCK_SEC == s) ;               /* tight: catch the edge closely */
+    ta = hx_ticks();
+    /* tight, to catch the edge closely, but never for ever: a clock that
+     * has stopped is a result, not a reason to hang */
+    while (CLOCK_SEC == s) {
+        if (hx_ticks() - ta > 4000000UL) {
+            tm_print(10, 15, "CLOCK STOPPED");
+            fails++;
+            tm_print(1, 19, "T4 FAIL");
+            tm_hex16(9, 19, fails);
+            for (;;) frame();
+        }
+    }
     ta = hx_ticks();
     s = CLOCK_SEC;
     n = 0;
@@ -155,7 +166,10 @@ int main(void) {
             tm_dec2(10, 15, n);
         }
     }
-    while (CLOCK_SEC == s) ;               /* the 60th edge, tightly again */
+    tb = hx_ticks();
+    while (CLOCK_SEC == s) {               /* the 60th edge, tightly again */
+        if (hx_ticks() - tb > 4000000UL) break;
+    }
     tb = hx_ticks();
     tm_dec2(10, 15, 60);
     dt = tb - ta;
