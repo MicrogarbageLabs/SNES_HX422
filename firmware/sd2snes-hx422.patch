@@ -85,7 +85,7 @@
    fpga_reset_srtc_state();
 --- a/src/main.c
 +++ b/src/main.c
-@@ -54,6 +54,385 @@
+@@ -54,6 +54,403 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -122,6 +122,7 @@
 +#define HX_OP_READ     5
 +#define HX_OP_WRITE    6
 +#define HX_OP_CLOSE    7
++#define HX_OP_HOLD     8   /* hold a release for <length> ms, max 10 s (bring-up) */
 +
 +#define HX_B_OFF       (HX_CMD_BLOCK + 4)
 +#define HX_B_ADDR      (HX_CMD_BLOCK + 8)
@@ -158,6 +159,7 @@
 +
 +static uint8_t hx_last_seq;
 +static tick_t hx_clock_ticks;
++static int hx_clock_sec = -1;
 +static FIL hx_fil[HX_SLOTS];
 +static uint8_t hx_fil_open[HX_SLOTS];
 +static uint8_t hx_buf[512] __attribute__((aligned(4)));
@@ -431,6 +433,16 @@
 +      case HX_OP_RELEASE:
 +        status = HX_ST_OK;
 +        break;
++      case HX_OP_HOLD: {
++        /* keeps the 65816 parked, so a test can watch the vblank handler
++         * run from the ISR block through a long release */
++        uint32_t ms = hx_rd24(HX_B_LEN);
++        tick_t t0 = getticks();
++        if (ms > 10000) ms = 10000;
++        while (getticks() - t0 < (ms * HZ + 999) / 1000) ;
++        status = HX_ST_OK;
++        break;
++      }
 +      case HX_OP_OPEN:
 +      case HX_OP_READ:
 +      case HX_OP_WRITE:
@@ -449,11 +461,17 @@
 +    if (op != HX_OP_PING) snescmd_writebyte(HX_DONE, HX_B_SENTINEL);
 +  }
 +
-+  if (getticks() - hx_clock_ticks >= HZ) {
++  /* Publish the moment the RTC's second changes, checked on every pass,
++   * so the block's second edge tracks the RTC's to within one pass of
++   * this loop (the T4 test times the tick counter against it). A stopped
++   * or unset RTC still gets published every two seconds. */
++  {
 +    struct tm t;
 +    uint8_t s;
-+    hx_clock_ticks = getticks();
 +    read_rtc(&t);
++    if (t.tm_sec == hx_clock_sec && getticks() - hx_clock_ticks < 2 * HZ) return;
++    hx_clock_sec = t.tm_sec;
++    hx_clock_ticks = getticks();
 +    s = snescmd_readbyte(HX_CLOCK_BLOCK + 0);
 +    snescmd_writebyte(s + 1, HX_CLOCK_BLOCK + 0);        /* odd: update in flight */
 +    snescmd_writebyte(rtc_state == RTC_OK ? 1 : 0, HX_CLOCK_BLOCK + 1);
@@ -471,7 +489,7 @@
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,6 +860,9 @@
+@@ -481,6 +878,9 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

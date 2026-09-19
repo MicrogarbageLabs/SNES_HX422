@@ -16,8 +16,10 @@
 ;  Two explicit sentinel values: anything that is neither BUSY nor DONE
 ;  means keep waiting, so open bus or a stale byte can't end a release.
 ;
-;  Interrupts are off for the whole release: until T4 the vectors still
-;  point into ROM, which is exactly what isn't there.
+;  IRQs are off for the release. NMI isn't: since T4 its vector and the
+;  vblank handler are in the core's ISR block, so vblank keeps running
+;  while PSRAM is gone. The handler skips the game's callback, which is
+;  ROM code, while hx_in_release is set.
 ;
 ;  Bring-up aid: the stub shows its state in the backdrop colour, written
 ;  to CGRAM in vblank straight from WRAM, so it works while PSRAM is gone.
@@ -41,6 +43,7 @@
 .DEFINE HX_OP_READ    5
 .DEFINE HX_OP_WRITE   6
 .DEFINE HX_OP_CLOSE   7
+.DEFINE HX_OP_HOLD    8
 
 .DEFINE COL_PARKED    $5000
 .DEFINE COL_BACK      $0000
@@ -51,7 +54,7 @@
 .RAMSECTION ".hx_release_vars" BANK 0 SLOT 1
 hx_stub        dsb 256                  ; the spin stub, copied here at init
 hx_rel_timeout dsb 1                     ; 1 = the watchdog fired
-hx_nmitimen    dsb 1                     ; $4200 shadow, restored after a release
+hx_nmitimen    dsb 1                     ; $4200 shadow ($4200 is write-only)
 hx_file_done   dsb 4                     ; bytes the last file op moved
 hx_file_size   dsb 4                     ; file size the ARM reported after it
 .ENDS
@@ -195,11 +198,12 @@ hx_release_run:
         sta.l HX_CMD_ADDR+16
         sta.l HX_CMD_ADDR+17
 
-        ; interrupts off: the vectors still live in ROM until T4.
-        ; $4200 is write-only, so the runtime keeps a shadow of it.
+        ; IRQs off. NMI stays as it is: once hx_init has armed the ISR
+        ; block (T4) the vblank handler runs from fabric through the whole
+        ; release. On an older core NMI was never turned on.
         sei
-        lda #0
-        sta.l $004200
+        lda #1
+        sta.l hx_in_release              ; no game callback: it's ROM code
 
         lda.l hx_seq                     ; bumping the sequence submits it
         inc a
@@ -208,8 +212,8 @@ hx_release_run:
 
         jsl hx_stub                      ; parks in WRAM until DONE
 
-        lda.l hx_nmitimen
-        sta.l $004200
+        lda #0
+        sta.l hx_in_release
 
         lda.l hx_rel_timeout
         beq +
@@ -232,6 +236,33 @@ hx_release_test:
         rep #$10
 .index 16
         lda #HX_OP_RELEASE
+        jsr hx_release_run
+        rep #$30
+.accu 16
+        and #$00FF
+        sta.b tcc__r0
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  u16 hx_release_hold(u16 ms)
+;
+;  Bring-up: the ARM keeps the release parked for ms milliseconds (at
+;  most 10 s), so a test can watch vblank run from the ISR block.
+;    after php: 5,s ms
+; ---------------------------------------------------------------
+hx_release_hold:
+        php
+        rep #$30
+.accu 16
+.index 16
+        lda 5,s
+        sta.l HX_CMD_ADDR+11             ; length field = milliseconds
+        sep #$20
+.accu 8
+        lda #0
+        sta.l HX_CMD_ADDR+13
+        lda #HX_OP_HOLD
         jsr hx_release_run
         rep #$30
 .accu 16

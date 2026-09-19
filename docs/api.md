@@ -140,8 +140,9 @@ while (1) {
     release: the CPU parks in the WRAM stub. It returns when the sentinel says DONE.
   - If nothing is queued, it returns at once.
   - It never waits for vblank.
-- **`hx_wait_vblank()`** marks the game as waiting and sleeps (`wai`) until the handler has run. A
-  vblank that arrives before the game gets here is a lag frame.
+- **`hx_wait_vblank()`** marks the game as waiting and spins until the handler has run. A vblank
+  that arrives before the game gets here is a lag frame. It spins rather than `wai`: an NMI landing
+  between the flag check and a `wai` would sleep through a whole extra frame.
 - **Audio never needs pumping.** The mixer plays from BRAM queues that the FPGA's queue filler
   tops up from PSRAM on its own, both inside and outside releases. One-shot starts, volume and pan
   are register writes that take effect immediately, and stream commands go straight to the ARM.
@@ -241,14 +242,17 @@ microseconds.
 - **Accuracy:** the FPGA's clock input is the MCU's 8 MHz crystal, sent over on MCO1. The PLL
   multiplies it to 96 MHz, and dividing by 96 gives exact 1 µs ticks, as accurate as that crystal
   (typically tens of ppm).
-- **Readable any time,** including during a release. Reading the lowest byte latches all eight, so
-  a multi-byte read is always consistent.
+- **Readable any time,** including during a release. It's at `$3C08-$3C0F`, and reading the lowest
+  byte latches all eight, so a multi-byte read is consistent. The vblank handler latches it too, so
+  `hx_ticks()` retries if the handler ran in the middle of its read: the handler bumps a generation
+  count each time.
 - **Deltas:** `hx_ticks()` returns the low 32 bits, and `hx_ticks() - start` is correct for spans up
   to 71.6 minutes, wrap included. For longer spans, `hx_ticks64()` reads all 64 bits, which never
   wrap in practice.
 - **Frame timing:** the vblank handler stores the count at every vblank in `hx_vblank_ticks`, so
   frame times and lag can be measured exactly.
-- **Cost:** about 150–200 LE (estimate) and no block RAM.
+- **Cost, measured at T4:** the whole system block (the counter, the 1 KB ISR block, the intercept
+  and the registers) took the core from 928 to 1,123 LE plus one M9K.
 
 ## Memory
 

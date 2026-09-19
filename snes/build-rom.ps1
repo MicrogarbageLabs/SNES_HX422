@@ -4,6 +4,7 @@
     .\snes\build-rom.ps1 -Project t1_ping
     .\snes\build-rom.ps1 -Project t2_load
     .\snes\build-rom.ps1 -Project t3_files
+    .\snes\build-rom.ps1 -Project t4_vblank
 
   Produces build\sd\hx422\hx422_<project>.sfc (HiROM, map $31, carttype
   $E3), plus the known files the tests use: t2data.bin for t2_load;
@@ -21,7 +22,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
 )
@@ -96,7 +97,7 @@ try {
     }
 
     # ---- runtime assembly ----
-    foreach ($a in @("crt0", "hxrt", "text", "release")) {
+    foreach ($a in @("crt0", "hxrt", "text", "release", "isr")) {
         $o = "$obj\$a.obj"
         Step "assembling $a.asm"
         Invoke-Tool $wla @("-d", "-s", "-x", "-I", $rt, "-o", $o, "$rt\$a.asm") "wla-65816"
@@ -108,7 +109,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"

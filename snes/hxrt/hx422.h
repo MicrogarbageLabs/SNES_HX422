@@ -81,6 +81,28 @@ extern u32 hx_file_done;       /* bytes the last file op moved */
 #define HX_REL_STAGE  (*(volatile u8 *)0x002B12)
 #define HX_REL_DONE   (*(volatile u16 *)0x002B0F)
 
+/* ---- vblank handler and tick counter (T4) ----
+ *  On a rev 0.3+ core, hx_init copies the handler into the core's ISR
+ *  block ($3000), arms the vector intercept and turns on NMI and
+ *  auto-joypad. The handler then runs every vblank, releases included.
+ */
+void hx_wait_vblank(void);            /* waits until the next vblank has been handled */
+void hx_nmi_set(void (*fn)(void));    /* the game's vblank callback, outside releases; 0 = none */
+extern u16 hx_frames, hx_lag_frames;  /* waited frames, and vblanks the game missed */
+extern u16 hx_pad_held[4], hx_pad_new[4];
+extern s16 hx_mouse_dx[2], hx_mouse_dy[2];
+extern u16 hx_mouse_buttons[2], hx_mouse_present[2];
+extern u8  hx_oam[544];               /* uploaded at every waited vblank */
+extern u8  hx_boot_armed;             /* 1 if the intercept was armed when the CPU last reset */
+
+u32  hx_ticks(void);                  /* microseconds: the counter's low 32 bits */
+void hx_ticks64(u32 *hi, u32 *lo);
+extern u32 hx_vblank_ticks;           /* the count at the latest vblank */
+
+#define HX_REG_ARMED  (*(volatile u8 *)0x003C00)
+
+u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for ms */
+
 /* ---- clock, published once a second ---- */
 void hx_time_poll(void);
 

@@ -125,7 +125,16 @@ vector and ISR block, in the CPU's fast 3.58 MHz region.
   engine at T5.
 
 `$3C00–$3FFF` and `$2200–$27FF` stay free for engine registers: the math unit, the tick counter
-and the mixer's configuration.
+and the mixer's configuration. **T4 took `$3C00-$3C0F`** (rev 0.3, `hx_sys.v`):
+
+| Address | | |
+|---|---|---|
+| `$3C00` | R/W | bit 0 = ARMED |
+| `$3C01` | R | bit 0 = ARMED was set when the CPU last fetched the RESET vector |
+| `$3C08-$3C0F` | R | the microsecond counter, 64-bit little-endian; reading `$3C08` latches all eight bytes |
+
+A RESET vector fetch (`$00:FFFC`) clears ARMED, and so does losing the SNES clock. So every reset,
+from any source, boots with the intercept off and reads the ROM's own vectors.
 
 ## File handles, memset and memcpy
 

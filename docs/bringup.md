@@ -215,6 +215,45 @@ MCU link correctly on the lean core, which was that path's first use. The sandbo
 differences. Other statuses are listed in [file-api.md](file-api.md). A red or magenta backdrop
 means the release stub halted, as in T2.
 
+## Running the T4 vblank handler (lean core rev 0.3)
+
+T4 is the first task since T0 with new RTL: the lean core becomes **rev 0.3** (1,123 LE, 2 M9K,
+timing met at 96 MHz with +0.139 ns). `fpga/hx422_lean/hx_sys.v` adds:
+- the 1 KB ISR block at `$3000-$33FF`;
+- the armed vector intercept for `$00:FFE0-FFFF`, which never serves RESET and is disarmed by
+  any RESET fetch;
+- registers at `$3C00` (ARMED, armed-at-reset);
+- the microsecond counter at `$3C08-$3C0F`.
+
+Its testbench, with negative controls:
+`$env:TMP=$env:TEMP='C:\mgtmp'; & C:\msys64\usr\bin\bash.exe fpga/hx422_lean/tb/run-tb.sh`.
+
+`.\snes\build-rom.ps1 -Project t4_vblank` builds `build\sd\hx422\hx422_t4.sfc`.
+
+1. Copy `build\sd\sd2snes\fpga_hx422.bi3` (the rev 0.3 core), `firmware.stm` and `firmware.img`
+   into `/sd2snes/`. Needs firmware **20260919150935** or later. It adds the HOLD op, and publishes
+   the clock the moment the RTC's second changes, so the tick test has a sharp edge to time against.
+2. Copy `hx422_t4.sfc` anywhere browsable.
+3. Cold-boot, check the firmware version, run the ROM, and leave it for about 70 seconds.
+4. Then press the console's **RESET** once.
+
+| Row | What it shows | Pass |
+|---|---|---|
+| `CORE REV` | the core's revision | `03` |
+| `ARMED` / `AT RESET` | the intercept now, and whether it was armed when the CPU last reset | `01` / `00` after a load, **`01` after pressing RESET** |
+| `FRAMES`, `LAG`, `TICKS` | the handler's counters and the microsecond count at the last vblank | climbing |
+| `PAD1`, `PAD2`, `MOUSE` | live input; a mouse shows position and buttons | follow the controls |
+| `HOLD 3 S` / `VBLANKS … WANT …` | vblanks the handler counted while the ARM held a 3-second release, and the number the tick counter says passed | `ST 00`, the two within 2, `OK` |
+| `RTC 60 S` / `TICKS` / `ERR US` | microseconds between two RTC second edges 60 s apart, and the difference from 60,000,000 | error ≤ 20,000 µs, `OK` |
+| `T4 PASS` | both automatic checks | |
+
+After RESET the ROM should come straight back up from its own vectors, with `AT RESET 01`.
+That shows the reset fetched RESET from ROM with the intercept armed, and the core disarmed it.
+A black screen or a hang after RESET means the intercept got in the way.
+
+T1–T3's ROMs are rebuilt on this runtime, so on a rev 0.3 core they run with the handler armed
+and NMI on. They make a quick regression check.
+
 ## Running the probe (ref core)
 
 Copy `build\cores\fpga_hx422_ref.bi3` over `/sd2snes/fpga_hx422.bi3` and run

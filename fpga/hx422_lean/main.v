@@ -97,7 +97,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd2;
+localparam [7:0] HX422_REV_MINOR = 8'd3;    // 0.3: T4 system block (hx_sys.v)
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -135,6 +135,7 @@ reg  [23:0] SNES_ADDR_early; always @(posedge CLK2) SNES_ADDR_early <= SNES_ADDR
 reg  [23:0] ADDR_q;          always @(posedge CLK2) ADDR_q <= SNES_ADDR_early;
 
 wire SNES_WR_end      = (SNES_WRITEr[6:1] == 6'b000001);
+wire SNES_RD_start    = (SNES_READr[6:1]  == 6'b111110);
 wire SNES_cycle_start = (SNES_CPU_CLKr[6:1] == 6'b000001);
 wire SNES_cycle_end   = (SNES_CPU_CLKr[6:1] == 6'b111110);
 wire SNES_WRITE       = SNES_WRITEr[2] & SNES_WRITEr[1];
@@ -409,15 +410,36 @@ assign ROM_WE = SD_DMA_TO_ROM ? MCU_WRITE
 assign ROM_BHE = ROM_ADDR0;
 assign ROM_BLE = ~ROM_ADDR0;
 
+// ---- system block (T4): ISR/vector BRAM, armed intercept, tick counter ------
+wire       SYS_HIT, VEC_HIT, SYS_ARMED;
+wire [7:0] sys_dout;
+
+hx_sys sys (
+  .clk(CLK2),
+  .addr_q(ADDR_q),
+  .addr_ram(SNES_ADDR[9:0]),
+  .rd_start(SNES_RD_start),
+  .wr_end(SNES_WR_end),
+  .din(SNES_DATA),
+  .snes_dead(SNES_DEADr),
+  .sys_hit(SYS_HIT),
+  .vec_hit(VEC_HIT),
+  .dout(sys_dout),
+  .armed_o(SYS_ARMED)
+);
+
 // ---- SNES data bus ---------------------------------------------------------
+// VEC_HIT wins over PSRAM: an armed vector fetch reads BRAM even while the
+// SD DMA owns PSRAM.
 assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
                                : CMD_HIT ? snescmd_dout
+                               : (SYS_HIT | VEC_HIT) ? sys_dout
                                : (ROM_ADDR0 ? ROM_DATA[7:0] : ROM_DATA[15:8]))
                               : 8'bZ;
 
-// transceiver enable (active low): on for cartridge accesses and our two
+// transceiver enable (active low): on for cartridge accesses and our
 // register windows, off otherwise so we never fight WRAM or the PPU
-assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT) & ReadOrWrite_r) ? 1'b0
+assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT) & ReadOrWrite_r) ? 1'b0
                        : (SNES_ROMSEL | (SNES_READ & SNES_WRITE));
 // direction: 1 = FPGA -> SNES, only while the SNES reads
 assign SNES_DATABUS_DIR = ~SNES_READ;
