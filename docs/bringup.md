@@ -251,6 +251,12 @@ After RESET the ROM should come straight back up from its own vectors, with `AT 
 That shows the reset fetched RESET from ROM with the intercept armed, and the core disarmed it.
 A black screen or a hang after RESET means the intercept got in the way.
 
+**Result, 2026-09-19: PASS on the cart** (core rev 0.4, firmware 20260919150935). `T4 PASS` and
+`AT RESET 01` after a RESET tap. So the vblank handler runs from the ISR block right through a
+3-second release, counting every vblank the tick counter says passed; the counter tracks the RTC
+to within 20 ms per minute; and a console reset boots from the ROM's own vectors with the
+intercept disarmed. T4 is closed.
+
 **First run, 2026-09-19 (rev 0.3):** the reset itself worked and booted from the ROM, but `AT RESET`
 read `00`. The firmware holds the CPU in reset long enough for the core to see its clock as dead.
 That path disarmed silently before the RESET fetch could record anything. Rev 0.4 records a disarm
@@ -259,7 +265,7 @@ other things came up in that run. The sd2snes option "reset to menu" (or a long 
 reloads the core instead, which also reads `00`: turn it off for this test. And the hold looked
 longer than 3 seconds, which the `VBLANKS`/`WANT` line will measure.
 
-T1–T3's ROMs are rebuilt on this runtime, so on a rev 0.3 core they run with the handler armed
+T1–T3's ROMs are rebuilt on this runtime, so on a rev 0.3+ core they run with the handler armed
 and NMI on. They make a quick regression check.
 
 ## Running the probe (ref core)
