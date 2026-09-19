@@ -297,3 +297,9 @@ for ever in its tight wait for a second edge — after a *successful* release, w
 backdrop went blue then black before it froze. Firmware **20260919190132** keeps the command
 handling inside an `if` so the clock always runs, and T4's edge waits now give up after 4 s and
 report `CLOCK STOPPED` rather than hanging.
+
+**Reading `AT RESET` correctly.** It shows `01` only after a console RESET, where the core keeps
+running and sees the reset disarm the intercept. After a trip through the sd2snes menu it reads
+`00`, because the menu reconfigures the FPGA and the game starts with a fresh, disarmed core.
+Both boot from the ROM's own vectors. Verified on the cart 2026-09-19: `01` after a RESET tap,
+`00` after a menu round trip, with no hang either way.
