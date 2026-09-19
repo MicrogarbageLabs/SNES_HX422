@@ -205,6 +205,12 @@ give. Some steps also show a value on the right, followed by an `X` if the value
 | `NO FILE` | open `nofile.bin` | `44`: FatFs "no file" |
 | `CLOSED SLOT` | read from slot 1, which is closed | `04` |
 
+**Result, 2026-09-19: PASS on the cart.** `T3 PASS`, and `fc` against `t3out_expected.bin`
+reports no differences. The first run failed `OPEN IN` with `44` because `t3in.bin` hadn't been
+copied: the sandbox resolved correctly, the file just wasn't there. So both slots work, READ lands
+byte-exact through the SD DMA from aligned and unaligned offsets, and WRITE reads PSRAM over the
+MCU link correctly on the lean core, which was that path's first use. The sandbox refuses `..`.
+
 **Pass:** every row `OK`, no `X`, `T3 PASS`, the frame counter climbing, and `fc` reports no
 differences. Other statuses are listed in [file-api.md](file-api.md). A red or magenta backdrop
 means the release stub halted, as in T2.

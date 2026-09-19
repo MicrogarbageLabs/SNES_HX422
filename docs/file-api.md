@@ -1,6 +1,6 @@
 # HX-422 file handles (task T3)
 
-Status: **built, waiting for the cart** (firmware 20260919144114, `hx422_t3.sfc`). The 65816 opens
+Status: **passed on the cart, 2026-09-19** (firmware 20260919144114, `hx422_t3.sfc`). The 65816 opens
 up to **two files** and moves data between the SD card and PSRAM in either direction. The ARM only executes the requests; it keeps no game logic. This
 replaces the earlier single-shot `memload` (which is OPEN + READ + CLOSE) and sits beside the ARM's
 own stream slots for music and FMV.
