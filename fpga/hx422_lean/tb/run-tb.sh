@@ -27,6 +27,8 @@ mutant() {
 mutant "RESET vector served"       's/& ~vec_rst;/;/'
 mutant "prescaler off by one"      "s/presc == 7'd95/presc == 7'd94/"
 mutant "tick bytes read live"      's/dout = snap\[/dout = ticks[/'
-mutant "reset fetch doesn't disarm" "s/armed <= 1'b0;\$/armed <= armed;/"
+mutant "reset doesn't disarm"      "s/      armed <= 1'b0;\$/      armed <= armed;/"
+mutant "flag lost if clock died first (the rev 0.3 bug seen on the cart)" \
+       "s/if (armed) armed_at_reset <= 1'b1;/armed_at_reset <= armed;/"
 rm -rf "$T"
 [ "$bad" -eq 0 ] && echo "TB PASS: directed test + negative controls" || { echo "TB FAIL"; exit 1; }

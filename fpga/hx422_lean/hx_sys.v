@@ -25,8 +25,9 @@
 //
 //  Registers, $3C00-$3C0F in banks with A22 = 0:
 //    $3C00     R/W  bit 0 = ARMED
-//    $3C01     R    bit 0 = ARMED was set when the last RESET vector was
-//                   fetched (so a test can see the reset cleared it)
+//    $3C01     R    bit 0 = a reset (RESET fetch or lost clock) disarmed
+//                   the intercept since it was last armed. Cleared by
+//                   arming. Lets a test see that a reset disarmed it.
 //    $3C08-0F  R    tick counter, microseconds, 64 bit little-endian.
 //                   Reading $3C08 latches all eight bytes, so read the low
 //                   byte first and the rest come from the same instant.
@@ -72,14 +73,17 @@ module hx_sys (
   end
 
   // ---- ARMED ----------------------------------------------------------------
+  // A console reset usually trips both disarm paths: the firmware holds the
+  // CPU in reset long enough for its clock to count as dead, then the CPU
+  // fetches RESET. So armed_at_reset records "armed, then disarmed by either",
+  // sticky until the game arms again (hx_init reads it before arming).
   always @(posedge clk) begin
-    if (snes_dead) begin
-      armed <= 1'b0;
-    end else if (rd_start & (addr_q == 24'h00FFFC)) begin
-      armed_at_reset <= armed;
+    if (snes_dead | (rd_start & (addr_q == 24'h00FFFC))) begin
+      if (armed) armed_at_reset <= 1'b1;
       armed <= 1'b0;
     end else if (wr_end & reg_hit & (addr_q[3:0] == 4'h0)) begin
       armed <= din[0];
+      if (din[0]) armed_at_reset <= 1'b0;
     end
   end
 

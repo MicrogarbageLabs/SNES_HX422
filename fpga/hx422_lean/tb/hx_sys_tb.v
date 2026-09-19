@@ -96,13 +96,24 @@ module hx_sys_tb;
     rd(24'h003C01, b); check("armed-at-reset flag", b, 8'h01);
     @(negedge clk); addr = 24'h00FFEA; #1 check("NMI not served after reset", vec_hit, 0);
     rd(24'h00FFFC, b);
-    rd(24'h003C01, b); check("second reset: was disarmed", b, 8'h00);
-
-    // ---- no SNES clock disarms too ----
+    rd(24'h003C01, b); check("flag sticky over a second reset", b, 8'h01);
     wr(24'h003C00, 8'h01);
+    rd(24'h003C01, b); check("arming clears the flag", b, 8'h00);
+
+    // ---- a console reset as the cart does it: the clock stops for a
+    //      while (reset held), then the CPU fetches RESET ----
     check("re-armed", armed, 1);
-    @(negedge clk); dead = 1; @(negedge clk); dead = 0; @(negedge clk);
+    @(negedge clk); dead = 1; repeat (5) @(negedge clk); dead = 0; @(negedge clk);
     check("dead clock disarms", armed, 0);
+    rd(24'h00FFFC, b);
+    rd(24'h003C01, b); check("dead then RESET fetch: flag set", b, 8'h01);
+    @(negedge clk); addr = 24'h00FFEA; #1 check("NMI not served after console reset", vec_hit, 0);
+
+    // ---- a fresh arm with no reset since: flag clear ----
+    wr(24'h003C00, 8'h01);
+    rd(24'h003C01, b); check("armed, no reset: flag clear", b, 8'h00);
+    wr(24'h003C00, 8'h00);
+    rd(24'h003C01, b); check("game disarming is not a reset", b, 8'h00);
 
     // ---- tick counter: exactly one tick per 96 clocks ----
     read_ticks(t0);

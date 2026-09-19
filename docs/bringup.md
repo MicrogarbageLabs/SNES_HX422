@@ -217,8 +217,8 @@ means the release stub halted, as in T2.
 
 ## Running the T4 vblank handler (lean core rev 0.3)
 
-T4 is the first task since T0 with new RTL: the lean core becomes **rev 0.3** (1,123 LE, 2 M9K,
-timing met at 96 MHz with +0.139 ns). `fpga/hx422_lean/hx_sys.v` adds:
+T4 is the first task since T0 with new RTL: the lean core becomes **rev 0.3**, then **0.4** after the first cart run (1,109 LE, 2 M9K,
+timing met at 96 MHz with +0.168 ns). `fpga/hx422_lean/hx_sys.v` adds:
 - the 1 KB ISR block at `$3000-$33FF`;
 - the armed vector intercept for `$00:FFE0-FFFF`, which never serves RESET and is disarmed by
   any RESET fetch;
@@ -239,7 +239,7 @@ Its testbench, with negative controls:
 
 | Row | What it shows | Pass |
 |---|---|---|
-| `CORE REV` | the core's revision | `03` |
+| `CORE REV` | the core's revision | `04` |
 | `ARMED` / `AT RESET` | the intercept now, and whether it was armed when the CPU last reset | `01` / `00` after a load, **`01` after pressing RESET** |
 | `FRAMES`, `LAG`, `TICKS` | the handler's counters and the microsecond count at the last vblank | climbing |
 | `PAD1`, `PAD2`, `MOUSE` | live input; a mouse shows position and buttons | follow the controls |
@@ -250,6 +250,14 @@ Its testbench, with negative controls:
 After RESET the ROM should come straight back up from its own vectors, with `AT RESET 01`.
 That shows the reset fetched RESET from ROM with the intercept armed, and the core disarmed it.
 A black screen or a hang after RESET means the intercept got in the way.
+
+**First run, 2026-09-19 (rev 0.3):** the reset itself worked and booted from the ROM, but `AT RESET`
+read `00`. The firmware holds the CPU in reset long enough for the core to see its clock as dead.
+That path disarmed silently before the RESET fetch could record anything. Rev 0.4 records a disarm
+by either path, and the testbench now has that exact sequence plus a mutant of the old logic. Two
+other things came up in that run. The sd2snes option "reset to menu" (or a long or double press)
+reloads the core instead, which also reads `00`: turn it off for this test. And the hold looked
+longer than 3 seconds, which the `VBLANKS`/`WANT` line will measure.
 
 T1–T3's ROMs are rebuilt on this runtime, so on a rev 0.3 core they run with the handler armed
 and NMI on. They make a quick regression check.

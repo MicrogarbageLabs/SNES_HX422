@@ -97,7 +97,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd3;    // 0.3: T4 system block (hx_sys.v)
+localparam [7:0] HX422_REV_MINOR = 8'd4;    // 0.3: T4 system block (hx_sys.v); 0.4: armed-at-reset also set by a lost clock
 
 wire CLK2;
 wire DCM_RST = 1'b0;
