@@ -9,14 +9,22 @@
 ;       Only then may the ARM take the bus. Posting BUSY from ROM would
 ;       race the ARM's SD DMA against the CPU's own last ROM fetches.
 ;    4. The ARM runs the command, restores the bus, and posts DONE last.
-;    5. The stub sees DONE and rtl's back into ROM. The return address is
-;       on the stack in WRAM, so returning needs no PSRAM either.
+;    5. The stub checks that ROM reads back correctly again, then rtl's
+;       back into it. The return address is on the stack in WRAM, so
+;       returning needs no PSRAM either.
 ;
 ;  Two explicit sentinel values: anything that is neither BUSY nor DONE
 ;  means keep waiting, so open bus or a stale byte can't end a release.
 ;
 ;  Interrupts are off for the whole release: until T4 the vectors still
 ;  point into ROM, which is exactly what isn't there.
+;
+;  Bring-up aid: the stub shows its state in the backdrop colour, written
+;  to CGRAM in vblank straight from WRAM, so it works while PSRAM is gone.
+;    dark blue  parked, waiting for the ARM
+;    black      bus back, returned to ROM
+;    red        the watchdog fired and ROM still doesn't read back: halted
+;    magenta    DONE arrived but ROM still doesn't read back: halted
 ;
 ;  Public domain (CC0). No warranty.
 ; ============================================================
@@ -28,16 +36,41 @@
 .DEFINE HX_BUSY       $A5
 .DEFINE HX_DONE       $5A
 .DEFINE HX_OP_LOAD    2
+.DEFINE HX_OP_RELEASE 3
+
+.DEFINE COL_PARKED    $5000
+.DEFINE COL_BACK      $0000
+.DEFINE COL_TIMEOUT   $001F
+.DEFINE COL_NOBUS     $7C1F
 
 .BASE $00
 .RAMSECTION ".hx_release_vars" BANK 0 SLOT 1
-hx_stub        dsb 48                    ; the spin stub, copied here at init
+hx_stub        dsb 256                  ; the spin stub, copied here at init
 hx_rel_timeout dsb 1                     ; 1 = the watchdog fired
-hx_nmitimen    dsb 1                     ; $4200 saved across the release
+hx_nmitimen    dsb 1                     ; $4200 shadow, restored after a release
 .ENDS
 
 .BASE $C0
 .SECTION "hx_release" SEMIFREE ORG ORG_0
+
+; Backdrop colour from X (BGR555), in vblank. A 8 bit, X/Y 16 bit.
+; Long addressing only, so it runs from the WRAM copy.
+.MACRO STUB_COLOUR
+-       lda.l $004212                    ; wait for the start of vblank
+        bmi -
+-       lda.l $004212
+        bpl -
+        lda #0
+        sta.l $002121                    ; CGRAM address 0: the backdrop
+        rep #$20
+.accu 16
+        txa
+        sep #$20
+.accu 8
+        sta.l $002122
+        xba
+        sta.l $002122
+.ENDM
 
 ; ---------------------------------------------------------------
 ;  void hx_release_init(void)   — called by hx_init
@@ -59,12 +92,17 @@ hx_release_init:
         bne -
         lda #0
         sta.l hx_rel_timeout
+        sta.l hx_nmitimen
         plp
         rtl
 
+; Four bytes the stub reads back to prove PSRAM is the SNES's again.
+hx_rom_mark:
+        .db "HXOK"
+
 ; ---------------------------------------------------------------
 ;  The stub template. Runs from WRAM; touches only the command block
-;  (FPGA fabric) and its own stack.
+;  (FPGA fabric), the PPU, and its own stack.
 ; ---------------------------------------------------------------
 .accu 8
 .index 16
@@ -73,23 +111,125 @@ hx_stub_src:
         rep #$10                         ; X/Y 16 bit
         lda #HX_BUSY
         sta.l HX_SENTINEL                ; parked: the ARM may take the bus now
+        ldx #COL_PARKED
+        STUB_COLOUR
 
-        ldy #40                          ; watchdog, about 13 seconds
--       ldx #0
---      lda.l HX_SENTINEL
+        ldy #40                          ; watchdog, about 15 seconds
+hx_st_outer:
+        ldx #0
+hx_st_inner:
+        lda.l HX_SENTINEL
         cmp #HX_DONE
-        beq +
+        beq hx_st_done
         dex
-        bne --
+        bne hx_st_inner
         dey
-        bne -
+        bne hx_st_outer
         lda #1                           ; gave up: the ARM never posted DONE
+        bra hx_st_result
+hx_st_done:
+        lda #0
+hx_st_result:
         sta.l hx_rel_timeout
-        rtl
-+       lda #0
-        sta.l hx_rel_timeout
+
+        ldy #8                           ; now wait for ROM to read back, ~3 s
+hx_st_bouter:
+        ldx #0
+hx_st_binner:
+        rep #$20
+.accu 16
+        lda.l hx_rom_mark
+        cmp #$5848                       ; "HX"
+        bne hx_st_notyet
+        lda.l hx_rom_mark+2
+        cmp #$4B4F                       ; "OK"
+        beq hx_st_back
+hx_st_notyet:
+        sep #$20
+.accu 8
+        dex
+        bne hx_st_binner
+        dey
+        bne hx_st_bouter
+
+        lda.l hx_rel_timeout             ; the bus never came back: halt here,
+        beq hx_st_nobus                  ; since returning would run garbage
+        ldx #COL_TIMEOUT
+        bra hx_st_halt
+hx_st_nobus:
+        ldx #COL_NOBUS
+hx_st_halt:
+        STUB_COLOUR
+hx_st_forever:
+        bra hx_st_forever
+
+.accu 16
+hx_st_back:
+        sep #$20
+.accu 8
+        ldx #COL_BACK
+        STUB_COLOUR
         rtl
 hx_stub_end:
+
+; ---------------------------------------------------------------
+;  Runs one release: op in A (8 bit), the rest of the block already
+;  filled in. Returns the status in A (8 bit) and hx_cmd_status:
+;  1 = timed out, otherwise the ARM's status byte.
+; ---------------------------------------------------------------
+.accu 8
+.index 16
+hx_release_run:
+        sta.l HX_CMD_ADDR+1
+        lda #0
+        sta.l HX_CMD_ADDR+3              ; status: the ARM sets it
+        sta.l HX_CMD_ADDR+14             ; sentinel: neither BUSY nor DONE
+        sta.l HX_CMD_ADDR+18             ; progress: the ARM advances it
+
+        ; interrupts off: the vectors still live in ROM until T4.
+        ; $4200 is write-only, so the runtime keeps a shadow of it.
+        sei
+        lda #0
+        sta.l $004200
+
+        lda.l hx_seq                     ; bumping the sequence submits it
+        inc a
+        sta.l hx_seq
+        sta.l HX_CMD_ADDR+0
+
+        jsl hx_stub                      ; parks in WRAM until DONE
+
+        lda.l hx_nmitimen
+        sta.l $004200
+
+        lda.l hx_rel_timeout
+        beq +
+        lda #1                           ; timed out
+        bra ++
++       lda.l HX_CMD_ADDR+3              ; status from the ARM
+++      sta.l hx_cmd_status
+        rts
+
+; ---------------------------------------------------------------
+;  u16 hx_release_test(void)
+;
+;  An empty release: the ARM answers BUSY with DONE and touches nothing.
+;  Proves the park and the return on their own.
+; ---------------------------------------------------------------
+hx_release_test:
+        php
+        sep #$20
+.accu 8
+        rep #$10
+.index 16
+        lda #HX_OP_RELEASE
+        jsr hx_release_run
+        rep #$30
+.accu 16
+        and #$00FF
+        sta.b tcc__r0
+        plp
+        rtl
 
 ; ---------------------------------------------------------------
 ;  u16 hx_load(const char *path, hx_addr dst, u32 len)
@@ -154,38 +294,10 @@ hx_load:
 .accu 8
         sta.l HX_CMD_ADDR+13
 
-        lda #0
-        sta.l HX_CMD_ADDR+3              ; status: the ARM sets it
-        sta.l HX_CMD_ADDR+14             ; sentinel: neither BUSY nor DONE
         lda #HX_OP_LOAD
-        sta.l HX_CMD_ADDR+1
-
-        ; interrupts off: the vectors still live in ROM until T4
-        sei
-        lda.l $004200
-        sta.l hx_nmitimen
-        lda #0
-        sta.l $004200
-
-        lda.l hx_seq                     ; bumping the sequence submits it
-        inc a
-        sta.l hx_seq
-        sta.l HX_CMD_ADDR+0
-
-        jsl hx_stub                      ; parks in WRAM until DONE
-
-        lda.l hx_nmitimen
-        sta.l $004200
-
-        lda.l hx_rel_timeout
-        beq +
-        lda #1                           ; timed out
-        bra ++
-+       lda.l HX_CMD_ADDR+3              ; status from the ARM
-++      sta.l hx_cmd_status
+        jsr hx_release_run
         rep #$30
 .accu 16
-.index 16
         and #$00FF
         sta.b tcc__r0
         plp

@@ -63,6 +63,10 @@ hx_init:
         lda #0
         sta.l hx_sig_ok
         sta.l hx_cmd_status
+        ; Carry on from the block's sequence rather than restarting at 0:
+        ; the ARM remembers the last one it ran across game boots, and a
+        ; repeat would be ignored.
+        lda.l HX_CMD_ADDR+0
         sta.l hx_seq
 
         ldx #0

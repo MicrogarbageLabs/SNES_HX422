@@ -90,7 +90,9 @@ move_backwards_insn dsb 4               ; 3 bytes mvp + 1 byte rts
 ; Interrupt stubs, used only until hx_init arms the BRAM vector table
 ; (T4). RESET always comes from the ROM's own vectors.
 hx_nmi_stub:
+        pha                             ; same width in and out: M is unchanged
         lda.l $004210                   ; acknowledge, so the flag can't stick
+        pla
         rti
 
 hx_irq_stub:

@@ -53,7 +53,13 @@ extern u8 hx_cmd_status;       /* 0 = OK, 1 = timed out, 2 = the ARM reported an
  *  Interrupts are off for the duration: the vectors live in ROM until T4.
  */
 u16 hx_load(const char *path, u32 dst, u32 len);   /* 0 = OK */
+u16 hx_release_test(void);     /* an empty release: park and return, 0 = OK */
 extern u8 hx_rel_timeout;      /* 1 = the ARM never posted DONE */
+
+/* Bring-up: how far the ARM got in the last release (block +18), and
+ * the bytes it reported done (+15..17, low 16 bits here). */
+#define HX_REL_STAGE  (*(volatile u8 *)0x002B12)
+#define HX_REL_DONE   (*(volatile u16 *)0x002B0F)
 
 /* ---- clock, published once a second ---- */
 void hx_time_poll(void);

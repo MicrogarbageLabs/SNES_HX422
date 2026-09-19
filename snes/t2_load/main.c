@@ -52,25 +52,45 @@ int main(void) {
     tm_print(1, 4, "LEAN CORE REV");
     tm_dec2(15, 4, hx_core_rev);
 
-    tm_print(1, 6, "LOAD T2DATA BIN");
     tm_screen_on();
 
-    /* The release: the 65816 parks in WRAM, the ARM owns PSRAM, and this
-     * call returns once the ARM has restored the bus and posted DONE. */
-    st = hx_load("/hx422/t2data.bin", T2_PSRAM_DST, T2_LEN);
-
+    /* Step 1, an empty release: park in WRAM and come back, with the ARM
+     * touching nothing. Proves the park and the return on their own. */
+    tm_print(1, 6, "EMPTY RELEASE");
+    for (i = 0; i < 30; i++) wait_frame();
+    st = hx_release_test();
     tm_print(1, 7, "STATUS");
     tm_hex8(9, 7, hx_cmd_status);
-    if (hx_rel_timeout) tm_print(13, 7, "TIMEOUT");
+    tm_print(13, 7, "STAGE");
+    tm_hex8(19, 7, HX_REL_STAGE);
+    if (hx_rel_timeout) tm_print(22, 7, "TIMEOUT");
+    if (st != 0) {
+        tm_print(1, 9, "RELEASE FAILED STOPPED");
+        for (;;) wait_frame();
+    }
+
+    /* Step 2, the load: the ARM owns PSRAM while the SD DMA runs, and
+     * the call returns once it has restored the bus and posted DONE. */
+    tm_print(1, 9, "LOAD T2DATA BIN");
+    for (i = 0; i < 30; i++) wait_frame();
+    st = hx_load("/hx422/t2data.bin", T2_PSRAM_DST, T2_LEN);
+
+    tm_print(1, 10, "STATUS");
+    tm_hex8(9, 10, hx_cmd_status);
+    tm_print(13, 10, "STAGE");
+    tm_hex8(19, 10, HX_REL_STAGE);
+    if (hx_rel_timeout) tm_print(22, 10, "TIMEOUT");
+    tm_print(1, 11, "BYTES");
+    tm_hex16(9, 11, HX_REL_DONE);
 
     if (st != 0) {
-        tm_print(1, 9, "LOAD FAILED STOPPED");
+        tm_print(1, 13, "LOAD FAILED STOPPED");
         for (;;) wait_frame();
     }
 
     /* Verify in the bank the load landed in. C pointer arithmetic never
      * carries into the bank byte, so this stays inside one 64 KB bank. */
-    tm_print(1, 9, "VERIFY");
+    tm_print(1, 13, "VERIFY");
     p = (u8 *)(((u32)T2_SNES_BANK << 16));
     for (i = 0; i < (u16)T2_LEN; i++) {
         want = (u8)(i * 13 + 7);
@@ -84,17 +104,17 @@ int main(void) {
         }
     }
 
-    tm_print(1, 10, "ERRS");
-    tm_hex16(7, 10, errs);
+    tm_print(1, 14, "ERRS");
+    tm_hex16(7, 14, errs);
     if (errs) {
-        tm_print(1, 11, "AT");
-        tm_hex16(5, 11, first_bad);
-        tm_print(11, 11, "GOT");
-        tm_hex8(16, 11, first_got);
-        tm_print(19, 11, "WANT");
-        tm_hex8(25, 11, first_want);
+        tm_print(1, 15, "AT");
+        tm_hex16(5, 15, first_bad);
+        tm_print(11, 15, "GOT");
+        tm_hex8(16, 15, first_got);
+        tm_print(19, 15, "WANT");
+        tm_hex8(25, 15, first_want);
     } else {
-        tm_print(9, 9, "OK");
+        tm_print(9, 13, "OK");
     }
 
     for (;;) {

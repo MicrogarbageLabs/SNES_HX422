@@ -123,19 +123,53 @@ with `.\snes\build-t1.ps1` and copy the ROM again to see it corrected.
 loads, `build\sd\hx422\t2data.bin` (32 KB, where byte *i* is `(i * 13 + 7) & 0xFF`).
 
 1. Copy `build\sd\sd2snes\firmware.stm` and `firmware.img` into `/sd2snes/`. Needs build
-   **20260919113222** or later, which adds the LOAD command and the sentinel handshake.
+   **20260919143141** or later, which adds the LOAD and empty-RELEASE commands, the sentinel
+   handshake, and the progress byte.
 2. Copy `build\sd\hx422\hx422_t2.sfc` anywhere browsable, and `t2data.bin` into `/hx422/` on the
    card. The ROM asks for `/hx422/t2data.bin` by that exact path.
 3. Cold-boot, check the menu's firmware version, then run the ROM.
 
+The ROM runs two releases, half a second apart: an **empty release** (the ARM answers BUSY with
+DONE and touches nothing), then the **load**. After each, it prints `STATUS`, and `STAGE`, how
+far the ARM got: `01` BUSY seen, `02` file open, `03` DMA starting, `04` DMA finished, `05` file
+closed. After the load it also prints `BYTES`, the count the ARM reported, in hex.
+
+While parked, the stub shows its state in the **backdrop colour**. It writes CGRAM from WRAM,
+so this works even while PSRAM is gone:
+
+| Backdrop | Meaning |
+|---|---|
+| dark blue | parked in WRAM, waiting for the ARM |
+| black | the bus is back and the stub returned to ROM |
+| **red, text frozen** | the watchdog fired (about 15 s) and ROM still doesn't read back: halted in WRAM |
+| **magenta, text frozen** | the ARM posted DONE but ROM still doesn't read back: halted in WRAM |
+
 | Screen | Meaning |
 |---|---|
-| `STATUS 00`, `ERRS 0000`, `VERIFY OK`, and the frame counter climbing | **Pass.** The 65816 parked in WRAM off PSRAM, the ARM seized the bus with the stock SD DMA, handed it back, the CPU resumed from ROM, and all 32 KB arrived byte-exact. |
-| `STATUS 01 TIMEOUT` | the ARM never posted DONE and the stub's watchdog fired after about 13 seconds |
+| empty release `STATUS 00 STAGE 01`; load `STATUS 00 STAGE 05 BYTES 8000`; `ERRS 0000`, `VERIFY OK`; the frame counter climbing | **Pass.** The 65816 parked in WRAM off PSRAM, the ARM seized the bus with the stock SD DMA, handed it back, the CPU resumed from ROM, and all 32 KB arrived byte-exact. |
+| `STATUS 01 TIMEOUT` | the ARM never posted DONE. `STAGE` says where it stopped; `00` means it never saw the command. |
 | `STATUS 1x` | the ARM couldn't open the file: `x` is the FatFs result, so `14` is "no file" — check `/hx422/t2data.bin` |
 | `STATUS 20` | the file opened but fewer bytes arrived than were asked for |
 | `ERRS` non-zero, with `AT`/`GOT`/`WANT` | the data landed but is wrong: the first bad offset, the byte read, and the byte expected |
-| black screen or a frozen counter | the release never returned: the CPU is stuck off PSRAM, which is the failure this task exists to rule out |
+
+**Result, 2026-09-19: PASS on the cart** (firmware 20260919143141). The backdrop flashed once
+per release, `VERIFY OK`, and the frame counter climbs. So the 65816 parks in WRAM, the ARM
+seizes PSRAM with the stock SD DMA and hands it back, the CPU resumes from ROM, and all 32 KB
+arrive byte-exact. T2 is closed.
+
+The first build (firmware 20260919113222) showed only a stray `E`, while the T1 program on the
+same runtime ran fine. The passing build changed several things at once, so the cause isn't
+pinned to one of them. The two likely ones:
+
+- **The stub returned to ROM without checking the bus was back.** It now reads a four-byte
+  marker from ROM before its `rtl`, and halts in WRAM if the marker never reads back.
+- **`hx_load` read `$4200`, which is write-only,** and wrote the open-bus value back after the
+  release. A stray NMI-enable bit would have run the NMI stub, which clobbered A mid-C-code. The
+  runtime now keeps a shadow of `$4200` and the NMI stub preserves A.
+
+The same build also fixed a latent bug: `hx_seq` restarted at 0 on every boot while the ARM
+remembers the last sequence it ran, so a repeat could be ignored. `hx_init` now continues from
+the block's sequence.
 
 ## Running the probe (ref core)
 

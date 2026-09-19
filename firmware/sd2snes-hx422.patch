@@ -85,7 +85,7 @@
    fpga_reset_srtc_state();
 --- a/src/main.c
 +++ b/src/main.c
-@@ -54,6 +54,134 @@
+@@ -54,6 +54,148 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -108,7 +108,11 @@
 +#define HX_CLOCK_BLOCK 0x2b40
 +#define HX_OP_PING     1
 +#define HX_OP_LOAD     2
++#define HX_OP_RELEASE  3   /* empty release: park, then DONE (bring-up) */
 +#define HX_BUSY        0xa5
++/* +18: how far a release got, for bring-up. 1 BUSY seen, 2 file open,
++ * 3 seeked and DMA starting, 4 DMA loop finished, 5 file closed. */
++#define HX_STAGE       (HX_CMD_BLOCK + 18)
 +#define HX_DONE        0x5a
 +
 +static uint8_t hx_last_seq;
@@ -138,9 +142,11 @@
 +
 +  file_open(path, FA_READ);
 +  if (file_res) return 0x10 | (file_res & 0x0f);
++  snescmd_writebyte(2, HX_STAGE);
 +
 +  set_mcu_addr(dst);
 +  f_lseek(&file_handle, off);
++  snescmd_writebyte(3, HX_STAGE);
 +  while (done < len) {
 +    /* re-armed every block: FatFs clears these as it goes */
 +    ff_sd_offload = 1;
@@ -148,12 +154,14 @@
 +    bytes = file_read();
 +    if (file_res || !bytes) break;
 +    done += bytes;
++    snescmd_writebyte(done & 0xff, HX_CMD_BLOCK + 15);
++    snescmd_writebyte((done >> 8) & 0xff, HX_CMD_BLOCK + 16);
++    snescmd_writebyte((done >> 16) & 0xff, HX_CMD_BLOCK + 17);
 +  }
++  snescmd_writebyte(4, HX_STAGE);
 +  file_close();
++  snescmd_writebyte(5, HX_STAGE);
 +
-+  snescmd_writebyte(done & 0xff, HX_CMD_BLOCK + 15);
-+  snescmd_writebyte((done >> 8) & 0xff, HX_CMD_BLOCK + 16);
-+  snescmd_writebyte((done >> 16) & 0xff, HX_CMD_BLOCK + 17);
 +  return (done >= len) ? 0 : 0x20;
 +}
 +
@@ -170,9 +178,11 @@
 +    /* A command that takes the PSRAM bus may only run once the 65816 has
 +     * parked itself in WRAM and posted BUSY. Until then leave the
 +     * sequence byte alone and look again on the next pass. */
-+    if (op == HX_OP_LOAD && snescmd_readbyte(HX_CMD_BLOCK + 14) != HX_BUSY) return;
++    if ((op == HX_OP_LOAD || op == HX_OP_RELEASE)
++        && snescmd_readbyte(HX_CMD_BLOCK + 14) != HX_BUSY) return;
 +
 +    hx_last_seq = seq;
++    if (op == HX_OP_LOAD || op == HX_OP_RELEASE) snescmd_writebyte(1, HX_STAGE);
 +    switch (op) {
 +      case HX_OP_PING:
 +        payload = snescmd_readshort(HX_CMD_BLOCK + 4);
@@ -187,6 +197,9 @@
 +        status = hx422_load();
 +        snescmd_writebyte(status, HX_CMD_BLOCK + 3);
 +        break;
++      case HX_OP_RELEASE:
++        snescmd_writebyte(0, HX_CMD_BLOCK + 3);
++        break;
 +      default:
 +        snescmd_writebyte(1, HX_CMD_BLOCK + 3);   /* unknown op */
 +        break;
@@ -195,7 +208,8 @@
 +     * alone, so DONE must come after the results are already in the
 +     * block and the SD DMA has finished with PSRAM. */
 +    snescmd_writebyte(seq, HX_CMD_BLOCK + 2);
-+    if (op == HX_OP_LOAD) snescmd_writebyte(HX_DONE, HX_CMD_BLOCK + 14);
++    if (op == HX_OP_LOAD || op == HX_OP_RELEASE)
++      snescmd_writebyte(HX_DONE, HX_CMD_BLOCK + 14);
 +  }
 +
 +  if (getticks() - hx_clock_ticks >= HZ) {
@@ -220,7 +234,7 @@
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,6 +609,9 @@
+@@ -481,6 +623,9 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
