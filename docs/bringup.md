@@ -303,3 +303,10 @@ running and sees the reset disarm the intercept. After a trip through the sd2sne
 `00`, because the menu reconfigures the FPGA and the game starts with a fresh, disarmed core.
 Both boot from the ROM's own vectors. Verified on the cart 2026-09-19: `01` after a RESET tap,
 `00` after a menu round trip, with no hang either way.
+
+**T2 after T3's sandbox: `STATUS 45`.** With `t2data.bin` sitting right next to the ROM, the load
+failed with FatFs "no such path" — but only for some launches. The sandbox derived the game's
+folder from `file_lfn`, a scratch buffer whose contents depend on how the ROM was started. Firmware
+**20260919191342** takes the folder from `current_filename`, which `load_rom` copies from the name
+it actually opened, and the ARM now echoes the resolved path back into the block so the T2 screen
+can show it on a `PATH` line.

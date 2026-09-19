@@ -83,6 +83,8 @@ int main(void) {
     if (hx_rel_timeout) tm_print(22, 10, "TIMEOUT");
     tm_print(1, 11, "BYTES");
     tm_hex16(9, 11, HX_REL_DONE);
+    tm_print(1, 12, "PATH");          /* what the ARM resolved and tried */
+    tm_print(6, 12, HX_REL_PATH);
 
     if (st != 0) {
         tm_print(1, 13, "LOAD FAILED STOPPED");

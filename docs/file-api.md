@@ -103,8 +103,13 @@ moved up from the draft's `+2`/`+3`.
   barred from writing there.
 - **Path sandbox:** paths resolve inside the folder the ROM was loaded from, so a game bug can't
   damage the rest of the card. HX-421's dev mode used the same pattern.
-  - The folder comes from `file_lfn`, the loaded ROM's path, which the stock SRAM save also derives
-    its file name from.
+  - The folder comes from `current_filename`, which `load_rom` copies from the name it actually
+    opened. **Not `file_lfn`:** that is a scratch buffer, and what it holds depends on how the ROM
+    was launched (browsed, picked from recents, a favourite, autoboot). On the cart that gave FatFs
+    "no such path" (status `45`) for a game whose data file was sitting right beside it, while the
+    same build worked for a ROM launched another way.
+  - After OPEN and LOAD the ARM echoes the path it resolved back into the block's path field, so a
+    game (or a test ROM) can show exactly what was tried.
   - A leading `/` means the game's folder, not the card's root.
   - Backslashes, drive colons, control characters, and empty, `.` or `..` components are refused
     with status `05`. Subfolders are fine.

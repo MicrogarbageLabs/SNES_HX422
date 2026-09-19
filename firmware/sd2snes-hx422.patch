@@ -85,7 +85,7 @@
    fpga_reset_srtc_state();
 --- a/src/main.c
 +++ b/src/main.c
-@@ -54,6 +54,412 @@
+@@ -54,6 +54,422 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -192,10 +192,16 @@
 +}
 +
 +/* The path sandbox. A game's paths resolve inside the folder its ROM was
-+ * loaded from (file_lfn, the same name the stock SRAM save derives from);
-+ * a leading '/' means that folder, not the card's root. Backslashes,
-+ * drive colons, control characters, and empty, "." or ".." components
-+ * are refused, so no path can leave the folder. Result in hx_path. */
++ * loaded from; a leading '/' means that folder, not the card's root.
++ * Backslashes, drive colons, control characters, and empty, "." or ".."
++ * components are refused, so no path can leave the folder. Result in
++ * hx_path.
++ *
++ * The folder comes from current_filename, which load_rom copies from the
++ * name it actually opened. Not file_lfn: that is a scratch buffer, and
++ * what it holds depends on how the ROM was launched (browsed, recent,
++ * favourite, autoboot). On the cart that showed up as FatFs "no such
++ * path" (status 45) for a game whose files were sitting right beside it. */
 +static int hx_component_ok(const uint8_t *s, int len) {
 +  if (len == 0) return 0;
 +  if (len == 1 && s[0] == '.') return 0;
@@ -211,10 +217,10 @@
 +  for (i = 0; i < 63; i++) rel[i] = snescmd_readbyte(HX_B_PATH + i);
 +  rel[63] = 0;
 +
-+  slash = strrchr((char *)file_lfn, '/');
-+  n = slash ? (int)(slash - (char *)file_lfn) : 0;
++  slash = strrchr(current_filename, '/');
++  n = slash ? (int)(slash - current_filename) : 0;
 +  if (n > (int)sizeof(hx_path) - 66) return 0;
-+  memcpy(hx_path, file_lfn, n);
++  memcpy(hx_path, current_filename, n);
 +  hx_path[n++] = '/';
 +
 +  i = 0;
@@ -231,6 +237,10 @@
 +  }
 +  if (!hx_component_ok(rel + start, i - start)) return 0;
 +  hx_path[n] = 0;
++
++  /* Echo what we resolved back into the path field, so a test ROM can
++   * show the exact name we tried. The game has no other way to see it. */
++  for (i = 0; i < 63; i++) snescmd_writebyte(i < n ? hx_path[i] : 0, HX_B_PATH + i);
 +  return 1;
 +}
 +
@@ -498,7 +508,7 @@
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,6 +887,9 @@
+@@ -481,6 +897,9 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
