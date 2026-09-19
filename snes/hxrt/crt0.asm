@@ -201,9 +201,11 @@ hx_fast:
         ; the registers keep their power-on values, which showed up on the
         ; cart as a dull, vertically interlaced picture (SETINI and the
         ; colour-math registers never cleared).
+.accu 8                                 ; tell wla too, or it sizes the immediate
         lda #$00                        ; A is 8 bits here: rep #$18 left M set
         pha
         plb
+.accu 16
         jsr hx_snesinit
 
         rep #$30                        ; A/X/Y 16 bit
