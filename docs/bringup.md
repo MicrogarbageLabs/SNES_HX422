@@ -310,3 +310,7 @@ folder from `file_lfn`, a scratch buffer whose contents depend on how the ROM wa
 **20260919191342** takes the folder from `current_filename`, which `load_rom` copies from the name
 it actually opened, and the ARM now echoes the resolved path back into the block so the T2 screen
 can show it on a `PATH` line.
+
+**Regression pass, 2026-09-19 (firmware 20260919191342, core rev 0.4):** T1, T2, T3 and T4 all pass
+on the same build, including the menu round trip that used to hang and `AT RESET 01` after a
+console RESET. That is the state T5 starts from.
