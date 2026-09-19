@@ -3,10 +3,12 @@
 
     .\snes\build-rom.ps1 -Project t1_ping
     .\snes\build-rom.ps1 -Project t2_load
+    .\snes\build-rom.ps1 -Project t3_files
 
   Produces build\sd\hx422\hx422_<project>.sfc (HiROM, map $31, carttype
-  $E3), and for t2_load also build\sd\hx422\t2data.bin, the known file
-  that test loads.
+  $E3), plus the known files the tests use: t2data.bin for t2_load;
+  t3in.bin and t3out_expected.bin (what the test's t3out.bin must match
+  byte for byte on a PC) for t3_files.
 
   PVSnesLib is the development base only: its compiler, assembler and
   linker, plus libtcc for the compiler's own helper routines. None of its
@@ -19,7 +21,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
 )
@@ -106,7 +108,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"
@@ -118,6 +120,22 @@ try {
         for ($i = 0; $i -lt $n; $i++) { $d[$i] = [byte]((($i * 13) + 7) -band 0xFF) }
         [IO.File]::WriteAllBytes((Join-Path $repo "$sd\t2data.bin"), $d)
         Step "wrote $sd\t2data.bin ($n bytes)"
+    }
+
+    # ---- T3's files. Input byte i = ((i*7+3) & 0xFF) xor ((i >> 8) & 0xFF).
+    # The expected output is what the test writes: the input with bytes
+    # $1000-$13FF xor $5A, then 16 bytes $A0..$AF patched in at $2001 by a
+    # second, unaligned write that must not truncate the file.
+    if ($Project -eq "t3_files") {
+        $n = 16384
+        $d = New-Object byte[] $n
+        for ($i = 0; $i -lt $n; $i++) { $d[$i] = [byte](((($i * 7) + 3) -band 0xFF) -bxor (($i -shr 8) -band 0xFF)) }
+        [IO.File]::WriteAllBytes((Join-Path $repo "$sd\t3in.bin"), $d)
+        $e = [byte[]]$d.Clone()
+        for ($i = 0x1000; $i -lt 0x1400; $i++) { $e[$i] = [byte]($e[$i] -bxor 0x5A) }
+        for ($i = 0; $i -lt 16; $i++) { $e[0x2001 + $i] = [byte](0xA0 + $i) }
+        [IO.File]::WriteAllBytes((Join-Path $repo "$sd\t3out_expected.bin"), $e)
+        Step "wrote $sd\t3in.bin and t3out_expected.bin ($n bytes each)"
     }
 
     # ---- check the header the firmware matches on ----

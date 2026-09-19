@@ -1,22 +1,54 @@
 # HX-422 file handles (task T3)
 
-Status: **design draft.** The 65816 opens up to **two files** and moves data between the SD card
-and PSRAM in either direction. The ARM only executes the requests; it keeps no game logic. This
+Status: **built, waiting for the cart** (firmware 20260919144114, `hx422_t3.sfc`). The 65816 opens
+up to **two files** and moves data between the SD card and PSRAM in either direction. The ARM only executes the requests; it keeps no game logic. This
 replaces the earlier single-shot `memload` (which is OPEN + READ + CLOSE) and sits beside the ARM's
 own stream slots for music and FMV.
 
 ## Operations
 
-| Op | Arguments | Effect |
-|---|---|---|
-| **OPEN** | slot (0/1), path, mode: read, write, create, truncate | `f_open` into that slot. Returns status and file size. |
-| **READ** | slot, file offset (32-bit), PSRAM destination (24-bit), length (24-bit) | SD → PSRAM via the stock SD-to-PSRAM DMA (`ff_sd_offload`, the path `load_rom` uses) |
-| **WRITE** | slot, file offset, PSRAM source, length | PSRAM → SD: the ARM reads PSRAM over its FPGA link in chunks (the path stock firmware uses to save cart SRAM), then `f_write` |
-| **CLOSE** | slot | `f_close`, which flushes |
-| **LOAD** | path, PSRAM destination, maximum length | OPEN + READ + CLOSE in one release. Used by `hx_load_sfx`. |
-| **SPLIT_READ** | slot, file offset, two PSRAM destinations, block size, length per destination | Reads block-interleaved stereo, sending alternate blocks to the two destinations. Used by `hx_load_2ch` for primed heads. |
+| Op | Code | Arguments | Effect |
+|---|---|---|---|
+| **PING** | 1 | payload | T1's round trip. The only op that doesn't run in a release. |
+| **LOAD** | 2 | path, file offset, PSRAM destination, length | OPEN + READ + CLOSE in one release, through the stock `file_handle`. It will back `hx_load_sfx`. |
+| **RELEASE** | 3 | — | An empty release: the ARM answers BUSY with DONE. Bring-up only. |
+| **OPEN** | 4 | slot (0/1), path, mode | `f_open` into that slot. Reopening an open slot closes it first. Reports the file size. |
+| **READ** | 5 | slot, file offset (32-bit), PSRAM destination (24-bit), length (24-bit) | SD → PSRAM with the stock SD-to-PSRAM DMA (`ff_sd_offload`, the path `load_rom` uses). The first `f_read` covers only the rest of the start sector, so an unaligned offset costs one partial sector and everything after it moves as whole sectors. |
+| **WRITE** | 6 | slot, file offset, PSRAM source, length | PSRAM → SD. The ARM reads PSRAM 512 bytes at a time over its FPGA link (`sram_readblock`, the path stock firmware saves cart SRAM with), then `f_write`s them. |
+| **CLOSE** | 7 | slot | `f_close`, which flushes. Closing a closed slot is OK. |
+| SPLIT_READ | — | slot, file offset, two PSRAM destinations, block size, length per destination | Block-interleaved stereo to two destinations, for `hx_load_2ch`. **Deferred to T9**, where its first user is. |
 
-Results: a status code (FatFs `FRESULT`, 0 = OK), bytes transferred, and the file size after OPEN.
+Results: a status byte, the bytes transferred, and the file size after any op on an open slot.
+
+| Status | Meaning |
+|---|---|
+| `00` | OK |
+| `01` | timed out: set by the 65816 when the ARM never posts DONE |
+| `02` | unknown op |
+| `03` | bad slot (not 0 or 1) |
+| `04` | slot not open |
+| `05` | bad path: the sandbox refused it |
+| `20` | short: fewer bytes than asked, at end of file or with the disk full |
+| `4x` | FatFs error `x` (`FRESULT`): `44` no such file, `45` no such folder, `47` denied, and so on |
+
+OPEN modes, OR'd together: `HX_READ` 1, `HX_WRITE` 2, `HX_CREATE` 4 (create the file if it's
+missing), `HX_TRUNC` 8 (create it, or empty it if it exists). CREATE and TRUNC imply WRITE.
+
+## C API
+
+```c
+u16 hx_open(u16 slot, const char *path, u16 mode);
+u16 hx_read(u16 slot, u32 offset, u32 dst, u32 len);    /* file -> PSRAM */
+u16 hx_write(u16 slot, u32 offset, u32 src, u32 len);   /* PSRAM -> file */
+u16 hx_close(u16 slot);
+u32 hx_size(void);          /* the size the last file op reported */
+extern u32 hx_file_done;    /* the bytes it moved */
+u16 hx_load(const char *path, u32 dst, u32 len);
+```
+
+Each call is one release and blocks until DONE. The slot and mode are `u16` rather than `u8`
+because 816-tcc pushes a `u8` argument as a single byte, which would make every later argument's
+stack offset odd.
 
 ## Protocol
 
@@ -35,19 +67,25 @@ the execute area at `$2C00`. Cheats alone would reach `$2B00` after about five p
 HX-422 carts the firmware now skips both the in-game hook and cheat programming: the lean core has
 no cheat or hook engine, so neither could ever run, and the window stays ours.
 
+The layout as built. T1 fixed the first eight bytes and T2 the sentinel, so the slot and mode
+moved up from the draft's `+2`/`+3`.
+
 | Offset | Field |
 |---|---|
 | 0 | sequence (bump to submit) |
 | 1 | op |
-| 2 | slot |
-| 3 | mode / flags |
-| 4–7 | file offset |
+| 2 | ack: the ARM echoes the sequence here |
+| 3 | status (ARM → SNES) |
+| 4–7 | file offset (PING: payload at 4–5, reply at 6–7) |
 | 8–10 | PSRAM address |
 | 11–13 | length |
-| 14 | status (ARM → SNES) |
-| 15–17 | bytes transferred (ARM → SNES) |
-| 18–21 | file size (ARM → SNES, after OPEN) |
-| 32–95 | path, NUL-terminated (OPEN only) |
+| 14 | sentinel: BUSY `$A5` from the parked stub, DONE `$5A` from the ARM, last |
+| 15–17 | bytes transferred (ARM → SNES), updated as it goes |
+| 18 | stage (bring-up): how far the ARM got |
+| 19 | slot |
+| 20 | mode |
+| 24–27 | file size (ARM → SNES) |
+| 32–95 | path, NUL-terminated (OPEN and LOAD) |
 
 ## Rules
 
@@ -56,8 +94,20 @@ no cheat or hook engine, so neither could ever run, and the window stays ours.
 - **The PSRAM destination can be anywhere the ARM can write, including the SNES's read-only low
   512 KB.** So a game can load a code bank or overlay while it's parked. Only the SNES itself is
   barred from writing there.
-- **Path sandbox:** paths resolve inside the game's own folder, and `..` is rejected, so a game bug
-  can't damage the rest of the card. HX-421's dev mode used the same pattern.
+- **Path sandbox:** paths resolve inside the folder the ROM was loaded from, so a game bug can't
+  damage the rest of the card. HX-421's dev mode used the same pattern.
+  - The folder comes from `file_lfn`, the loaded ROM's path, which the stock SRAM save also derives
+    its file name from.
+  - A leading `/` means the game's folder, not the card's root.
+  - Backslashes, drive colons, control characters, and empty, `.` or `..` components are refused
+    with status `05`. Subfolders are fine.
+- **The DMA bypasses FatFs's sector cache.** Before a READ on a file open for writing, the ARM
+  flushes it with `f_sync`. After any READ it marks the cache empty (`dsect = 0`), so a later
+  partial WRITE re-reads the sector instead of merging stale bytes.
+- **A failed offloaded read leaves FatFs's offload flags set,** which would send the firmware's own
+  later reads to PSRAM. The ARM clears them after every READ and LOAD.
+- **Leaving the game closes its files.** When the loaded ROM is no longer an HX-422 one (back in the
+  menu, say), the ARM closes both slots, which flushes them.
 - **Two handles, separate from the stream slots.** Music streams A and B and the FMV stream belong
   to the ARM's stream command and don't use these two slots.
 - **Speed:**
@@ -70,11 +120,17 @@ no cheat or hook engine, so neither could ever run, and the window stays ours.
 
 ## Gate
 
-A test ROM:
+A test ROM (`hx422_t3.sfc`, [bringup.md](bringup.md)):
 1. Opens a known file and reads it into PSRAM.
-2. Checksums it.
+2. Checks every byte.
 3. Modifies a region.
 4. Writes it to a new file.
 5. Closes and re-opens that file, reads it back, and verifies.
 
 The new file must also compare correctly on a PC.
+
+The ROM also:
+- reads part of the file from an unaligned offset;
+- keeps both slots open at once;
+- patches the new file with an unaligned write, which must not truncate it;
+- checks three refusals: a `..` path, a missing file, and a read on a closed slot.

@@ -56,6 +56,26 @@ u16 hx_load(const char *path, u32 dst, u32 len);   /* 0 = OK */
 u16 hx_release_test(void);     /* an empty release: park and return, 0 = OK */
 extern u8 hx_rel_timeout;      /* 1 = the ARM never posted DONE */
 
+/* ---- file handles (T3) ----
+ *  Two slots, 0 and 1. Each call is one release, so it blocks. Paths
+ *  resolve inside the folder the ROM was loaded from; a leading '/' means
+ *  that folder, and "..", ".", "\" and ":" are refused (status 05).
+ *  Status: 00 OK, 01 timed out, 02 unknown op, 03 bad slot, 04 slot not
+ *  open, 05 bad path, 20 short (end of file or disk full), 4x FatFs error x
+ *  (44 = no such file).
+ */
+#define HX_READ    1
+#define HX_WRITE   2
+#define HX_CREATE  4     /* create the file if it's missing */
+#define HX_TRUNC   8     /* create it, or empty it if it exists */
+
+u16 hx_open(u16 slot, const char *path, u16 mode);
+u16 hx_read(u16 slot, u32 offset, u32 dst, u32 len);    /* file -> PSRAM, SD DMA */
+u16 hx_write(u16 slot, u32 offset, u32 src, u32 len);   /* PSRAM -> file */
+u16 hx_close(u16 slot);                                 /* flushes */
+u32 hx_size(void);             /* file size after the last file op */
+extern u32 hx_file_done;       /* bytes the last file op moved */
+
 /* Bring-up: how far the ARM got in the last release (block +18), and
  * the bytes it reported done (+15..17, low 16 bits here). */
 #define HX_REL_STAGE  (*(volatile u8 *)0x002B12)

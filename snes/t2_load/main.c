@@ -73,7 +73,8 @@ int main(void) {
      * the call returns once it has restored the bus and posted DONE. */
     tm_print(1, 9, "LOAD T2DATA BIN");
     for (i = 0; i < 30; i++) wait_frame();
-    st = hx_load("/hx422/t2data.bin", T2_PSRAM_DST, T2_LEN);
+    /* relative to the ROM's own folder (the path sandbox, T3) */
+    st = hx_load("t2data.bin", T2_PSRAM_DST, T2_LEN);
 
     tm_print(1, 10, "STATUS");
     tm_hex8(9, 10, hx_cmd_status);

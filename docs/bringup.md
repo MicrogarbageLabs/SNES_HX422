@@ -125,8 +125,9 @@ loads, `build\sd\hx422\t2data.bin` (32 KB, where byte *i* is `(i * 13 + 7) & 0xF
 1. Copy `build\sd\sd2snes\firmware.stm` and `firmware.img` into `/sd2snes/`. Needs build
    **20260919143141** or later, which adds the LOAD and empty-RELEASE commands, the sentinel
    handshake, and the progress byte.
-2. Copy `build\sd\hx422\hx422_t2.sfc` anywhere browsable, and `t2data.bin` into `/hx422/` on the
-   card. The ROM asks for `/hx422/t2data.bin` by that exact path.
+2. Copy `build\sd\hx422\hx422_t2.sfc` and `t2data.bin` into the same folder on the card. Since
+   T3 the ROM asks for plain `t2data.bin`, which the path sandbox resolves in the ROM's own folder.
+   (The passing run below used the older build, which asked for `/hx422/t2data.bin`.)
 3. Cold-boot, check the menu's firmware version, then run the ROM.
 
 The ROM runs two releases, half a second apart: an **empty release** (the ARM answers BUSY with
@@ -170,6 +171,43 @@ pinned to one of them. The two likely ones:
 The same build also fixed a latent bug: `hx_seq` restarted at 0 on every boot while the ARM
 remembers the last sequence it ran, so a repeat could be ignored. `hx_init` now continues from
 the block's sequence.
+
+## Running the T3 file handles (lean core)
+
+`.\snes\build-rom.ps1 -Project t3_files` builds `build\sd\hx422\hx422_t3.sfc` and two files:
+`t3in.bin`, the known input (16 KB, byte *i* = `((i*7+3) & 0xFF) xor (i >> 8)`), and
+`t3out_expected.bin`, what the test's output must match on a PC.
+
+1. Copy `build\sd\sd2snes\firmware.stm` and `firmware.img` into `/sd2snes/`. Needs build
+   **20260919144114** or later: OPEN/READ/WRITE/CLOSE and the path sandbox.
+2. Copy `hx422_t3.sfc` and `t3in.bin` into the **same folder** on the card, such as `/hx422/`. The
+   ROM names its files relative to its own folder.
+3. Cold-boot, check the menu's firmware version, then run the ROM. It takes about half a minute:
+   `PLEASE WAIT` shows until the result.
+4. Afterwards, on a PC, compare the card's `t3out.bin` with `build\sd\hx422\t3out_expected.bin`
+   (`fc /b t3out.bin t3out_expected.bin` should say no differences).
+
+Each step prints its status (`ST`) and `OK`, or `NO` if the status isn't the one that step should
+give. Some steps also show a value on the right, followed by an `X` if the value is wrong:
+
+| Row | Step | Should give |
+|---|---|---|
+| `OPEN IN` | open `t3in.bin` for reading, slot 0 | `00`; value = size `4000` |
+| `READ ALL` | read all 16 KB → PSRAM `$D0` | `00`; value = byte errors `0000` |
+| `READ PART` | 1000 bytes from offset 100 → `$D2` | `00`; errors `0000` |
+| `OPEN OUT` | create `t3out.bin`, slot 1, with slot 0 still open | `00` |
+| `WRITE ALL` | write the modified 16 KB | `00`; value = bytes `4000` |
+| `CLOSE OUT`, `CLOSE IN` | close both | `00` |
+| `OPEN PATCH`, `WRITE PATCH`, `CLOSE PATCH` | reopen without truncating, write 16 bytes at `$2001` | `00` |
+| `OPEN BACK` | reopen `t3out.bin` as `/t3out.bin` (`/` = the ROM's folder) | `00`; size `4000` |
+| `READ BACK` | read it into `$D1` and check every byte | `00`; errors `0000` |
+| `DOTDOT` | open `../t3in.bin` | `05`: the sandbox refuses it |
+| `NO FILE` | open `nofile.bin` | `44`: FatFs "no file" |
+| `CLOSED SLOT` | read from slot 1, which is closed | `04` |
+
+**Pass:** every row `OK`, no `X`, `T3 PASS`, the frame counter climbing, and `fc` reports no
+differences. Other statuses are listed in [file-api.md](file-api.md). A red or magenta backdrop
+means the release stub halted, as in T2.
 
 ## Running the probe (ref core)
 

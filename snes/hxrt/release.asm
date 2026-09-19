@@ -37,6 +37,10 @@
 .DEFINE HX_DONE       $5A
 .DEFINE HX_OP_LOAD    2
 .DEFINE HX_OP_RELEASE 3
+.DEFINE HX_OP_OPEN    4
+.DEFINE HX_OP_READ    5
+.DEFINE HX_OP_WRITE   6
+.DEFINE HX_OP_CLOSE   7
 
 .DEFINE COL_PARKED    $5000
 .DEFINE COL_BACK      $0000
@@ -48,6 +52,8 @@
 hx_stub        dsb 256                  ; the spin stub, copied here at init
 hx_rel_timeout dsb 1                     ; 1 = the watchdog fired
 hx_nmitimen    dsb 1                     ; $4200 shadow, restored after a release
+hx_file_done   dsb 4                     ; bytes the last file op moved
+hx_file_size   dsb 4                     ; file size the ARM reported after it
 .ENDS
 
 .BASE $C0
@@ -185,6 +191,9 @@ hx_release_run:
         sta.l HX_CMD_ADDR+3              ; status: the ARM sets it
         sta.l HX_CMD_ADDR+14             ; sentinel: neither BUSY nor DONE
         sta.l HX_CMD_ADDR+18             ; progress: the ARM advances it
+        sta.l HX_CMD_ADDR+15             ; bytes done: the ARM counts up
+        sta.l HX_CMD_ADDR+16
+        sta.l HX_CMD_ADDR+17
 
         ; interrupts off: the vectors still live in ROM until T4.
         ; $4200 is write-only, so the runtime keeps a shadow of it.
@@ -245,34 +254,11 @@ hx_load:
         rep #$30
 .accu 16
 .index 16
-
-        ; path -> block +32, NUL terminated, 63 characters at most
-        lda 5,s
+        lda 5,s                          ; path
         sta.b tcc__r9
         lda 7,s
         sta.b tcc__r9h
-        ; Y walks the string, X the destination: the 65816 has absolute
-        ; long indexed by X only, there is no long,Y form.
-        ldy #0
-        ldx #0
--       sep #$20
-.accu 8
-        lda [tcc__r9],y
-        sta.l HX_CMD_ADDR+32,x
-        beq +
-        rep #$20
-.accu 16
-        iny
-        inx
-        cpy #63
-        bne -
-        sep #$20
-.accu 8
-        lda #0
-        sta.l HX_CMD_ADDR+32+63          ; always terminated
-+       rep #$30
-.accu 16
-.index 16
+        jsr hx_put_path
 
         lda #0
         sta.l HX_CMD_ADDR+4              ; file offset, 32 bits
@@ -295,11 +281,186 @@ hx_load:
         sta.l HX_CMD_ADDR+13
 
         lda #HX_OP_LOAD
-        jsr hx_release_run
+        jsr hx_file_run
         rep #$30
 .accu 16
         and #$00FF
         sta.b tcc__r0
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  Copies the path at [tcc__r9] into block +32, NUL terminated,
+;  63 characters at most. A/X/Y 16 bit in; X/Y 16 bit out.
+; ---------------------------------------------------------------
+.accu 16
+.index 16
+hx_put_path:
+        ; Y walks the string, X the destination: the 65816 has absolute
+        ; long indexed by X only, there is no long,Y form.
+        ldy #0
+        ldx #0
+-       sep #$20
+.accu 8
+        lda [tcc__r9],y
+        sta.l HX_CMD_ADDR+32,x
+        beq +
+        rep #$20
+.accu 16
+        iny
+        inx
+        cpy #63
+        bne -
+        sep #$20
+.accu 8
+        lda #0
+        sta.l HX_CMD_ADDR+32+63          ; always terminated
++       rep #$30
+.accu 16
+.index 16
+        rts
+
+; ---------------------------------------------------------------
+;  A release for a file op (op in A, 8 bit), then copies the bytes
+;  moved and the file size out of the block. Status in A (8 bit).
+; ---------------------------------------------------------------
+.accu 8
+.index 16
+hx_file_run:
+        jsr hx_release_run
+        pha
+        ldx #0
+-       lda.l HX_CMD_ADDR+15,x           ; bytes done, 24 bits
+        sta.l hx_file_done,x
+        lda.l HX_CMD_ADDR+24,x           ; file size, 32 bits
+        sta.l hx_file_size,x
+        inx
+        cpx #3
+        bne -
+        lda #0
+        sta.l hx_file_done+3
+        lda.l HX_CMD_ADDR+27
+        sta.l hx_file_size+3
+        pla
+        rts
+
+; ---------------------------------------------------------------
+;  u16 hx_open(u16 slot, const char *path, u16 mode)
+;    after php: 5,s slot   7,s path low   9,s path bank   11,s mode
+;  mode: HX_READ 1, HX_WRITE 2, HX_CREATE 4 (create if missing),
+;  HX_TRUNC 8 (create or empty). Paths are relative to the ROM's folder.
+; ---------------------------------------------------------------
+hx_open:
+        php
+        rep #$30
+.accu 16
+.index 16
+        lda 7,s
+        sta.b tcc__r9
+        lda 9,s
+        sta.b tcc__r9h
+        jsr hx_put_path
+        sep #$20
+.accu 8
+        lda 5,s
+        sta.l HX_CMD_ADDR+19             ; slot
+        lda 11,s
+        sta.l HX_CMD_ADDR+20             ; mode
+        lda #HX_OP_OPEN
+        jsr hx_file_run
+        rep #$30
+.accu 16
+        and #$00FF
+        sta.b tcc__r0
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  u16 hx_read (u16 slot, u32 offset, u32 dst, u32 len)   file -> PSRAM
+;  u16 hx_write(u16 slot, u32 offset, u32 src, u32 len)   PSRAM -> file
+;    after php: 5,s slot   7,s offset low   9,s offset high
+;              11,s addr low   13,s addr high   15,s len low   17,s len high
+; ---------------------------------------------------------------
+hx_read:
+        php
+        sep #$20
+.accu 8
+        lda #HX_OP_READ
+        bra hx_xfer
+hx_write:
+        php
+        sep #$20
+.accu 8
+        lda #HX_OP_WRITE
+hx_xfer:
+        sta.l HX_CMD_ADDR+1              ; op, until the release rewrites it
+        rep #$30
+.accu 16
+.index 16
+        lda 5,s
+        sep #$20
+.accu 8
+        sta.l HX_CMD_ADDR+19             ; slot
+        rep #$20
+.accu 16
+        lda 7,s                          ; file offset, 32 bits
+        sta.l HX_CMD_ADDR+4
+        lda 9,s
+        sta.l HX_CMD_ADDR+6
+        lda 11,s                         ; PSRAM address, 24 bits
+        sta.l HX_CMD_ADDR+8
+        lda 13,s
+        sep #$20
+.accu 8
+        sta.l HX_CMD_ADDR+10
+        rep #$20
+.accu 16
+        lda 15,s                         ; length, 24 bits
+        sta.l HX_CMD_ADDR+11
+        lda 17,s
+        sep #$20
+.accu 8
+        sta.l HX_CMD_ADDR+13
+        lda.l HX_CMD_ADDR+1
+        jsr hx_file_run
+        rep #$30
+.accu 16
+        and #$00FF
+        sta.b tcc__r0
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  u16 hx_close(u16 slot)      flushes; closing a closed slot is OK
+; ---------------------------------------------------------------
+hx_close:
+        php
+        sep #$20
+.accu 8
+        rep #$10
+.index 16
+        lda 5,s
+        sta.l HX_CMD_ADDR+19
+        lda #HX_OP_CLOSE
+        jsr hx_file_run
+        rep #$30
+.accu 16
+        and #$00FF
+        sta.b tcc__r0
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  u32 hx_size(void)   the file size reported by the last file op
+; ---------------------------------------------------------------
+hx_size:
+        php
+        rep #$30
+.accu 16
+        lda.l hx_file_size
+        sta.b tcc__r0
+        lda.l hx_file_size+2
+        sta.b tcc__r1
         plp
         rtl
 

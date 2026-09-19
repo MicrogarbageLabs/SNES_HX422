@@ -85,7 +85,7 @@
    fpga_reset_srtc_state();
 --- a/src/main.c
 +++ b/src/main.c
-@@ -54,6 +54,148 @@
+@@ -54,6 +54,385 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -95,7 +95,15 @@
 + * snescmd BRAM, the path proven on every sd2snes, and for HX-422 carts
 + * the firmware leaves $2B00-$2B9F alone (see init() in memory.c).
 + *
-+ *   +0 seq   +1 op   +2 ack   +3 status   +4..5 payload   +6..7 reply
++ *   +0 seq      +1 op        +2 ack       +3 status
++ *   +4..7 file offset (PING: +4..5 payload, +6..7 reply)
++ *   +8..10 PSRAM address     +11..13 length
++ *   +14 sentinel             +15..17 bytes done
++ *   +18 stage (bring-up)     +19 slot     +20 mode
++ *   +24..27 file size        +32..95 path, NUL terminated
++ *
++ * Every op but PING runs inside a release: the 65816 parks in WRAM and
++ * posts BUSY, we run the op, then post DONE last.
 + *
 + * The clock at $2B40 is published once a second. Its sequence byte is
 + * bumped before and after the update, so an odd value tells the game a
@@ -106,47 +114,152 @@
 + */
 +#define HX_CMD_BLOCK   0x2b00
 +#define HX_CLOCK_BLOCK 0x2b40
++
 +#define HX_OP_PING     1
-+#define HX_OP_LOAD     2
++#define HX_OP_LOAD     2   /* open + read + close in one release */
 +#define HX_OP_RELEASE  3   /* empty release: park, then DONE (bring-up) */
++#define HX_OP_OPEN     4
++#define HX_OP_READ     5
++#define HX_OP_WRITE    6
++#define HX_OP_CLOSE    7
++
++#define HX_B_OFF       (HX_CMD_BLOCK + 4)
++#define HX_B_ADDR      (HX_CMD_BLOCK + 8)
++#define HX_B_LEN       (HX_CMD_BLOCK + 11)
++#define HX_B_SENTINEL  (HX_CMD_BLOCK + 14)
++#define HX_B_DONE      (HX_CMD_BLOCK + 15)
++/* +18: how far a release got, for bring-up. 1 BUSY seen; LOAD then
++ * 2 file open, 3 seeked and DMA starting, 4 DMA loop finished, 5 closed. */
++#define HX_B_STAGE     (HX_CMD_BLOCK + 18)
++#define HX_B_SLOT      (HX_CMD_BLOCK + 19)
++#define HX_B_MODE      (HX_CMD_BLOCK + 20)
++#define HX_B_SIZE      (HX_CMD_BLOCK + 24)
++#define HX_B_PATH      (HX_CMD_BLOCK + 32)
++
 +#define HX_BUSY        0xa5
-+/* +18: how far a release got, for bring-up. 1 BUSY seen, 2 file open,
-+ * 3 seeked and DMA starting, 4 DMA loop finished, 5 file closed. */
-+#define HX_STAGE       (HX_CMD_BLOCK + 18)
 +#define HX_DONE        0x5a
++
++/* status byte (+3). 0x01 is the 65816's own "timed out". */
++#define HX_ST_OK       0x00
++#define HX_ST_BADOP    0x02
++#define HX_ST_BADSLOT  0x03
++#define HX_ST_NOTOPEN  0x04
++#define HX_ST_BADPATH  0x05
++#define HX_ST_SHORT    0x20   /* fewer bytes than asked: end of file, or disk full */
++#define HX_ST_FAT      0x40   /* | FRESULT */
++
++/* OPEN mode (+20) */
++#define HX_M_READ      0x01
++#define HX_M_WRITE     0x02
++#define HX_M_CREATE    0x04   /* create if missing */
++#define HX_M_TRUNC     0x08   /* create, or empty an existing file */
++
++#define HX_SLOTS       2
 +
 +static uint8_t hx_last_seq;
 +static tick_t hx_clock_ticks;
++static FIL hx_fil[HX_SLOTS];
++static uint8_t hx_fil_open[HX_SLOTS];
++static uint8_t hx_buf[512] __attribute__((aligned(4)));
++static uint8_t hx_path[256];
++
++static uint32_t hx_rd24(uint16_t addr) {
++  return  (uint32_t)snescmd_readbyte(addr)
++       | ((uint32_t)snescmd_readbyte(addr + 1) << 8)
++       | ((uint32_t)snescmd_readbyte(addr + 2) << 16);
++}
++
++static void hx_wr24(uint32_t val, uint16_t addr) {
++  snescmd_writebyte(val & 0xff, addr);
++  snescmd_writebyte((val >> 8) & 0xff, addr + 1);
++  snescmd_writebyte((val >> 16) & 0xff, addr + 2);
++}
++
++static void hx_wr32(uint32_t val, uint16_t addr) {
++  hx_wr24(val, addr);
++  snescmd_writebyte((val >> 24) & 0xff, addr + 3);
++}
++
++/* A failed offloaded f_read can leave FatFs's offload flags set, which
++ * would send the firmware's own later reads to PSRAM. */
++static void hx_offload_off(void) {
++  ff_sd_offload = 0;
++  sd_offload = 0;
++  sd_offload_partial = 0;
++}
++
++/* The path sandbox. A game's paths resolve inside the folder its ROM was
++ * loaded from (file_lfn, the same name the stock SRAM save derives from);
++ * a leading '/' means that folder, not the card's root. Backslashes,
++ * drive colons, control characters, and empty, "." or ".." components
++ * are refused, so no path can leave the folder. Result in hx_path. */
++static int hx_component_ok(const uint8_t *s, int len) {
++  if (len == 0) return 0;
++  if (len == 1 && s[0] == '.') return 0;
++  if (len == 2 && s[0] == '.' && s[1] == '.') return 0;
++  return 1;
++}
++
++static int hx_resolve(void) {
++  uint8_t rel[64];
++  char *slash;
++  int i, n, start;
++
++  for (i = 0; i < 63; i++) rel[i] = snescmd_readbyte(HX_B_PATH + i);
++  rel[63] = 0;
++
++  slash = strrchr((char *)file_lfn, '/');
++  n = slash ? (int)(slash - (char *)file_lfn) : 0;
++  if (n > (int)sizeof(hx_path) - 66) return 0;
++  memcpy(hx_path, file_lfn, n);
++  hx_path[n++] = '/';
++
++  i = 0;
++  while (rel[i] == '/') i++;
++  start = i;
++  for (; rel[i]; i++) {
++    uint8_t c = rel[i];
++    if (c == '\\' || c == ':' || c < 0x20) return 0;
++    if (c == '/') {
++      if (!hx_component_ok(rel + start, i - start)) return 0;
++      start = i + 1;
++    }
++    hx_path[n++] = c;
++  }
++  if (!hx_component_ok(rel + start, i - start)) return 0;
++  hx_path[n] = 0;
++  return 1;
++}
++
++static void hx_close_all(void) {
++  int s;
++  for (s = 0; s < HX_SLOTS; s++) {
++    if (hx_fil_open[s]) f_close(&hx_fil[s]);
++    hx_fil_open[s] = 0;
++  }
++}
 +
 +/* LOAD: copy a span of a file into PSRAM with the bus-seizing SD DMA,
 + * the same path load_rom uses. That is only safe because the 65816 has
 + * parked itself in WRAM first, which is what the BUSY sentinel tells us. */
 +static uint8_t hx422_load(void) {
-+  uint8_t path[65];
 +  uint32_t off, dst, len, done = 0;
 +  UINT bytes;
-+  int i;
 +
-+  for (i = 0; i < 64; i++) path[i] = snescmd_readbyte(HX_CMD_BLOCK + 32 + i);
-+  path[64] = 0;
++  if (!hx_resolve()) return HX_ST_BADPATH;
++  off = snescmd_readlong(HX_B_OFF);
++  dst = hx_rd24(HX_B_ADDR);
++  len = hx_rd24(HX_B_LEN);
 +
-+  off = snescmd_readlong(HX_CMD_BLOCK + 4);
-+  dst =  (uint32_t)snescmd_readbyte(HX_CMD_BLOCK + 8)
-+      | ((uint32_t)snescmd_readbyte(HX_CMD_BLOCK + 9) << 8)
-+      | ((uint32_t)snescmd_readbyte(HX_CMD_BLOCK + 10) << 16);
-+  len =  (uint32_t)snescmd_readbyte(HX_CMD_BLOCK + 11)
-+      | ((uint32_t)snescmd_readbyte(HX_CMD_BLOCK + 12) << 8)
-+      | ((uint32_t)snescmd_readbyte(HX_CMD_BLOCK + 13) << 16);
++  printf("hx422 load %s -> %06lx, %lu bytes\n", hx_path, dst, len);
 +
-+  printf("hx422 load %s -> %06lx, %lu bytes\n", path, dst, len);
-+
-+  file_open(path, FA_READ);
-+  if (file_res) return 0x10 | (file_res & 0x0f);
-+  snescmd_writebyte(2, HX_STAGE);
++  file_open(hx_path, FA_READ);
++  if (file_res) return HX_ST_FAT | file_res;
++  snescmd_writebyte(2, HX_B_STAGE);
 +
 +  set_mcu_addr(dst);
 +  f_lseek(&file_handle, off);
-+  snescmd_writebyte(3, HX_STAGE);
++  snescmd_writebyte(3, HX_B_STAGE);
 +  while (done < len) {
 +    /* re-armed every block: FatFs clears these as it goes */
 +    ff_sd_offload = 1;
@@ -154,35 +267,154 @@
 +    bytes = file_read();
 +    if (file_res || !bytes) break;
 +    done += bytes;
-+    snescmd_writebyte(done & 0xff, HX_CMD_BLOCK + 15);
-+    snescmd_writebyte((done >> 8) & 0xff, HX_CMD_BLOCK + 16);
-+    snescmd_writebyte((done >> 16) & 0xff, HX_CMD_BLOCK + 17);
++    hx_wr24(done, HX_B_DONE);
 +  }
-+  snescmd_writebyte(4, HX_STAGE);
++  hx_offload_off();
++  snescmd_writebyte(4, HX_B_STAGE);
 +  file_close();
-+  snescmd_writebyte(5, HX_STAGE);
++  snescmd_writebyte(5, HX_B_STAGE);
 +
-+  return (done >= len) ? 0 : 0x20;
++  return (done >= len) ? HX_ST_OK : HX_ST_SHORT;
++}
++
++static uint8_t hx_op_open(int slot) {
++  uint8_t mode = snescmd_readbyte(HX_B_MODE);
++  BYTE fm = 0;
++  FRESULT fr;
++
++  if (!hx_resolve()) return HX_ST_BADPATH;
++  if (hx_fil_open[slot]) {                 /* reopening a slot closes it first */
++    f_close(&hx_fil[slot]);
++    hx_fil_open[slot] = 0;
++  }
++  if (mode & HX_M_READ)  fm |= FA_READ;
++  if (mode & HX_M_WRITE) fm |= FA_WRITE;
++  if (mode & HX_M_TRUNC)       fm |= FA_CREATE_ALWAYS | FA_WRITE;
++  else if (mode & HX_M_CREATE) fm |= FA_OPEN_ALWAYS | FA_WRITE;
++  if (!fm) fm = FA_READ;
++
++  printf("hx422 open %d %s mode %02x\n", slot, hx_path, mode);
++  fr = f_open(&hx_fil[slot], (TCHAR *)hx_path, fm);
++  if (fr != FR_OK) return HX_ST_FAT | fr;
++  hx_fil_open[slot] = 1;
++  return HX_ST_OK;
++}
++
++/* READ: file -> PSRAM with the SD DMA. Each f_read covers at most the
++ * rest of one sector, so an unaligned start costs one partial sector and
++ * everything after it moves whole sectors, as in load_rom. */
++static uint8_t hx_op_read(int slot) {
++  FIL *fp = &hx_fil[slot];
++  uint32_t off = snescmd_readlong(HX_B_OFF);
++  uint32_t dst = hx_rd24(HX_B_ADDR);
++  uint32_t len = hx_rd24(HX_B_LEN);
++  uint32_t done = 0;
++  UINT n, br;
++  FRESULT fr;
++
++  /* The DMA bypasses FatFs's sector cache, so flush any pending write
++   * first, and invalidate the cache after: it no longer holds what
++   * FatFs thinks it does. */
++  if (fp->flag & FA_WRITE) {
++    fr = f_sync(fp);
++    if (fr != FR_OK) return HX_ST_FAT | fr;
++  }
++  fr = f_lseek(fp, off);
++  if (fr != FR_OK) return HX_ST_FAT | fr;
++
++  set_mcu_addr(dst);
++  while (done < len) {
++    n = 512 - (UINT)(fp->fptr % 512);
++    if (n > len - done) n = len - done;
++    ff_sd_offload = 1;
++    sd_offload_tgt = 0;
++    fr = f_read(fp, hx_buf, n, &br);
++    if (fr != FR_OK) {
++      hx_offload_off();
++      fp->dsect = 0;
++      return HX_ST_FAT | fr;
++    }
++    done += br;
++    hx_wr24(done, HX_B_DONE);
++    if (br < n) break;                     /* end of file */
++  }
++  hx_offload_off();
++  fp->dsect = 0;
++  return (done >= len) ? HX_ST_OK : HX_ST_SHORT;
++}
++
++/* WRITE: PSRAM -> file. The ARM reads PSRAM over its FPGA link, the path
++ * the stock firmware saves cart SRAM with, then f_write's it. */
++static uint8_t hx_op_write(int slot) {
++  FIL *fp = &hx_fil[slot];
++  uint32_t off = snescmd_readlong(HX_B_OFF);
++  uint32_t src = hx_rd24(HX_B_ADDR);
++  uint32_t len = hx_rd24(HX_B_LEN);
++  uint32_t done = 0;
++  UINT n, bw;
++  FRESULT fr;
++
++  if (!(fp->flag & FA_WRITE)) return HX_ST_FAT | FR_DENIED;
++  fr = f_lseek(fp, off);
++  if (fr != FR_OK) return HX_ST_FAT | fr;
++
++  while (done < len) {
++    n = (len - done > sizeof(hx_buf)) ? sizeof(hx_buf) : (UINT)(len - done);
++    sram_readblock(hx_buf, src + done, n);
++    fr = f_write(fp, hx_buf, n, &bw);
++    if (fr != FR_OK) return HX_ST_FAT | fr;
++    done += bw;
++    hx_wr24(done, HX_B_DONE);
++    if (bw < n) break;                     /* disk full */
++  }
++  return (done >= len) ? HX_ST_OK : HX_ST_SHORT;
++}
++
++static uint8_t hx_op_file(uint8_t op) {
++  int slot = snescmd_readbyte(HX_B_SLOT);
++  uint8_t status;
++
++  if (slot >= HX_SLOTS) return HX_ST_BADSLOT;
++  if (op == HX_OP_OPEN) {
++    status = hx_op_open(slot);
++  } else if (op == HX_OP_CLOSE) {
++    FRESULT fr = FR_OK;
++    if (hx_fil_open[slot]) fr = f_close(&hx_fil[slot]);   /* flushes */
++    hx_fil_open[slot] = 0;
++    return (fr == FR_OK) ? HX_ST_OK : (HX_ST_FAT | fr);
++  } else if (!hx_fil_open[slot]) {
++    return HX_ST_NOTOPEN;
++  } else if (op == HX_OP_READ) {
++    status = hx_op_read(slot);
++  } else {
++    status = hx_op_write(slot);
++  }
++  if (hx_fil_open[slot]) hx_wr32(f_size(&hx_fil[slot]), HX_B_SIZE);
++  return status;
 +}
 +
 +static void hx422_service(void) {
 +  uint8_t seq, op, status;
 +  uint16_t payload, reply;
 +
-+  if (!romprops.has_hx422) return;
++  if (!romprops.has_hx422) {
++    /* back in the menu or another game: flush whatever the last HX-422
++     * game left open */
++    if (hx_fil_open[0] | hx_fil_open[1]) hx_close_all();
++    return;
++  }
 +
 +  seq = snescmd_readbyte(HX_CMD_BLOCK + 0);
 +  if (seq != hx_last_seq) {
 +    op = snescmd_readbyte(HX_CMD_BLOCK + 1);
 +
-+    /* A command that takes the PSRAM bus may only run once the 65816 has
-+     * parked itself in WRAM and posted BUSY. Until then leave the
-+     * sequence byte alone and look again on the next pass. */
-+    if ((op == HX_OP_LOAD || op == HX_OP_RELEASE)
-+        && snescmd_readbyte(HX_CMD_BLOCK + 14) != HX_BUSY) return;
++    /* Everything but PING runs in a release, and may only start once the
++     * 65816 has parked itself in WRAM and posted BUSY. Until then leave
++     * the sequence byte alone and look again on the next pass. */
++    if (op != HX_OP_PING && snescmd_readbyte(HX_B_SENTINEL) != HX_BUSY) return;
 +
 +    hx_last_seq = seq;
-+    if (op == HX_OP_LOAD || op == HX_OP_RELEASE) snescmd_writebyte(1, HX_STAGE);
++    if (op != HX_OP_PING) snescmd_writebyte(1, HX_B_STAGE);
 +    switch (op) {
 +      case HX_OP_PING:
 +        payload = snescmd_readshort(HX_CMD_BLOCK + 4);
@@ -191,25 +423,30 @@
 +        reply = (uint16_t)~payload;
 +        reply = (uint16_t)((reply >> 8) | (reply << 8));
 +        snescmd_writeshort(reply, HX_CMD_BLOCK + 6);
-+        snescmd_writebyte(0, HX_CMD_BLOCK + 3);
++        status = HX_ST_OK;
 +        break;
 +      case HX_OP_LOAD:
 +        status = hx422_load();
-+        snescmd_writebyte(status, HX_CMD_BLOCK + 3);
 +        break;
 +      case HX_OP_RELEASE:
-+        snescmd_writebyte(0, HX_CMD_BLOCK + 3);
++        status = HX_ST_OK;
++        break;
++      case HX_OP_OPEN:
++      case HX_OP_READ:
++      case HX_OP_WRITE:
++      case HX_OP_CLOSE:
++        status = hx_op_file(op);
 +        break;
 +      default:
-+        snescmd_writebyte(1, HX_CMD_BLOCK + 3);   /* unknown op */
++        status = HX_ST_BADOP;
 +        break;
 +    }
++    snescmd_writebyte(status, HX_CMD_BLOCK + 3);
 +    /* Ack, then hand the bus back last. The 65816 spins on the sentinel
 +     * alone, so DONE must come after the results are already in the
 +     * block and the SD DMA has finished with PSRAM. */
 +    snescmd_writebyte(seq, HX_CMD_BLOCK + 2);
-+    if (op == HX_OP_LOAD || op == HX_OP_RELEASE)
-+      snescmd_writebyte(HX_DONE, HX_CMD_BLOCK + 14);
++    if (op != HX_OP_PING) snescmd_writebyte(HX_DONE, HX_B_SENTINEL);
 +  }
 +
 +  if (getticks() - hx_clock_ticks >= HZ) {
@@ -234,7 +471,7 @@
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,6 +623,9 @@
+@@ -481,6 +860,9 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
