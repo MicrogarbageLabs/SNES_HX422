@@ -195,8 +195,14 @@ hx_fast:
         ldx #$1FFF
         txs                             ; stack at $1FFF
 
-        ; DB = $00 so hx_snesinit's absolute writes land on the I/O page
-        phk
+        ; DB = $00 so hx_snesinit's absolute writes land on the I/O page.
+        ; NOT phk/plb: after the jml above the program bank is $C0, so that
+        ; aims the data bank at ROM. Every PPU write then goes nowhere and
+        ; the registers keep their power-on values, which showed up on the
+        ; cart as a dull, vertically interlaced picture (SETINI and the
+        ; colour-math registers never cleared).
+        lda #$00                        ; A is 8 bits here: rep #$18 left M set
+        pha
         plb
         jsr hx_snesinit
 

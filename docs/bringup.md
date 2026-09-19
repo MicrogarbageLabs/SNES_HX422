@@ -105,6 +105,17 @@ header and vectors, and none of PVSnesLib's runtime linked ([api.md](api.md)).
 | `FAIL` climbing with status `00` | acked, but the reply was wrong: the payload didn't survive the round trip |
 | `NOT THE HX422 CORE STOPPED` | the firmware didn't load the lean core |
 
+**Result, 2026-09-19: PASS on the cart.** Signature as in T0, pings not failing, and the clock
+reads correctly and ticks once a second. So the command window works in both directions: the ARM
+sees each sequence bump, answers, and acks, and its published clock arrives intact.
+
+That run also found a real bug, now fixed. The picture was dull and looked vertically interlaced
+because `crt0.asm` set the data bank with `phk`/`plb`, which after the jump into FastROM space
+gives `$C0`, not `$00`. Every absolute write in the PPU init landed in ROM space instead, so the
+registers kept their power-on values: SETINI's interlace bit and the colour-math registers were
+never cleared. The text still drew because the text layer uses long addressing throughout. Rebuild
+with `.\snes\build-t1.ps1` and copy the ROM again to see it corrected.
+
 ## Running the probe (ref core)
 
 Copy `build\cores\fpga_hx422_ref.bi3` over `/sd2snes/fpga_hx422.bi3` and run
