@@ -106,6 +106,30 @@ extern u32 hx_vblank_ticks;           /* the count at the latest vblank */
 
 u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for ms */
 
+/* ---- copy engine, scratch and staging (T5, core rev 0.5+) ----
+ *  Spaces: PSRAM, the 2 KB scratch, and the 8 KB staging window. PSRAM
+ *  addresses and lengths round down to even; the two blocks are byte
+ *  addressed. Both calls block until the engine is done, and a job that
+ *  touches PSRAM runs with the 65816 parked in WRAM, so it must not be
+ *  called from an interrupt.
+ */
+#define HX_PSRAM    0
+#define HX_SCRATCH  1
+#define HX_STAGE    2
+
+void hx_copy(u16 dst_space, u32 dst, u16 src_space, u32 src, u16 len);
+void hx_fill(u16 dst_space, u32 dst, u16 value, u16 len);
+
+/* The 65816 can read and write both blocks directly, at any time,
+ * including during a release: they are fabric, not PSRAM. */
+#define HX_SCRATCH_MEM  ((volatile u8 *)0x003400)   /* 2 KB */
+#define HX_STAGE_MEM    ((volatile u8 *)0x306000)   /* 8 KB */
+
+/* DMAs len bytes from the staging window into VRAM at the next vblank,
+ * release or no release. Uses DMA channel 0 (the handler's OAM upload
+ * uses channel 7); a game's own HDMA must leave both alone. */
+void hx_stage_upload(u16 vram_word, u16 stage_off, u16 len);
+
 /* ---- clock, published once a second ---- */
 void hx_time_poll(void);
 

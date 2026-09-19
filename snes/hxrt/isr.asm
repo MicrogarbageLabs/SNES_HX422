@@ -54,6 +54,10 @@ hx_nmi_cb         dsb 3                  ; the game's callback, 24 bit
 hx_boot_armed     dsb 1                  ; $3C01 as read at hx_init
 hx_isr_tmp        dsw 1
 hx_tick_gen       dsw 1                  ; bumped each time the handler latches the ticks
+hx_stage_ready    dsb 1                  ; 1 = upload the staged block at the next vblank
+hx_stage_vram     dsw 1                  ; VRAM word address
+hx_stage_src      dsw 1                  ; offset in the staging window
+hx_stage_len      dsw 1                  ; bytes
 hx_nmi_dp         dsb 64                 ; the callback's direct page (tcc__r* live here)
 .ENDS
 
@@ -86,8 +90,35 @@ hx_isr_src:
         inc a                            ; any hx_ticks it interrupted to retry
         sta.l hx_tick_gen
 
+        ; ---- the staged upload, if the game armed one ----
+        ; Source is the staging window in fabric, never PSRAM, so this
+        ; works in the middle of a release. DMA channel 0.
         sep #$20
 .accu 8
+        lda.l hx_stage_ready
+        beq hx_isr_nostage
+        lda #$80
+        sta.l $002115                    ; VRAM address increments after $2119
+        rep #$20
+.accu 16
+        lda.l hx_stage_vram
+        sta.l $002116
+        lda #$1801                       ; A -> B, two registers, to $2118
+        sta.l $004300
+        lda.l hx_stage_src
+        sta.l $004302
+        lda.l hx_stage_len
+        sta.l $004305
+        sep #$20
+.accu 8
+        lda #$30                         ; the staging window's bank
+        sta.l $004304
+        lda #$01
+        sta.l $00420B                    ; run channel 0
+        lda #0
+        sta.l hx_stage_ready
+hx_isr_nostage:
+
         lda.l hx_waiting
         bne hx_isr_frame
         rep #$20
@@ -358,6 +389,32 @@ hx_wait_vblank:
         bmi -
 -       lda.l $004212
         bpl -
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void hx_stage_upload(u16 vram_word, u16 stage_off, u16 len)
+;
+;  Arms the next vblank to DMA len bytes from the staging window into
+;  VRAM. The handler does it whether or not the game is waiting, and
+;  whether or not a release is running.
+;    after php: 5,s vram word  7,s staging offset  9,s length
+; ---------------------------------------------------------------
+hx_stage_upload:
+        php
+        rep #$30
+.accu 16
+.index 16
+        lda 5,s
+        sta.l hx_stage_vram
+        lda 7,s
+        sta.l hx_stage_src
+        lda 9,s
+        sta.l hx_stage_len
+        sep #$20
+.accu 8
+        lda #1
+        sta.l hx_stage_ready             ; last: arms it
         plp
         rtl
 

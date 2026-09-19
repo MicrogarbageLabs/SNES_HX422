@@ -512,6 +512,7 @@ set_global_assignment -name VERILOG_FILE mcu_cmd.v
 set_global_assignment -name VERILOG_FILE sd_dma.v
 set_global_assignment -name VERILOG_FILE clk_test.v
 set_global_assignment -name VERILOG_FILE hx_sys.v
+set_global_assignment -name VERILOG_FILE hx_engine.v
 set_global_assignment -name QIP_FILE pll.qip
 set_global_assignment -name QIP_FILE snescmd_buf.qip
 set_global_assignment -name SDC_FILE main.sdc

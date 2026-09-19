@@ -314,3 +314,32 @@ can show it on a `PATH` line.
 **Regression pass, 2026-09-19 (firmware 20260919191342, core rev 0.4):** T1, T2, T3 and T4 all pass
 on the same build, including the menu round trip that used to hang and `AT RESET 01` after a
 console RESET. That is the state T5 starts from.
+
+## Running the T5 copy engine (lean core rev 0.5)
+
+T5 adds `fpga/hx422_lean/hx_engine.v`: the copy engine at `$3C10`, a 2 KB scratch at
+`$3400-$3BFF`, and an 8 KB staging window at `$30:6000-7FFF`. Core **rev 0.5**: 1,504 LE, 12 M9K,
+timing met at 96 MHz (+0.148 ns). Testbenches, with ten negative controls:
+`& C:\msys64\usr\bin\bash.exe fpga/hx422_lean/tb/run-tb.sh`.
+
+`.\snes\build-rom.ps1 -Project t5_copy` builds `build\sd\hx422\hx422_t5.sfc`.
+
+1. Copy `build\sd\sd2snes\fpga_hx422.bi3` (rev 0.5) into `/sd2snes/`. The firmware is unchanged
+   (20260919191342).
+2. Copy `hx422_t5.sfc` anywhere browsable, cold-boot, and run it.
+
+| Row | What it checks | Pass |
+|---|---|---|
+| `CORE REV` | the core's revision | `05` |
+| `PSRAM TO SCRATCH` | 2 KB moved by the engine, checked byte by byte | `OK`, `0000` |
+| `SCRATCH TO PSRAM` | the 65816 edits the scratch, the engine moves it back | `OK`, `0000` |
+| `FILL PSRAM` | 512 bytes filled, and not one byte more | `OK`, `0000` |
+| `PSRAM TO STAGING` | a tilemap row copied into the staging window | `OK`, `0000` |
+| `UPLOAD IN RELEASE` | the release the upload happens inside returned cleanly | `OK` |
+| `VRAM READBACK` | what actually landed in VRAM | `OK`, `0000` |
+| `T5 PASS` | everything above | |
+
+**The thing to watch:** about a second in, the backdrop goes blue for two seconds while the ARM
+holds the bus. `STAGED DURING A RELEASE` must appear on row 20 **while it is still blue**. That is
+the vblank handler uploading from fabric with PSRAM gone, which is what the frame schedule
+depends on.

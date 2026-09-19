@@ -97,8 +97,9 @@ A release doesn't mask vblank. Everything the NMI touches moves off PSRAM:
     loop to `$00:2A10` and runs it there ("ROM not available").
   - The HX-421 scene engine (`hx_scene.v`, 415 LE, co-sim verified) writes a frame's DMA body as
     65816 code into BRAM. So the ISR can be FPGA-generated each frame.
-- **The DMA source is a BRAM staging window**, mapped where `/ROMSEL` is high and PSRAM isn't: for
-  example `$30-$37:6000-7FFF` (8 × 8 KB). GP-DMA reads it at 2.68 MHz.
+- **The DMA source is a BRAM staging window**, mapped where `/ROMSEL` is high and PSRAM isn't.
+  **Settled at T5: 8 KB at `$30:6000-7FFF`** (and its A22 mirror). GP-DMA reads it at 2.68 MHz, and
+  the vblank handler uploads from it on channel 0 while a release is running.
 - **The ISR reads nothing from PSRAM**, because SD DMA may own the whole bus. Stack and direct page
   are in WRAM.
 
@@ -121,8 +122,10 @@ vector and ISR block, in the CPU's fast 3.58 MHz region.
 - **DMA and HDMA can read it,** so HDMA tables kept here keep working through a release.
 - **Dual-ported:** one port for the SNES bus, one for the engines. The only rule is that the 65816
   and an engine mustn't write the same bytes at the same moment.
-- **Cost and timing:** 2 M9K and about 50 LE for the address decode. It arrives with the copy
-  engine at T5.
+- **Cost and timing, measured at T5:** the scratch, the 8 KB staging window and the copy engine
+  together took the core from 1,109 to 1,504 LE and from 2 to 12 M9K, timing met at 96 MHz.
+  Inferring the two blocks as **true dual-port** matters: writing both ports from one always block
+  made Quartus duplicate each RAM, 22 M9K instead of 12.
 
 `$3C00–$3FFF` and `$2200–$27FF` stay free for engine registers: the math unit, the tick counter
 and the mixer's configuration. **T4 took `$3C00-$3C0F`** (rev 0.3, `hx_sys.v`):
@@ -132,6 +135,7 @@ and the mixer's configuration. **T4 took `$3C00-$3C0F`** (rev 0.3, `hx_sys.v`):
 | `$3C00` | R/W | bit 0 = ARMED |
 | `$3C01` | R | bit 0 = a reset disarmed the intercept since it was last armed: a RESET vector fetch, or the SNES clock stopping (the firmware holds the CPU in reset long enough for that). Arming clears it. |
 | `$3C08-$3C0F` | R | the microsecond counter, 64-bit little-endian; reading `$3C08` latches all eight bytes |
+| `$3C10-$3C1B` | R/W | the copy engine (T5): `+0..2` source, `+3..5` destination, `+6..7` length, `+8` spaces (bits 1:0 source, 3:2 destination: 0 PSRAM, 1 scratch, 2 staging), `+9` fill byte, `+A` command (1 copy, 2 fill), `+B` bit 0 busy |
 
 A RESET vector fetch (`$00:FFFC`) clears ARMED, and so does losing the SNES clock. So every reset,
 from any source, boots with the intercept off and reads the ROM's own vectors.
