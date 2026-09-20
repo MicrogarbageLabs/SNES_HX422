@@ -27,7 +27,8 @@
 
 .BASE $00
 .RAMSECTION ".hx_engine_vars" BANK 0 SLOT 1
-hx_eng_stub    dsb 32                    ; start-and-wait, copied here at init
+hx_eng_stub    dsb 192                   ; start-and-wait, copied here at init
+hx_eng_stuck   dsb 1                     ; 1 = a job never reported finished
 .ENDS
 
 .BASE $C0
@@ -40,6 +41,21 @@ hx_eng_stub    dsb 32                    ; start-and-wait, copied here at init
 .accu 8
 .index 16
 hx_eng_stub_src:
+        ; Say we got here at all: pure blue. CGRAM only takes during
+        ; blanking, so wait for vblank first -- writing it mid-frame
+        ; simply does nothing, which cost a cart run to learn.
+        pha
+-       lda.l $004212
+        bmi -
+-       lda.l $004212
+        bpl -
+        lda #0
+        sta.l $002121
+        lda #$00
+        sta.l $002122
+        lda #$7C
+        sta.l $002122
+        pla
         sta.l HX_E_CMD                   ; start it
         ldy #8                           ; watchdog: a full 64 KB job is ~3 ms
 hx_eng_outer:
@@ -52,7 +68,70 @@ hx_eng_inner:
         bne hx_eng_inner
         dey
         bne hx_eng_outer
+
+        ; The engine never said it was finished. Returning to ROM now would
+        ; run straight into whatever it is doing to the PSRAM bus, so stay
+        ; here in WRAM and say so: a pure blue screen, frozen.
+        lda #1
+        sta.l hx_eng_stuck
+-       lda.l $004212                    ; wait for vblank to touch CGRAM
+        bmi -
+-       lda.l $004212
+        bpl -
+        lda #0
+        sta.l $002121
+        lda #$1F
+        sta.l $002122
+        lda #$7C
+        sta.l $002122                    ; magenta: never reported finished
+-       bra -
+
 hx_eng_done:
+        lda #0
+        sta.l hx_eng_stuck
+
+        ; The engine says it has finished. Before returning to ROM, prove
+        ; the PSRAM bus really is the SNES's again by reading a known
+        ; marker out of it: returning into a bus the engine still holds
+        ; means fetching garbage, which looks like a crash with no clue
+        ; attached. hx_rom_mark is "HXOK" in ROM (release.asm).
+        ldy #16
+hx_eng_bouter:
+        ldx #0
+hx_eng_binner:
+        rep #$20
+.accu 16
+        lda.l hx_rom_mark
+        cmp #$5848                       ; "HX"
+        bne hx_eng_notyet
+        lda.l hx_rom_mark+2
+        cmp #$4B4F                       ; "OK"
+        beq hx_eng_back
+hx_eng_notyet:
+        sep #$20
+.accu 8
+        dex
+        bne hx_eng_binner
+        dey
+        bne hx_eng_bouter
+
+        ; It never came back: say so and stay here rather than run garbage.
+-       lda.l $004212
+        bmi -
+-       lda.l $004212
+        bpl -
+        lda #0
+        sta.l $002121
+        lda #$FF
+        sta.l $002122
+        lda #$7F
+        sta.l $002122                    ; white: the bus never came back
+-       bra -
+
+.accu 16
+hx_eng_back:
+        sep #$20
+.accu 8
         rtl
 hx_eng_stub_end:
 
