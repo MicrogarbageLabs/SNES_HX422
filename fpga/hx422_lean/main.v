@@ -97,7 +97,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd5;    // 0.3 T4 system block; 0.4 armed-at-reset fix; 0.5 T5 copy engine, scratch, staging
+localparam [7:0] HX422_REV_MINOR = 8'd6;    // 0.5 T5 engine; 0.6 engine PSRAM write strobe + OE gating
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -390,7 +390,10 @@ end
 assign ROM_1CE  = ROM_ADDR22;
 assign ROM_2CE  = ~ROM_ADDR22;
 assign ROM_ZZ   = 1'b1;
-assign ROM_OE   = 1'b0;     // always on; WE overrides for writes
+// Always on, as stock has it, except while the engine drives the bus for
+// a write: otherwise the chip drives its output into the FPGA's data for
+// the setup and hold cycles either side of the write strobe.
+assign ROM_OE   = ENG_DRIVE;
 
 reg MCU_WRITE_1; always @(posedge CLK2) MCU_WRITE_1 <= MCU_WRITE;
 
@@ -405,13 +408,13 @@ wire ROM_DRIVE = SD_DMA_TO_ROM ? ~MCU_WRITE_1
 
 // The engine writes whole 16-bit words, so it drives both lanes at once.
 wire ENG_DRIVE = ENG_ACTIVE & ENG_WE;
-assign ROM_DATA[7:0]  = ENG_DRIVE ? ENG_WDATA[15:8]
+assign ROM_DATA[7:0]  = ENG_DRIVE ? ENG_ROM_DOUT[7:0]
                       : (ROM_ADDR0 & ROM_DRIVE)  ? ROM_DOUT : 8'bZ;
-assign ROM_DATA[15:8] = ENG_DRIVE ? ENG_WDATA[7:0]
+assign ROM_DATA[15:8] = ENG_DRIVE ? ENG_ROM_DOUT[15:8]
                       : (~ROM_ADDR0 & ROM_DRIVE) ? ROM_DOUT : 8'bZ;
 
 assign ROM_WE = SD_DMA_TO_ROM ? MCU_WRITE
-              : ENG_ACTIVE ? ~ENG_WE
+              : ENG_ACTIVE ? ENG_ROM_WE_N
               : (ROM_HIT & IS_WRITABLE & SNES_CPU_CLK) ? SNES_WRITE
               : MCU_WE_HIT ? 1'b0
               : 1'b1;
@@ -426,8 +429,9 @@ wire  [7:0] eng_dout;
 wire        ENG_REQ, ENG_WE;
 wire [23:0] ENG_ADDR;
 wire [15:0] ENG_WDATA;
-reg  [15:0] ENG_RDATA;
-reg         ENG_ACK = 1'b0;
+wire [15:0] ENG_RDATA_W;
+wire        ENG_ACK_W;
+wire        ENG_ACTIVE;
 wire        ENG_HIT = SCRATCH_HIT | STAGE_HIT | EREG_HIT;
 
 hx_engine eng (
@@ -445,39 +449,29 @@ hx_engine eng (
   .psram_we(ENG_WE),
   .psram_addr(ENG_ADDR),
   .psram_wdata(ENG_WDATA),
-  .psram_rdata(ENG_RDATA),
-  .psram_ack(ENG_ACK),
+  .psram_rdata(ENG_RDATA_W),
+  .psram_ack(ENG_ACK_W),
   .busy(ENG_BUSY)
 );
 
-// The engine's PSRAM accesses, one 16-bit word at a time, with the same
-// cycle length the MCU slots use. It holds the bus while it runs, as the
-// SD DMA does, so a game runs it inside a release (T6 adds sharing).
-localparam E_IDLE = 2'd0, E_RUN = 2'd1, E_ACK = 2'd2;
-reg [1:0] ENG_ST = E_IDLE;
-reg [3:0] ENG_DELAYr;
-reg       ENG_ACTIVE = 1'b0;
-always @(posedge CLK2) begin
-  ENG_ACK <= 1'b0;
-  case (ENG_ST)
-    E_IDLE: if (ENG_REQ & ~SD_DMA_TO_ROM) begin
-              ENG_ACTIVE  <= 1'b1;
-              ENG_DELAYr  <= ROM_CYCLE_LEN;
-              ENG_ST      <= E_RUN;
-            end
-    E_RUN:  if (ENG_DELAYr == 0) begin
-              // lanes: byte P (even) is ROM_DATA[15:8], byte P+1 is [7:0]
-              ENG_RDATA  <= {ROM_DATA[7:0], ROM_DATA[15:8]};
-              ENG_ACTIVE <= 1'b0;
-              ENG_ACK    <= 1'b1;
-              ENG_ST     <= E_ACK;
-            end else begin
-              ENG_DELAYr <= ENG_DELAYr - 4'd1;
-            end
-    E_ACK:  if (~ENG_REQ) ENG_ST <= E_IDLE;     // one access per request
-    default: ENG_ST <= E_IDLE;
-  endcase
-end
+// The engine's PSRAM accesses: its own module, so the handshake, the byte
+// lanes and the cycle timing can be simulated (tb/hx_eng_psram_tb.v).
+wire [15:0] ENG_ROM_DOUT;
+wire        ENG_ROM_WE_N;
+
+hx_eng_psram #(.CYCLE_LEN(ROM_CYCLE_LEN)) eng_psram (
+  .clk(CLK2),
+  .blocked(SD_DMA_TO_ROM),
+  .req(ENG_REQ),
+  .we(ENG_WE),
+  .wdata(ENG_WDATA),
+  .rdata(ENG_RDATA_W),
+  .ack(ENG_ACK_W),
+  .active(ENG_ACTIVE),
+  .rom_data_in(ROM_DATA),
+  .rom_data_out(ENG_ROM_DOUT),
+  .rom_we_n(ENG_ROM_WE_N)
+);
 
 // ---- system block (T4): ISR/vector BRAM, armed intercept, tick counter ------
 wire       SYS_HIT, VEC_HIT, SYS_ARMED;

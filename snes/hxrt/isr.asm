@@ -106,6 +106,8 @@ hx_isr_src:
         lda #$1801                       ; A -> B, two registers, to $2118
         sta.l $004300
         lda.l hx_stage_src
+        clc
+        adc #$6000                       ; the staging window's base in bank $30
         sta.l $004302
         lda.l hx_stage_len
         sta.l $004305
@@ -330,6 +332,10 @@ hx_isr_install:
         sta.l hx_waiting
         sta.l hx_in_release
         sta.l hx_nmi_cb_on
+        ; RAM comes up with whatever was in it. A stray 1 here would have
+        ; the handler DMA a garbage length from the staging window into
+        ; VRAM every single vblank.
+        sta.l hx_stage_ready
 
         ldx #0
 -       lda.l hx_isr_src,x
@@ -355,6 +361,19 @@ hx_isr_install:
         bne -
         sep #$20
 .accu 8
+        ; The OAM image goes up at every waited vblank, so it can't start
+        ; as whatever was in RAM: park every sprite off the bottom.
+        lda #$F0
+        ldx #0
+-       sta.l hx_oam,x
+        inx
+        cpx #512
+        bne -
+        lda #$55                         ; high table: X bit 8 set, small
+-       sta.l hx_oam,x
+        inx
+        cpx #544
+        bne -
 
         lda #1
         sta.l HX_REG_ARMED

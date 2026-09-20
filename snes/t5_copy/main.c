@@ -48,21 +48,24 @@ static u8 tile_of(char c) {
 }
 
 static void step(u16 row, const char *label, u16 ok) {
-    tm_print(1, row, label);
     if (ok) {
-        tm_print(22, row, "OK");
+        tm_print(18, row, "OK");
     } else {
-        tm_print(22, row, "NO");
+        tm_print(18, row, "NO");
         fails++;
     }
 }
 
-static void value(u16 row, u16 v) { tm_hex16(26, row, v); }
+static void value(u16 row, u16 v) { tm_hex16(21, row, v); }
+
+/* Shown top right before each phase starts, so a phase that never
+ * finishes is named by the number still on screen. */
+static void phase(u16 n) { tm_print(1, 2, "PHASE"); tm_hex8(7, 2, n); }
 
 static void frame(void) {
     hx_wait_vblank();
     frame_count++;
-    tm_hex16(25, 1, frame_count);
+    tm_hex16(11, 2, frame_count);
 }
 
 int main(void) {
@@ -72,8 +75,8 @@ int main(void) {
 
     tm_setup();
     tm_print(1, 1, "HX422 T5 COPY ENGINE");
-    if (!hx_sig_ok || hx_core_rev < 5) {
-        tm_print(1, 3, "NEEDS LEAN CORE 0 5 STOPPED");
+    if (!hx_sig_ok || hx_core_rev < 6) {
+        tm_print(1, 3, "NEEDS LEAN CORE 0 6 STOPPED");
         tm_print(1, 4, "CORE REV");
         tm_dec2(10, 4, hx_core_rev);
         tm_screen_on();
@@ -81,13 +84,31 @@ int main(void) {
     }
     tm_print(1, 3, "CORE REV");
     tm_dec2(10, 3, hx_core_rev);
+    /* Every label first, so a step that never finishes is the one with no
+     * verdict beside it. */
+    tm_print(1, 5, "PSRAM TO SCRATCH");
+    tm_print(1, 6, "SCRATCH TO PSRAM");
+    tm_print(1, 7, "FILL PSRAM");
+    tm_print(1, 8, "PSRAM TO STAGING");
+    tm_print(1, 9,  "PLAIN RELEASE");
+    tm_print(1, 11, "UPLOAD IN RELEASE");
+    tm_print(1, 12, "VRAM READBACK");
+    tm_print(1, 4, "SEEDING");
     tm_screen_on();
 
     /* ---- seed PSRAM from the 65816 (writes are allowed up here) ---- */
+    phase(1);
     for (i = 0; i < LEN; i++) seed[i] = pat(i);
+    e = 0;
+    for (i = 0; i < LEN; i++) if (seed[i] != pat(i)) e++;
+    tm_print(9, 4, "OK");
+    tm_hex16(12, 4, e);
+    if (e) fails++;
 
     /* ---- PSRAM -> scratch ---- */
     for (i = 0; i < LEN; i++) HX_SCRATCH_MEM[i] = 0xEE;
+    tm_print(17, 4, "SCR OK");
+    phase(2);
     hx_copy(HX_SCRATCH, 0UL, HX_PSRAM, P_SEED, LEN);
     e = 0;
     for (i = 0; i < LEN; i++) if (HX_SCRATCH_MEM[i] != pat(i)) e++;
@@ -99,6 +120,7 @@ int main(void) {
 
     /* ---- scratch -> PSRAM ---- */
     for (i = 0; i < LEN; i++) back[i] = 0;
+    phase(3);
     hx_copy(HX_PSRAM, P_BACK, HX_SCRATCH, 0UL, LEN);
     e = 0;
     for (i = 0; i < LEN; i++) if (back[i] != edited(i)) e++;
@@ -107,6 +129,7 @@ int main(void) {
 
     /* ---- fill straight into PSRAM ---- */
     for (i = 0; i < FILL_LEN + 2; i++) fill[i] = 0;
+    phase(4);
     hx_fill(HX_PSRAM, P_FILL, 0xA5, FILL_LEN);
     e = 0;
     for (i = 0; i < FILL_LEN; i++) if (fill[i] != 0xA5) e++;
@@ -119,6 +142,7 @@ int main(void) {
         map[i * 2]     = (i < 23) ? tile_of(line[i]) : 0;
         map[i * 2 + 1] = 0;                  /* palette 0, no flip */
     }
+    phase(5);
     hx_copy(HX_STAGE, 0UL, HX_PSRAM, P_MAP, COLS * 2);
     e = 0;
     for (i = 0; i < COLS * 2; i++) if (HX_STAGE_MEM[i] != map[i]) e++;
@@ -127,12 +151,34 @@ int main(void) {
 
     /* ---- the handler uploads it mid-release ---- */
     tm_print(1, 10, "WATCH ROW 20 WHILE BLUE");
-    for (i = 0; i < 60; i++) frame();
+    for (i = 0; i < 30; i++) frame();
+
+    /* A plain release first, with nothing armed: if this one hangs, the
+     * staged upload has nothing to do with it. */
+    phase(6);
+    hx_release_hold(1000);
+    step(9, "PLAIN RELEASE", hx_cmd_status == 0);
+    value(9, hx_cmd_status);
+    for (i = 0; i < 30; i++) frame();
+
+    phase(7);
     hx_stage_upload(ROW * COLS, 0, COLS * 2);
+    for (i = 0; i < 4; i++) frame();          /* the upload lands here */
+    phase(8);
     hx_release_hold(2000);
     step(11, "UPLOAD IN RELEASE", hx_cmd_status == 0);
+    value(11, hx_cmd_status);
+
+    /* The result for everything that doesn't depend on reading VRAM back.
+     * The row appearing on screen mid-release is the real gate; the
+     * readback below is a convenience, so it comes after the verdict. */
+    phase(9);
+    tm_print(1, 14, fails ? "T5 FAIL" : "T5 PASS");
+    if (fails) tm_hex16(9, 14, fails);
+    for (i = 0; i < 30; i++) frame();
 
     /* ---- read VRAM back and check what landed ---- */
+    phase(10);
     REG_INIDISP = 0x8F;                      /* forced blank: VRAM is ours */
     REG_VMAIN = 0x80;
     REG_VMADD = ROW * COLS;
@@ -145,9 +191,9 @@ int main(void) {
         if (lo != map[i * 2] || hi != map[i * 2 + 1]) e++;
     }
     REG_INIDISP = 0x0F;
+    phase(11);
     step(12, "VRAM READBACK", e == 0);
     value(12, e);
-
     tm_print(1, 14, fails ? "T5 FAIL" : "T5 PASS");
     if (fails) tm_hex16(9, 14, fails);
 

@@ -343,3 +343,22 @@ timing met at 96 MHz (+0.148 ns). Testbenches, with ten negative controls:
 holds the bus. `STAGED DURING A RELEASE` must appear on row 20 **while it is still blue**. That is
 the vblank handler uploading from fabric with PSRAM gone, which is what the frame schedule
 depends on.
+
+**T5's first cart runs: the engine's PSRAM writes.** The ROM stopped partway with the release
+stub's blue backdrop still up, and no test-ROM change moved it. T4 passing on the same core showed
+the core's basics were fine, which narrowed it to the engine. Simulating the engine against a
+model of the actual PSRAM chips (`tb/hx_eng_psram_tb.v`, the grant logic pulled out into
+`hx_eng_psram.v` so it could be tested at all) found two real faults, invisible to the engine's own
+testbench because its memory port is ideal:
+
+- **The write strobe covered the whole access,** dropping with the address and data together. A
+  real part needs the address set up before the strobe and the data held after it, and a strobe
+  that is already low while the address changes writes to whatever address went before — including
+  the game's own code in PSRAM, which is why the crash came later and looked unrelated. The stock
+  core avoids this by driving MCU write data one state longer than its strobe.
+- **The chips' output enable was tied low,** so during an engine write the PSRAM drove the data bus
+  against the FPGA. It is now gated off while the engine writes.
+
+Core **rev 0.6** has both. Two lessons for the harness itself: a negative control that fails to
+apply or to compile looks exactly like one that was caught, and an ideal memory model hides every
+bus-timing fault. `run-tb.sh` now checks that each mutant changes its file and builds.
