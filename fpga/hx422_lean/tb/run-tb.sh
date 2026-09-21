@@ -62,6 +62,10 @@ mutant engine "staging decode ignores the bank" "s#(addr_q\[21:16\] == 6.h30) & 
 mutant eng_psram "write strobe covers the whole access (the T5 cart bug)" "s#(delay != CYCLE_LEN) & (delay != 4.d0)#1'b1#"
 mutant eng_psram "write lanes not swapped" "s#assign rom_data_out = {wdata\[7:0\], wdata\[15:8\]};#assign rom_data_out = wdata;#"
 mutant eng_psram "read lanes not swapped"  "s#{rom_data_in\[7:0\], rom_data_in\[15:8\]}#rom_data_in#"
+# T6: the arbiter
+mutant eng_psram "starts without waiting for a free slot"  "s#req & slot & ~blocked#req \& ~blocked#"
+mutant eng_psram "ignores the SD DMA seizing the bus"      "s#E_RUN:  if (blocked)#E_RUN:  if (1'b0)#"
+mutant eng_psram "acks an access the SD DMA interrupted"   "s#aborts_o <= ~aborts_o;#ack <= 1'b1;#"
 
 rm -rf "$T"
 [ "$bad" -eq 0 ] && echo "TB PASS: directed tests + negative controls" || { echo "TB FAIL"; exit 1; }

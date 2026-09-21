@@ -3,7 +3,9 @@
 //  hx_eng_psram.v — the copy engine's PSRAM accesses (T5).
 //
 //  One 16-bit word per request, with the same cycle length the MCU slots
-//  use. The engine holds the bus while it runs, as the SD DMA does.
+//  use. Since T6 an access starts only in a slot the SNES is not using,
+//  so the engine shares PSRAM with a 65816 running from it; the SD DMA
+//  still seizes everything, and an access it interrupts is retried.
 //
 //  Byte lanes, as the rest of the core has them: byte P with P[0] = 0 is
 //  ROM_DATA[15:8] and P[0] = 1 is ROM_DATA[7:0]. The engine works in
@@ -19,7 +21,9 @@ module hx_eng_psram #(
   parameter [3:0] CYCLE_LEN = 4'd7
 ) (
   input             clk,
-  input             blocked,       // something with higher priority owns PSRAM
+  input             slot,          // a PSRAM cycle the SNES is not using (T6)
+  input             blocked,       // the SD DMA has seized the whole bus
+  output reg        aborts_o,      // an access the SD DMA interrupted (debug)
   // engine side
   input             req,
   input             we,
@@ -38,20 +42,31 @@ module hx_eng_psram #(
   reg [3:0] delay;
 
   initial begin
-    active = 1'b0;
-    ack    = 1'b0;
-    rdata  = 16'h0000;
+    active   = 1'b0;
+    ack      = 1'b0;
+    rdata    = 16'h0000;
+    aborts_o = 1'b0;
   end
 
   always @(posedge clk) begin
     ack <= 1'b0;
     case (st)
-      E_IDLE: if (req & ~blocked) begin
+      // T6: only in a slot the SNES is not using, so the engine runs
+      // alongside a 65816 executing from PSRAM instead of taking the bus.
+      E_IDLE: if (req & slot & ~blocked) begin
                 active <= 1'b1;
                 delay  <= CYCLE_LEN;
                 st     <= E_RUN;
               end
-      E_RUN:  if (delay == 0) begin
+      E_RUN:  if (blocked) begin
+                // The SD DMA seized the bus mid-access. Drop it and let the
+                // request stand: re-reading, or re-writing the same word to
+                // the same address, costs nothing and is what makes the
+                // retry safe even if the strobe had already fired.
+                active   <= 1'b0;
+                aborts_o <= ~aborts_o;
+                st       <= E_IDLE;
+              end else if (delay == 0) begin
                 rdata  <= {rom_data_in[7:0], rom_data_in[15:8]};
                 active <= 1'b0;
                 ack    <= 1'b1;

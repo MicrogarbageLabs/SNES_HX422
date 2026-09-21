@@ -97,7 +97,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd6;    // 0.5 T5 engine; 0.6 engine PSRAM write strobe + OE gating
+localparam [7:0] HX422_REV_MINOR = 8'd7;    // 0.6 engine PSRAM timing; 0.7 T6 free-slot arbiter, yields to SD DMA
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -324,6 +324,11 @@ always @(posedge CLK2) begin
 end
 wire free_slot = (SNES_cycle_end | free_strobe) & ~SD_DMA_TO_ROM;
 
+// Declared here because the MCU slot machine below has to see the engine:
+// the two share the same free slots, and the MCU keeps priority (T6).
+wire ENG_ACTIVE;
+wire ENG_ABORTS;
+
 // SNES "dead" (held in reset, no CPU clock): let the MCU use every slot
 reg [17:0] SNES_DEAD_CNTr = 0;
 reg        SNES_DEADr = 1;
@@ -358,7 +363,7 @@ always @(posedge CLK2) begin
   case (STATE)
     ST_IDLE: begin
       STATE <= ST_IDLE;
-      if (free_slot | SNES_DEADr) begin
+      if ((free_slot | SNES_DEADr) & ~ENG_ACTIVE) begin
         if (MCU_RD_PENDr) begin
           STATE <= ST_MCU_RD_ADDR;
           ST_MEM_DELAYr <= ROM_CYCLE_LEN;
@@ -407,7 +412,9 @@ wire ROM_DRIVE = SD_DMA_TO_ROM ? ~MCU_WRITE_1
                : (SNES_WR_ROM | MCU_WR_HIT);
 
 // The engine writes whole 16-bit words, so it drives both lanes at once.
-wire ENG_DRIVE = ENG_ACTIVE & ENG_WE;
+// Gated on the SD DMA too: the engine takes a cycle to abort, and without
+// this it would drive the data bus against the DMA for that cycle.
+wire ENG_DRIVE = ENG_ACTIVE & ENG_WE & ~SD_DMA_TO_ROM;
 assign ROM_DATA[7:0]  = ENG_DRIVE ? ENG_ROM_DOUT[7:0]
                       : (ROM_ADDR0 & ROM_DRIVE)  ? ROM_DOUT : 8'bZ;
 assign ROM_DATA[15:8] = ENG_DRIVE ? ENG_ROM_DOUT[15:8]
@@ -431,7 +438,6 @@ wire [23:0] ENG_ADDR;
 wire [15:0] ENG_WDATA;
 wire [15:0] ENG_RDATA_W;
 wire        ENG_ACK_W;
-wire        ENG_ACTIVE;
 wire        ENG_HIT = SCRATCH_HIT | STAGE_HIT | EREG_HIT;
 
 hx_engine eng (
@@ -459,9 +465,16 @@ hx_engine eng (
 wire [15:0] ENG_ROM_DOUT;
 wire        ENG_ROM_WE_N;
 
+// The engine shares PSRAM with the running SNES from T6: it may start an
+// access only in a free slot, and only when the MCU has nothing pending,
+// so the firmware's own accesses keep their timing.
+wire ENG_SLOT = free_slot & ~MCU_RD_PENDr & ~MCU_WR_PENDr & (STATE == ST_IDLE);
+
 hx_eng_psram #(.CYCLE_LEN(ROM_CYCLE_LEN)) eng_psram (
   .clk(CLK2),
+  .slot(ENG_SLOT),
   .blocked(SD_DMA_TO_ROM),
+  .aborts_o(ENG_ABORTS),
   .req(ENG_REQ),
   .we(ENG_WE),
   .wdata(ENG_WDATA),

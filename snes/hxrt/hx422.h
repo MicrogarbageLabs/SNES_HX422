@@ -110,8 +110,8 @@ u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for m
  *  Spaces: PSRAM, the 2 KB scratch, and the 8 KB staging window. PSRAM
  *  addresses and lengths round down to even; the two blocks are byte
  *  addressed. Both calls block until the engine is done, and a job that
- *  touches PSRAM runs with the 65816 parked in WRAM, so it must not be
- *  called from an interrupt.
+ *  touches PSRAM used to run with the 65816 parked; since rev 0.7 it
+ *  shares the bus instead.
  */
 #define HX_PSRAM    0
 #define HX_SCRATCH  1
@@ -119,6 +119,18 @@ u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for m
 
 void hx_copy(u16 dst_space, u32 dst, u16 src_space, u32 src, u16 len);
 void hx_fill(u16 dst_space, u32 dst, u16 value, u16 len);
+
+/* Since core rev 0.7 (T6) the engine takes only PSRAM cycles the SNES is
+ * not using, so these can be called at any time, with the 65816 running
+ * from PSRAM: no release, no parking. It yields to the ARM's SD DMA and
+ * retries whatever that interrupts.
+ *
+ * The _start forms return as soon as the job is running, so a frame can
+ * set a copy going and do something else until hx_engine_busy() clears. */
+void hx_copy_start(u16 dst_space, u32 dst, u16 src_space, u32 src, u16 len);
+void hx_fill_start(u16 dst_space, u32 dst, u16 value, u16 len);
+u16  hx_engine_busy(void);
+extern u8 hx_eng_stuck;        /* 1 = a job never reported finished */
 
 /* The 65816 can read and write both blocks directly, at any time,
  * including during a release: they are fabric, not PSRAM. */

@@ -33,10 +33,63 @@ module hx_eng_psram_tb;
                  .psram_ack(e_ack), .busy(busy));
 
   wire [15:0] ROM_DATA;
-  hx_eng_psram grant (.clk(clk), .blocked(1'b0), .req(e_req), .we(e_we),
+  wire        e_aborts;
+  reg         slot = 0;
+  reg         sd_dma = 0;
+  hx_eng_psram grant (.clk(clk), .slot(slot), .blocked(sd_dma),
+                      .aborts_o(e_aborts), .req(e_req), .we(e_we),
                       .wdata(e_wdata), .rdata(e_rdata), .ack(e_ack),
                       .active(e_active), .rom_data_in(ROM_DATA),
                       .rom_data_out(eng_rom_dout), .rom_we_n(eng_rom_we_n));
+
+  // ---- a SNES using the bus, as main.v presents it (T6) ----
+  // A cycle every ~36 clocks (2.68 MHz). Most cycles are the CPU reading
+  // PSRAM, so the engine only gets the tail of each one; one cycle in four
+  // is not a cartridge access at all and is free from its start.
+  integer    cyc = 0, cycn = 0;
+  always @(posedge clk) begin
+    slot <= 1'b0;
+    cyc  <= cyc + 1;
+    if (cyc == 35) begin
+      cyc  <= 0;
+      cycn <= cycn + 1;
+      if (!sd_dma) slot <= 1'b1;             // cycle end: a free slot
+    end else if (cyc == 2 && (cycn % 4 == 3) && !sd_dma) begin
+      slot <= 1'b1;                          // a whole non-cartridge cycle
+    end
+  end
+
+  // ---- SD DMA bursts, which seize the whole bus ----
+  integer sdcnt = 0;
+  always @(posedge clk) begin
+    sdcnt <= sdcnt + 1;
+    if (sdcnt == 4000) sd_dma <= 1'b1;
+    if (sdcnt == 4600) begin sd_dma <= 1'b0; sdcnt <= 0; end
+  end
+
+  // An access may only begin in a slot the SNES is not using: that is the
+  // whole point of T6, and data alone would not catch losing it.
+  reg act_d = 0, slot_d = 0;
+  always @(posedge clk) begin
+    slot_d <= slot;
+    act_d  <= e_active;
+    if (e_active & ~act_d & ~slot_d) begin
+      $display("FAIL engine started an access outside a free slot");
+      fails = fails + 1;
+    end
+  end
+
+  // The engine must let go of the bus as soon as the SD DMA takes it. One
+  // cycle of abort latency is allowed (and main.v gates the data drive on
+  // SD_DMA_TO_ROM so even that cycle cannot collide); beyond that is a bug.
+  reg sd_dma_d = 0;
+  always @(posedge clk) begin
+    sd_dma_d <= sd_dma;
+    if (sd_dma & sd_dma_d & e_active) begin
+      $display("FAIL engine still holding the bus during an SD DMA burst");
+      fails = fails + 1;
+    end
+  end
 
   // ---- the address mux, exactly as main.v has it (engine share only) ----
   wire        ROM_ADDR0  = e_active ? 1'b0 : 1'b0;
