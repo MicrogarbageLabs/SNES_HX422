@@ -1,0 +1,148 @@
+`timescale 1 ns / 1 ns
+// ============================================================
+//  hx_dac.v — the DAC output stage and a test tone (T7).
+//
+//  The serial side follows stock sd2snes's dac.v, which is what the board's
+//  DAC expects: from the 96 MHz clock, MCLK = clk/8 (12 MHz), LRCK = clk/512
+//  (187.5 kHz) and SCLK = clk/16, with 16 bits per channel shifted out most
+//  significant bit first and reloaded on each LRCK edge. Stock upsamples
+//  44.1 kHz to that rate through a CIC; a source running natively at
+//  187.5 kHz needs none of that.
+//
+//  sample_req pulses once per frame, at the point where the next pair is
+//  needed, so the mixer (T8) can feed this stage instead of the tone.
+//
+//  Tone registers, $3C20-$3C27 in banks with A22 = 0:
+//    +0  control: bit 0 enable, bit 1 waveform (0 square, 1 triangle)
+//    +1  volume, 0-255, scales the amplitude
+//    +2..3  left phase increment: frequency = inc * 187500 / 65536
+//    +4..5  right phase increment; 0 means "same as left"
+//    +6  channel enables: bit 0 left, bit 1 right (so stereo wiring shows)
+//
+//  Public domain (CC0). No warranty.
+// ============================================================
+module hx_dac (
+  input             clk,           // CLK2, 96 MHz
+
+  // ---- SNES bus ----
+  input      [23:0] addr_q,
+  input             wr_end,
+  input       [7:0] din,
+  output            dreg_hit,
+  output reg  [7:0] dout,
+
+  // ---- to the DAC ----
+  output            mclk_out,
+  output            lrck_out,
+  output            sclk_out,
+  output            sdout
+);
+
+  // ---- decode: $3C20-$3C2F ----
+  assign dreg_hit = ~addr_q[22] & (addr_q[15:4] == 12'h3C2);
+  wire [3:0] reg_a = addr_q[3:0];
+  wire reg_wr = wr_end & dreg_hit;
+
+  reg [7:0] r_ctrl = 8'h00, r_vol = 8'h40, r_chan = 8'h03;
+  reg [15:0] r_inc_l = 16'd154, r_inc_r = 16'd0;   // ~440 Hz
+  always @(posedge clk) begin
+    if (reg_wr) begin
+      case (reg_a)
+        4'h0: r_ctrl        <= din;
+        4'h1: r_vol         <= din;
+        4'h2: r_inc_l[7:0]  <= din;
+        4'h3: r_inc_l[15:8] <= din;
+        4'h4: r_inc_r[7:0]  <= din;
+        4'h5: r_inc_r[15:8] <= din;
+        4'h6: r_chan        <= din;
+        default: ;
+      endcase
+    end
+  end
+
+  always @* begin
+    case (reg_a)
+      4'h0:    dout = r_ctrl;
+      4'h1:    dout = r_vol;
+      4'h2:    dout = r_inc_l[7:0];
+      4'h3:    dout = r_inc_l[15:8];
+      4'h4:    dout = r_inc_r[7:0];
+      4'h5:    dout = r_inc_r[15:8];
+      4'h6:    dout = r_chan;
+      default: dout = 8'h00;
+    endcase
+  end
+
+  // ---- clocks, as stock divides them ----
+  reg [10:0] cnt = 11'h400;
+  wire mclk = cnt[2];
+  wire lrck = cnt[8];
+  wire sclk = cnt[3];
+
+  reg [2:0] mclk_sreg = 0, lrck_sreg = 0;
+  reg [1:0] sclk_sreg = 0;
+  assign mclk_out = ~mclk_sreg[2];
+  assign lrck_out = lrck_sreg[2];
+  assign sclk_out = sclk_sreg[1];
+
+  wire lrck_rising  = ({lrck_sreg[0], lrck} == 2'b01);
+  wire lrck_falling = ({lrck_sreg[0], lrck} == 2'b10);
+  wire sclk_falling = ({sclk_sreg[0], sclk} == 2'b10);
+
+  always @(posedge clk) begin
+    cnt       <= cnt + 11'd1;
+    mclk_sreg <= {mclk_sreg[1:0], mclk};
+    lrck_sreg <= {lrck_sreg[1:0], lrck};
+    sclk_sreg <= {sclk_sreg[0], sclk};
+  end
+
+  // ---- the tone: one phase accumulator per channel, stepped per frame ----
+  reg [15:0] phase_l = 0, phase_r = 0;
+  wire [15:0] inc_r_eff = (r_inc_r == 16'd0) ? r_inc_l : r_inc_r;
+
+  // square from the top bit; triangle by folding the top two bits
+  function signed [15:0] wave(input [15:0] phase, input is_tri);   // 'tri' is a keyword
+    reg [15:0] mag;
+    begin
+      if (!is_tri) begin
+        wave = phase[15] ? -16'sd8192 : 16'sd8192;
+      end else begin
+        mag  = phase[14] ? (16'd16383 - {2'b0, phase[13:0]}) : {2'b0, phase[13:0]};
+        wave = phase[15] ? -$signed(mag) : $signed(mag);
+      end
+    end
+  endfunction
+
+  wire signed [15:0] raw_l = wave(phase_l, r_ctrl[1]);
+  wire signed [15:0] raw_r = wave(phase_r, r_ctrl[1]);
+
+  // volume: a plain 8-bit scale, and silence unless enabled
+  wire signed [23:0] scaled_l = raw_l * $signed({1'b0, r_vol});
+  wire signed [23:0] scaled_r = raw_r * $signed({1'b0, r_vol});
+  wire signed [15:0] samp_l = (r_ctrl[0] & r_chan[0]) ? scaled_l[23:8] : 16'sd0;
+  wire signed [15:0] samp_r = (r_ctrl[0] & r_chan[1]) ? scaled_r[23:8] : 16'sd0;
+
+  // one frame per LRCK period: step the phases at its rising edge
+  always @(posedge clk) begin
+    if (lrck_rising) begin
+      phase_l <= phase_l + r_inc_l;
+      phase_r <= phase_r + inc_r_eff;
+    end
+  end
+
+  // ---- the shifter, as stock has it ----
+  reg [15:0] smpshift = 0;
+  reg        sdout_reg = 0;
+  assign sdout = sdout_reg;
+
+  always @(posedge clk) begin
+    if (sclk_falling) begin
+      sdout_reg <= smpshift[15];
+      if (lrck_rising | lrck_falling)
+        smpshift <= lrck ? samp_l : samp_r;
+      else
+        smpshift <= {smpshift[14:0], 1'b0};
+    end
+  end
+
+endmodule

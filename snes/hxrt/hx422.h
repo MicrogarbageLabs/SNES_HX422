@@ -156,6 +156,23 @@ extern u8 hx_eng_stuck;        /* 1 = a job never reported finished */
  * uses channel 7); a game's own HDMA must leave both alone. */
 void hx_stage_upload(u16 vram_word, u16 stage_off, u16 len);
 
+/* ---- audio output (T7, core rev 0.11+) ----
+ *  The console keeps its audio output muted, cartridge audio included,
+ *  until the APU's DSP is brought up. hx_apu_init uploads a tiny SPC
+ *  program that unmutes it and then idles; nothing else uses the APU.
+ *  It blocks until the APU answers, so call it once at start-up.
+ */
+void hx_apu_init(void);
+
+/*  The tone generator feeding the DAC. Frequency = inc * 187500 / 65536,
+ *  so 154 is about 440 Hz. The two channels take separate increments, so
+ *  a different note each side proves the stereo wiring. */
+#define HX_DAC_CTRL   (*(volatile u8 *)0x003C20)   /* b0 on, b1 triangle */
+#define HX_DAC_VOL    (*(volatile u8 *)0x003C21)
+#define HX_DAC_INC_L  (*(volatile u16 *)0x003C22)
+#define HX_DAC_INC_R  (*(volatile u16 *)0x003C24)  /* 0 = same as left */
+#define HX_DAC_CHAN   (*(volatile u8 *)0x003C26)   /* b0 left, b1 right */
+
 /* ---- clock, published once a second ---- */
 void hx_time_poll(void);
 

@@ -441,3 +441,45 @@ never met. The stub now waits for the ARM's progress byte to reach stage 3 (seek
 before setting the engine going. A pass that never exercises the contested path is worth saying out
 loud rather than banking.
 
+
+## Running the T7 tone (lean core rev 0.11)
+
+T7 is the audio output stage: `fpga/hx422_lean/hx_dac.v` drives the board's DAC directly, with a
+tone generator feeding it. The serial side follows stock's `dac.v`, which is what the DAC expects
+— from the 96 MHz clock, MCLK = clk/8, LRCK = clk/512 (187.5 kHz), 16 bits per channel reloaded on
+each LRCK edge, bit clock left unconnected as stock leaves it. Stock upsamples 44.1 kHz to that
+rate through a CIC; a source running natively at 187.5 kHz needs none of that, which is how the
+mixer will feed this stage at T8. Core **rev 0.11**: 1,852 LE, 12 M9K, 4 multipliers, timing met.
+
+**The console mutes cartridge audio until the APU is awake.** That is HX-421's lesson and it costs
+a day if you forget it: the SNES keeps its audio output muted, the cart's audio input included,
+until the APU's DSP is brought up. `snes/hxrt/apu.asm` uploads a 20-byte SPC-700 program that
+clears the DSP's mute and soft-reset bits, sets both main volumes to maximum and then idles.
+Nothing else ever uses the APU. The handshake is HX-421's verified routine ported to wla-65816;
+note that LDX and LDY have no long-addressing form, so it sets the data bank to `$00` instead.
+
+Tone registers, `$3C20-$3C26`: control (enable, waveform), volume, a phase increment per channel
+(frequency = inc × 187500 / 65536, so 154 ≈ 440 Hz) and channel enables.
+
+`.\snes\build-rom.ps1 -Project t7_tone` builds `hx422_t7.sfc`.
+
+1. Copy `build\sd\sd2snes\fpga_hx422.bi3` (rev 0.11) into `/sd2snes/`. Firmware unchanged.
+2. Copy `hx422_t7.sfc` anywhere browsable, cold-boot and run it **with the TV's sound up**.
+
+It is a listening test, so it is interactive:
+
+| Button | |
+|---|---|
+| A | tone on / off |
+| B | square / triangle |
+| Left / Right | 220, 440, 880, 1760 Hz |
+| Up / Down | volume |
+| L / R | left channel only / right channel only |
+| Start | both channels |
+
+**Pass:** the line reads `APU AWAKE`, a tone is audible, A silences and restores it, the note
+changes with Left/Right, and L / R each move the sound to one speaker — that last one proves the
+stereo wiring, not just that something is making noise.
+
+If the screen sticks on `WAKING THE APU`, the APU never answered the upload handshake and nothing
+else has run yet.

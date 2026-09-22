@@ -97,7 +97,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd10;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd11;   // 0.10 release-gated engine; 0.11 T7 DAC output stage + test tone
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -525,19 +525,34 @@ assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
                                : CMD_HIT ? snescmd_dout
                                : (SYS_HIT | VEC_HIT) ? sys_dout
                                : ENG_HIT ? eng_dout
+                               : DREG_HIT ? dac_dout
                                : (ROM_ADDR0 ? ROM_DATA[7:0] : ROM_DATA[15:8]))
                               : 8'bZ;
 
 // transceiver enable (active low): on for cartridge accesses and our
 // register windows, off otherwise so we never fight WRAM or the PPU
-assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | ENG_HIT) & ReadOrWrite_r) ? 1'b0
+assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | ENG_HIT | DREG_HIT) & ReadOrWrite_r) ? 1'b0
                        : (SNES_ROMSEL | (SNES_READ & SNES_WRITE));
 // direction: 1 = FPGA -> SNES, only while the SNES reads
 assign SNES_DATABUS_DIR = ~SNES_READ;
 
 assign SNES_IRQ  = 1'b0;
-assign DAC_MCLK  = 1'b0;
-assign DAC_LRCK  = 1'b0;
-assign DAC_SDOUT = 1'b0;
+
+// ---- audio output stage and the test tone (T7) -----------------------------
+wire       DREG_HIT;
+wire [7:0] dac_dout;
+
+hx_dac dac (
+  .clk(CLK2),
+  .addr_q(ADDR_q),
+  .wr_end(SNES_WR_end),
+  .din(SNES_DATA),
+  .dreg_hit(DREG_HIT),
+  .dout(dac_dout),
+  .mclk_out(DAC_MCLK),
+  .lrck_out(DAC_LRCK),
+  .sclk_out(),             // mk3 leaves the bit clock unconnected, as stock does
+  .sdout(DAC_SDOUT)
+);
 
 endmodule
