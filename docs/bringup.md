@@ -483,3 +483,12 @@ stereo wiring, not just that something is making noise.
 
 If the screen sticks on `WAKING THE APU`, the APU never answered the upload handshake and nothing
 else has run yet.
+
+**Result, 2026-09-22: PASS on the cart.** The tone is audible, the notes differ by ear across the
+four steps, A silences and restores it, B changes the timbre, and L and R each move the sound to
+one speaker — so the stereo wiring is right, not just "something is making noise". The APU
+wake-up took on the first try, which it would not have without the `stz APUIO1` terminator fix.
+
+That closes the audio output path. T8's mixer, whose RTL is already built and co-simulated from
+the HX-421 work, feeds this stage at its native 187.5 kHz instead of the tone generator: the
+`sample_req` pulse in `hx_dac.v` is the seam it hangs on.

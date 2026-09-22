@@ -10,7 +10,7 @@ Experimental successor to the HX-421 (FXPak Pro SNES coprocessor cart).
 ## Starting from `leancore-base`
 
 The tag **`leancore-base`** marks the point where everything needed to *move data* is finished and
-proven on a real FXPak Pro (T0–T6). A different set of engines can be built on top of it without
+proven on a real FXPak Pro (T0–T6), with the audio output stage proven on top of it (T7). A different set of engines can be built on top of it without
 revisiting any of the plumbing:
 
 - an 8 MB fixed map with SNES writes above 512 KB, and a signature served from fabric;
