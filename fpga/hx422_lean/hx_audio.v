@@ -1,0 +1,479 @@
+`timescale 1 ns / 1 ns
+// ============================================================
+//  hx_audio.v — the mixer, its sample queues and the queue filler (T8).
+//
+//  HX-421 let the mixer read PSRAM directly, one access per sample it
+//  needed, scheduled on the SNES's free cycles. That is not available
+//  here: T6 established that an engine access while the 65816 executes
+//  from PSRAM kills the CPU on this core, whatever the slot rule (see
+//  bringup.md). So the mixer never touches PSRAM. It reads a block-RAM
+//  queue per channel, and a filler tops those queues up from PSRAM only
+//  while the 65816 has yielded the bus.
+//
+//  That inverts the usual worry. The mixer runs continuously and cannot
+//  wait for anything; the filler runs in bursts whenever a window opens,
+//  and the queues carry the gap. A queue holds about 1.4 frames, so one
+//  refill window per frame is enough, and there are two: the release,
+//  and the vblank handler, which executes from the ISR block in fabric
+//  and so leaves PSRAM free even when a lagging game skips its release.
+//
+//  Queues: 1,024 samples for channels 0 and 1 (44.1 kHz stream lanes,
+//  23 ms), 512 for the rest (22.05 kHz, 23 ms). 9,216 words, 18 M9K.
+//
+//  Registers, $3C30-$3C4F in banks with A22 = 0. The per-channel block
+//  addresses whichever channel $3C41 selects:
+//    $3C30-32  source, PSRAM byte address of sample 0
+//    $3C33-35  length in samples
+//    $3C36-39  step, the 32-bit fraction: 2^32 * source rate / 46875
+//    $3C3A     step, integer part (0 unless pitched up an octave or more)
+//    $3C3B     volume        $3C3C  pan left     $3C3D  pan right
+//    $3C3E     flags: bit 0 cubic, bit 1 mute
+//    $3C3F     write 1 to start this channel, 0 to stop it
+//    $3C40     control: bit 0 = the mixer feeds the DAC, not the tone
+//    $3C41     channel select, 0-15
+//    $3C42     headroom shift (defaults to 2: room for four loud voices)
+//    $3C44-45  underruns, $3C46-47 filler accesses, $3C48-49 playing mask
+//    $3C4A-4B  the last frame the mixer produced, left, and $3C4C-4D right
+//    $3C4E-4F  frames rendered, so a stalled mixer is visible from the ROM
+//
+//  Those last three exist to tell silences apart on the cart: no fills
+//  means the filler never got a window, no frames means the DAC's tick
+//  never arrived, and frames with a flat output means the mixer has
+//  nothing to play. Guessing between those from a quiet television is
+//  what costs days.
+//
+//  Public domain (CC0). No warranty.
+// ============================================================
+module hx_audio #(
+  parameter integer N   = 16,
+  parameter integer CHW = 4
+) (
+  input             clk,
+
+  // ---- SNES bus ----
+  input      [23:0] addr_q,
+  input             wr_end,
+  input       [7:0] din,
+  output            areg_hit,
+  output reg  [7:0] dout,
+
+  // ---- the 65816 has parked: PSRAM is free (hx_sys $3C02) ----
+  input             yield,
+
+  // ---- PSRAM client port (through hx_psram_arb) ----
+  output            psram_req,
+  output            psram_we,
+  output     [23:0] psram_addr,
+  output     [15:0] psram_wdata,
+  input      [15:0] psram_rdata,
+  input             psram_ack,
+
+  // ---- to the DAC ----
+  input             sample_req,        // one pulse per mixer frame, 46.875 kHz
+  output            mix_en,
+  output reg signed [15:0] mix_l,
+  output reg signed [15:0] mix_r
+);
+
+  // ---- register decode ----
+  wire sysbank  = ~addr_q[22];
+  wire chan_hit = sysbank & (addr_q[15:4] == 12'h3C3);   // $3C30-$3C3F
+  wire glob_hit = sysbank & (addr_q[15:4] == 12'h3C4);   // $3C40-$3C4F
+  assign areg_hit = chan_hit | glob_hit;
+
+  wire [3:0] reg_a = addr_q[3:0];
+  wire chan_wr = wr_end & chan_hit;
+  wire glob_wr = wr_end & glob_hit;
+
+  reg [CHW-1:0] r_chsel   = 0;
+  reg     [7:0] r_ctrl    = 8'h00;
+  reg     [3:0] r_headroom = 4'd2;
+  assign mix_en = r_ctrl[0];
+
+  // Shadows of the selected channel's mixer fields. Only the selected
+  // channel's are live: every byte written pushes its whole field into the
+  // mixer's config RAM, so the shadows never have to agree across channels.
+  reg [31:0] s_step_lo = 0;
+  reg  [7:0] s_step_hi = 0;
+  reg  [7:0] s_vol = 8'hFF, s_panl = 8'hFF, s_panr = 8'hFF, s_flags = 8'h00;
+
+  // volume and pan arrive as 0-255 and the mixer wants q15, with 255
+  // meaning exactly unity so its unity-bypass path is taken
+  function [31:0] q15; input [7:0] v;
+    q15 = (v == 8'hFF) ? 32'd32767 : {17'd0, v, 7'd0};
+  endfunction
+
+  // ---- filler state ----
+  reg [23:0] f_src = 0, f_len = 0;                   // written into fs_ram
+  reg [23:0] fs_src [0:N-1];
+  reg [23:0] fs_len [0:N-1];
+  reg [N-1:0] f_play = 0;                            // the filler is feeding it
+  reg [23:0] fp_ram [0:N-1];                         // fill position per channel
+  reg [N-1:0] f_done = 0;                            // the whole span is queued
+  reg  [2:0] f_lead [0:N-1];                         // samples queued since a start
+  reg  [1:0] st_flags [0:N-1];                       // cubic/mute, kept for the start
+
+  integer i;
+  initial begin
+    for (i = 0; i < N; i = i + 1) begin
+      fs_src[i] = 24'd0; fs_len[i] = 24'd0; fp_ram[i] = 24'd0;
+      f_lead[i] = 3'd0;  st_flags[i] = 2'd0;
+    end
+  end
+
+  // ---- the queues ----
+  //  ch0, ch1: 1,024 samples each. ch2-15: 512 each. 9,216 words.
+  localparam integer QWORDS = 9216;
+  reg [15:0] q_ram [0:QWORDS-1];
+  // Deliberately not initialised: Quartus refuses an elaboration loop this
+  // long, and nothing reads a slot before the filler has written it -- the
+  // fill position is what the read port checks against.
+
+  function [13:0] qbase; input [CHW-1:0] ch;
+    qbase = (ch < 2) ? {ch[0], 10'd0}                       // 0, 1024
+                     : (14'd2048 + (({10'd0, ch} - 14'd2) << 9));
+  endfunction
+  function [13:0] qmask; input [CHW-1:0] ch;
+    qmask = (ch < 2) ? 14'd1023 : 14'd511;
+  endfunction
+
+  // ---- the mixer ----
+  wire        mx_cfg_we;
+  wire [CHW-1:0] mx_cfg_ch;
+  wire  [2:0] mx_cfg_field;
+  wire [31:0] mx_cfg_data;
+  wire        mx_rd_req;
+  wire [CHW-1:0] mx_rd_ch;
+  wire [31:0] mx_rd_addr;
+  reg         mx_rd_ack;
+  reg  signed [15:0] mx_rd_data;
+  wire signed [31:0] mx_out_l, mx_out_r;
+  wire        mx_out_valid, mx_busy;
+  wire [23:0] mx_pos_out;
+  reg  [CHW-1:0] mx_pos_sel;
+  reg         mx_render;
+
+  // config writes: every register byte that belongs to the mixer pushes its
+  // whole field. cfg_field 2 (flags) carries active and the per-channel prime.
+  reg        cfg_we_r;
+  reg  [2:0] cfg_field_r;
+  reg [31:0] cfg_data_r;
+  reg [CHW-1:0] cfg_ch_r;
+  assign mx_cfg_we    = cfg_we_r;
+  assign mx_cfg_ch    = cfg_ch_r;
+  assign mx_cfg_field = cfg_field_r;
+  assign mx_cfg_data  = cfg_data_r;
+
+  // The mixer's sequencer state and channel flags come out of reset, not out
+  // of initial values, so it gets a power-on pulse of its own.
+  reg [3:0] por = 4'hF;
+  always @(posedge clk) if (por != 0) por <= por - 4'd1;
+  wire mx_rst = (por != 0);
+
+  hx_mixer_bram #(.N(N), .CHW(CHW)) mixer (
+    .clk(clk), .rst(mx_rst),
+    .cfg_we(mx_cfg_we), .cfg_ch(mx_cfg_ch), .cfg_field(mx_cfg_field), .cfg_data(mx_cfg_data),
+    .ch_mute({N{1'b0}}),
+    .headroom_bits(r_headroom), .out_shift(4'd0), .out_offset(32'sd0),
+    .out_min(-32'sd32768), .out_max(32'sd32767),
+    .start(1'b0), .render(mx_render),
+    .rd_req(mx_rd_req), .rd_ch(mx_rd_ch), .rd_addr(mx_rd_addr),
+    .rd_ack(mx_rd_ack), .rd_data(mx_rd_data),
+    .out_l(mx_out_l), .out_r(mx_out_r), .out_valid(mx_out_valid), .busy(mx_busy),
+    .pos_sel(mx_pos_sel), .pos_out(mx_pos_out)
+  );
+
+  // ---- starting a voice ----
+  //  A start cannot go straight to the mixer. The mixer primes a channel by
+  //  fetching its first taps immediately, and at that moment the queue is
+  //  still empty, so the voice would open on two samples of silence and two
+  //  counted underruns. Instead a start sets the filler going, and the mixer
+  //  is told to play only once that channel has a few samples queued -- about
+  //  a microsecond later, and always inside the same frame.
+  reg [N-1:0] pend_start = 0;              // triggered, waiting for samples
+  reg        start_issued;
+  reg [CHW-1:0] start_ch;
+
+  reg [CHW-1:0] rdy_ch;
+  reg        rdy_any;
+  integer    si;
+  always @* begin                          // first channel with enough queued
+    rdy_any = 1'b0;
+    rdy_ch  = 0;
+    for (si = N-1; si >= 0; si = si - 1)
+      if (pend_start[si] && f_lead[si] >= 3'd4) begin
+        rdy_any = 1'b1;
+        rdy_ch  = si[CHW-1:0];
+      end
+  end
+
+  // ---- register writes ----
+  reg [15:0] underruns = 0, accesses = 0, renders = 0;
+  reg        trig_hit;                     // a start/stop landed this cycle
+  reg [CHW-1:0] trig_ch;
+  reg        trig_on;
+
+  always @(posedge clk) begin
+    cfg_we_r     <= 1'b0;
+    trig_hit     <= 1'b0;
+    start_issued <= 1'b0;
+
+    // a voice whose queue has filled enough goes active, and primes
+    if (rdy_any & ~chan_wr) begin
+      cfg_we_r     <= 1'b1;
+      cfg_ch_r     <= rdy_ch;
+      cfg_field_r  <= 3'd2;
+      //  bit0 cubic, bit1 active, bit2 muted, bit3 loop, bit4 prime
+      cfg_data_r   <= {27'd0, 1'b1, 1'b0, st_flags[rdy_ch][1], 1'b1, st_flags[rdy_ch][0]};
+      start_issued <= 1'b1;
+      start_ch     <= rdy_ch;
+    end
+
+    if (glob_wr) begin
+      case (reg_a)
+        4'h0: r_ctrl     <= din;
+        4'h1: r_chsel    <= din[CHW-1:0];
+        4'h2: r_headroom <= din[3:0];
+        default: ;
+      endcase
+    end
+
+    if (chan_wr) begin
+      case (reg_a)
+        4'h0: f_src[7:0]    <= din;
+        4'h1: f_src[15:8]   <= din;
+        4'h2: f_src[23:16]  <= din;
+        4'h3: f_len[7:0]    <= din;
+        4'h4: f_len[15:8]   <= din;
+        4'h5: f_len[23:16]  <= din;
+        default: ;
+      endcase
+      // mixer fields: assemble, then push the whole field
+      cfg_ch_r <= r_chsel;
+      case (reg_a)
+        4'h6: begin s_step_lo[7:0]   <= din;
+                    cfg_field_r <= 3'd0; cfg_data_r <= {s_step_lo[31:8], din};       cfg_we_r <= 1'b1; end
+        4'h7: begin s_step_lo[15:8]  <= din;
+                    cfg_field_r <= 3'd0; cfg_data_r <= {s_step_lo[31:16], din, s_step_lo[7:0]}; cfg_we_r <= 1'b1; end
+        4'h8: begin s_step_lo[23:16] <= din;
+                    cfg_field_r <= 3'd0; cfg_data_r <= {s_step_lo[31:24], din, s_step_lo[15:0]}; cfg_we_r <= 1'b1; end
+        4'h9: begin s_step_lo[31:24] <= din;
+                    cfg_field_r <= 3'd0; cfg_data_r <= {din, s_step_lo[23:0]};       cfg_we_r <= 1'b1; end
+        4'hA: begin s_step_hi <= din;
+                    cfg_field_r <= 3'd1; cfg_data_r <= {24'd0, din};                 cfg_we_r <= 1'b1; end
+        4'hB: begin s_vol  <= din;
+                    cfg_field_r <= 3'd3; cfg_data_r <= q15(din);                     cfg_we_r <= 1'b1; end
+        4'hC: begin s_panl <= din;
+                    cfg_field_r <= 3'd4; cfg_data_r <= q15(din);                     cfg_we_r <= 1'b1; end
+        4'hD: begin s_panr <= din;
+                    cfg_field_r <= 3'd5; cfg_data_r <= q15(din);                     cfg_we_r <= 1'b1; end
+        4'hE: begin s_flags <= din; end     // taken up by the trigger below
+        4'hF: begin
+                // Start: hand the span to the filler and rewind it. The mixer
+                // hears about it once the queue has samples (above). Stop: the
+                // mixer goes inactive at once, and the filler with it.
+                trig_hit <= 1'b1;
+                trig_ch  <= r_chsel;
+                trig_on  <= din[0];
+                fs_src[r_chsel] <= f_src;
+                fs_len[r_chsel] <= f_len;
+                st_flags[r_chsel] <= s_flags[1:0];
+                if (!din[0]) begin
+                  cfg_field_r <= 3'd2;
+                  cfg_data_r  <= 32'd0;     // inactive, not primed
+                  cfg_we_r    <= 1'b1;
+                end
+              end
+        default: ;
+      endcase
+    end
+  end
+
+  // ---- reads ----
+  always @* begin
+    dout = 8'h00;
+    if (chan_hit) begin
+      case (reg_a)
+        4'h0: dout = f_src[7:0];    4'h1: dout = f_src[15:8];   4'h2: dout = f_src[23:16];
+        4'h3: dout = f_len[7:0];    4'h4: dout = f_len[15:8];   4'h5: dout = f_len[23:16];
+        4'h6: dout = s_step_lo[7:0];    4'h7: dout = s_step_lo[15:8];
+        4'h8: dout = s_step_lo[23:16];  4'h9: dout = s_step_lo[31:24];
+        4'hA: dout = s_step_hi;     4'hB: dout = s_vol;
+        4'hC: dout = s_panl;        4'hD: dout = s_panr;
+        4'hE: dout = s_flags;       4'hF: dout = {7'd0, f_play[r_chsel]};
+        default: ;
+      endcase
+    end else if (glob_hit) begin
+      case (reg_a)
+        4'h0: dout = r_ctrl;
+        4'h1: dout = {{(8-CHW){1'b0}}, r_chsel};
+        4'h2: dout = {4'd0, r_headroom};
+        4'h4: dout = underruns[7:0];   4'h5: dout = underruns[15:8];
+        4'h6: dout = accesses[7:0];    4'h7: dout = accesses[15:8];
+        4'h8: dout = f_play[7:0];      4'h9: dout = f_play[15:8];
+        4'hA: dout = mix_l[7:0];       4'hB: dout = mix_l[15:8];
+        4'hC: dout = mix_r[7:0];       4'hD: dout = mix_r[15:8];
+        4'hE: dout = renders[7:0];     4'hF: dout = renders[15:8];
+        default: ;
+      endcase
+    end
+  end
+
+  // ---- the mixer's read port: a queue lookup, two cycles ----
+  //  Stage 1 latches the request and starts both RAM reads; stage 2 compares
+  //  the fill position and answers. Asking for a sample the filler has not
+  //  produced is an underrun: it answers silence and counts it, because the
+  //  mixer cannot be made to wait -- it has a sample period to finish in.
+  reg        rd_s1 = 1'b0, rd_s2 = 1'b0;
+  reg [23:0] rd_idx_s1;
+  reg [CHW-1:0] rd_ch_s1;
+  reg [15:0] q_dout;
+  reg [23:0] fp_dout;
+
+  always @(posedge clk) begin
+    mx_rd_ack <= 1'b0;
+    rd_s2     <= rd_s1;
+    rd_s1     <= 1'b0;
+
+    if (mx_rd_req & ~rd_s1 & ~rd_s2 & ~mx_rd_ack) begin
+      rd_s1     <= 1'b1;
+      rd_idx_s1 <= mx_rd_addr[23:0];
+      rd_ch_s1  <= mx_rd_ch;
+      q_dout    <= q_ram[qbase(mx_rd_ch) + (mx_rd_addr[13:0] & qmask(mx_rd_ch))];
+      fp_dout   <= fp_ram[mx_rd_ch];
+    end
+
+    if (rd_s2) begin
+      if (rd_idx_s1 < fp_dout) begin
+        mx_rd_data <= q_dout;
+      end else begin
+        // Past the end of a span that is fully queued is just the end of the
+        // sound. An underrun is the other case: the filler owes samples and
+        // has not delivered them, which is the number the cart test watches.
+        mx_rd_data <= 16'sd0;
+        if (f_play[rd_ch_s1] & ~f_done[rd_ch_s1]) underruns <= underruns + 16'd1;
+      end
+      mx_rd_ack <= 1'b1;
+    end
+  end
+
+  // ---- the filler ----
+  //  Round-robin over the channels. A visit reads the channel's drain
+  //  position, then fetches up to BURST samples while the queue has room and
+  //  the span has samples left. Bursting is what makes the refill window
+  //  affordable: the per-visit overhead is paid once per 32 samples.
+  localparam F_IDLE = 3'd0, F_POS = 3'd1, F_CHK = 3'd2, F_DEC = 3'd3,
+             F_REQ  = 3'd4, F_WR  = 3'd5, F_NEXT = 3'd6;
+
+  reg  [2:0] fst = F_IDLE;
+  reg  [CHW-1:0] fch = 0;
+  reg [23:0] f_pos, f_drain, f_cur_src, f_cur_len;
+  reg [13:0] f_base, f_mask;
+  reg  [5:0] f_burst;
+  reg        f_abort;                       // a trigger landed on this channel
+
+  // Samples already queued. While a start is pending the drain pointer is
+  // still the previous sound's -- the mixer has not primed the channel yet --
+  // and it is ahead of the rewound fill position, so the subtraction
+  // underflows and the channel reads as full for ever. A voice would then
+  // play once and never again. Until it primes, what is queued is simply
+  // what has been fetched.
+  wire [23:0] f_room  = pend_start[fch] ? f_pos : (f_pos - f_drain);
+  wire [23:0] f_depth = {10'd0, f_mask} + 24'd1;
+  wire        f_hungry = f_play[fch] & (f_pos < f_cur_len) & (f_room < f_depth);
+
+  assign psram_req   = (fst == F_REQ) & yield;
+  assign psram_we    = 1'b0;
+  assign psram_addr  = f_cur_src + {f_pos[22:0], 1'b0};
+  assign psram_wdata = 16'd0;
+
+  always @(posedge clk) begin
+    case (fst)
+      F_IDLE: begin
+        f_abort    <= 1'b0;
+        mx_pos_sel <= fch;
+        f_cur_src  <= fs_src[fch];
+        f_cur_len  <= fs_len[fch];
+        f_base     <= qbase(fch);
+        f_mask     <= qmask(fch);
+        f_pos      <= fp_ram[fch];
+        f_burst    <= 6'd32;
+        if (yield) fst <= F_POS;
+      end
+
+      // pos_sel reaches the mixer during F_POS and pos_out lands the cycle
+      // after that, so the drain pointer can only be latched in F_CHK
+      F_POS: fst <= F_CHK;
+      F_CHK: begin
+        // If the mixer has run past what the filler produced -- a refill
+        // window that closed for too long -- the channel would otherwise sit
+        // at a fill position behind the drain for ever, since the queued
+        // count is unsigned and reads as enormous. Skip forward to where the
+        // mixer is and carry on: a stream drops the samples it missed rather
+        // than falling permanently silent. Not while a start is pending: the
+        // drain pointer is still the previous sound's until the voice primes.
+        if (!pend_start[fch] && mx_pos_out > f_pos) begin
+          f_drain     <= mx_pos_out;
+          f_pos       <= mx_pos_out;
+          fp_ram[fch] <= mx_pos_out;
+        end else begin
+          f_drain <= mx_pos_out;
+        end
+        fst <= F_DEC;
+      end
+
+      F_DEC: fst <= (f_hungry & yield & ~f_abort) ? F_REQ : F_NEXT;
+
+      F_REQ: if (psram_ack) begin
+               q_ram[f_base + (f_pos[13:0] & f_mask)] <= psram_rdata;
+               fp_ram[fch] <= f_pos + 24'd1;
+               f_pos       <= f_pos + 24'd1;
+               accesses    <= accesses + 16'd1;
+               f_burst     <= f_burst - 6'd1;
+               if (f_lead[fch] != 3'd7) f_lead[fch] <= f_lead[fch] + 3'd1;
+               if (f_pos + 24'd1 >= f_cur_len) f_done[fch] <= 1'b1;
+               fst         <= F_WR;
+             end else if (~yield) begin
+               fst <= F_NEXT;            // the window closed mid-access
+             end
+
+      F_WR:  fst <= (f_burst != 0 && f_hungry && yield && !f_abort) ? F_REQ : F_NEXT;
+
+      F_NEXT: begin
+        fch <= fch + 1'b1;
+        fst <= F_IDLE;
+      end
+
+      default: fst <= F_IDLE;
+    endcase
+
+    // A start or stop rewinds the channel. This sits after the state machine
+    // so its write to fp_ram wins over a burst's: if the burst is inside the
+    // channel being triggered its working copy is stale, and f_abort ends it
+    // before it can put that stale position back.
+    if (start_issued) pend_start[start_ch] <= 1'b0;
+
+    if (trig_hit) begin
+      f_play[trig_ch]     <= trig_on;
+      pend_start[trig_ch] <= trig_on;
+      f_done[trig_ch]     <= 1'b0;
+      fp_ram[trig_ch]     <= 24'd0;
+      f_lead[trig_ch]     <= 3'd0;
+      if (trig_ch == fch) f_abort <= 1'b1;
+    end
+  end
+
+  // ---- render one mixer frame per DAC sample tick ----
+  always @(posedge clk) begin
+    mx_render <= 1'b0;
+    if (sample_req & ~mx_busy) begin
+      mx_render <= 1'b1;
+      renders   <= renders + 16'd1;
+    end
+    if (mx_out_valid) begin
+      mix_l <= mx_out_l[15:0];
+      mix_r <= mx_out_r[15:0];
+    end
+  end
+
+endmodule

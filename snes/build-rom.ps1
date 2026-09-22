@@ -22,7 +22,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "t5_copy", "t6_arbiter", "t7_tone")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "t5_copy", "t6_arbiter", "t7_tone", "t8_sfx")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
 )
@@ -106,6 +106,21 @@ try {
         $objs += $o
     }
 
+    # ---- runtime C sources: same chain, but out of hxrt ----
+    foreach ($name in @("audio")) {
+        $c   = "$rt\$name.c"
+        $ps  = Join-Path $obj ("rt_" + $name + ".ps")
+        $asp = Join-Path $obj ("rt_" + $name + ".asp")
+        $asm = Join-Path $obj ("rt_" + $name + ".asm")
+        $o   = Join-Path $obj ("rt_" + $name + ".obj")
+        Step "compiling hxrt\$name.c"
+        Invoke-Tool $tcc @("-Wall", "-I", $rt, "-I", $pvinc, "-c", $c, "-H", "-F", "-o", $ps) "816-tcc"
+        Invoke-ToolToFile $opt @($ps) "816-opt" $asp
+        Invoke-Tool $ctf @($c, $asp, $asm) "constify"
+        Invoke-Tool $wla @("-d", "-s", "-x", "-I", $src, "-I", $rt, "-o", $o, $asm) "wla-65816"
+        $objs += $o
+    }
+
     # ---- runtime assembly ----
     foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "engine", "apu")) {
         $o = "$obj\$a.obj"
@@ -119,7 +134,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "t5_copy" = "hx422_t5"; "t6_arbiter" = "hx422_t6"; "t7_tone" = "hx422_t7" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "t5_copy" = "hx422_t5"; "t6_arbiter" = "hx422_t6"; "t7_tone" = "hx422_t7"; "t8_sfx" = "hx422_t8" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"
@@ -156,6 +171,27 @@ try {
         for ($i = 0; $i -lt $n; $i++) { $d[$i] = [byte]((($i * 11) + 5) -band 0xFF) }
         [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "t6data.bin")), $d)
         Step "wrote t6data.bin ($n bytes)"
+    }
+
+    # ---- T8's sample, loaded with T3's READ and played by the mixer ----
+    #  A decaying square, 22,050 Hz, 16-bit signed mono, half a second. A
+    #  square because a mis-stepped or mis-queued voice is obvious by ear,
+    #  and decaying so the end of the span is audible as an end rather
+    #  than a click. Little-endian, which is what the core reads.
+    if ($Project -eq "t8_sfx") {
+        $rate = 22050
+        $n    = [int]($rate / 2)
+        $d    = New-Object byte[] ($n * 2)
+        $per  = [int]($rate / 440)            # about 440 Hz
+        for ($i = 0; $i -lt $n; $i++) {
+            $env  = 12000 - [int](12000 * $i / $n)
+            $samp = if (($i % $per) -lt ($per / 2)) { $env } else { -$env }
+            $u = [int]($samp -band 0xFFFF)
+            $d[$i * 2]     = [byte]($u -band 0xFF)
+            $d[$i * 2 + 1] = [byte](($u -shr 8) -band 0xFF)
+        }
+        [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "t8snd.bin")), $d)
+        Step "wrote t8snd.bin ($n samples at $rate Hz)"
     }
 
     # ---- check the header the firmware matches on ----

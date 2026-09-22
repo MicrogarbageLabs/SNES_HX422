@@ -31,6 +31,12 @@ module hx_dac (
   output            dreg_hit,
   output reg  [7:0] dout,
 
+  // ---- the mixer, when it is the source (T8) ----
+  output            sample_req,    // one pulse per mixer frame, 46.875 kHz
+  input             mix_en,
+  input  signed [15:0] mix_l,
+  input  signed [15:0] mix_r,
+
   // ---- to the DAC ----
   output            mclk_out,
   output            lrck_out,
@@ -119,8 +125,47 @@ module hx_dac (
   // volume: a plain 8-bit scale, and silence unless enabled
   wire signed [23:0] scaled_l = raw_l * $signed({1'b0, r_vol});
   wire signed [23:0] scaled_r = raw_r * $signed({1'b0, r_vol});
-  wire signed [15:0] samp_l = (r_ctrl[0] & r_chan[0]) ? scaled_l[23:8] : 16'sd0;
-  wire signed [15:0] samp_r = (r_ctrl[0] & r_chan[1]) ? scaled_r[23:8] : 16'sd0;
+  wire signed [15:0] tone_l = (r_ctrl[0] & r_chan[0]) ? scaled_l[23:8] : 16'sd0;
+  wire signed [15:0] tone_r = (r_ctrl[0] & r_chan[1]) ? scaled_r[23:8] : 16'sd0;
+
+  // ---- the mixer's frame rate, and the step up to the DAC's (T8) ----
+  //  The mixer renders at 46.875 kHz, one frame per 2,048 clocks, which is a
+  //  quarter of the DAC's frame rate and just above 44.1 kHz, so sources are
+  //  barely resampled. Sixteen channels take about 500 of those 2,048 cycles;
+  //  at the DAC's own 187.5 kHz they would not have fitted.
+  //
+  //  Between two mixer frames the DAC sends four, interpolated linearly. That
+  //  is what stock's CIC is for, and at 4x from a rate this high a straight
+  //  line is enough -- and costs no multiplier, since the quarter steps are
+  //  shifts. The mixer frame is one frame behind so both endpoints are known.
+  assign sample_req = (cnt == 11'd0);
+
+  reg signed [15:0] ip_a_l = 0, ip_b_l = 0, ip_a_r = 0, ip_b_r = 0;
+  always @(posedge clk) begin
+    if (sample_req) begin
+      ip_a_l <= ip_b_l; ip_b_l <= mix_l;
+      ip_a_r <= ip_b_r; ip_b_r <= mix_r;
+    end
+  end
+
+  wire signed [16:0] ip_d_l = $signed({ip_b_l[15], ip_b_l}) - $signed({ip_a_l[15], ip_a_l});
+  wire signed [16:0] ip_d_r = $signed({ip_b_r[15], ip_b_r}) - $signed({ip_a_r[15], ip_a_r});
+  wire [1:0] ip_q = cnt[10:9];            // which quarter of the mixer frame
+
+  function signed [16:0] quarter; input signed [16:0] d; input [1:0] q;
+    case (q)
+      2'd0:    quarter = 17'sd0;
+      2'd1:    quarter = d >>> 2;
+      2'd2:    quarter = d >>> 1;
+      default: quarter = (d >>> 1) + (d >>> 2);
+    endcase
+  endfunction
+
+  wire signed [16:0] ip_l = $signed({ip_a_l[15], ip_a_l}) + quarter(ip_d_l, ip_q);
+  wire signed [16:0] ip_r = $signed({ip_a_r[15], ip_a_r}) + quarter(ip_d_r, ip_q);
+
+  wire signed [15:0] samp_l = mix_en ? ip_l[15:0] : tone_l;
+  wire signed [15:0] samp_r = mix_en ? ip_r[15:0] : tone_r;
 
   // one frame per LRCK period: step the phases at its rising edge
   always @(posedge clk) begin

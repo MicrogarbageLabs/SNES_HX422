@@ -17,6 +17,7 @@ cd "$(cd "$(dirname "$0")" && pwd)"
 srcs_for() {
   case $1 in
     eng_psram) echo "../hx_engine.v ../hx_eng_psram.v" ;;
+    audio)     echo "../hx_audio.v ../hx_psram_arb.v ../hx_eng_psram.v ../../cores/mixer/hx_mixer_bram.v ../../cores/mixer/hx_produce.v ../../cores/mixer/hx_cubic.v ../../cores/mixer/hx_lerp.v ../../cores/mixer/hx_scale.v ../../cores/mixer/hx_finalize.v" ;;
     *)         echo "../hx_$1.v" ;;
   esac
 }
@@ -27,9 +28,16 @@ for m in sys engine eng_psram; do
   vvp -n "hx_${m}_sim" | grep -q "^PASS" || { echo "TB FAIL: hx_$m"; exit 1; }
 done
 
+# the audio bench reports its own line and takes a minute
+iverilog -g2012 -o hx_audio_sim hx_audio_tb.v $(srcs_for audio)
+vvp -n hx_audio_sim > hx_audio.out
+grep -E "^AUDIO TB" hx_audio.out
+grep -q "^AUDIO TB PASS" hx_audio.out || { echo "TB FAIL: hx_audio"; sed -n 1,20p hx_audio.out; exit 1; }
+
 # mktemp -d gives an MSYS path the native tools cannot open, so keep the
 # mutants in the working directory instead.
 T=./mutants
+
 rm -rf "$T"; mkdir -p "$T"
 bad=0
 mutant() {
@@ -42,7 +50,30 @@ mutant() {
   if ! iverilog -g2012 -o "$T/sim" "hx_${mod}_tb.v" "$T/hx_$mod.v" $others 2>"$T/log"; then
     echo "MUTANT DID NOT BUILD: $what"; sed -n 1,3p "$T/log"; bad=1; return
   fi
-  if vvp -n "$T/sim" | grep -q "^PASS"; then
+  if vvp -n "$T/sim" | grep -qE "^PASS|^AUDIO TB PASS"; then
+    echo "NEGATIVE CONTROL MISSED: $what"; bad=1
+  else
+    echo "negative control caught: $what"
+  fi
+}
+
+# The audio bench spans several files, so its mutants name the file to edit.
+# Same three checks: the edit must change it, it must build, it must fail.
+AUD_SRC="../hx_audio.v ../hx_psram_arb.v ../hx_eng_psram.v ../../cores/mixer/hx_mixer_bram.v ../../cores/mixer/hx_produce.v ../../cores/mixer/hx_cubic.v ../../cores/mixer/hx_lerp.v ../../cores/mixer/hx_scale.v ../../cores/mixer/hx_finalize.v"
+mutant_audio() {
+  file=$1; what=$2; edit=$3
+  base=$(basename "$file")
+  sed "$edit" "$file" > "$T/$base"
+  if cmp -s "$file" "$T/$base"; then
+    echo "MUTANT DID NOT APPLY: $what"; bad=1; return
+  fi
+  others=$(echo $AUD_SRC | tr ' ' '
+' | grep -v "/$base\$" | tr '
+' ' ')
+  if ! iverilog -g2012 -o "$T/sim" hx_audio_tb.v "$T/$base" $others 2>"$T/log"; then
+    echo "MUTANT DID NOT BUILD: $what"; sed -n 1,3p "$T/log"; bad=1; return
+  fi
+  if vvp -n "$T/sim" | grep -q "^AUDIO TB PASS"; then
     echo "NEGATIVE CONTROL MISSED: $what"; bad=1
   else
     echo "negative control caught: $what"
@@ -53,6 +84,8 @@ mutant sys "RESET vector served"        's/& ~vec_rst;/;/'
 mutant sys "prescaler off by one"       "s/presc == 7'd95/presc == 7'd94/"
 mutant sys "tick bytes read live"       's/dout = snap\[/dout = ticks[/'
 mutant sys "reset does not disarm"      "s/      armed <= 1'b0;\$/      armed <= armed;/"
+mutant sys "the yield bit never sets (audio would never refill)" "s/      yield <= din\[0\];/      yield <= 1'b0;/"
+mutant sys "a reset leaves the yield set"  "s/      yield <= 1'b0;                     \/\/ a reset revokes/      yield <= yield;   \/\/ a reset revokes/"
 mutant sys "flag lost if the clock died first (the rev 0.3 cart bug)" "s/if (armed) armed_at_reset <= 1'b1;/armed_at_reset <= armed;/"
 mutant engine "engine steps one byte, not two"  "s#cur_src <= cur_src + 24.d2;#cur_src <= cur_src + 24'd1;#"
 mutant engine "engine stops one word early"     "s#if (rem <= 17.d2)#if (rem <= 17'd4)#"
@@ -66,6 +99,19 @@ mutant eng_psram "read lanes not swapped"  "s#{rom_data_in\[7:0\], rom_data_in\[
 mutant eng_psram "starts without waiting for a free slot"  "s#req & slot & ~blocked#req \& ~blocked#"
 mutant eng_psram "ignores the SD DMA seizing the bus"      "s#E_RUN:  if (blocked)#E_RUN:  if (1'b0)#"
 mutant eng_psram "acks an access the SD DMA interrupted"   "s#aborts_o <= ~aborts_o;#ack <= 1'b1;#"
+
+# ---- T8: the mixer, its queues and the filler ----
+mutant_audio ../hx_audio.v "channel 0's queue sized like the others"   "s/qmask = (ch < 2) ? 14'd1023 : 14'd511;/qmask = 14'd511;/"
+mutant_audio ../hx_audio.v "a sample not yet fetched counts as present"   "s/if (rd_idx_s1 < fp_dout)/if (rd_idx_s1 <= fp_dout)/"
+mutant_audio ../hx_audio.v "the fill position is not published per sample"   "s/fp_ram\[fch\] <= f_pos + 24'd1;/fp_ram[fch] <= f_pos;/"
+mutant_audio ../hx_audio.v "no catch-up after the mixer outruns the filler"   "s/if (!pend_start\[fch\] \&\& mx_pos_out > f_pos)/if (1'b0)/"
+mutant_audio ../hx_audio.v "a voice starts before its queue has samples"   "s/f_lead\[si\] >= 3'd4/f_lead[si] >= 3'd0/"
+mutant_audio ../hx_audio.v "the filler fetches one sample per visit"   "s/f_burst    <= 6'd32;/f_burst    <= 6'd1;/"
+mutant_audio ../hx_audio.v "unity volume is not unity"   "s/q15 = (v == 8'hFF) ? 32'd32767/q15 = (v == 8'hFF) ? 32'd16384/"
+mutant_audio ../hx_audio.v "the queue is read at the wrong channel's base"   "s/q_dout    <= q_ram\[qbase(mx_rd_ch)/q_dout    <= q_ram[qbase(4'd0)/"
+mutant_audio ../hx_psram_arb.v "the arbiter always prefers the same client"   "s/prefer <= ~owner;/prefer <= 1'b0;/"
+mutant_audio ../../cores/mixer/hx_mixer_bram.v "a primed channel never clears its request"   "s/if (prime_now) f_prime\[cur\] <= 1'b0;/if (1'b0) f_prime[cur] <= 1'b0;/"
+mutant_audio ../../cores/mixer/hx_mixer_bram.v "the prime flag is taken from the wrong bit"   "s/f_prime\[cfg_ch\]  <= cfg_data\[4\];/f_prime[cfg_ch]  <= cfg_data[3];/"
 
 rm -rf "$T"
 [ "$bad" -eq 0 ] && echo "TB PASS: directed tests + negative controls" || { echo "TB FAIL"; exit 1; }

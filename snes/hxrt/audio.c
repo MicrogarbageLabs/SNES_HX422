@@ -1,0 +1,102 @@
+/* ============================================================
+ *  audio.c — the mixer's control path (T8).
+ *
+ *  All of these are writes to fabric registers, so they work at any
+ *  time: during a release, inside the vblank callback, anywhere. None
+ *  of them blocks and none needs a release of its own.
+ *
+ *  The registers address one channel at a time through the channel
+ *  select at $3C41, which means these calls are NOT re-entrant. Call
+ *  them from the main loop or from the vblank callback, not from both
+ *  at once: a callback landing in the middle of a hx_voice_play would
+ *  write its own fields into the wrong channel.
+ *
+ *  Public domain (CC0). No warranty.
+ * ============================================================ */
+
+#include "hx422.h"
+
+#define A_SRC_L   (*(volatile u8 *)0x003C30)
+#define A_SRC_M   (*(volatile u8 *)0x003C31)
+#define A_SRC_H   (*(volatile u8 *)0x003C32)
+#define A_LEN_L   (*(volatile u8 *)0x003C33)
+#define A_LEN_M   (*(volatile u8 *)0x003C34)
+#define A_LEN_H   (*(volatile u8 *)0x003C35)
+#define A_STEP0   (*(volatile u8 *)0x003C36)
+#define A_STEP1   (*(volatile u8 *)0x003C37)
+#define A_STEP2   (*(volatile u8 *)0x003C38)
+#define A_STEP3   (*(volatile u8 *)0x003C39)
+#define A_STEPI   (*(volatile u8 *)0x003C3A)
+#define A_VOL     (*(volatile u8 *)0x003C3B)
+#define A_PANL    (*(volatile u8 *)0x003C3C)
+#define A_PANR    (*(volatile u8 *)0x003C3D)
+#define A_FLAGS   (*(volatile u8 *)0x003C3E)
+#define A_TRIG    (*(volatile u8 *)0x003C3F)
+#define A_CTRL    (*(volatile u8 *)0x003C40)
+#define A_CHSEL   (*(volatile u8 *)0x003C41)
+#define A_HEADRM  (*(volatile u8 *)0x003C42)
+
+void hx_mix_enable(u16 on) {
+    A_CTRL = (u8)(on ? 1 : 0);
+}
+
+void hx_mix_headroom(u16 shift) {
+    A_HEADRM = (u8)shift;
+}
+
+/* The step is the source rate over the mixer's frame rate, in 16.16.
+ * 65536 / 46875 is 1.3981013, and the fraction of that is 26088/65536,
+ * so the whole thing is one multiply and a shift and no division:
+ *   step = rate + (rate * 26088 >> 16)
+ * which is within 0.008% of exact -- about a cent and a half of pitch,
+ * well under what anyone can hear, and exact at the rate that matters
+ * most anyway. The mixer wants 32.32, so the 16.16 value lands in the
+ * top half of the fraction with the integer part in its own register. */
+static u16 step_for(u16 rate_hz) {
+    u32 f = ((u32)rate_hz * 26088UL) >> 16;
+    return rate_hz + (u16)f;
+}
+
+void hx_voice_play(u16 ch, u32 addr, u32 samples, u16 rate_hz,
+                   u16 vol, u16 pan_l, u16 pan_r) {
+    u16 step = step_for(rate_hz);
+
+    A_CHSEL = (u8)ch;
+    A_TRIG  = 0;                         /* stop first: a retrigger rewinds */
+
+    A_SRC_L = (u8)addr;
+    A_SRC_M = (u8)(addr >> 8);
+    A_SRC_H = (u8)(addr >> 16);
+    A_LEN_L = (u8)samples;
+    A_LEN_M = (u8)(samples >> 8);
+    A_LEN_H = (u8)(samples >> 16);
+
+    A_STEP0 = 0;
+    A_STEP1 = 0;
+    A_STEP2 = (u8)step;
+    A_STEP3 = (u8)(step >> 8);
+    A_STEPI = 0;                         /* rates above the frame rate: T9 */
+
+    A_VOL   = (u8)vol;
+    A_PANL  = (u8)pan_l;
+    A_PANR  = (u8)pan_r;
+    A_FLAGS = 0;                         /* linear, not muted */
+    A_TRIG  = 1;
+}
+
+void hx_voice_stop(u16 ch) {
+    A_CHSEL = (u8)ch;
+    A_TRIG  = 0;
+}
+
+void hx_voice_mix(u16 ch, u16 vol, u16 pan_l, u16 pan_r) {
+    A_CHSEL = (u8)ch;
+    A_VOL   = (u8)vol;
+    A_PANL  = (u8)pan_l;
+    A_PANR  = (u8)pan_r;
+}
+
+u16 hx_voice_playing(u16 ch) {
+    A_CHSEL = (u8)ch;
+    return (u16)(A_TRIG & 1);
+}

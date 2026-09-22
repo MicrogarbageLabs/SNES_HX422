@@ -272,6 +272,16 @@ the same moment. Engines mostly run while the CPU is parked, so in practice that
 
 ## Sound
 
+> **What exists after T8 (core rev 0.12).** The hardware and the primitive layer are built and on
+> the cart: sixteen voices, each playing a PSRAM span with its own volume and per-side pan, through
+> `hx_voice_play`, `hx_voice_stop`, `hx_voice_mix` and `hx_mix_enable` ([mixer.md](mixer.md)). The
+> rest of this section is the design the later tasks fill in — the voice allocator (`hx_sfx_play`
+> and its eviction), the segment chains, and the streams — and T9 builds them. Two details settled
+> differently from the sketch below: pan is two 0-255 gains rather than one signed number, because
+> that is what the mixer actually takes and it lets a voice be attenuated on both sides at once;
+> and a voice does not start the instant it is asked to, but a microsecond later, once its queue
+> has samples (the core handles that, and the game never sees it).
+
 ### Voices
 
 The mixer has **16 voices, and every voice is mono** with its own volume and pan. A stereo stream

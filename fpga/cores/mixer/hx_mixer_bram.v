@@ -92,16 +92,27 @@ module hx_mixer_bram #(
     reg  [63:0] w_step;
     reg         w_cubic, w_active, w_muted, w_loopf;
 
+    reg [N-1:0] f_prime;                  // per-channel prime request (flag bit 4)
+    wire prime_now = (state == S_DISP) & w_active & (mode_prime | f_prime[cur]);
+
     // ---- flags: registers with reset (all channels inactive) ----
+    //  Flag bit 4 primes ONE channel. `start` primes every active channel at
+    //  once, which is right at boot but wrong for starting a single voice
+    //  under a game: it would rewind the music too. A channel that asks for
+    //  it primes on its next visit and clears the request there.
     reg [N-1:0] f_cubic, f_active, f_muted, f_loop;
     always @(posedge clk) begin
         if (rst) begin
-            f_cubic <= 0; f_active <= 0; f_muted <= 0; f_loop <= 0;
-        end else if (cfg_we && cfg_field == 3'd2) begin
-            f_cubic[cfg_ch]  <= cfg_data[0];
-            f_active[cfg_ch] <= cfg_data[1];
-            f_muted[cfg_ch]  <= cfg_data[2];
-            f_loop[cfg_ch]   <= cfg_data[3];
+            f_cubic <= 0; f_active <= 0; f_muted <= 0; f_loop <= 0; f_prime <= 0;
+        end else begin
+            if (prime_now) f_prime[cur] <= 1'b0;
+            if (cfg_we && cfg_field == 3'd2) begin
+                f_cubic[cfg_ch]  <= cfg_data[0];
+                f_active[cfg_ch] <= cfg_data[1];
+                f_muted[cfg_ch]  <= cfg_data[2];
+                f_loop[cfg_ch]   <= cfg_data[3];
+                f_prime[cfg_ch]  <= cfg_data[4];
+            end
         end
     end
 
@@ -221,7 +232,7 @@ module hx_mixer_bram #(
                 S_DISP: begin
                     if (!w_active) begin
                         state <= S_STORE;   // nothing to do; write back unchanged
-                    end else if (mode_prime) begin
+                    end else if (mode_prime | f_prime[cur]) begin
                         w_tap0<=0; w_tap1<=0; w_tap2<=0; w_tap3<=0;
                         w_src_pos<=0; w_phase<=0;
                         k <= w_ntaps - {1'b0, w_curidx};   // 3 cubic / 2 linear

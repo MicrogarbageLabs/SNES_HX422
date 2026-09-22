@@ -513,6 +513,22 @@ set_global_assignment -name VERILOG_FILE sd_dma.v
 set_global_assignment -name VERILOG_FILE clk_test.v
 set_global_assignment -name VERILOG_FILE hx_sys.v
 set_global_assignment -name VERILOG_FILE hx_engine.v
+set_global_assignment -name VERILOG_FILE hx_eng_psram.v
+set_global_assignment -name VERILOG_FILE hx_psram_arb.v
+set_global_assignment -name VERILOG_FILE hx_dac.v
+set_global_assignment -name VERILOG_FILE hx_audio.v
+# The mixer and its datapath are shared cores, staged in beside these by
+# tools/build-fpga.ps1 (fpga/cores/mixer).
+set_global_assignment -name VERILOG_FILE hx_mixer_bram.v
+set_global_assignment -name VERILOG_FILE hx_produce.v
+set_global_assignment -name VERILOG_FILE hx_cubic.v
+set_global_assignment -name VERILOG_FILE hx_lerp.v
+set_global_assignment -name VERILOG_FILE hx_scale.v
+set_global_assignment -name VERILOG_FILE hx_finalize.v
+# With shift-register recognition on, hx_produce's pipeline delay lines
+# each take an M9K: 2,003 LE but 6 M9K instead of 2,300 LE and 3. Block
+# RAM is the scarcer resource here, so it stays off (docs/mixer.md).
+set_global_assignment -name AUTO_SHIFT_REGISTER_RECOGNITION OFF
 set_global_assignment -name QIP_FILE pll.qip
 set_global_assignment -name QIP_FILE snescmd_buf.qip
 set_global_assignment -name SDC_FILE main.sdc

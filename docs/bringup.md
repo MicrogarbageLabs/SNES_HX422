@@ -492,3 +492,48 @@ wake-up took on the first try, which it would not have without the `stz APUIO1` 
 That closes the audio output path. T8's mixer, whose RTL is already built and co-simulated from
 the HX-421 work, feeds this stage at its native 187.5 kHz instead of the tone generator: the
 `sample_req` pulse in `hx_dac.v` is the seam it hangs on.
+
+## Running the T8 mixer (lean core rev 0.12)
+
+T8 is the whole audio path: a sample on the card, played by the core while the 65816 runs the game
+from PSRAM. The pieces are the mixer (`fpga/cores/mixer/`, built and co-simulated long before
+this), the per-channel sample queues and the queue filler (`fpga/hx422_lean/hx_audio.v`), and a
+two-client PSRAM arbiter so the filler and the copy engine can share one port.
+
+**The mixer never touches PSRAM.** It cannot: T6 established that an engine access while the CPU
+executes from PSRAM kills this core. So the mixer reads block RAM, and the filler moves PSRAM →
+block RAM only inside a window where the 65816 has said it is not using the bus — the **yield** bit
+at `$3C02`. There are two such windows, and the second is the important one:
+
+- the **release**, set by the stub once it is parked in WRAM;
+- the **vblank handler**, which runs from the ISR block and DMAs from the staging window, both in
+  fabric. It runs on every vblank whether or not the game released that frame, so a lagging game
+  still refills its queues.
+
+Core **rev 0.12**: 6,789 LE (44%), 35 of 56 M9K, 26 multipliers, timing met at +0.154 ns.
+
+`.\snes\build-rom.ps1 -Project t8_sfx` builds `hx422_t8.sfc` and writes `t8snd.bin`, a decaying
+440 Hz square at 22,050 Hz, half a second of it.
+
+1. Copy `build\sd\sd2snes\fpga_hx422.bi3` (rev 0.12) into `/sd2snes/`. Firmware unchanged.
+2. Copy `hx422_t8.sfc` **and `t8snd.bin`** into the same folder on the card, and cold-boot the ROM
+   with the sound up. The sample is opened by name, in the ROM's own folder (T3's sandbox), so it
+   has to sit beside the ROM.
+
+| Button | |
+|---|---|
+| A | play a one-shot (it cycles through voices 2-9) |
+| B | four at once, panned across |
+| Y | hold: one every six frames, the stress case |
+| Left / Right | pan the next one-shot |
+| Up / Down | volume |
+| Start | stop everything, zero the count |
+
+**Pass:** the square wave is audible on A, four presses overlap rather than cutting each other off,
+B spreads four across the stereo field, and — the number that decides it — **UNDERRUNS stays
+0000** while Y is held down for a minute or two. FILLS should climb steadily; PLAYING is the
+per-channel bitmask, so it lights up and clears as voices finish.
+
+An underrun count that climbs means the filler is not keeping the queues ahead of the mixer, which
+would mean the vblank window is too small — the one thing this test exists to measure, since
+everything else about the path is already proven in simulation.

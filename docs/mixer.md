@@ -1,7 +1,8 @@
 # HX-422 mixer
 
-Status: **built and co-simulated, standalone fit.** Not yet integrated into the lean core, and not
-on hardware. Lives in `fpga/cores/mixer/`.
+Status: **integrated into the lean core at T8 (rev 0.12)** and verified in simulation against a
+model of the real PSRAM chips. The mixer itself lives in `fpga/cores/mixer/`; the queues, the queue
+filler and the control path are `fpga/hx422_lean/hx_audio.v`.
 
 It's HX-421's verified 8-channel mixer (`hx_mixer_seq`) with the per-channel context moved from
 registers into block RAM. The channel count becomes a parameter: 16 by default. The datapath
@@ -45,6 +46,13 @@ Standalone fit on the EP4CE15 (`synth/run-synth.ps1`, virtual pins, 96 MHz):
 | M9K | ~2 | **3** |
 | 9-bit multipliers | 24 | **22** |
 | Timing at 96 MHz | closed | **closed, +0.112 ns** (thin; watch it in the integrated build) |
+
+Integrated at T8, core rev 0.12: **6,789 LE (44%), 35 of 56 M9K, 26 multipliers, +0.154 ns**. The
+audio block is 4,548 of those LE, of which the mixer is 2,026 and the queues, filler and control
+path are the rest. That is about 1,400 LE more than the estimate, mostly per-channel state the
+synthesiser kept in registers with sixteen-way muxes rather than folding into block RAM. It leaves
+the full-core projection intact but thinner than it was, and it is the first place to look if
+T16's fit is tight.
 | Worst cycles per output sample | ~185 of 2,177 | **648 of 2,177** (latency 12) |
 
 Twice the channels, about 1,200 fewer LEs. Two details:
@@ -73,26 +81,55 @@ mono. Only channels 0–1 have queues sized for 44.1 kHz.
 - **Sizing:** about 1.4 frames per channel. That's 2 KB per 44.1 kHz lane and 1 KB per 22 kHz
   channel, one or two M9K each: **18 M9K** for 16 channels.
 - **Lag frames:** a release happens once per frame, but a game that lags skips a frame's release.
-  If audio only refilled in releases, a lag frame would drain the queues. So the queue filler also
-  refills outside releases:
-  - It reads PSRAM only on the CPU's non-ROM cycles (`free_strobe`).
-  - HX-421's mixer did exactly that on silicon in its 6b tests, without corrupting SNES reads.
-  - Audio load is about 11 KB per frame, well under 1% of PSRAM bandwidth.
-  - The alternative is queues for 2+ frames, which roughly doubles their block RAM.
+  If audio only refilled in releases, a lag frame would drain the queues.
 
-## Not yet built
+  The original plan here was HX-421's: refill on the CPU's non-ROM cycles (`free_strobe`), which
+  HX-421 proved on silicon. **T6 ruled that out.** On this core an engine access while the 65816
+  executes from PSRAM kills the CPU, on every slot rule tried, `free_strobe` included
+  ([bringup.md](bringup.md)). The difference is most likely that stock's ROM state machine imposes
+  a settling delay after any address the SNES did not ask for, and the lean core's direct path has
+  none — worth a scope one day, but not worth another blind attempt.
 
-- the queue filler, which needs two features for the API ([api.md](api.md)):
-  - **A chain of up to four entries per voice,** played back to back with no software help. Each
-    entry is one of:
-    - a PSRAM span, played once, or repeated if it's the last entry;
-    - the slot's ring for N samples (0 = forever). The ring's read position carries across
-      entries.
+  So the refill windows are the ones where the 65816 is provably off PSRAM, and it says so itself
+  through the **yield** bit at `$3C02`:
+  - the release, set by the stub once it is parked in WRAM, beside the BUSY it already posts;
+  - **the vblank handler**, which runs from the ISR block in fabric and DMAs from the staging
+    window in fabric, so PSRAM is free for as long as it runs. This is the one that covers a lag
+    frame: the handler runs on every vblank whether the game released or not.
 
-    That covers a primed head then its ring, and a seamless intro-to-loop handoff: intro head →
-    ring → loop head → ring. It lives in about one more M9K (estimate).
-  - **An underrun guard:** a per-ring write position, written by the ARM, which the filler never
-    reads past.
-- the DAC/I2S output stage (the back half of stock `dac.v`, as HX-421's `dac_mix.v`)
-- the control path from the 65816
-- integration into the lean core
+  Both clear the bit before the next instruction that reads PSRAM. It is a promise software makes,
+  not something the core can check — a PSRAM read taken while it is set gets an engine's access
+  instead — so it is set in exactly two places and both are in the runtime, not in game code.
+
+## Built at T8
+
+- **The queues and the queue filler** (`hx_audio.v`). The filler visits the channels round-robin
+  and fetches up to 32 samples for one before moving on; bursting is what makes a refill window
+  affordable, since the per-visit overhead is then paid once per 32 samples rather than once per
+  sample. It shares the PSRAM port with the copy engine through `hx_psram_arb`, one access at a
+  time, and inherits the abort-and-retry the SD DMA needs.
+- **A deferred voice start.** The mixer primes a channel by fetching its first taps at once, and
+  at a start the queue is still empty, so a voice would open on silence and two counted underruns.
+  A start therefore sets the filler going, and the mixer is told to play once that channel has four
+  samples queued — about a microsecond later, always inside the same frame. That needed one
+  addition to the mixer: flag bit 4 primes a single channel, where `start` primes every active one
+  and would rewind the music to start a footstep.
+- **Catch-up after a starve.** If the mixer outruns the filler, the filler skips forward to where
+  the mixer is rather than trying to deliver samples whose moment has passed. Without it the
+  queued count (unsigned) reads as enormous and the channel never recovers — found by simulation,
+  not by ear.
+- **The mixer's frame rate: 46.875 kHz**, the DAC's rate divided by four, with the DAC stage
+  interpolating the four frames in between. Sixteen channels take about 500 cycles of the 2,048 in
+  a frame; at the DAC's own 187.5 kHz there would have been 512, and it would not have fitted.
+  Straight-line interpolation at 4× from a rate that high costs no multiplier (the quarter steps
+  are shifts) and does the job stock needs a CIC for, because stock is upsampling from 44.1 kHz.
+
+## Still to build (T9)
+
+- **A chain of up to four entries per voice,** played back to back with no software help: a PSRAM
+  span, or the slot's ring for N samples. That covers a primed head then its ring, and a seamless
+  intro-to-loop handoff. About one more M9K.
+- **An underrun guard:** a per-ring write position, written by the ARM, which the filler never
+  reads past.
+- **Rates above the frame rate.** The step's integer register exists; the control path always
+  writes 0 to it, so a voice pitched up an octave is T9's business.

@@ -80,6 +80,24 @@ hx_isr_src:
 .accu 8
         lda.l $004210                    ; acknowledge the NMI
 
+        ; ---- open the audio refill window (T8) ----
+        ; Everything this handler does from here reads fabric, not PSRAM:
+        ; the staged DMA comes from the staging window, OAM from work RAM,
+        ; the pads from CPU registers, and the code itself runs from the
+        ; ISR block. So PSRAM is free, and the queue filler may use it.
+        ; This is the window that keeps audio alive on a frame the game
+        ; lagged through and never released on. It is closed again before
+        ; the C callback, which does run from PSRAM.
+        ;
+        ; Inside a release the stub has already opened the window and owns
+        ; it, so leave it alone: closing it on the way out would shut the
+        ; filler out for the rest of the release.
+        lda.l hx_in_release
+        bne hx_isr_noyield
+        lda #$01
+        sta.l HX_REG_YIELD
+hx_isr_noyield:
+
         rep #$20
 .accu 16
         lda.l HX_REG_TICKS               ; the low byte's read latches all eight
@@ -250,7 +268,9 @@ hx_isr_callback:
         sep #$20
 .accu 8
         lda.l hx_in_release
-        bne hx_isr_out
+        bne hx_isr_out                   ; in a release: the stub owns the window
+        lda #0
+        sta.l HX_REG_YIELD               ; from here on the CPU uses PSRAM again
         lda.l hx_nmi_cb_on
         beq hx_isr_out
         rep #$30

@@ -97,7 +97,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd11;   // 0.10 release-gated engine; 0.11 T7 DAC output stage + test tone
+localparam [7:0] HX422_REV_MINOR = 8'd12;   // 0.11 T7 DAC output stage + test tone; 0.12 T8 mixer, queues and filler
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -307,14 +307,21 @@ wire MCU_WR_HIT = |(STATE & (ST_MCU_WR_ADDR | ST_MCU_WR_END));
 wire MCU_RD_HIT = |(STATE & (ST_MCU_RD_ADDR | ST_MCU_RD_END));
 wire MCU_HIT    = MCU_WR_HIT | MCU_RD_HIT;
 
+// Whichever engine the arbiter has granted drives these (T8). Declared up
+// here because the address mux below is the first thing to use them.
+wire        ARB_REQ, ARB_WE;
+wire [23:0] ARB_ADDR;
+wire [15:0] ARB_WDATA, ARB_RDATA;
+wire        ARB_ACK;
+
 // PSRAM address mux (stock MK3 wiring): SD DMA > MCU slot > SNES. The two
 // chips interleave on address bit 1 (ROM_ADDR22 picks the chip).
-// Priority: SD DMA, then the copy engine, then an MCU slot, then the SNES.
+// Priority: SD DMA, then the granted engine, then an MCU slot, then the SNES.
 wire ROM_ADDR0  = SD_DMA_TO_ROM ? MCU_ADDR[0]    : ENG_ACTIVE ? 1'b0
                 : MCU_HIT ? ROM_ADDRr[0]    : MAPPED_ADDR[0];
-wire ROM_ADDR22 = SD_DMA_TO_ROM ? MCU_ADDR[1]    : ENG_ACTIVE ? ENG_ADDR[1]
+wire ROM_ADDR22 = SD_DMA_TO_ROM ? MCU_ADDR[1]    : ENG_ACTIVE ? ARB_ADDR[1]
                 : MCU_HIT ? ROM_ADDRr[1]    : MAPPED_ADDR[1];
-assign ROM_ADDR = SD_DMA_TO_ROM ? MCU_ADDR[23:2] : ENG_ACTIVE ? ENG_ADDR[23:2]
+assign ROM_ADDR = SD_DMA_TO_ROM ? MCU_ADDR[23:2] : ENG_ACTIVE ? ARB_ADDR[23:2]
                 : MCU_HIT ? ROM_ADDRr[23:2] : MAPPED_ADDR[23:2];
 
 reg free_strobe = 0;
@@ -417,7 +424,7 @@ wire ROM_DRIVE = SD_DMA_TO_ROM ? ~MCU_WRITE_1
 // The engine writes whole 16-bit words, so it drives both lanes at once.
 // Gated on the SD DMA too: the engine takes a cycle to abort, and without
 // this it would drive the data bus against the DMA for that cycle.
-wire ENG_DRIVE = ENG_ACTIVE & ENG_WE & ~SD_DMA_TO_ROM;
+wire ENG_DRIVE = ENG_ACTIVE & ARB_WE & ~SD_DMA_TO_ROM;
 assign ROM_DATA[7:0]  = ENG_DRIVE ? ENG_ROM_DOUT[7:0]
                       : (ROM_ADDR0 & ROM_DRIVE)  ? ROM_DOUT : 8'bZ;
 assign ROM_DATA[15:8] = ENG_DRIVE ? ENG_ROM_DOUT[15:8]
@@ -484,16 +491,28 @@ wire        ENG_ROM_WE_N;
 // died. Left out rather than left half-working.
 wire ENG_SLOT = 1'b1;
 
+// Since T8 the port is shared: the copy engine and the audio queue filler
+// take turns, one access at a time.
+hx_psram_arb arb (
+  .clk(CLK2),
+  .r0_req(ENG_REQ), .r0_we(ENG_WE), .r0_addr(ENG_ADDR),
+  .r0_wdata(ENG_WDATA), .r0_ack(ENG_ACK_W), .r0_rdata(ENG_RDATA_W),
+  .r1_req(FILL_REQ), .r1_we(FILL_WE), .r1_addr(FILL_ADDR),
+  .r1_wdata(FILL_WDATA), .r1_ack(FILL_ACK), .r1_rdata(FILL_RDATA),
+  .p_req(ARB_REQ), .p_we(ARB_WE), .p_addr(ARB_ADDR), .p_wdata(ARB_WDATA),
+  .p_ack(ARB_ACK), .p_rdata(ARB_RDATA)
+);
+
 hx_eng_psram #(.CYCLE_LEN(ROM_CYCLE_LEN)) eng_psram (
   .clk(CLK2),
   .slot(ENG_SLOT),
   .blocked(SD_DMA_TO_ROM),
   .aborts_o(ENG_ABORTS),
-  .req(ENG_REQ),
-  .we(ENG_WE),
-  .wdata(ENG_WDATA),
-  .rdata(ENG_RDATA_W),
-  .ack(ENG_ACK_W),
+  .req(ARB_REQ),
+  .we(ARB_WE),
+  .wdata(ARB_WDATA),
+  .rdata(ARB_RDATA),
+  .ack(ARB_ACK),
   .active(ENG_ACTIVE),
   .rom_data_in(ROM_DATA),
   .rom_data_out(ENG_ROM_DOUT),
@@ -501,7 +520,7 @@ hx_eng_psram #(.CYCLE_LEN(ROM_CYCLE_LEN)) eng_psram (
 );
 
 // ---- system block (T4): ISR/vector BRAM, armed intercept, tick counter ------
-wire       SYS_HIT, VEC_HIT, SYS_ARMED;
+wire       SYS_HIT, VEC_HIT, SYS_ARMED, SYS_YIELD;
 wire [7:0] sys_dout;
 
 hx_sys sys (
@@ -515,7 +534,8 @@ hx_sys sys (
   .sys_hit(SYS_HIT),
   .vec_hit(VEC_HIT),
   .dout(sys_dout),
-  .armed_o(SYS_ARMED)
+  .armed_o(SYS_ARMED),
+  .yield_o(SYS_YIELD)
 );
 
 // ---- SNES data bus ---------------------------------------------------------
@@ -526,12 +546,13 @@ assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
                                : (SYS_HIT | VEC_HIT) ? sys_dout
                                : ENG_HIT ? eng_dout
                                : DREG_HIT ? dac_dout
+                               : AREG_HIT ? aud_dout
                                : (ROM_ADDR0 ? ROM_DATA[7:0] : ROM_DATA[15:8]))
                               : 8'bZ;
 
 // transceiver enable (active low): on for cartridge accesses and our
 // register windows, off otherwise so we never fight WRAM or the PPU
-assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | ENG_HIT | DREG_HIT) & ReadOrWrite_r) ? 1'b0
+assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | ENG_HIT | DREG_HIT | AREG_HIT) & ReadOrWrite_r) ? 1'b0
                        : (SNES_ROMSEL | (SNES_READ & SNES_WRITE));
 // direction: 1 = FPGA -> SNES, only while the SNES reads
 assign SNES_DATABUS_DIR = ~SNES_READ;
@@ -549,10 +570,42 @@ hx_dac dac (
   .din(SNES_DATA),
   .dreg_hit(DREG_HIT),
   .dout(dac_dout),
+  .sample_req(SAMPLE_REQ),
+  .mix_en(MIX_EN),
+  .mix_l(MIX_L),
+  .mix_r(MIX_R),
   .mclk_out(DAC_MCLK),
   .lrck_out(DAC_LRCK),
   .sclk_out(),             // mk3 leaves the bit clock unconnected, as stock does
   .sdout(DAC_SDOUT)
+);
+
+// ---- the mixer, its queues and the queue filler (T8) -----------------------
+wire       AREG_HIT, MIX_EN, SAMPLE_REQ;
+wire [7:0] aud_dout;
+wire signed [15:0] MIX_L, MIX_R;
+wire       FILL_REQ, FILL_WE, FILL_ACK;
+wire [23:0] FILL_ADDR;
+wire [15:0] FILL_WDATA, FILL_RDATA;
+
+hx_audio #(.N(16), .CHW(4)) audio (
+  .clk(CLK2),
+  .addr_q(ADDR_q),
+  .wr_end(SNES_WR_end),
+  .din(SNES_DATA),
+  .areg_hit(AREG_HIT),
+  .dout(aud_dout),
+  .yield(SYS_YIELD),
+  .psram_req(FILL_REQ),
+  .psram_we(FILL_WE),
+  .psram_addr(FILL_ADDR),
+  .psram_wdata(FILL_WDATA),
+  .psram_rdata(FILL_RDATA),
+  .psram_ack(FILL_ACK),
+  .sample_req(SAMPLE_REQ),
+  .mix_en(MIX_EN),
+  .mix_l(MIX_L),
+  .mix_r(MIX_R)
 );
 
 endmodule

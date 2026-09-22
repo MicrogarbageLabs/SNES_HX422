@@ -1,0 +1,484 @@
+`timescale 1 ns / 1 ns
+// ============================================================
+//  hx_audio_tb.v — the mixer, its queues and the filler (T8).
+//
+//  The whole chain as the core wires it: hx_audio's filler and queues, the
+//  two-client arbiter, hx_eng_psram, and a model of the two PSRAM chips
+//  taken from hx_eng_psram_tb. The copy engine's port is driven here too,
+//  so the arbiter is exercised the way the core will.
+//
+//  The checks are exact, not "it made some noise". With a channel's step
+//  set to exactly 1.0 and linear interpolation, the mixer's output for a
+//  frame is one source sample, so every frame has a known right answer and
+//  a wrong queue shows up immediately.
+//
+//  Public domain (CC0). No warranty.
+// ============================================================
+module hx_audio_tb;
+
+  reg clk = 0;
+  always #5.208 clk = ~clk;                 // 96 MHz
+
+  integer fails = 0;
+  integer frame = 0;
+
+  // ---- SNES-side register bus ----
+  reg [23:0] addr_q = 24'h000000;
+  reg        wr_end = 0;
+  reg  [7:0] din = 0;
+  wire       areg_hit;
+  wire [7:0] aud_dout;
+
+  reg        yield = 1;
+  reg        sample_req = 0;
+
+  wire       FILL_REQ, FILL_WE, FILL_ACK;
+  wire [23:0] FILL_ADDR;
+  wire [15:0] FILL_WDATA, FILL_RDATA;
+  wire       MIX_EN;
+  wire signed [15:0] MIX_L, MIX_R;
+
+  hx_audio #(.N(16), .CHW(4)) dut (
+    .clk(clk), .addr_q(addr_q), .wr_end(wr_end), .din(din),
+    .areg_hit(areg_hit), .dout(aud_dout), .yield(yield),
+    .psram_req(FILL_REQ), .psram_we(FILL_WE), .psram_addr(FILL_ADDR),
+    .psram_wdata(FILL_WDATA), .psram_rdata(FILL_RDATA), .psram_ack(FILL_ACK),
+    .sample_req(sample_req), .mix_en(MIX_EN), .mix_l(MIX_L), .mix_r(MIX_R)
+  );
+
+  // ---- the copy engine's port, driven by hand to exercise the arbiter ----
+  reg         e_req = 0;
+  reg  [23:0] e_addr = 0;
+  wire        e_ack;
+  wire [15:0] e_rdata;
+  integer     e_served = 0;
+  always @(posedge clk) if (e_ack) e_served = e_served + 1;
+
+  wire        ARB_REQ, ARB_WE, ARB_ACK;
+  wire [23:0] ARB_ADDR;
+  wire [15:0] ARB_WDATA, ARB_RDATA;
+
+  hx_psram_arb arb (
+    .clk(clk),
+    .r0_req(e_req), .r0_we(1'b0), .r0_addr(e_addr), .r0_wdata(16'd0),
+    .r0_ack(e_ack), .r0_rdata(e_rdata),
+    .r1_req(FILL_REQ), .r1_we(FILL_WE), .r1_addr(FILL_ADDR),
+    .r1_wdata(FILL_WDATA), .r1_ack(FILL_ACK), .r1_rdata(FILL_RDATA),
+    .p_req(ARB_REQ), .p_we(ARB_WE), .p_addr(ARB_ADDR), .p_wdata(ARB_WDATA),
+    .p_ack(ARB_ACK), .p_rdata(ARB_RDATA)
+  );
+
+  reg  sd_dma = 0;                          // the SD DMA seizing the bus
+  wire e_active, eng_rom_we_n, aborts;
+  wire [15:0] eng_rom_dout;
+  wire [15:0] ROM_DATA;
+
+  hx_eng_psram #(.CYCLE_LEN(4'd7)) eng_psram (
+    .clk(clk), .slot(1'b1), .blocked(sd_dma), .aborts_o(aborts),
+    .req(ARB_REQ), .we(ARB_WE), .wdata(ARB_WDATA), .rdata(ARB_RDATA),
+    .ack(ARB_ACK), .active(e_active),
+    .rom_data_in(ROM_DATA), .rom_data_out(eng_rom_dout), .rom_we_n(eng_rom_we_n)
+  );
+
+  // ---- the two PSRAM chips, as hx_eng_psram_tb models them ----
+  wire [21:0] ROM_ADDR = e_active ? ARB_ADDR[23:2] : 22'd0;
+  wire        ROM_ADDR22 = e_active ? ARB_ADDR[1] : 1'b0;
+  wire        ROM_WE  = e_active ? eng_rom_we_n : 1'b1;
+  wire        ROM_1CE = ROM_ADDR22;
+  wire        ROM_2CE = ~ROM_ADDR22;
+  wire        drive   = e_active & ARB_WE;
+  wire        ROM_OE  = drive;
+  assign ROM_DATA = drive ? eng_rom_dout : 16'bZ;
+
+  reg [15:0] chip0 [0:65535];
+  reg [15:0] chip1 [0:65535];
+  assign ROM_DATA = (ROM_OE | ~ROM_WE) ? 16'bZ
+                  : (~ROM_1CE) ? chip0[ROM_ADDR[15:0]]
+                  : (~ROM_2CE) ? chip1[ROM_ADDR[15:0]] : 16'bZ;
+
+  // a 16-bit sample at sample index k of a span whose byte address is base
+  task psram_sample(input [23:0] base, input integer k, input [15:0] v);
+    reg [23:0] p;
+    begin
+      p = base + k*2;
+      if (p[1]) chip1[p[23:2]] = {v[7:0], v[15:8]};
+      else      chip0[p[23:2]] = {v[7:0], v[15:8]};
+    end
+  endtask
+
+  // ---- register access ----
+  task wr(input [23:0] a, input [7:0] d);
+    begin
+      @(negedge clk); addr_q = a; din = d; wr_end = 1;
+      @(negedge clk); wr_end = 0;
+    end
+  endtask
+  task rd(input [23:0] a, output [7:0] d);
+    begin
+      @(negedge clk); addr_q = a; #1; d = aud_dout;
+    end
+  endtask
+
+  task check(input [511:0] what, input integer got, input integer want);
+    begin
+      if (got !== want) begin
+        $display("FAIL %0s: got %0d want %0d", what, got, want);
+        fails = fails + 1;
+      end else $display("  ok  %0s = %0d", what, got);
+    end
+  endtask
+
+  // ---- set a channel up: step 1.0, linear, unity volume and pan ----
+  task setup_ch(input [3:0] ch, input [23:0] base, input [23:0] len,
+                input [7:0] panl, input [7:0] panr);
+    begin
+      wr(24'h003C41, {4'd0, ch});
+      wr(24'h003C30, base[7:0]);   wr(24'h003C31, base[15:8]);  wr(24'h003C32, base[23:16]);
+      wr(24'h003C33, len[7:0]);    wr(24'h003C34, len[15:8]);   wr(24'h003C35, len[23:16]);
+      wr(24'h003C36, 8'h00); wr(24'h003C37, 8'h00);             // step fraction 0
+      wr(24'h003C38, 8'h00); wr(24'h003C39, 8'h00);
+      wr(24'h003C3A, 8'h01);                                    // step integer 1 -> exactly 1.0
+      wr(24'h003C3B, 8'hFF);                                    // volume, unity
+      wr(24'h003C3C, panl); wr(24'h003C3D, panr);
+      wr(24'h003C3E, 8'h00);                                    // linear, not muted
+    end
+  endtask
+
+  // run one mixer frame and return the output it produced
+  task run_frame(output signed [15:0] gl, output signed [15:0] gr);
+    begin
+      @(negedge clk); sample_req = 1;
+      @(negedge clk); sample_req = 0;
+      repeat (2040) @(posedge clk);
+      gl = MIX_L; gr = MIX_R;
+      frame = frame + 1;
+    end
+  endtask
+
+  reg signed [15:0] gl, gr;
+  reg [7:0] v, v2;
+  reg [15:0] expect_s;
+
+  // Start a voice and run frames until it is audible. The start is deferred
+  // in hardware until the queue has samples, so how many frames that takes is
+  // part of what is under test: more than a few is a failure.
+  task start_sync;
+    integer w;
+    begin
+      wr(24'h003C3F, 8'h01);
+      w = 0; gl = 0; gr = 0;
+      while (w < 8 && gl === 0 && gr === 0) begin
+        run_frame(gl, gr);
+        w = w + 1;
+      end
+      if (w >= 8) begin
+        $display("FAIL a voice was not audible within 8 frames of its start");
+        fails = fails + 1;
+      end
+    end
+  endtask
+
+  integer k, bad, u0, u1, a0;
+
+  //  The chip model is 64K words per chip, so a span has to sit inside the
+  //  first 256 KB of the address space. BASE_B is odd in bit 1 so the two
+  //  spans land on different chips.
+  localparam [23:0] BASE_A = 24'h001000;
+  localparam [23:0] BASE_B = 24'h021002;
+
+  initial begin
+    for (k = 0; k < 65536; k = k + 1) begin chip0[k] = 16'h0000; chip1[k] = 16'h0000; end
+    // two ramps, distinct enough that a channel mix-up is obvious
+    for (k = 0; k < 4000; k = k + 1) psram_sample(BASE_A, k, k[15:0] + 16'd1);
+    for (k = 0; k < 4000; k = k + 1) psram_sample(BASE_B, k, -(k[15:0] + 16'd1));
+
+    repeat (40) @(posedge clk);
+
+    // ---- 1. the registers read back ----
+    wr(24'h003C41, 8'd5);
+    wr(24'h003C30, 8'hAA); wr(24'h003C31, 8'hBB); wr(24'h003C32, 8'hCC);
+    rd(24'h003C30, v);  check("src low",  v, 8'hAA);
+    rd(24'h003C32, v);  check("src high", v, 8'hCC);
+    wr(24'h003C40, 8'h01);
+    rd(24'h003C40, v);  check("ctrl", v, 8'h01);
+    check("mix_en follows ctrl bit 0", MIX_EN, 1);
+    wr(24'h003C42, 8'h00);                     // no headroom shift for the test
+
+    // ---- 2. one channel, exactly one source sample per frame ----
+    setup_ch(4'd2, BASE_A, 24'd300, 8'hFF, 8'hFF);
+    start_sync;                                // start, and wait for sound
+    bad = 0;
+    if (gl !== 16'sd1) begin
+      $display("FAIL first audible frame: got %0d want 1", gl);
+      bad = bad + 1;
+    end
+    for (k = 1; k < 300; k = k + 1) begin
+      run_frame(gl, gr);
+      expect_s = k[15:0] + 16'd1;
+      if (gl !== $signed(expect_s)) begin
+        if (bad < 5) $display("FAIL frame %0d: got %0d want %0d", k, gl, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    check("frames wrong, one channel", bad, 0);
+    rd(24'h003C44, v); rd(24'h003C45, v2);
+    check("underruns after 300 frames", {v2, v}, 0);
+    rd(24'h003C48, v); check("playing mask low", v[2], 1);
+
+    // ---- 3. past the end of the span it goes quiet and stays quiet ----
+    for (k = 0; k < 8; k = k + 1) run_frame(gl, gr);
+    check("silent past the end", gl, 0);
+
+    // ---- 4. the queue wraps: 512 samples deep, played well past that ----
+    wr(24'h003C3F, 8'h00);                     // stop
+    setup_ch(4'd3, BASE_A, 24'd1200, 8'hFF, 8'hFF);
+    start_sync;
+    bad = 0;
+    if (gl !== 16'sd1) begin bad = bad + 1; $display("FAIL wrap start: %0d", gl); end
+    for (k = 1; k < 1200; k = k + 1) begin
+      run_frame(gl, gr);
+      expect_s = k[15:0] + 16'd1;
+      if (gl !== $signed(expect_s)) begin
+        if (bad < 5) $display("FAIL wrap frame %0d: got %0d want %0d", k, gl, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    check("frames wrong across queue wraps", bad, 0);
+    rd(24'h003C44, v); rd(24'h003C45, v2);
+    check("underruns across wraps", {v2, v}, 0);
+    wr(24'h003C3F, 8'h00);
+
+    // ---- 5. pan: a channel panned hard reaches only that side ----
+    setup_ch(4'd4, BASE_A, 24'd200, 8'hFF, 8'h00);   // left only
+    start_sync;
+    bad = 0;
+    for (k = 1; k < 60; k = k + 1) begin
+      run_frame(gl, gr);
+      expect_s = k[15:0] + 16'd1;
+      if (gl !== $signed(expect_s) || gr !== 16'sd0) begin
+        if (bad < 5) $display("FAIL left-panned frame %0d: L %0d R %0d want %0d / 0",
+                              k, gl, gr, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    check("frames wrong, panned hard left", bad, 0);
+    wr(24'h003C3F, 8'h00);
+
+    setup_ch(4'd5, BASE_B, 24'd200, 8'h00, 8'hFF);   // right only, falling ramp
+    start_sync;
+    bad = 0;
+    for (k = 1; k < 60; k = k + 1) begin
+      run_frame(gl, gr);
+      expect_s = k[15:0] + 16'd1;
+      if (gr !== -$signed(expect_s) || gl !== 16'sd0) begin
+        if (bad < 5) $display("FAIL right-panned frame %0d: L %0d R %0d want 0 / %0d",
+                              k, gl, gr, -$signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    check("frames wrong, panned hard right", bad, 0);
+    wr(24'h003C3F, 8'h00);
+
+    // ---- 5b. two channels on the same source sum ----
+    setup_ch(4'd10, BASE_A, 24'd200, 8'hFF, 8'hFF);
+    wr(24'h003C3F, 8'h01);
+    setup_ch(4'd11, BASE_A, 24'd200, 8'hFF, 8'hFF);
+    start_sync;
+    repeat (2) run_frame(gl, gr);
+    bad = 0;
+    for (k = 0; k < 40; k = k + 1) begin
+      run_frame(gl, gr);
+      if (gl !== gr || gl === 16'sd0) begin
+        if (bad < 3) $display("FAIL summed frame %0d: L %0d R %0d", k, gl, gr);
+        bad = bad + 1;
+      end
+    end
+    check("frames wrong with two channels summed", bad, 0);
+    wr(24'h003C41, 8'd10); wr(24'h003C3F, 8'h00);
+    wr(24'h003C41, 8'd11); wr(24'h003C3F, 8'h00);
+
+    // ---- 5c. channel 0 has a 1,024-sample queue, and must wrap it too ----
+    setup_ch(4'd0, BASE_A, 24'd1300, 8'hFF, 8'hFF);
+    start_sync;
+    bad = 0;
+    for (k = 1; k < 1300; k = k + 1) begin
+      run_frame(gl, gr);
+      expect_s = k[15:0] + 16'd1;
+      if (gl !== $signed(expect_s)) begin
+        if (bad < 5) $display("FAIL deep-queue frame %0d: got %0d want %0d", k, gl, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    check("frames wrong on the deep queue of channel 0", bad, 0);
+    rd(24'h003C44, u0); rd(24'h003C45, v2);
+    wr(24'h003C3F, 8'h00);
+
+    // ---- 6. a narrow refill window, as a lagging frame gives ----
+    //  yield open for 3,000 of every 16,000 cycles: less than a fifth of the
+    //  time, and the queue has to carry the rest.
+    rd(24'h003C44, u0); rd(24'h003C45, v2); u0 = {v2[7:0], u0[7:0]};
+    setup_ch(4'd6, BASE_A, 24'd600, 8'hFF, 8'hFF);
+    start_sync;
+    bad = 0;
+    fork
+      begin : windowed
+        for (k = 1; k < 600; k = k + 1) begin
+          run_frame(gl, gr);
+          expect_s = k[15:0] + 16'd1;
+          if (gl !== $signed(expect_s)) begin
+            if (bad < 5) $display("FAIL windowed frame %0d: got %0d want %0d", k, gl, $signed(expect_s));
+            bad = bad + 1;
+          end
+        end
+      end
+      begin : window_gate
+        while (1) begin
+          yield = 0; repeat (13000) @(posedge clk);
+          yield = 1; repeat (3000)  @(posedge clk);
+        end
+      end
+    join_any
+    disable window_gate;
+    disable windowed;
+    yield = 1;
+    check("frames wrong with a narrow refill window", bad, 0);
+    rd(24'h003C44, u1); rd(24'h003C45, v2); u1 = {v2[7:0], u1[7:0]};
+    check("underruns with a narrow refill window", u1 - u0, 0);
+    wr(24'h003C3F, 8'h00);
+
+    // ---- 7. the copy engine shares the port ----
+    rd(24'h003C46, a0); rd(24'h003C47, v2); a0 = {v2[7:0], a0[7:0]};
+    setup_ch(4'd7, BASE_A, 24'd200, 8'hFF, 8'hFF);
+    e_addr = BASE_B; e_req = 1;               // the engine asks, continuously
+    start_sync;
+    bad = 0;
+    for (k = 1; k < 120; k = k + 1) begin
+      run_frame(gl, gr);
+      expect_s = k[15:0] + 16'd1;
+      if (gl !== $signed(expect_s)) begin
+        if (bad < 5) $display("FAIL shared frame %0d: got %0d want %0d", k, gl, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    e_req = 0;
+    check("frames wrong while the copy engine runs", bad, 0);
+    if (e_served < 100) begin
+      $display("FAIL the copy engine was starved: %0d accesses", e_served);
+      fails = fails + 1;
+    end else $display("  ok  copy engine served %0d accesses alongside the filler", e_served);
+    rd(24'h003C46, v); rd(24'h003C47, v2);
+    if ({v2, v} == a0) begin
+      $display("FAIL the filler made no accesses");
+      fails = fails + 1;
+    end else $display("  ok  filler accesses advanced");
+    wr(24'h003C3F, 8'h00);
+
+    // ---- 8. no refill window at all: it must starve, and say so ----
+    rd(24'h003C44, u0); rd(24'h003C45, v2); u0 = {v2[7:0], u0[7:0]};
+    setup_ch(4'd8, BASE_A, 24'd900, 8'hFF, 8'hFF);
+    wr(24'h003C3F, 8'h01);
+    repeat (20) run_frame(gl, gr);            // let it start and fill
+    yield = 0;
+    for (k = 0; k < 700; k = k + 1) run_frame(gl, gr);
+    rd(24'h003C44, u1); rd(24'h003C45, v2); u1 = {v2[7:0], u1[7:0]};
+    if (u1 == u0) begin
+      $display("FAIL a starved channel reported no underruns");
+      fails = fails + 1;
+    end else $display("  ok  starving the filler reported %0d underruns", u1 - u0);
+    check("starved output is silent", gl, 0);
+    yield = 1;
+
+    // ---- 8b. it recovers when the window opens again ----
+    //  Without the catch-up in F_CHK the fill position sits behind the drain
+    //  for ever, the queued count (unsigned) reads as enormous, and the
+    //  channel is silent from then on. So: underruns must STOP, and sound
+    //  must come back.
+    yield = 1;
+    repeat (40) run_frame(gl, gr);
+    rd(24'h003C44, u0); rd(24'h003C45, v2); u0 = {v2[7:0], u0[7:0]};
+    bad = 0;
+    for (k = 0; k < 60; k = k + 1) begin
+      run_frame(gl, gr);
+      if (gl !== 16'sd0) bad = bad + 1;     // count the frames that made sound
+    end
+    rd(24'h003C44, u1); rd(24'h003C45, v2); u1 = {v2[7:0], u1[7:0]};
+    check("underruns after the window reopened", u1 - u0, 0);
+    if (bad < 30) begin
+      $display("FAIL the channel stayed silent after the window reopened (%0d of 60 frames)", bad);
+      fails = fails + 1;
+    end else $display("  ok  sound came back after a starve (%0d of 60 frames)", bad);
+    wr(24'h003C3F, 8'h00);
+
+    // ---- 8c. a retrigger starts the sound again from its first sample ----
+    //  This is what the per-channel prime is for. Without it a voice that has
+    //  already played carries on from where it stopped, which is silence.
+    setup_ch(4'd12, BASE_A, 24'd80, 8'hFF, 8'hFF);
+    start_sync;
+    repeat (90) run_frame(gl, gr);          // play it out past its end
+    check("quiet at the end of the span", gl, 0);
+    wr(24'h003C3F, 8'h00);
+    start_sync;                             // and again from the top
+    check("a retrigger plays from the first sample", gl, 16'sd1);
+    wr(24'h003C3F, 8'h00);
+
+    // ---- 8d. the deep queue earns its size, and the burst earns its length ----
+    //  Channel 0 draining two samples a frame with the window shut for 400
+    //  frames needs 800 samples of queue: a 512-sample queue cannot do it.
+    //  Then one short window has to refill all of that before the next gap,
+    //  which a filler fetching one sample per visit cannot do.
+    setup_ch(4'd0, BASE_A, 24'd3000, 8'hFF, 8'hFF);
+    wr(24'h003C3A, 8'h02);                  // step 2.0: two samples per frame
+    yield = 1;
+    start_sync;
+    repeat (60) run_frame(gl, gr);          // fill the queue right up
+    rd(24'h003C44, u0); rd(24'h003C45, v2); u0 = {v2[7:0], u0[7:0]};
+
+    yield = 0;                              // gap one: 800 samples drained
+    repeat (400) run_frame(gl, gr);
+    rd(24'h003C44, u1); rd(24'h003C45, v2); u1 = {v2[7:0], u1[7:0]};
+    check("underruns across a gap only the deep queue covers", u1 - u0, 0);
+
+    yield = 1;                              // one short window to catch up
+    repeat (12) run_frame(gl, gr);
+    yield = 0;
+    rd(24'h003C44, u0); rd(24'h003C45, v2); u0 = {v2[7:0], u0[7:0]};
+    repeat (400) run_frame(gl, gr);         // gap two, on what that window fetched
+    rd(24'h003C44, u1); rd(24'h003C45, v2); u1 = {v2[7:0], u1[7:0]};
+    check("underruns after a short refill window", u1 - u0, 0);
+    yield = 1;
+    wr(24'h003C3F, 8'h00);
+
+    // ---- 9. the SD DMA cutting in is survivable ----
+    wr(24'h003C3F, 8'h00);
+    setup_ch(4'd9, BASE_A, 24'd300, 8'hFF, 8'hFF);
+    start_sync;
+    bad = 0;
+    fork
+      begin : dma_run
+        for (k = 1; k < 300; k = k + 1) begin
+          run_frame(gl, gr);
+          expect_s = k[15:0] + 16'd1;
+          if (gl !== $signed(expect_s)) begin
+            if (bad < 5) $display("FAIL dma frame %0d: got %0d want %0d", k, gl, $signed(expect_s));
+            bad = bad + 1;
+          end
+        end
+      end
+      begin : dma_gate
+        while (1) begin
+          sd_dma = 0; repeat (4000) @(posedge clk);
+          sd_dma = 1; repeat (1200) @(posedge clk);
+        end
+      end
+    join_any
+    disable dma_gate;
+    disable dma_run;
+    sd_dma = 0;
+    check("frames wrong while the SD DMA cuts in", bad, 0);
+
+    if (fails == 0) $display("AUDIO TB PASS");
+    else            $display("AUDIO TB FAIL: %0d", fails);
+    $finish;
+  end
+
+endmodule

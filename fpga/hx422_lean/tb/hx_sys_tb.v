@@ -6,7 +6,7 @@ module hx_sys_tb;
   reg  [23:0] addr = 24'h000000;
   reg         rd_start = 0, wr_end = 0, dead = 0;
   reg  [7:0]  din = 8'h00;
-  wire        sys_hit, vec_hit, armed;
+  wire        sys_hit, vec_hit, armed, yield_o;
   wire [7:0]  dout;
   integer     fails = 0;
 
@@ -14,7 +14,7 @@ module hx_sys_tb;
 
   hx_sys dut (.clk(clk), .addr_q(addr), .addr_ram(addr[9:0]), .rd_start(rd_start),
               .wr_end(wr_end), .din(din), .snes_dead(dead), .sys_hit(sys_hit),
-              .vec_hit(vec_hit), .dout(dout), .armed_o(armed));
+              .vec_hit(vec_hit), .dout(dout), .armed_o(armed), .yield_o(yield_o));
 
   task check(input [255:0] what, input [63:0] got, input [63:0] want);
     if (got !== want) begin
@@ -90,10 +90,22 @@ module hx_sys_tb;
     @(negedge clk); addr = 24'h80FFEA; #1 check("bank $80 not intercepted", vec_hit, 0);
     @(negedge clk); addr = 24'h00FFDF; #1 check("$FFDF not intercepted", vec_hit, 0);
 
+    // ---- the yield bit: the promise the audio filler runs on (T8) ----
+    check("yield starts clear", yield_o, 0);
+    wr(24'h003C02, 8'h01);
+    check("yield set", yield_o, 1);
+    rd(24'h003C02, b); check("yield readback", b, 8'h01);
+    wr(24'h003C02, 8'h00);
+    check("yield cleared", yield_o, 0);
+    wr(24'h003C02, 8'h01);
+    wr(24'h003C00, 8'h01);                       // arming must not disturb it
+    check("yield survives arming", yield_o, 1);
+
     // ---- a RESET vector fetch disarms, and records that it was armed ----
     rd(24'h00FFFC, b);
     check("reset fetch disarms", armed, 0);
     rd(24'h003C01, b); check("armed-at-reset flag", b, 8'h01);
+    check("a reset revokes the yield", yield_o, 0);
     @(negedge clk); addr = 24'h00FFEA; #1 check("NMI not served after reset", vec_hit, 0);
     rd(24'h00FFFC, b);
     rd(24'h003C01, b); check("flag sticky over a second reset", b, 8'h01);

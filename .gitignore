@@ -33,3 +33,8 @@ fpga/cores/*/tb/mut.v
 Thumbs.db
 desktop.ini
 fpga/hx422_lean/tb/*_sim
+
+# The lean core's own benches: Icarus executables, mutant copies, captured runs
+fpga/hx422_lean/tb/mutants/
+fpga/hx422_lean/tb/*_sim
+fpga/hx422_lean/tb/*.out

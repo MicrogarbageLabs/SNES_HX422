@@ -173,6 +173,46 @@ void hx_apu_init(void);
 #define HX_DAC_INC_R  (*(volatile u16 *)0x003C24)  /* 0 = same as left */
 #define HX_DAC_CHAN   (*(volatile u8 *)0x003C26)   /* b0 left, b1 right */
 
+/* ---- the mixer: sixteen voices from PSRAM (T8, core rev 0.12+) ----
+ *  A voice plays 16-bit signed mono samples from a PSRAM span. The core
+ *  keeps a queue per channel in block RAM and refills it from PSRAM while
+ *  the 65816 is parked -- during a release, and during the vblank handler,
+ *  which runs from fabric. Nothing here blocks or needs a release of its
+ *  own: these are fabric registers, writable at any time, a release
+ *  included.
+ *
+ *  Channels 0 and 1 have queues twice as deep and are meant for the two
+ *  stream lanes (T9). Channels 2-15 are the one-shot voices.
+ *
+ *  hx_voice_play takes a rate in Hz and works out the step. Volume and
+ *  pan are 0-255, 255 being unity; a hard pan is 255/0. The voice stops
+ *  by itself at the end of its span.
+ */
+#define HX_MIX_RATE   46875u                  /* the mixer's frame rate */
+
+void hx_mix_enable(u16 on);                   /* the mixer feeds the DAC */
+void hx_mix_headroom(u16 shift);              /* divides the sum; 2 by default */
+void hx_voice_play(u16 ch, u32 addr, u32 samples, u16 rate_hz,
+                   u16 vol, u16 pan_l, u16 pan_r);
+void hx_voice_stop(u16 ch);
+void hx_voice_mix(u16 ch, u16 vol, u16 pan_l, u16 pan_r);  /* while playing */
+u16  hx_voice_playing(u16 ch);
+
+/* Bring-up counters in the core. Underruns are the number that matters:
+ * a queue the filler failed to keep ahead of the mixer. Anything but 0
+ * under a normal game loop means the refill windows are too small. */
+#define HX_MIX_UNDERRUNS (*(volatile u16 *)0x003C44)
+#define HX_MIX_ACCESSES  (*(volatile u16 *)0x003C46)
+#define HX_MIX_PLAYING   (*(volatile u16 *)0x003C48)
+
+/* The last frame the mixer produced, and how many it has produced. They
+ * tell silences apart: no fills means the filler never got a window, no
+ * renders means the DAC's tick never arrived, and renders with a flat
+ * output means the mixer has nothing to play. */
+#define HX_MIX_OUT_L     (*(volatile u16 *)0x003C4A)
+#define HX_MIX_OUT_R     (*(volatile u16 *)0x003C4C)
+#define HX_MIX_RENDERS   (*(volatile u16 *)0x003C4E)
+
 /* ---- clock, published once a second ---- */
 void hx_time_poll(void);
 

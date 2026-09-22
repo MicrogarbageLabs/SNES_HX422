@@ -28,6 +28,16 @@
 //    $3C01     R    bit 0 = a reset (RESET fetch or lost clock) disarmed
 //                   the intercept since it was last armed. Cleared by
 //                   arming. Lets a test see that a reset disarmed it.
+//    $3C02     R/W  bit 0 = YIELD: the 65816 states that it is not using
+//                   PSRAM, so an engine may own it. The release stub sets
+//                   it once it is parked in WRAM, and the vblank handler
+//                   sets it for as long as it runs from the ISR block
+//                   above, which is fabric. It is what lets the audio
+//                   queue filler work on a frame a lagging game never
+//                   released on. Cleared whenever a reset disarms.
+//                   Software's promise, not something the core can check:
+//                   a PSRAM read taken while it is set reads an engine's
+//                   access instead.
 //    $3C08-0F  R    tick counter, microseconds, 64 bit little-endian.
 //                   Reading $3C08 latches all eight bytes, so read the low
 //                   byte first and the rest come from the same instant.
@@ -45,7 +55,8 @@ module hx_sys (
   output            sys_hit,      // $3000-$33FF or $3C00-$3C0F: drive/accept the bus
   output            vec_hit,      // an intercepted vector read (/ROMSEL low)
   output reg  [7:0] dout,         // read data for sys_hit | vec_hit
-  output            armed_o
+  output            armed_o,
+  output            yield_o       // the 65816 is not using PSRAM (T8)
 );
 
   // ---- decode ----------------------------------------------------------------
@@ -57,10 +68,12 @@ module hx_sys (
 
   reg armed = 1'b0;
   reg armed_at_reset = 1'b0;
+  reg yield = 1'b0;
 
   assign sys_hit = isr_hit | reg_hit;
   assign vec_hit = armed & vec_rng & ~vec_rst;
   assign armed_o = armed;
+  assign yield_o = yield;
 
   // ---- ISR block RAM (inferred M9K; one read port shared with writes) -------
   // $FFE0-$FFFF has the same low 10 bits as $33E0-$33FF, so vector reads
@@ -81,9 +94,12 @@ module hx_sys (
     if (snes_dead | (rd_start & (addr_q == 24'h00FFFC))) begin
       if (armed) armed_at_reset <= 1'b1;
       armed <= 1'b0;
+      yield <= 1'b0;                     // a reset revokes the promise too
     end else if (wr_end & reg_hit & (addr_q[3:0] == 4'h0)) begin
       armed <= din[0];
       if (din[0]) armed_at_reset <= 1'b0;
+    end else if (wr_end & reg_hit & (addr_q[3:0] == 4'h2)) begin
+      yield <= din[0];
     end
   end
 
@@ -107,6 +123,7 @@ module hx_sys (
       case (addr_q[3:0])
         4'h0:    dout = {7'd0, armed};
         4'h1:    dout = {7'd0, armed_at_reset};
+        4'h2:    dout = {7'd0, yield};
         4'h8:    dout = snap[7:0];
         4'h9:    dout = snap[15:8];
         4'hA:    dout = snap[23:16];

@@ -39,3 +39,9 @@
 .ROMBANKS 2                     ; 128 KB
 
 .DEFINE ORG_0 $8000             ; where code sections start inside a bank
+
+; $3C02 bit 0: the 65816 states it is not using PSRAM, so an engine may
+; own it (T8). Set by the release stub once parked, and by the vblank
+; handler while it runs from the ISR block. Both clear it before the
+; next PSRAM read. See fpga/hx422_lean/hx_sys.v.
+.DEFINE HX_REG_YIELD  $003C02

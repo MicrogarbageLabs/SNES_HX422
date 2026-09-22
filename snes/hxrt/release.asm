@@ -122,6 +122,14 @@ hx_stub_src:
         lda #HX_BUSY
         sta.l HX_SENTINEL                ; parked: the ARM may take the bus now
 
+        ; Parked means PSRAM is free, which is also what the audio queue
+        ; filler needs (T8). Set here, with the stub provably running from
+        ; WRAM, for the same reason BUSY is set here and not in ROM. It is
+        ; cleared below before the marker check, which reads PSRAM.
+        lda #$01
+        sta.l HX_REG_YIELD
+        lda #HX_BUSY
+
         ; T6: with the 65816 parked, it is safe to set the copy engine
         ; going as well, so a copy and the ARM's card read run at the same
         ; time. The engine yields the bus to the SD DMA and retries what
@@ -187,6 +195,11 @@ hx_st_einner:
         dey
         bne hx_st_ewait
 hx_st_nowait:
+
+        ; The CPU is about to read PSRAM again (the marker below), so the
+        ; refill window closes here, before the first such read (T8).
+        lda #0
+        sta.l HX_REG_YIELD
 
         ldy #8                           ; now wait for ROM to read back, ~3 s
 hx_st_bouter:

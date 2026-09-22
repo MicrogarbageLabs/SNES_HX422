@@ -54,6 +54,15 @@ Get-ChildItem $src -File | Where-Object { $_.Extension -notin ".xise", ".ucf" } 
     Copy-Item -Destination $work -Force
 Step "staged $src -> $work"
 
+# The lean core also builds shared cores that live outside its directory
+# (the mixer and its datapath). Stage those in beside it; main.qsf names
+# them by bare filename, as Quartus compiles from the work directory.
+$shared = Join-Path $repo "fpga\cores\mixer"
+if ($Core -eq "lean" -and (Test-Path $shared)) {
+    Get-ChildItem $shared -File -Filter *.v | Copy-Item -Destination $work -Force
+    Step "staged $shared -> $work"
+}
+
 # ---- compile ----
 $rbf = Join-Path $work "output_files\main.rbf"
 if (Test-Path $rbf) { Remove-Item $rbf }
