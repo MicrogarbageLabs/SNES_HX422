@@ -97,7 +97,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd7;    // 0.6 engine PSRAM timing; 0.7 T6 free-slot arbiter, yields to SD DMA
+localparam [7:0] HX422_REV_MINOR = 8'd10;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -328,6 +328,9 @@ wire free_slot = (SNES_cycle_end | free_strobe) & ~SD_DMA_TO_ROM;
 // the two share the same free slots, and the MCU keeps priority (T6).
 wire ENG_ACTIVE;
 wire ENG_ABORTS;
+reg  ENG_ABORTS_d = 1'b0;
+always @(posedge CLK2) ENG_ABORTS_d <= ENG_ABORTS;
+wire ENG_ABORT_PULSE = ENG_ABORTS ^ ENG_ABORTS_d;
 
 // SNES "dead" (held in reset, no CPU clock): let the MCU use every slot
 reg [17:0] SNES_DEAD_CNTr = 0;
@@ -457,6 +460,7 @@ hx_engine eng (
   .psram_wdata(ENG_WDATA),
   .psram_rdata(ENG_RDATA_W),
   .psram_ack(ENG_ACK_W),
+  .psram_abort(ENG_ABORT_PULSE),
   .busy(ENG_BUSY)
 );
 
@@ -465,10 +469,20 @@ hx_engine eng (
 wire [15:0] ENG_ROM_DOUT;
 wire        ENG_ROM_WE_N;
 
-// The engine shares PSRAM with the running SNES from T6: it may start an
-// access only in a free slot, and only when the MCU has nothing pending,
-// so the firmware's own accesses keep their timing.
-wire ENG_SLOT = free_slot & ~MCU_RD_PENDr & ~MCU_WR_PENDr & (STATE == ST_IDLE);
+// T6, as the plan has it: the engine is RELEASE-gated. It takes the bus
+// whenever it has work, exactly as the SD DMA does, and the game only
+// starts a job with the 65816 parked off PSRAM (the release stub can now
+// start one itself, so a copy and a card read overlap). What it must not
+// do is corrupt the SNES, and that is handled by abort-and-retry against
+// SD_DMA_TO_ROM rather than by cycle stealing.
+//
+// Cycle stealing was tried and does not work on this cart: at rev 0.7
+// (cycle ends plus whole free cycles), 0.8 (whole free cycles only) and
+// 0.9 (cycle ends only, the window stock uses for MSU streaming), a
+// SINGLE engine access while the 65816 executed from PSRAM killed it --
+// measured with the access counters, which had not moved when the CPU
+// died. Left out rather than left half-working.
+wire ENG_SLOT = 1'b1;
 
 hx_eng_psram #(.CYCLE_LEN(ROM_CYCLE_LEN)) eng_psram (
   .clk(CLK2),

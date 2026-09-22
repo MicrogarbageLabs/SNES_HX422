@@ -2,16 +2,16 @@
  *  hx422_t6_arbiter — T6 gate ROM: the engine sharing PSRAM with a
  *  running 65816.
  *
- *  Since core rev 0.7 the engine takes only PSRAM cycles the SNES is not
- *  using, so no release and no parking: the CPU runs from PSRAM the whole
- *  time. Three things have to hold, for minutes rather than moments:
+ *  The engine takes the PSRAM bus while the 65816 is parked off it, and
+ *  since T6 it yields to the ARM's SD DMA and retries what that
+ *  interrupts. Three things have to hold, for minutes rather than moments:
  *
- *    - what the engine copies is byte-exact;
- *    - the CPU's own reads stay sound (a ROM checksum every round, which
- *      catches the engine answering a fetch that was not its own);
- *    - a copy overlapped with the ARM streaming a file off the card
- *      survives, because the SD DMA seizes the bus and the engine has to
- *      retry whatever it interrupted.
+ *    - what the engine copies is byte-exact, round after round;
+ *    - the CPU's own reads stay sound between rounds (a ROM checksum,
+ *      which catches the engine leaving the bus in a bad state);
+ *    - a copy running at the same time as a card read survives, with both
+ *      sides byte-exact: the release stub starts the copy once the CPU is
+ *      parked, so engine and SD DMA genuinely overlap.
  *
  *  Phase colours: 1 red seed, 2 green first shared copy, 3 yellow the
  *  long loop, 4 orange overlapped with the card, 5 cyan verdict,
@@ -108,7 +108,7 @@ int main(void) {
     }
     tm_print(1, 3, "CORE REV");
     tm_dec2(10, 3, hx_core_rev);
-    tm_print(1, 5,  "FIRST SHARED COPY");
+    tm_print(1, 6,  "FIRST SHARED COPY");
     tm_print(1, 6,  "ROUNDS");
     tm_print(1, 7,  "DATA ERRS");
     tm_print(1, 8,  "ROM ERRS");
@@ -124,14 +124,13 @@ int main(void) {
     for (i = 0; i < LEN; i++) src[i] = pat(i);
     want_sum = rom_sum();
 
-    /* ---- 2. one copy with the CPU running from PSRAM ---- */
+    /* ---- 2. one 4 KB copy, the 65816 parked while the engine works ---- */
     phase(2);
     for (i = 0; i < LEN; i++) dst[i] = 0;
     hx_copy(HX_PSRAM, P_DST, HX_PSRAM, P_SRC, LEN);
     e = 0;
     for (i = 0; i < LEN; i++) if (dst[i] != pat(i)) e++;
-    blanked_print(18, 5, e == 0 ? "OK" : "NO");
-    blanked_hex16(21, 5, e);
+    blanked_hex16(21, 6, e);
     if (e) fails++;
 
     /* ---- 3. keep it up for a minute, checking both sides ---- */
@@ -161,17 +160,25 @@ int main(void) {
     blanked_hex16(21, 9, frame_count);
     if (data_errs || rom_errs) fails++;
 
-    /* ---- 4. a copy running while the card streams into PSRAM ---- */
+    /* ---- 4. a copy and a card read at the same time. The registers go
+     *        in first; hx_rel_copy tells the release stub to start the
+     *        engine once the CPU is parked, and to wait for both. ---- */
     phase(4);
     for (i = 0; i < 2048; i++) big[i] = 0;
-    hx_copy_start(HX_PSRAM, P_BIG, HX_PSRAM, P_SRC, BIG);
-    /* the engine is still working: now make the ARM seize the bus */
+    blanked_hex16(13, 4, HX_ENG_ACCESSES);
+    blanked_hex16(18, 4, HX_ENG_ABORTS);
+    hx_engine_setup(HX_PSRAM, P_BIG, HX_PSRAM, P_SRC, BIG);
+    hx_rel_copy = 1;
     e = hx_load("t6data.bin", P_FILE, FILE_LEN);
     blanked_print(18, 12, e == 0 ? "OK" : "NO");
     blanked_hex16(21, 12, e);
     if (e) fails++;
-    while (hx_engine_busy()) ;
-    if (hx_eng_stuck) fails++;
+    if (hx_engine_busy()) fails++;       /* the stub waited for it */
+    /* accesses and aborts after the overlap: aborts non-zero means the SD
+     * DMA really did interrupt the engine, which is the case under test */
+    blanked_print(1, 4, "ACC/ABORT");
+    blanked_hex16(13, 5, HX_ENG_ACCESSES);
+    blanked_hex16(18, 5, HX_ENG_ABORTS);
 
     for (i = 0; i < 2048; i++) if (fil[i] != fpat(i)) file_errs++;
     e = 0;

@@ -127,9 +127,23 @@ void hx_fill(u16 dst_space, u32 dst, u16 value, u16 len);
  *
  * The _start forms return as soon as the job is running, so a frame can
  * set a copy going and do something else until hx_engine_busy() clears. */
-void hx_copy_start(u16 dst_space, u32 dst, u16 src_space, u32 src, u16 len);
-void hx_fill_start(u16 dst_space, u32 dst, u16 value, u16 len);
+/* hx_copy and hx_fill park the 65816 off PSRAM while the engine works,
+ * since the engine takes the bus as the SD DMA does. Cycle stealing --
+ * running the engine while the 65816 executes from PSRAM -- was tried at
+ * core rev 0.7-0.9 and kills the CPU on this cart (docs/bringup.md).
+ *
+ * To overlap a copy with a card read: fill the registers with
+ * hx_engine_setup, set hx_rel_copy, then call a file operation. The
+ * release stub starts the copy once the CPU is parked and waits for both.
+ */
+void hx_engine_setup(u16 dst_space, u32 dst, u16 src_space, u32 src, u16 len);
+extern u8 hx_rel_copy;
 u16  hx_engine_busy(void);
+
+/* Bring-up counters in the core: PSRAM accesses the engine has completed,
+ * and accesses the SD DMA interrupted (both wrap at 16 bits). */
+#define HX_ENG_ACCESSES (*(volatile u16 *)0x003C1C)
+#define HX_ENG_ABORTS   (*(volatile u16 *)0x003C1E)
 extern u8 hx_eng_stuck;        /* 1 = a job never reported finished */
 
 /* The 65816 can read and write both blocks directly, at any time,

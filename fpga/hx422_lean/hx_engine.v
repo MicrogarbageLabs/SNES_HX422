@@ -52,6 +52,7 @@ module hx_engine (
   output reg [15:0] psram_wdata,
   input      [15:0] psram_rdata,
   input             psram_ack,
+  input             psram_abort,   // an access the SD DMA interrupted
   output            busy
 );
 
@@ -84,6 +85,12 @@ module hx_engine (
   reg  [2:0] st = ST_IDLE;
   reg [23:0] cur_src, cur_dst;
   reg [16:0] rem;
+  // Bring-up counters, readable at $3C1C..$3C1F: how many PSRAM accesses
+  // the engine has completed and how many the SD DMA interrupted. With
+  // these a test can tell "the engine never ran" from "it ran and the bus
+  // misbehaved", which no amount of staring at a frozen screen can.
+  reg [15:0] acc_count = 16'd0;
+  reg [15:0] abort_count = 16'd0;
   reg [15:0] word;
   reg        is_fill;
   assign busy = (st != ST_IDLE);
@@ -124,6 +131,8 @@ module hx_engine (
 
   always @(posedge clk) begin
     eng_we <= 1'b0;
+    if (psram_ack)   acc_count   <= acc_count + 16'd1;
+    if (psram_abort) abort_count <= abort_count + 16'd1;
 
     if (reg_wr & ~busy) begin
       case (reg_a)
@@ -238,6 +247,10 @@ module hx_engine (
         4'h8: dout = r_spaces;
         4'h9: dout = r_fill;
         4'hB: dout = {7'd0, busy};
+        4'hC: dout = acc_count[7:0];
+        4'hD: dout = acc_count[15:8];
+        4'hE: dout = abort_count[7:0];
+        4'hF: dout = abort_count[15:8];
         default: dout = 8'h00;
       endcase
     end else if (stage_hit) begin

@@ -43,9 +43,11 @@ module hx_eng_psram_tb;
                       .rom_data_out(eng_rom_dout), .rom_we_n(eng_rom_we_n));
 
   // ---- a SNES using the bus, as main.v presents it (T6) ----
-  // A cycle every ~36 clocks (2.68 MHz). Most cycles are the CPU reading
-  // PSRAM, so the engine only gets the tail of each one; one cycle in four
-  // is not a cartridge access at all and is free from its start.
+  // A cycle every ~36 clocks. main.v hands the engine only cycles the SNES
+  // is not using the cartridge for, pulsed at the cycle's start (one in
+  // four here), never the tail of a cycle in use: an access that ran past
+  // its cycle would collide with the next fetch, which is what killed the
+  // CPU on the cart at rev 0.7.
   integer    cyc = 0, cycn = 0;
   always @(posedge clk) begin
     slot <= 1'b0;
@@ -53,9 +55,7 @@ module hx_eng_psram_tb;
     if (cyc == 35) begin
       cyc  <= 0;
       cycn <= cycn + 1;
-      if (!sd_dma) slot <= 1'b1;             // cycle end: a free slot
-    end else if (cyc == 2 && (cycn % 4 == 3) && !sd_dma) begin
-      slot <= 1'b1;                          // a whole non-cartridge cycle
+      if (!sd_dma) slot <= 1'b1;             // cycle end, as main.v grants it
     end
   end
 
@@ -65,6 +65,19 @@ module hx_eng_psram_tb;
     sdcnt <= sdcnt + 1;
     if (sdcnt == 4000) sd_dma <= 1'b1;
     if (sdcnt == 4600) begin sd_dma <= 1'b0; sdcnt <= 0; end
+  end
+
+  // An access is granted at a cycle's end and runs into the next one by
+  // design; it must still be short -- 8 clocks plus a little. Anything
+  // longer is eating the next fetch's time, not merely overlapping its
+  // setup.
+  integer act_len = 0;
+  always @(posedge clk) begin
+    if (e_active) act_len <= act_len + 1; else act_len <= 0;
+    if (act_len > 12) begin
+      $display("FAIL an access ran far past its granted window");
+      fails = fails + 1;
+    end
   end
 
   // An access may only begin in a slot the SNES is not using: that is the

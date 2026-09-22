@@ -52,9 +52,10 @@
 
 .BASE $00
 .RAMSECTION ".hx_release_vars" BANK 0 SLOT 1
-hx_stub        dsb 256                  ; the spin stub, copied here at init
+hx_stub        dsb 384                  ; the spin stub, copied here at init
 hx_rel_timeout dsb 1                     ; 1 = the watchdog fired
 hx_nmitimen    dsb 1                     ; $4200 shadow ($4200 is write-only)
+hx_rel_copy    dsb 1                     ; 1 = the stub starts an engine job too (T6)
 hx_file_done   dsb 4                     ; bytes the last file op moved
 hx_file_size   dsb 4                     ; file size the ARM reported after it
 .ENDS
@@ -120,6 +121,34 @@ hx_stub_src:
         rep #$10                         ; X/Y 16 bit
         lda #HX_BUSY
         sta.l HX_SENTINEL                ; parked: the ARM may take the bus now
+
+        ; T6: with the 65816 parked, it is safe to set the copy engine
+        ; going as well, so a copy and the ARM's card read run at the same
+        ; time. The engine yields the bus to the SD DMA and retries what
+        ; it interrupts; the registers were filled before the release.
+        ;
+        ; Wait for the ARM to reach stage 3 (seeked, DMA starting) first.
+        ; Starting the copy at once instead means it is finished -- about
+        ; 5 ms for a full 64 KB -- long before the ARM has even opened the
+        ; file, so the two never overlap and the retry path is never
+        ; exercised. Measured on the cart: 65,534 accesses, 0 aborts.
+        lda.l hx_rel_copy
+        beq hx_stub_nocopy
+        ldy #24                          ; bounded, ~8 s
+hx_stub_cwait:
+        ldx #0
+hx_stub_cinner:
+        lda.l HX_CMD_ADDR+18             ; the ARM's progress byte
+        cmp #3
+        bcs hx_stub_gocopy
+        dex
+        bne hx_stub_cinner
+        dey
+        bne hx_stub_cwait
+hx_stub_gocopy:
+        lda #1
+        sta.l $003C1A                    ; engine: copy, with the DMA running
+hx_stub_nocopy:
         ldx #COL_PARKED
         STUB_COLOUR
 
@@ -140,6 +169,24 @@ hx_st_done:
         lda #0
 hx_st_result:
         sta.l hx_rel_timeout
+
+        ; If the stub started a copy, wait for it here, still parked.
+        lda.l hx_rel_copy
+        beq hx_st_nowait
+        lda #0
+        sta.l hx_rel_copy
+        ldy #8
+hx_st_ewait:
+        ldx #0
+hx_st_einner:
+        lda.l $003C1B
+        and #$01
+        beq hx_st_nowait
+        dex
+        bne hx_st_einner
+        dey
+        bne hx_st_ewait
+hx_st_nowait:
 
         ldy #8                           ; now wait for ROM to read back, ~3 s
 hx_st_bouter:
