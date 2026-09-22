@@ -203,15 +203,15 @@
     <h1>HX-422 Build Plan</h1>
     <p class="lede">The 65816 runs the game from PSRAM at FastROM speed. A lean FPGA core gains fixed-function engines one task at a time. The ARM only services files and streams. The order is bottom-up: no task leans on anything an earlier task hasn't proven on the cart.</p>
     <dl class="specs">
-      <div><dt>Lean core today</dt><dd>928 <small>of 15,408 LE</small></dd></div>
+      <div><dt>Lean core today</dt><dd>1,852 <small>of 15,408 LE</small></dd></div>
       <div><dt>Full core, projected</dt><dd>9,700–12,100 <small>LE, 63–79%, with the scaler</small></dd></div>
       <div><dt>Block RAM budget</dt><dd>43 <small>of 56 M9K</small></dd></div>
       <div><dt>Timing target</dt><dd>96 <small>MHz</small></dd></div>
     </dl>
     <div class="tally" aria-label="Task status">
-      <span class="lane-bus"><i class="glyph full"></i>7 passed on the cart (T0–T6)</span>
+      <span class="lane-bus"><i class="glyph full"></i>8 passed on the cart (T0–T7)</span>
       <span class="lane-none"><i class="glyph tint"></i>3 part-built (T8, T10, T11)</span>
-      <span class="lane-none"><i class="glyph"></i>11 not started, one of them optional (T15)</span>
+      <span class="lane-none"><i class="glyph"></i>10 not started, one of them optional (T15)</span>
     </div>
   </header>
 
@@ -234,7 +234,7 @@
     <div class="legend lane-none">
       <span><i class="glyph"></i>Not started</span>
       <span><i class="glyph tint"></i>Part built (RTL co-simulated, or layout proven elsewhere)</span>
-      <span><i class="glyph full"></i>Built, waiting for the cart</span>
+      <span><i class="glyph full"></i>Passed on the cart</span>
       <span><svg width="22" height="14" viewBox="0 0 22 14" aria-hidden="true"><rect x="1" y="2" width="20" height="10" rx="2" fill="none" stroke="var(--wire)" stroke-width="1.5" stroke-dasharray="4 3"/></svg>Optional</span>
       <span><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><line x1="0" y1="7" x2="14" y2="7" stroke="var(--wire)" stroke-width="1.5"/><circle cx="7" cy="7" r="3.5" fill="var(--wire)"/></svg>Lines join</span>
       <span><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><line x1="0" y1="7" x2="14" y2="7" stroke="var(--wire)" stroke-width="1.5"/><line x1="7" y1="0" x2="7" y2="14" stroke="var(--wire)" stroke-width="1.5"/></svg>Lines cross without joining</span>
@@ -254,7 +254,7 @@
           <tr id="t4" class="lane-eng"><td><span class="tid">T4</span><span class="tname">Vector + ISR block</span></td><td>RTL: the 1 KB vector and ISR block at <code>$3000–$33FF</code>, the armed vector intercept, and a 64-bit microsecond tick counter. Plus the game's vblank handler, which runs from the block: the staged uploads, OAM, the pads, the mouse, and the frame and lag counters.</td><td>The handler counts frames through a release. Reset still boots from the ROM's own vectors. The tick counter advances 1,000,000 per RTC second, checked over a minute.</td><td class="needs"><a href="#t2">T2</a></td><td><span class="status"><i class="glyph full"></i>Passed on the cart, 2026-09-19</span></td></tr>
           <tr id="t5" class="lane-eng"><td><span class="tid">T5</span><span class="tname">Copy engine + staging</span></td><td>RTL: the copy engine (PSRAM&nbsp;→&nbsp;BRAM, plus memcpy and memset), the staging window, and a 2&nbsp;KB BRAM scratch at <code>$3400–$3BFF</code> that the 65816 and every engine can use.</td><td>During a release, the ISR DMAs a staged image into VRAM and it displays. Data copied PSRAM&nbsp;→&nbsp;scratch&nbsp;→&nbsp;PSRAM, with the 65816 reading and writing the scratch in between, keeps its checksum.</td><td class="needs"><a href="#t4">T4</a></td><td><span class="status"><i class="glyph full"></i>Passed on the cart, 2026-09-20</span></td></tr>
           <tr id="t6" class="lane-eng"><td><span class="tid">T6</span><span class="tname">Engine arbiter</span></td><td>RTL: the engines' PSRAM arbiter. It's gated by the release plus <code>free_strobe</code>, and it cancels and re-issues reads when SD DMA takes the bus.</td><td>The copy engine and SD streaming run together for minutes, and the checksums stay clean.</td><td class="needs"><a href="#t5">T5</a></td><td><span class="status"><i class="glyph full"></i>Passed on the cart, 2026-09-22</span></td></tr>
-          <tr id="t7" class="lane-aud"><td><span class="tid">T7</span><span class="tname">DAC output</span></td><td>RTL: the DAC output stage (the back half of stock <code>dac.v</code>, as in HX-421's <code>dac_mix</code>) and a tone source.</td><td>A tone is audible on the cart with the APU unmuted, which was the lesson from HX-421.</td><td class="needs"><a href="#t0">T0</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
+          <tr id="t7" class="lane-aud"><td><span class="tid">T7</span><span class="tname">DAC output</span></td><td>RTL: the DAC output stage (the back half of stock <code>dac.v</code>, as in HX-421's <code>dac_mix</code>) and a tone source.</td><td>A tone is audible on the cart with the APU unmuted, which was the lesson from HX-421.</td><td class="needs"><a href="#t0">T0</a></td><td><span class="status"><i class="glyph full"></i>Passed on the cart, 2026-09-22</span></td></tr>
           <tr id="t8" class="lane-aud"><td><span class="tid">T8</span><span class="tname">Mixer + queue filler</span></td><td>RTL: <code>hx_mixer_bram</code>, the queue filler and a channel-config register window.</td><td>A one-shot loaded with T3's READ plays on cue from a ROM loop.</td><td class="needs"><a href="#t3">T3</a>, <a href="#t6">T6</a>, <a href="#t7">T7</a></td><td><span class="status"><i class="glyph tint"></i>Mixer RTL built and co-simulated</span></td></tr>
           <tr id="t9" class="lane-aud"><td><span class="tid">T9</span><span class="tname">Streams</span></td><td>Stream slots: the ARM stream command (HX-421's <code>hx421_stream.c</code>), plus queue filling on <code>free_strobe</code>.</td><td>Music from SD plays under a ROM game loop. A test that forces lag frames gives no dropouts.</td><td class="needs"><a href="#t8">T8</a></td><td><span class="status"><i class="glyph"></i>Not started</span></td></tr>
           <tr id="t10" class="lane-fmv"><td><span class="tid">T10</span><span class="tname">FMV mode</span></td><td>Quarter sub-frames, ISR DMA, and audio on stream A, plus the WRAM overlay hook and the release-safe API subset.</td><td>A 240×208, 15&nbsp;fps clip plays on the cart with sound. With an overlay, a mouse crosshair moves, bullet-hole sprites spawn and a panned gunshot fires while the clip plays.</td><td class="needs"><a href="#t5">T5</a>, <a href="#t9">T9</a></td><td><span class="status"><i class="glyph tint"></i>Layout proven in an emulator (HX-421)</span></td></tr>
@@ -356,10 +356,9 @@
       <div class="block">
         <h3>Open questions</h3>
         <ul class="qlist">
-          <li><b>Task order</b><span>T7 (DAC tone) needs only T0, so it could run alongside T1–T3 rather than waiting.</span></li>
-          <li><b>Path sandbox scope</b><span>Should it be the game's own folder or the whole card?</span></li>
+          <li><b>Read-back of long copies</b><span>Whether the engine should checksum as it copies, so a release can verify without a second pass.</span></li>
           <li><b>READ into the low 512 KB</b><span>The draft lets the ARM load code overlays into the SNES's read-only region. Keep that?</span></li>
-          <li><b>Command block address</b><span>Confirm <code>$2B00</code> against the firmware's own use of the window during T1.</span></li>
+          <li><b>Lag-frame queue fill</b><span>T8's filler runs inside releases; a lag frame skips one. Whether it should also fill on <code>free_strobe</code>, as HX-421 proved safe on silicon.</span></li>
         </ul>
       </div>
       <div class="block">
@@ -407,7 +406,7 @@
     T12: [1, 7, 'Metatile fetcher', 'matches the C model', 'ring'],
     T14: [1, 8, 'Actor sorter', 'depth order + flicker', 'ring'],
     T15: [1, 9, 'Image scaler', 'optional: scale, rotate', 'ring', true],
-    T7:  [2, 1, 'DAC output', 'tone on the cart', 'ring'],
+    T7:  [2, 1, 'DAC output', 'tone on the cart', 'full'],
     T8:  [2, 6, 'Mixer + queue filler', 'one-shots from PSRAM', 'tint'],
     T9:  [2, 7, 'Streams', 'SD music, lag-proof', 'ring'],
     T10: [3, 8, 'FMV mode', '240×208 at 15 fps', 'tint'],
