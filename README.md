@@ -7,6 +7,32 @@ Experimental successor to the HX-421 (FXPak Pro SNES coprocessor cart).
 - **STM32:** only handles files and streams.
 - **Sharing PSRAM:** when the FPGA or ARM needs it, the SNES parks in WRAM for a "bus release".
 
+## Starting from `leancore-base`
+
+The tag **`leancore-base`** marks the point where everything needed to *move data* is finished and
+proven on a real FXPak Pro (T0–T6). A different set of engines can be built on top of it without
+revisiting any of the plumbing:
+
+- an 8 MB fixed map with SNES writes above 512 KB, and a signature served from fabric;
+- a command window the ARM answers from its in-game loop, plus the published clock;
+- the bus release: the 65816 parks in WRAM, the ARM or an engine takes PSRAM, the CPU resumes;
+- file handles with a path sandbox, reading and writing the card;
+- an ISR block with the armed vector intercept and a vblank handler that keeps running through a
+  release, plus a microsecond counter;
+- a copy engine with a 2 KB scratch and an 8 KB staging window, which the handler can DMA into VRAM
+  *during* a release;
+- the engine and the ARM's SD streaming running together, the engine retrying what the DMA
+  interrupts.
+
+Two limits worth knowing before building on it. The engine is **release-gated**: cycle stealing
+(running it while the 65816 executes from PSRAM) kills the CPU on this cart, and three slot rules
+were tried before that was established — `docs/bringup.md` has the evidence, don't retry it
+without a scope. And PSRAM moves whole 16-bit words, so engine addresses and lengths on that side
+round down to even.
+
+`fpga/hx422_lean/tb/run-tb.sh` is the verification: three directed testbenches and 16 negative
+controls, each checked to actually apply, build and fail.
+
 - [docs/arm-filestream-manager.md](docs/arm-filestream-manager.md) — what the STM32 does now: the
   file handles, the music and FMV stream slots, and how SD data reaches PSRAM safely while the SNES
   runs.
