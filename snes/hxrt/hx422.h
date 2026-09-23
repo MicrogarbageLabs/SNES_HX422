@@ -102,6 +102,19 @@ u32  hx_ticks(void);                  /* microseconds: the counter's low 32 bits
 void hx_ticks64(u32 *hi, u32 *lo);
 extern u32 hx_vblank_ticks;           /* the count at the latest vblank */
 
+/* How long the last vblank handler held the audio refill window open, in
+ * microseconds (T8). On a frame the game never released, this is all the
+ * PSRAM time the queue filler gets. A voice needs its sample rate divided
+ * by 60 fills a frame, and a fill costs about 145 ns. */
+extern u16 hx_yield_us;
+
+/* Hold that window open for at least this many microseconds, spending the
+ * game's own CPU time to do it (the spin runs from the ISR block, so PSRAM
+ * stays free). 0 = take whatever the handler's own work gives. A voice at
+ * 22,050 Hz needs 368 fills a frame and a fill costs about 145 ns, so
+ * roughly 54 us per voice. */
+extern u16 hx_audio_us;
+
 #define HX_REG_ARMED  (*(volatile u8 *)0x003C00)
 
 u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for ms */

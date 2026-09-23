@@ -54,6 +54,8 @@ hx_nmi_cb         dsb 3                  ; the game's callback, 24 bit
 hx_boot_armed     dsb 1                  ; $3C01 as read at hx_init
 hx_isr_tmp        dsw 1
 hx_tick_gen       dsw 1                  ; bumped each time the handler latches the ticks
+hx_yield_us       dsw 1                  ; how long the refill window was open, microseconds
+hx_audio_us       dsw 1                  ; hold the window open at least this long (0 = don't)
 hx_stage_ready    dsb 1                  ; 1 = upload the staged block at the next vblank
 hx_stage_vram     dsw 1                  ; VRAM word address
 hx_stage_src      dsw 1                  ; offset in the staging window
@@ -269,8 +271,44 @@ hx_isr_callback:
 .accu 8
         lda.l hx_in_release
         bne hx_isr_out                   ; in a release: the stub owns the window
+        ; ---- hold the window open, if the game asked for it ----
+        ; The handler's own work is all the refill window a frame gets when
+        ; the game never releases the bus, and that is only as long as the
+        ; handler takes. A game that wants more audio bandwidth than that
+        ; buys it here, in microseconds of its own CPU time: the spin runs
+        ; from the ISR block, so PSRAM stays free throughout.
+        rep #$20
+.accu 16
+        lda.l hx_audio_us
+        beq hx_isr_noaudiohold
+hx_isr_audiohold:
+        lda.l HX_REG_TICKS
+        sec
+        sbc.l hx_vblank_ticks
+        cmp.l hx_audio_us
+        bcc hx_isr_audiohold
+hx_isr_noaudiohold:
+        sep #$20
+.accu 8
+
         lda #0
         sta.l HX_REG_YIELD               ; from here on the CPU uses PSRAM again
+
+        ; How long that window was open, in microseconds. The audio filler
+        ; gets exactly this much of PSRAM per frame on a frame the game
+        ; never released, so it is the number that decides how many voices
+        ; the handler alone can carry.
+        rep #$20
+.accu 16
+        lda.l HX_REG_TICKS               ; re-latches; low 16 bits are enough
+        sec
+        sbc.l hx_vblank_ticks
+        sta.l hx_yield_us
+        lda.l hx_tick_gen                ; the latch moved again: say so
+        inc a
+        sta.l hx_tick_gen
+        sep #$20
+.accu 8
         lda.l hx_nmi_cb_on
         beq hx_isr_out
         rep #$30

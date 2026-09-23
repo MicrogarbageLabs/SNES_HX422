@@ -35,6 +35,7 @@
 #define PAD_LEFT   0x0200
 #define PAD_RIGHT  0x0100
 #define PAD_A      0x0080
+#define PAD_L      0x0020
 
 #define REG_INIDISP (*(volatile u8 *)0x002100)
 
@@ -57,6 +58,7 @@ int main(void) {
     u16 next_voice = VOICE_LO;
     u16 vol = 0xFF, pan = 0;           /* pan: 0 centre, 1 left, 2 right */
     u16 played = 0, auto_gap = 0;
+    u16 fills_prev = 0, fills_rate = 0, hold = 0;
     u32 snd_samples, snd_bytes;
     u32 addr;
 
@@ -112,10 +114,13 @@ int main(void) {
     blanked_print(1, 13, "FRAMES");
     blanked_print(17, 11, "RENDERS");
     blanked_print(17, 12, "OUT L");
+    blanked_print(1, 14, "WINDOW US");
+    blanked_print(17, 13, "FILLS/FR");
+    blanked_print(17, 14, "HOLD US");
     blanked_print(1, 15, "A ONE SHOT   B FOUR AT ONCE");
     blanked_print(1, 16, "Y HOLD FOR THE STRESS TEST");
     blanked_print(1, 17, "LEFT RIGHT PAN   UP DOWN VOL");
-    blanked_print(1, 18, "START STOP AND ZERO");
+    blanked_print(1, 18, "START STOP AND ZERO   L WIDEN");
 
     for (;;) {
         hx_wait_vblank();
@@ -123,6 +128,16 @@ int main(void) {
 
         pressed = hx_pad_new[0];
         held    = hx_pad_held[0];
+
+        /* fills since the last frame: one voice at 22,050 Hz needs 368 */
+        fills_rate = HX_MIX_ACCESSES - fills_prev;
+        fills_prev = HX_MIX_ACCESSES;
+
+        /* L steps the window the handler holds open: 0, 250, 500, 1000 us */
+        if (pressed & PAD_L) {
+            hold = hold == 0 ? 250 : hold == 250 ? 500 : hold == 500 ? 1000 : 0;
+            hx_audio_us = hold;
+        }
 
         if (pressed & PAD_A) {
             hx_voice_play(next_voice, addr, snd_samples, SND_RATE, vol,
@@ -164,6 +179,9 @@ int main(void) {
             blanked_hex16(11, 13, frame_count);
             blanked_hex16(25, 11, HX_MIX_RENDERS);
             blanked_hex16(25, 12, HX_MIX_OUT_L);
+            blanked_hex16(11, 14, hx_yield_us);
+            blanked_hex16(26, 13, fills_rate);
+            blanked_hex16(26, 14, hold);
         }
     }
     return 0;

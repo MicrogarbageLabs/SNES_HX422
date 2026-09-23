@@ -398,7 +398,10 @@ module hx_audio #(
         f_mask     <= qmask(fch);
         f_pos      <= fp_ram[fch];
         f_burst    <= 6'd32;
-        if (yield) fst <= F_POS;
+        // A channel with nothing playing costs one cycle, not the five a
+        // full visit takes. With one voice sounding out of sixteen that is
+        // most of the round, and the round happens between every burst.
+        if (yield) fst <= f_play[fch] ? F_POS : F_NEXT;
       end
 
       // pos_sel reaches the mixer during F_POS and pos_out lands the cycle
