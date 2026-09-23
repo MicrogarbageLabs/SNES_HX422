@@ -52,6 +52,9 @@ static void blanked_print(u16 x, u16 y, const char *t) {
 static void blanked_hex16(u16 x, u16 y, u16 v) {
     REG_INIDISP = 0x8F; tm_hex16(x, y, v); REG_INIDISP = 0x0F;
 }
+static void blanked_hex8(u16 x, u16 y, u16 v) {
+    REG_INIDISP = 0x8F; tm_hex8(x, y, v); REG_INIDISP = 0x0F;
+}
 
 int main(void) {
     u16 st, pressed, held;
@@ -61,6 +64,7 @@ int main(void) {
     u16 fills_prev = 0, fills_rate = 0, hold = 0;
     u32 snd_samples, snd_bytes;
     u32 addr;
+    u32 t0, t1, t2, t3;
 
     tm_setup();
     tm_print(1, 1, "T8 BUILD");
@@ -81,7 +85,9 @@ int main(void) {
 
     /* ---- the sample, through the file API (T3) ---- */
     blanked_print(1, 6, "LOADING T8SND BIN");
+    t0 = hx_ticks();
     st = hx_open(0, "t8snd.bin", HX_READ);
+    t1 = hx_ticks();
     if (st) {
         blanked_print(1, 7, "OPEN FAILED ST");
         blanked_hex16(16, 7, st);
@@ -91,13 +97,21 @@ int main(void) {
     snd_samples = snd_bytes >> 1;      /* 16-bit mono */
     addr = SND_ADDR;
     st = hx_read(0, 0, addr, snd_bytes);
+    t2 = hx_ticks();
     if (st) {
         blanked_print(1, 7, "READ FAILED ST");
         blanked_hex16(16, 7, st);
         for (;;) ;
     }
     hx_close(0);
+    t3 = hx_ticks();
     blanked_print(1, 6, "SAMPLE LOADED    ");
+    /* Each file op is one release, so one ARM round trip. Shown in units
+     * of 1,024 us -- near enough milliseconds, and no division. */
+    blanked_print(17, 6, "OPN RD CLS");
+    blanked_hex8(17, 7, (u16)((t1 - t0) >> 10));
+    blanked_hex8(21, 7, (u16)((t2 - t1) >> 10));
+    blanked_hex8(25, 7, (u16)((t3 - t2) >> 10));
     blanked_print(1, 7, "SAMPLES");
     blanked_hex16(10, 7, (u16)snd_samples);
 
