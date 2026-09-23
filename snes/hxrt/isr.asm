@@ -349,6 +349,7 @@ hx_isr_rti:
         rti
 hx_isr_end:
 
+
 ; The vector table, copied to $33E0-$33FF (read for $FFE0-$FFFF).
 ; RESET ($FFFC) is never served from here; its slot is just filler.
 hx_vec_src:
@@ -394,6 +395,13 @@ hx_isr_install:
         ; the handler DMA a garbage length from the staging window into
         ; VRAM every single vblank.
         sta.l hx_stage_ready
+        ; Same again, and it cost a blank screen: a stray value here holds
+        ; the audio refill window open for up to 65 ms of every frame, so
+        ; the game never gets the CPU back.
+        sta.l hx_audio_us
+        sta.l hx_audio_us+1
+        sta.l hx_yield_us
+        sta.l hx_yield_us+1
 
         ldx #0
 -       lda.l hx_isr_src,x

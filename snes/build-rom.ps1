@@ -194,6 +194,22 @@ try {
         Step "wrote t8snd.bin ($n samples at $rate Hz)"
     }
 
+    # ---- the vblank handler has to fit in the core's ISR block ----
+    #  It is copied to $3000 and the vector table sits at $33E0, so a
+    #  handler that grew past 992 bytes would be copied straight over the
+    #  vectors: a blank screen with nothing else to go on.
+    $sym = [IO.File]::ReadAllLines((Join-Path $repo ($out -replace '\.sfc$', '.sym')))
+    $isrStart = $null; $isrEnd = $null
+    foreach ($line in $sym) {
+        if ($line -match '^([0-9a-f]{8}) hx_isr_src$')  { $isrStart = [Convert]::ToInt32($matches[1], 16) }
+        if ($line -match '^([0-9a-f]{8}) hx_isr_end$')  { $isrEnd   = [Convert]::ToInt32($matches[1], 16) }
+    }
+    if ($isrStart -ne $null -and $isrEnd -ne $null) {
+        $isrLen = $isrEnd - $isrStart
+        Step "vblank handler $isrLen bytes of 992"
+        if ($isrLen -gt 992) { throw "the vblank handler is $isrLen bytes and would overwrite the vector table" }
+    }
+
     # ---- check the header the firmware matches on ----
     $b = [IO.File]::ReadAllBytes((Join-Path $repo $out))
     $hdr = 0xFFC0
