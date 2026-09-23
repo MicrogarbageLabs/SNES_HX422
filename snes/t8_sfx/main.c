@@ -62,6 +62,7 @@ int main(void) {
     u16 vol = 0xFF, pan = 0;           /* pan: 0 centre, 1 left, 2 right */
     u16 played = 0, auto_gap = 0;
     u16 fills_prev = 0, fills_rate = 0, hold = 0;
+    u16 yld_prev = 0, yld_rate = 0;
     u32 snd_samples, snd_bytes;
     u32 addr;
     u32 t0, t1, t2, t3;
@@ -135,6 +136,8 @@ int main(void) {
     blanked_print(1, 16, "Y HOLD FOR THE STRESS TEST");
     blanked_print(1, 17, "LEFT RIGHT PAN   UP DOWN VOL");
     blanked_print(1, 18, "START STOP AND ZERO   L WIDEN");
+    blanked_print(1, 20, "REQ      POS      DRN");
+    blanked_print(1, 21, "FST      YLD/FR");
 
     for (;;) {
         hx_wait_vblank();
@@ -146,6 +149,8 @@ int main(void) {
         /* fills since the last frame: one voice at 22,050 Hz needs 368 */
         fills_rate = HX_MIX_ACCESSES - fills_prev;
         fills_prev = HX_MIX_ACCESSES;
+        yld_rate   = HX_MIX_YIELD_US - yld_prev;
+        yld_prev   = HX_MIX_YIELD_US;
 
         /* L steps the window the handler holds open: 0, 250, 500, 1000 us */
         if (pressed & PAD_L) {
@@ -196,6 +201,11 @@ int main(void) {
             blanked_hex16(11, 14, hx_yield_us);
             blanked_hex16(26, 13, fills_rate);
             blanked_hex16(26, 14, hold);
+            blanked_hex16(5,  20, HX_MIX_REQS);
+            blanked_hex16(14, 20, HX_MIX_POS);
+            blanked_hex16(23, 20, HX_MIX_DRAIN);
+            blanked_hex8(5,   21, HX_MIX_FSTATE);
+            blanked_hex16(14, 21, yld_rate);
         }
     }
     return 0;

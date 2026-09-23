@@ -79,7 +79,8 @@ module hx_audio #(
   wire sysbank  = ~addr_q[22];
   wire chan_hit = sysbank & (addr_q[15:4] == 12'h3C3);   // $3C30-$3C3F
   wire glob_hit = sysbank & (addr_q[15:4] == 12'h3C4);   // $3C40-$3C4F
-  assign areg_hit = chan_hit | glob_hit;
+  wire diag_hit = sysbank & (addr_q[15:4] == 12'h3C5);   // $3C50-$3C5F
+  assign areg_hit = chan_hit | glob_hit | diag_hit;
 
   wire [3:0] reg_a = addr_q[3:0];
   wire chan_wr = wr_end & chan_hit;
@@ -112,6 +113,13 @@ module hx_audio #(
   reg [N-1:0] f_done = 0;                            // the whole span is queued
   reg  [2:0] f_lead [0:N-1];                         // samples queued since a start
   reg  [1:0] st_flags [0:N-1];                       // cubic/mute, kept for the start
+
+  // bring-up: what the filler is thinking (read at $3C50-$3C5F)
+  reg [15:0] requests = 0;                 // times it asked PSRAM for a sample
+  reg [15:0] d_pos = 0, d_drain = 0;       // the last playing channel's two pointers
+  reg  [7:0] d_state = 0;                  // {channel, state}
+  reg [15:0] yield_us = 0;                 // microseconds the CORE saw yield high
+  reg  [6:0] us_div = 0;
 
   integer i;
   initial begin
@@ -303,6 +311,15 @@ module hx_audio #(
         4'hE: dout = s_flags;       4'hF: dout = {7'd0, f_play[r_chsel]};
         default: ;
       endcase
+    end else if (diag_hit) begin
+      case (reg_a)
+        4'h0: dout = requests[7:0];    4'h1: dout = requests[15:8];
+        4'h2: dout = d_pos[7:0];       4'h3: dout = d_pos[15:8];
+        4'h4: dout = d_drain[7:0];     4'h5: dout = d_drain[15:8];
+        4'h6: dout = d_state;
+        4'h8: dout = yield_us[7:0];    4'h9: dout = yield_us[15:8];
+        default: ;
+      endcase
     end else if (glob_hit) begin
       case (reg_a)
         4'h0: dout = r_ctrl;
@@ -316,6 +333,18 @@ module hx_audio #(
         4'hE: dout = renders[7:0];     4'hF: dout = renders[15:8];
         default: ;
       endcase
+    end
+  end
+
+  // ---- what the filler is thinking (bring-up) ----
+  //  The filler stops fetching for one of two reasons: the span is done, or
+  //  it believes the queue is full. Those are the two subtractions below, so
+  //  when the cart says "it fetched a few hundred samples and then stopped",
+  //  these say which of them it decided and on what numbers.
+  always @(posedge clk) begin
+    if (yield) begin
+      us_div <= (us_div == 7'd95) ? 7'd0 : us_div + 7'd1;
+      if (us_div == 7'd95) yield_us <= yield_us + 16'd1;
     end
   end
 
@@ -425,7 +454,15 @@ module hx_audio #(
         fst <= F_DEC;
       end
 
-      F_DEC: fst <= (f_hungry & yield & ~f_abort) ? F_REQ : F_NEXT;
+      F_DEC: begin
+        if (f_play[fch]) begin             // snapshot a playing channel's view
+          d_pos   <= f_pos[15:0];
+          d_drain <= f_drain[15:0];
+          d_state <= {fch, 1'b0, f_hungry, f_done[fch], yield};
+        end
+        if (f_hungry & yield & ~f_abort) requests <= requests + 16'd1;
+        fst <= (f_hungry & yield & ~f_abort) ? F_REQ : F_NEXT;
+      end
 
       F_REQ: if (psram_ack) begin
                q_ram[f_base + (f_pos[13:0] & f_mask)] <= psram_rdata;

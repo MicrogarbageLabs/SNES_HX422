@@ -218,6 +218,18 @@ u16  hx_voice_playing(u16 ch);
 #define HX_MIX_ACCESSES  (*(volatile u16 *)0x003C46)
 #define HX_MIX_PLAYING   (*(volatile u16 *)0x003C48)
 
+/* Bring-up: what the queue filler is thinking. It stops fetching either
+ * because the span is finished or because it believes the queue is full,
+ * and those are the two pointers it subtracts. REQS counts the times it
+ * actually asked PSRAM for a sample, which separates "never asked" from
+ * "asked and got nothing". YIELD_US is microseconds of yield as the CORE
+ * saw it, not as the handler measured its own instants. */
+#define HX_MIX_REQS      (*(volatile u16 *)0x003C50)
+#define HX_MIX_POS       (*(volatile u16 *)0x003C52)
+#define HX_MIX_DRAIN     (*(volatile u16 *)0x003C54)
+#define HX_MIX_FSTATE    (*(volatile u8  *)0x003C56)
+#define HX_MIX_YIELD_US  (*(volatile u16 *)0x003C58)
+
 /* The last frame the mixer produced, and how many it has produced. They
  * tell silences apart: no fills means the filler never got a window, no
  * renders means the DAC's tick never arrived, and renders with a flat
