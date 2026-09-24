@@ -60,6 +60,14 @@ module hx_audio #(
   // ---- the 65816 has parked: PSRAM is free (hx_sys $3C02) ----
   input             yield,
 
+  // ---- the console has been reset, or has no clock ----
+  //  Audio is the one engine that keeps running with nobody driving it, so
+  //  it is the one that has to be silenced here. Without this a voice from
+  //  the last run carries on through a reset: still playing, still eating
+  //  refill bandwidth, still counting underruns, before the ROM that comes
+  //  up has asked for anything.
+  input             snes_dead,
+
   // ---- PSRAM client port (through hx_psram_arb) ----
   output            psram_req,
   output            psram_we,
@@ -176,7 +184,7 @@ module hx_audio #(
   // of initial values, so it gets a power-on pulse of its own.
   reg [3:0] por = 4'hF;
   always @(posedge clk) if (por != 0) por <= por - 4'd1;
-  wire mx_rst = (por != 0);
+  wire mx_rst = (por != 0) | snes_dead;     // a reset silences every channel
 
   hx_mixer_bram #(.N(N), .CHW(CHW)) mixer (
     .clk(clk), .rst(mx_rst),
@@ -236,6 +244,8 @@ module hx_audio #(
       start_issued <= 1'b1;
       start_ch     <= rdy_ch;
     end
+
+    if (snes_dead) r_ctrl <= 8'h00;        // and takes the mixer off the DAC
 
     if (glob_wr) begin
       case (reg_a)
@@ -491,6 +501,12 @@ module hx_audio #(
     // so its write to fp_ram wins over a burst's: if the burst is inside the
     // channel being triggered its working copy is stale, and f_abort ends it
     // before it can put that stale position back.
+    if (snes_dead) begin
+      f_play     <= {N{1'b0}};
+      pend_start <= {N{1'b0}};
+      f_done     <= {N{1'b0}};
+    end
+
     if (start_issued) pend_start[start_ch] <= 1'b0;
 
     if (trig_hit) begin

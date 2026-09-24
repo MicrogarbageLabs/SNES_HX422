@@ -22,7 +22,7 @@ module hx_audio_real_tb;
 
   hx_audio #(.N(16), .CHW(4)) dut (
     .clk(clk), .addr_q(addr_q), .wr_end(wr_end), .din(din),
-    .areg_hit(areg_hit), .dout(aud_dout), .yield(yield),
+    .areg_hit(areg_hit), .dout(aud_dout), .yield(yield), .snes_dead(1'b0),
     .psram_req(FILL_REQ), .psram_we(FILL_WE), .psram_addr(FILL_ADDR),
     .psram_wdata(FILL_WDATA), .psram_rdata(FILL_RDATA), .psram_ack(FILL_ACK),
     .sample_req(sample_req), .mix_en(MIX_EN), .mix_l(MIX_L), .mix_r(MIX_R));

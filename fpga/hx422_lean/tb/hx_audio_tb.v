@@ -30,6 +30,7 @@ module hx_audio_tb;
   wire [7:0] aud_dout;
 
   reg        yield = 1;
+  reg        snes_dead = 0;
   reg        sample_req = 0;
 
   wire       FILL_REQ, FILL_WE, FILL_ACK;
@@ -40,7 +41,7 @@ module hx_audio_tb;
 
   hx_audio #(.N(16), .CHW(4)) dut (
     .clk(clk), .addr_q(addr_q), .wr_end(wr_end), .din(din),
-    .areg_hit(areg_hit), .dout(aud_dout), .yield(yield),
+    .areg_hit(areg_hit), .dout(aud_dout), .yield(yield), .snes_dead(snes_dead),
     .psram_req(FILL_REQ), .psram_we(FILL_WE), .psram_addr(FILL_ADDR),
     .psram_wdata(FILL_WDATA), .psram_rdata(FILL_RDATA), .psram_ack(FILL_ACK),
     .sample_req(sample_req), .mix_en(MIX_EN), .mix_l(MIX_L), .mix_r(MIX_R)
@@ -475,6 +476,32 @@ module hx_audio_tb;
     disable dma_run;
     sd_dma = 0;
     check("frames wrong while the SD DMA cuts in", bad, 0);
+
+    // ---- 10. a console reset silences everything ----
+    //  Nothing else stops a voice: the mixer runs with nobody driving it, so
+    //  a sound from the last run would play on through a reset, eating
+    //  refill bandwidth and counting underruns before the next ROM has asked
+    //  for anything. That is what the cart saw.
+    wr(24'h003C40, 8'h01);
+    setup_ch(4'd13, BASE_A, 24'd4000, 8'hFF, 8'hFF);
+    start_sync;
+    rd(24'h003C49, v);   check("channel 13 playing before the reset", v[5], 1);
+    rd(24'h003C40, v);   check("mixer on before the reset", v, 8'h01);
+
+    @(negedge clk); snes_dead = 1;
+    repeat (8) @(posedge clk);
+    @(negedge clk); snes_dead = 0;
+    repeat (8) @(posedge clk);
+
+    rd(24'h003C48, v);   check("nothing playing after the reset", v, 8'h00);
+    rd(24'h003C49, v2);  check("nothing playing after the reset, high", v2, 8'h00);
+    rd(24'h003C40, v);   check("mixer off the DAC after the reset", v, 8'h00);
+    repeat (4) run_frame(gl, gr);
+    check("silent after the reset", gl, 0);
+    rd(24'h003C44, u0); rd(24'h003C45, v2); u0 = {v2[7:0], u0[7:0]};
+    repeat (20) run_frame(gl, gr);
+    rd(24'h003C44, u1); rd(24'h003C45, v2); u1 = {v2[7:0], u1[7:0]};
+    check("no underruns counted after the reset", u1 - u0, 0);
 
     if (fails == 0) $display("AUDIO TB PASS");
     else            $display("AUDIO TB FAIL: %0d", fails);

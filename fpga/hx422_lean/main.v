@@ -596,6 +596,7 @@ hx_audio #(.N(16), .CHW(4)) audio (
   .areg_hit(AREG_HIT),
   .dout(aud_dout),
   .yield(SYS_YIELD),
+  .snes_dead(SNES_DEADr),
   .psram_req(FILL_REQ),
   .psram_we(FILL_WE),
   .psram_addr(FILL_ADDR),
