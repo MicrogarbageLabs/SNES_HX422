@@ -73,6 +73,7 @@ int main(void) {
     u16 fills_prev = 0, fills_rate = 0;
     u16 yld_prev = 0, yld_rate = 0;
     u16 playing, c, live;
+    u16 raw, raw_prev = 0;
     u32 snd_samples, snd_bytes, addr;
     u32 t0, t1, t2, t3;
 
@@ -138,7 +139,8 @@ int main(void) {
     blanked_print(21, 14, "STEP");
     blanked_print(1, 15, "FRAMES");
     blanked_print(11, 15, "LAG");
-    blanked_print(21, 15, "RENDERS");
+    blanked_print(21, 15, "ARM");
+    blanked_print(26, 15, "LOST");
     blanked_print(1, 17, "UP DOWN  VOICES WANTED");
     blanked_print(1, 18, "Y SUSTAIN THEM   B 2X 44K");
     blanked_print(1, 19, "A ONE SHOT   L WIDEN WINDOW");
@@ -148,8 +150,14 @@ int main(void) {
         hx_wait_vblank();
         frame_count++;
 
-        pressed = hx_pad_new[0];
-        held    = hx_pad_held[0];
+        /* Read the pad here rather than trusting the handler's copy: on the
+         * cart $4218 moves and hx_pad_held does not, so the fault is in the
+         * handler's path and this ROM should not wait for it to be found.
+         * Auto-joypad is long finished by the time the main loop runs. */
+        raw      = REG_JOY1;
+        pressed  = raw & ~raw_prev;
+        raw_prev = raw;
+        held     = hx_pad_held[0];      /* still shown, for the comparison */
         playing = HX_MIX_PLAYING;
 
         fills_rate = HX_MIX_ACCESSES - fills_prev;
@@ -211,7 +219,8 @@ int main(void) {
             blanked_hex16(26, 14, HX_MIX_STEP);
             blanked_hex16(8,  15, hx_frames);
             blanked_hex16(15, 15, hx_lag_frames);
-            blanked_hex16(29, 15, HX_MIX_RENDERS);
+            blanked_hex8(25,  15, HX_REG_ARMED);
+            blanked_hex8(31,  15, HX_REG_RSTARM);
         }
     }
     return 0;

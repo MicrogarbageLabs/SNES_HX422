@@ -116,6 +116,11 @@ extern u16 hx_yield_us;
 extern u16 hx_audio_us;
 
 #define HX_REG_ARMED  (*(volatile u8 *)0x003C00)
+/* Sticky: something disarmed the vector intercept since it was last armed
+ * -- a RESET vector fetch, or the core deciding the SNES clock had died.
+ * If this is set while the game is running, the handler has stopped and
+ * so has the audio refill window: the two share the condition. */
+#define HX_REG_RSTARM (*(volatile u8 *)0x003C01)
 
 u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for ms */
 
