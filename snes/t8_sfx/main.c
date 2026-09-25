@@ -74,6 +74,7 @@ int main(void) {
     u16 yld_prev = 0, yld_rate = 0;
     u16 playing, c, live;
     u16 raw, raw_prev = 0;
+    u16 armw;
     u32 snd_samples, snd_bytes, addr;
     u32 t0, t1, t2, t3;
 
@@ -89,6 +90,13 @@ int main(void) {
     }
     tm_print(1, 3, "CORE REV");
     tm_dec2(10, 3, hx_core_rev);
+    /* Write the ARMED bit and read it straight back. If it reads 0 the
+     * core is refusing the write, which it does whenever it believes the
+     * SNES clock is dead -- and that same branch swallows YIELD, so the
+     * handler and the audio window die together. */
+    HX_REG_ARMED = 1;
+    armw = HX_REG_ARMED;
+
     hx_audio_reset();                  /* before anything can be heard */
     tm_print(1, 5, "WAKING THE APU");
     tm_screen_on();
@@ -139,8 +147,9 @@ int main(void) {
     blanked_print(21, 14, "STEP");
     blanked_print(1, 15, "FRAMES");
     blanked_print(11, 15, "LAG");
-    blanked_print(21, 15, "ARM");
-    blanked_print(26, 15, "LOST");
+    blanked_print(19, 15, "ARM");
+    blanked_print(25, 15, "W");
+    blanked_print(28, 15, "DEAD");
     blanked_print(1, 17, "UP DOWN  VOICES WANTED");
     blanked_print(1, 18, "Y SUSTAIN THEM   B 2X 44K");
     blanked_print(1, 19, "A ONE SHOT   L WIDEN WINDOW");
@@ -219,8 +228,9 @@ int main(void) {
             blanked_hex16(26, 14, HX_MIX_STEP);
             blanked_hex16(8,  15, hx_frames);
             blanked_hex16(15, 15, hx_lag_frames);
-            blanked_hex8(25,  15, HX_REG_ARMED);
-            blanked_hex8(31,  15, HX_REG_RSTARM);
+            blanked_hex8(22,  15, HX_REG_ARMED);
+            blanked_hex8(26,  15, armw);
+            blanked_hex8(31,  15, HX_REG_BUSST);
         }
     }
     return 0;

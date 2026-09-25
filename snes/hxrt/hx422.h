@@ -121,6 +121,10 @@ extern u16 hx_audio_us;
  * If this is set while the game is running, the handler has stopped and
  * so has the audio refill window: the two share the condition. */
 #define HX_REG_RSTARM (*(volatile u8 *)0x003C01)
+/* bit 0 = the core thinks the SNES clock is dead, bit 1 = its reset
+ * stretch is active. Either one makes the core ignore writes to ARMED
+ * and YIELD, so a stuck one disables the handler and the audio window. */
+#define HX_REG_BUSST  (*(volatile u8 *)0x003C03)
 
 u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for ms */
 

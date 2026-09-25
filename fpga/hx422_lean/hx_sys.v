@@ -38,6 +38,12 @@
 //                   Software's promise, not something the core can check:
 //                   a PSRAM read taken while it is set reads an engine's
 //                   access instead.
+//    $3C03     R    bit 0 = the core currently thinks the SNES clock is
+//                   dead, bit 1 = the reset stretch is active. Both of
+//                   those conditions IGNORE a write to ARMED or YIELD,
+//                   because the disarm branch takes priority, so a stuck
+//                   one silently disables the handler and the audio
+//                   refill window together.
 //    $3C08-0F  R    tick counter, microseconds, 64 bit little-endian.
 //                   Reading $3C08 latches all eight bytes, so read the low
 //                   byte first and the rest come from the same instant.
@@ -137,6 +143,7 @@ module hx_sys (
         4'h0:    dout = {7'd0, armed};
         4'h1:    dout = {7'd0, armed_at_reset};
         4'h2:    dout = {7'd0, yield};
+        4'h3:    dout = {6'd0, (reset_hold != 0), snes_dead};
         4'h8:    dout = snap[7:0];
         4'h9:    dout = snap[15:8];
         4'hA:    dout = snap[23:16];
