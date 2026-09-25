@@ -47,8 +47,10 @@
 #define VOICE_HI   15
 #define STREAM_RATE 44100              /* what channels 0 and 1 are sized for */
 
-#define REG_CGADD   (*(volatile u8 *)0x002121)
-#define REG_CGDATA  (*(volatile u8 *)0x002122)
+/* The auto-joypad result, read here in the main loop as well as by the
+ * handler. If this moves when a button is pressed but hx_pad_held does
+ * not, the pads are fine and the handler's copy is the problem. */
+#define REG_JOY1    (*(volatile u16 *)0x004218)
 
 u16 frame_count;
 
@@ -70,7 +72,7 @@ int main(void) {
     u16 sustain = 0, streams = 0, hold = 0;
     u16 fills_prev = 0, fills_rate = 0;
     u16 yld_prev = 0, yld_rate = 0;
-    u16 playing, c, live, flash = 0;
+    u16 playing, c, live;
     u32 snd_samples, snd_bytes, addr;
     u32 t0, t1, t2, t3;
 
@@ -132,12 +134,15 @@ int main(void) {
     blanked_print(1, 12, "HOLD US");
     blanked_print(1, 13, "PLAYING");
     blanked_print(1, 14, "PAD");
-    blanked_print(11, 14, "STEP");
-    blanked_print(21, 14, "RENDERS");
-    blanked_print(1, 16, "UP DOWN  VOICES WANTED");
-    blanked_print(1, 17, "Y SUSTAIN THEM   B 2X 44K");
-    blanked_print(1, 18, "A ONE SHOT   L WIDEN WINDOW");
-    blanked_print(1, 19, "START SILENCE AND ZERO");
+    blanked_print(11, 14, "RAW");
+    blanked_print(21, 14, "STEP");
+    blanked_print(1, 15, "FRAMES");
+    blanked_print(11, 15, "LAG");
+    blanked_print(21, 15, "RENDERS");
+    blanked_print(1, 17, "UP DOWN  VOICES WANTED");
+    blanked_print(1, 18, "Y SUSTAIN THEM   B 2X 44K");
+    blanked_print(1, 19, "A ONE SHOT   L WIDEN WINDOW");
+    blanked_print(1, 20, "START SILENCE AND ZERO");
 
     for (;;) {
         hx_wait_vblank();
@@ -151,16 +156,6 @@ int main(void) {
         fills_prev = HX_MIX_ACCESSES;
         yld_rate   = HX_MIX_YIELD_US - yld_prev;
         yld_prev   = HX_MIX_YIELD_US;
-
-        /* Any press at all flashes the backdrop, so "the pad is being read"
-         * is never in doubt again. */
-        if (pressed) flash = 8;
-        if (flash) {
-            flash--;
-            REG_CGADD = 0; REG_CGDATA = 0x1F; REG_CGDATA = 0x00;
-        } else {
-            REG_CGADD = 0; REG_CGDATA = 0x00; REG_CGDATA = 0x00;
-        }
 
         if ((pressed & PAD_UP)   && nsust < 14) nsust++;
         if ((pressed & PAD_DOWN) && nsust > 0)  nsust--;
@@ -200,7 +195,7 @@ int main(void) {
                 hx_voice_play(1, addr, snd_samples, STREAM_RATE, vol, 0, 255);
         }
 
-        if ((frame_count & 7) == 0) {
+        if ((frame_count & 15) == 0) {
             live = 0;
             for (c = 0; c < 16; c++) if (playing & (1 << c)) live++;
             blanked_hex8(6,  8,  nsust);
@@ -212,8 +207,11 @@ int main(void) {
             blanked_hex16(11, 12, hold);
             blanked_hex16(11, 13, playing);
             blanked_hex16(5,  14, held);
-            blanked_hex16(16, 14, HX_MIX_STEP);
-            blanked_hex16(29, 14, sustain ? 1 : 0);
+            blanked_hex16(15, 14, REG_JOY1);
+            blanked_hex16(26, 14, HX_MIX_STEP);
+            blanked_hex16(8,  15, hx_frames);
+            blanked_hex16(15, 15, hx_lag_frames);
+            blanked_hex16(29, 15, HX_MIX_RENDERS);
         }
     }
     return 0;
