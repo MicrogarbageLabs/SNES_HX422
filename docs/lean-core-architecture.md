@@ -98,7 +98,21 @@ A release doesn't mask vblank. Everything the NMI touches moves off PSRAM:
   - The HX-421 scene engine (`hx_scene.v`, 415 LE, co-sim verified) writes a frame's DMA body as
     65816 code into BRAM. So the ISR can be FPGA-generated each frame.
 - **The DMA source is a BRAM staging window**, mapped where `/ROMSEL` is high and PSRAM isn't.
-  **Settled at T5: 8 KB at `$30:6000-7FFF`** (and its A22 mirror). GP-DMA reads it at 2.68 MHz, and
+  **Settled at T5: 8 KB at `$30:6000-7FFF`** (and its A22 mirror). **Growing to 16 KB after T8**
+  (John, 2026-09-25): `$30:6000-7FFF` and `$31:6000-7FFF`, 8 KB per bank because a single DMA
+  cannot cross a bank boundary, with channels armed to run in sequence across the two. It is for
+  11-12 KB frames driven by an H-IRQ forced-blank trick that arms ordinary DMAs beyond the vblank
+  window. Cost: +8 M9K, 43 of 56, leaving about 6 spare after the collider, metatile fetcher and
+  sorter. If that gets tight the lever is the audio queues, not staging: 18 M9K is the biggest
+  block in the core, and the one-shot queues at 512 samples hold 1.4 frames, where 384 would still
+  hold one frame and a margin and return about 4 M9K.
+
+  **Why staging must stay in block RAM:** it is what makes the DMA and the engines concurrent. The
+  CPU driving a DMA out of fabric is not using PSRAM, so the audio filler, the collider and the
+  sorter run alongside it for the whole transfer. Sourcing a DMA from PSRAM instead would put the
+  CPU back on the bus and serialise the two. That also means a **longer** upload gives the engines
+  a **bigger** window: a 12 KB frame is about 4.5 ms of PSRAM time, against the ~2.4 ms a vblank's
+  worth of DMA gives. GP-DMA reads it at 2.68 MHz, and
   the vblank handler uploads from it on channel 0 while a release is running.
 - **The ISR reads nothing from PSRAM**, because SD DMA may own the whole bus. Stack and direct page
   are in WRAM.
