@@ -520,7 +520,7 @@ hx_eng_psram #(.CYCLE_LEN(ROM_CYCLE_LEN)) eng_psram (
 );
 
 // ---- system block (T4): ISR/vector BRAM, armed intercept, tick counter ------
-wire       SYS_HIT, VEC_HIT, SYS_ARMED, SYS_YIELD;
+wire       SYS_HIT, VEC_HIT, SYS_ARMED, SYS_YIELD, SYS_RESET;
 wire [7:0] sys_dout;
 
 hx_sys sys (
@@ -530,12 +530,13 @@ hx_sys sys (
   .rd_start(SNES_RD_start),
   .wr_end(SNES_WR_end),
   .din(SNES_DATA),
-  .snes_dead(SNES_DEADr),
+  .snes_dead(SYS_RESET),
   .sys_hit(SYS_HIT),
   .vec_hit(VEC_HIT),
   .dout(sys_dout),
   .armed_o(SYS_ARMED),
-  .yield_o(SYS_YIELD)
+  .yield_o(SYS_YIELD),
+  .reset_o(SYS_RESET)
 );
 
 // ---- SNES data bus ---------------------------------------------------------

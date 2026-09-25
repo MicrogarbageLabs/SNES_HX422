@@ -207,11 +207,14 @@ module hx_audio #(
   //  is told to play only once that channel has a few samples queued -- about
   //  a microsecond later, and always inside the same frame.
   reg [N-1:0] pend_start = 0;              // triggered, waiting for samples
-  reg        start_issued;
-  reg [CHW-1:0] start_ch;
+  reg [N-1:0] pend_stop  = 0;              // finished, waiting to be released
+  reg        start_issued, stop_issued;
+  reg [CHW-1:0] start_ch, stop_ch;
 
   reg [CHW-1:0] rdy_ch;
   reg        rdy_any;
+  reg [CHW-1:0] fin_ch;
+  reg        fin_any;
   integer    si;
   always @* begin                          // first channel with enough queued
     rdy_any = 1'b0;
@@ -220,6 +223,15 @@ module hx_audio #(
       if (pend_start[si] && f_lead[si] >= 3'd4) begin
         rdy_any = 1'b1;
         rdy_ch  = si[CHW-1:0];
+      end
+  end
+  always @* begin                          // first channel waiting to be let go
+    fin_any = 1'b0;
+    fin_ch  = 0;
+    for (si = N-1; si >= 0; si = si - 1)
+      if (pend_stop[si]) begin
+        fin_any = 1'b1;
+        fin_ch  = si[CHW-1:0];
       end
   end
 
@@ -233,6 +245,7 @@ module hx_audio #(
     cfg_we_r     <= 1'b0;
     trig_hit     <= 1'b0;
     start_issued <= 1'b0;
+    stop_issued  <= 1'b0;
 
     // a voice whose queue has filled enough goes active, and primes
     if (rdy_any & ~chan_wr) begin
@@ -243,6 +256,17 @@ module hx_audio #(
       cfg_data_r   <= {27'd0, 1'b1, 1'b0, st_flags[rdy_ch][1], 1'b1, st_flags[rdy_ch][0]};
       start_issued <= 1'b1;
       start_ch     <= rdy_ch;
+    end else if (fin_any & ~chan_wr) begin
+      // A voice that has played its last sample is let go here: the mixer
+      // channel goes inactive, so it stops being visited, stops advancing a
+      // source position past the end of its span for ever, and stops showing
+      // up as playing. Nothing else would ever release it.
+      cfg_we_r    <= 1'b1;
+      cfg_ch_r    <= fin_ch;
+      cfg_field_r <= 3'd2;
+      cfg_data_r  <= 32'd0;
+      stop_issued <= 1'b1;
+      stop_ch     <= fin_ch;
     end
 
     if (snes_dead) r_ctrl <= 8'h00;        // and takes the mixer off the DAC
@@ -465,6 +489,16 @@ module hx_audio #(
       end
 
       F_DEC: begin
+        // Finished: the whole span is queued and the mixer has played out to
+        // its end. Ask for the channel to be released.
+        //  The drain pointer runs ahead of what has been heard: the mixer
+        //  fetches into its interpolation taps before it plays them, up to
+        //  four of them for a cubic voice. Releasing the moment the pointer
+        //  reaches the end would cut the last samples off.
+        if (f_play[fch] & f_done[fch] & (f_drain >= f_cur_len + 24'd4)) begin
+          f_play[fch]    <= 1'b0;
+          pend_stop[fch] <= 1'b1;
+        end
         if (f_play[fch]) begin             // snapshot a playing channel's view
           d_pos   <= f_pos[15:0];
           d_drain <= f_drain[15:0];
@@ -504,14 +538,17 @@ module hx_audio #(
     if (snes_dead) begin
       f_play     <= {N{1'b0}};
       pend_start <= {N{1'b0}};
+      pend_stop  <= {N{1'b0}};
       f_done     <= {N{1'b0}};
     end
 
     if (start_issued) pend_start[start_ch] <= 1'b0;
+    if (stop_issued)  pend_stop[stop_ch]   <= 1'b0;
 
     if (trig_hit) begin
       f_play[trig_ch]     <= trig_on;
       pend_start[trig_ch] <= trig_on;
+      pend_stop[trig_ch]  <= 1'b0;
       f_done[trig_ch]     <= 1'b0;
       fp_ram[trig_ch]     <= 24'd0;
       f_lead[trig_ch]     <= 3'd0;

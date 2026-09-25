@@ -56,7 +56,8 @@ module hx_sys (
   output            vec_hit,      // an intercepted vector read (/ROMSEL low)
   output reg  [7:0] dout,         // read data for sys_hit | vec_hit
   output            armed_o,
-  output            yield_o       // the 65816 is not using PSRAM (T8)
+  output            yield_o,      // the 65816 is not using PSRAM (T8)
+  output            reset_o       // a reset just happened, by either route
 );
 
   // ---- decode ----------------------------------------------------------------
@@ -74,6 +75,18 @@ module hx_sys (
   assign vec_hit = armed & vec_rng & ~vec_rst;
   assign armed_o = armed;
   assign yield_o = yield;
+
+  // The same condition the disarm below uses, published so other blocks can
+  // reset with the console. The dead-clock half alone is not enough: whether
+  // a console reset holds the CPU clock low for the full millisecond depends
+  // on the console, but the RESET vector fetch happens every single time.
+  // Stretched a few cycles so a one-cycle pulse cannot be missed.
+  wire reset_now = snes_dead | (rd_start & (addr_q == 24'h00FFFC));
+  reg [3:0] reset_hold = 0;
+  always @(posedge clk)
+    if (reset_now)          reset_hold <= 4'hF;
+    else if (reset_hold != 0) reset_hold <= reset_hold - 4'd1;
+  assign reset_o = (reset_hold != 0);
 
   // ---- ISR block RAM (inferred M9K; one read port shared with writes) -------
   // $FFE0-$FFFF has the same low 10 bits as $33E0-$33FF, so vector reads

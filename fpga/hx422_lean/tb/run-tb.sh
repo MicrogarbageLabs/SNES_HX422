@@ -109,6 +109,8 @@ mutant_audio ../hx_audio.v "a voice starts before its queue has samples"   "s/f_
 mutant_audio ../hx_audio.v "the filler fetches one sample per visit"   "s/f_burst    <= 6'd32;/f_burst    <= 6'd1;/"
 mutant_audio ../hx_audio.v "unity volume is not unity"   "s/q15 = (v == 8'hFF) ? 32'd32767/q15 = (v == 8'hFF) ? 32'd16384/"
 mutant_audio ../hx_audio.v "the queue is read at the wrong channel's base"   "s/q_dout    <= q_ram\[qbase(mx_rd_ch)/q_dout    <= q_ram[qbase(4'd0)/"
+mutant_audio ../hx_audio.v "a finished voice is never released"   "s/if (f_play\[fch\] & f_done\[fch\] & (f_drain >= f_cur_len + 24'd4))/if (1'b0)/"
+mutant_audio ../hx_audio.v "a voice is released before its last samples play"   "s/(f_drain >= f_cur_len + 24'd4)/(f_drain >= f_cur_len)/"
 mutant_audio ../hx_audio.v "a console reset leaves voices playing"   "s/    if (snes_dead) begin/    if (1'b0) begin/"
 mutant_audio ../hx_audio.v "a console reset leaves the mixer on the DAC"   "s/    if (snes_dead) r_ctrl <= 8'h00;/    if (1'b0) r_ctrl <= 8'h00;/"
 mutant_audio ../hx_psram_arb.v "the arbiter always prefers the same client"   "s/prefer <= ~owner;/prefer <= 1'b0;/"

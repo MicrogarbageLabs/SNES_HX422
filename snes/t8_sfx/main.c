@@ -143,7 +143,7 @@ int main(void) {
     blanked_print(1, 17, "LEFT RIGHT PAN   UP DOWN VOL");
     blanked_print(1, 18, "START STOP AND ZERO   L WIDEN");
     blanked_print(1, 20, "REQ      POS      DRN");
-    blanked_print(1, 21, "FST      YLD/FR");
+    blanked_print(1, 21, "FST      YLD/FR         STEP");
 
     for (;;) {
         hx_wait_vblank();
@@ -212,6 +212,9 @@ int main(void) {
             blanked_hex16(23, 20, HX_MIX_DRAIN);
             blanked_hex8(5,   21, HX_MIX_FSTATE);
             blanked_hex16(14, 21, yld_rate);
+            /* what the core holds for the last channel touched: a slow tone
+             * would show up here as a step well under 786B */
+            blanked_hex16(26, 21, HX_MIX_STEP);
         }
     }
     return 0;

@@ -229,6 +229,9 @@ u16  hx_voice_playing(u16 ch);
 #define HX_MIX_DRAIN     (*(volatile u16 *)0x003C54)
 #define HX_MIX_FSTATE    (*(volatile u8  *)0x003C56)
 #define HX_MIX_YIELD_US  (*(volatile u16 *)0x003C58)
+/* The step held for the selected channel, read back from the core: the
+ * top half of the 32-bit fraction, so 22,050 Hz reads about 786B. */
+#define HX_MIX_STEP      (*(volatile u16 *)0x003C38)
 
 /* The last frame the mixer produced, and how many it has produced. They
  * tell silences apart: no fills means the filler never got a window, no

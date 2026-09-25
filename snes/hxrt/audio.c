@@ -45,16 +45,20 @@ void hx_mix_headroom(u16 shift) {
 }
 
 /* The step is the source rate over the mixer's frame rate, in 16.16.
- * 65536 / 46875 is 1.3981013, and the fraction of that is 26088/65536,
- * so the whole thing is one multiply and a shift and no division:
- *   step = rate + (rate * 26088 >> 16)
- * which is within 0.008% of exact -- about a cent and a half of pitch,
- * well under what anyone can hear, and exact at the rate that matters
- * most anyway. The mixer wants 32.32, so the 16.16 value lands in the
- * top half of the fraction with the integer part in its own register. */
+ * 65536/46875 is 1.3981013, and this builds it out of shifts alone:
+ *
+ *   1 + 2^-2 + 2^-3 + 2^-6 + 2^-8 + 2^-9 + 2^-10 = 1.39746
+ *
+ * which is 0.05% low -- under a cent of pitch, and inaudible. Shifts
+ * rather than the obvious multiply because everything here stays in 16
+ * bits then: no 32-bit multiply, so no dependence on what the compiler
+ * emits for one, and no library call in a path a voice start waits on.
+ * The mixer wants 32.32, so this 16.16 value lands in the top half of
+ * the fraction with the integer part in its own register. */
 static u16 step_for(u16 rate_hz) {
-    u32 f = ((u32)rate_hz * 26088UL) >> 16;
-    return rate_hz + (u16)f;
+    return rate_hz
+         + (rate_hz >> 2) + (rate_hz >> 3) + (rate_hz >> 6)
+         + (rate_hz >> 8) + (rate_hz >> 9) + (rate_hz >> 10);
 }
 
 void hx_voice_play(u16 ch, u32 addr, u32 samples, u16 rate_hz,

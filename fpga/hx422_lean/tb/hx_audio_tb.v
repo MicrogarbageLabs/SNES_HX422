@@ -208,6 +208,7 @@ module hx_audio_tb;
     // ---- 2. one channel, exactly one source sample per frame ----
     setup_ch(4'd2, BASE_A, 24'd300, 8'hFF, 8'hFF);
     start_sync;                                // start, and wait for sound
+    rd(24'h003C48, v); check("playing mask low", v[2], 1);
     bad = 0;
     if (gl !== 16'sd1) begin
       $display("FAIL first audible frame: got %0d want 1", gl);
@@ -224,7 +225,6 @@ module hx_audio_tb;
     check("frames wrong, one channel", bad, 0);
     rd(24'h003C44, v); rd(24'h003C45, v2);
     check("underruns after 300 frames", {v2, v}, 0);
-    rd(24'h003C48, v); check("playing mask low", v[2], 1);
 
     // ---- 3. past the end of the span it goes quiet and stays quiet ----
     for (k = 0; k < 8; k = k + 1) run_frame(gl, gr);
@@ -415,8 +415,17 @@ module hx_audio_tb;
     //  already played carries on from where it stopped, which is silence.
     setup_ch(4'd12, BASE_A, 24'd80, 8'hFF, 8'hFF);
     start_sync;
+    rd(24'h003C49, v);  check("channel 12 playing", v[4], 1);
     repeat (90) run_frame(gl, gr);          // play it out past its end
     check("quiet at the end of the span", gl, 0);
+    // A finished voice has to be let go, or it stays active for ever: still
+    // visited every frame, still advancing a source position past the end of
+    // its span, still showing as playing. Eight presses would leave eight.
+    rd(24'h003C49, v);  check("channel 12 released when it finished", v[4], 0);
+    rd(24'h003C44, u0); rd(24'h003C45, v2); u0 = {v2[7:0], u0[7:0]};
+    repeat (30) run_frame(gl, gr);
+    rd(24'h003C44, u1); rd(24'h003C45, v2); u1 = {v2[7:0], u1[7:0]};
+    check("a released channel counts no underruns", u1 - u0, 0);
     wr(24'h003C3F, 8'h00);
     start_sync;                             // and again from the top
     check("a retrigger plays from the first sample", gl, 16'sd1);
