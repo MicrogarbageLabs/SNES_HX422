@@ -63,7 +63,9 @@ module hx_sys (
   output reg  [7:0] dout,         // read data for sys_hit | vec_hit
   output            armed_o,
   output            yield_o,      // the 65816 is not using PSRAM (T8)
-  output            reset_o       // a reset just happened, by either route
+  output            reset_o,      // a reset just happened, by either route
+  input      [15:0] clk_edges,    // bring-up: SNES CPU clock edges counted
+  input      [15:0] dead_events   // bring-up: times the core called it dead
 );
 
   // ---- decode ----------------------------------------------------------------
@@ -144,6 +146,10 @@ module hx_sys (
         4'h1:    dout = {7'd0, armed_at_reset};
         4'h2:    dout = {7'd0, yield};
         4'h3:    dout = {6'd0, (reset_hold != 0), snes_dead};
+        4'h4:    dout = clk_edges[7:0];
+        4'h5:    dout = clk_edges[15:8];
+        4'h6:    dout = dead_events[7:0];
+        4'h7:    dout = dead_events[15:8];
         4'h8:    dout = snap[7:0];
         4'h9:    dout = snap[15:8];
         4'hA:    dout = snap[23:16];

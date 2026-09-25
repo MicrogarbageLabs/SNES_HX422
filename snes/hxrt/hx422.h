@@ -125,6 +125,12 @@ extern u16 hx_audio_us;
  * stretch is active. Either one makes the core ignore writes to ARMED
  * and YIELD, so a stuck one disables the handler and the audio window. */
 #define HX_REG_BUSST  (*(volatile u8 *)0x003C03)
+/* Bring-up: SNES CPU clock edges the core has counted, and how many times
+ * it has decided the clock was gone. If EDGES does not move, the clock is
+ * genuinely not reaching the FPGA; if it moves and DEADS climbs anyway,
+ * the detector is wrong. */
+#define HX_REG_CLKED  (*(volatile u16 *)0x003C04)
+#define HX_REG_DEADS  (*(volatile u16 *)0x003C06)
 
 u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for ms */
 

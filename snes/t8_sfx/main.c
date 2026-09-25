@@ -145,8 +145,8 @@ int main(void) {
     blanked_print(1, 14, "PAD");
     blanked_print(11, 14, "RAW");
     blanked_print(21, 14, "STEP");
-    blanked_print(1, 15, "FRAMES");
-    blanked_print(11, 15, "LAG");
+    blanked_print(1, 15, "EDGES");
+    blanked_print(11, 15, "DEADS");
     blanked_print(19, 15, "ARM");
     blanked_print(25, 15, "W");
     blanked_print(28, 15, "DEAD");
@@ -226,8 +226,8 @@ int main(void) {
             blanked_hex16(5,  14, held);
             blanked_hex16(15, 14, REG_JOY1);
             blanked_hex16(26, 14, HX_MIX_STEP);
-            blanked_hex16(8,  15, hx_frames);
-            blanked_hex16(15, 15, hx_lag_frames);
+            blanked_hex16(7,  15, HX_REG_CLKED);
+            blanked_hex16(17, 15, HX_REG_DEADS);
             blanked_hex8(22,  15, HX_REG_ARMED);
             blanked_hex8(26,  15, armw);
             blanked_hex8(31,  15, HX_REG_BUSST);

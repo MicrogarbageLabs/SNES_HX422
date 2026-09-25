@@ -339,6 +339,19 @@ reg  ENG_ABORTS_d = 1'b0;
 always @(posedge CLK2) ENG_ABORTS_d <= ENG_ABORTS;
 wire ENG_ABORT_PULSE = ENG_ABORTS ^ ENG_ABORTS_d;
 
+// Bring-up: is the CPU clock actually reaching us, and how often has the
+// core decided it was gone? A dead-clock verdict makes hx_sys ignore every
+// write to ARMED and YIELD, so a wrong one disables the vblank handler and
+// the audio refill window at once, with no other sign.
+reg [15:0] CPU_CLK_EDGES = 0;
+reg [15:0] DEAD_EVENTS   = 0;
+reg        SNES_DEAD_d   = 1'b1;
+always @(posedge CLK2) begin
+  if (SNES_CPU_CLKr[2:1] == 2'b01) CPU_CLK_EDGES <= CPU_CLK_EDGES + 16'd1;
+  SNES_DEAD_d <= SNES_DEADr;
+  if (SNES_DEADr & ~SNES_DEAD_d)   DEAD_EVENTS <= DEAD_EVENTS + 16'd1;
+end
+
 // SNES "dead" (held in reset, no CPU clock): let the MCU use every slot
 reg [17:0] SNES_DEAD_CNTr = 0;
 reg        SNES_DEADr = 1;
@@ -536,7 +549,9 @@ hx_sys sys (
   .dout(sys_dout),
   .armed_o(SYS_ARMED),
   .yield_o(SYS_YIELD),
-  .reset_o(SYS_RESET)
+  .reset_o(SYS_RESET),
+  .clk_edges(CPU_CLK_EDGES),
+  .dead_events(DEAD_EVENTS)
 );
 
 // ---- SNES data bus ---------------------------------------------------------
