@@ -203,6 +203,7 @@ void hx_apu_init(void);
  */
 #define HX_MIX_RATE   46875u                  /* the mixer's frame rate */
 
+void hx_audio_reset(void);                    /* silence everything, first */
 void hx_mix_enable(u16 on);                   /* the mixer feeds the DAC */
 void hx_mix_headroom(u16 shift);              /* divides the sum; 2 by default */
 void hx_voice_play(u16 ch, u32 addr, u32 samples, u16 rate_hz,

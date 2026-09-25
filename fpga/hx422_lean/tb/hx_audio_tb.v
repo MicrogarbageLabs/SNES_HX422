@@ -55,6 +55,7 @@ module hx_audio_tb;
   integer     e_served = 0;
   always @(posedge clk) if (e_ack) e_served = e_served + 1;
 
+  wire e_active, eng_rom_we_n, aborts;
   wire        ARB_REQ, ARB_WE, ARB_ACK;
   wire [23:0] ARB_ADDR;
   wire [15:0] ARB_WDATA, ARB_RDATA;
@@ -66,11 +67,10 @@ module hx_audio_tb;
     .r1_req(FILL_REQ), .r1_we(FILL_WE), .r1_addr(FILL_ADDR),
     .r1_wdata(FILL_WDATA), .r1_ack(FILL_ACK), .r1_rdata(FILL_RDATA),
     .p_req(ARB_REQ), .p_we(ARB_WE), .p_addr(ARB_ADDR), .p_wdata(ARB_WDATA),
-    .p_ack(ARB_ACK), .p_rdata(ARB_RDATA)
+    .p_ack(ARB_ACK), .p_rdata(ARB_RDATA), .p_active(e_active)
   );
 
   reg  sd_dma = 0;                          // the SD DMA seizing the bus
-  wire e_active, eng_rom_we_n, aborts;
   wire [15:0] eng_rom_dout;
   wire [15:0] ROM_DATA;
 
@@ -485,6 +485,52 @@ module hx_audio_tb;
     disable dma_run;
     sd_dma = 0;
     check("frames wrong while the SD DMA cuts in", bad, 0);
+
+    // ---- 9a. a client that withdraws must not wedge the port ----
+    //  The arbiter grants on a request and holds the grant until the access
+    //  acknowledges. A client that drops its request before the access
+    //  starts -- which the filler does every time a refill window closes on
+    //  it -- would leave the grant waiting for an acknowledgement that can
+    //  never arrive, and every later request from either client queues
+    //  behind it for ever. That is a dead audio path, and it is what the
+    //  cart was doing.
+    wr(24'h003C40, 8'h01);
+    setup_ch(4'd15, BASE_A, 24'd4000, 8'hFF, 8'hFF);
+    start_sync;
+    rd(24'h003C46, v); rd(24'h003C47, v2); a0 = {v2[7:0], v[7:0]};
+    for (k = 0; k < 40; k = k + 1) begin
+      @(negedge clk); e_req = 1;          // ask, then withdraw a cycle later
+      @(negedge clk); e_req = 0;
+      repeat (24) @(posedge clk);
+    end
+    repeat (20) run_frame(gl, gr);
+    rd(24'h003C46, v); rd(24'h003C47, v2);
+    if ({v2[7:0], v[7:0]} == a0) begin
+      $display("FAIL the port wedged after a client withdrew its request");
+      fails = fails + 1;
+    end else $display("  ok  the port survived 40 withdrawn requests");
+    bad = 0;
+    for (k = 0; k < 40; k = k + 1) begin
+      run_frame(gl, gr);
+      if (gl === 16'sd0) bad = bad + 1;
+    end
+    check("silent frames after the withdrawals", bad, 0);
+    wr(24'h003C3F, 8'h00);
+
+    // ---- 9b. the 65816 can ask for silence, and that is the reliable way ----
+    wr(24'h003C40, 8'h01);
+    setup_ch(4'd14, BASE_A, 24'd4000, 8'hFF, 8'hFF);
+    start_sync;
+    rd(24'h003C49, v);  check("channel 14 playing before the soft reset", v[6], 1);
+    wr(24'h003C43, 8'h01);                   // the API call
+    repeat (24) @(posedge clk);
+    rd(24'h003C49, v);  check("nothing playing after the soft reset", v, 8'h00);
+    rd(24'h003C40, v);  check("mixer off the DAC after the soft reset", v, 8'h00);
+    rd(24'h003C44, v);  rd(24'h003C45, v2);
+    check("underruns zeroed by the soft reset", {v2, v}, 0);
+    rd(24'h003C43, v);  check("the soft reset clears itself", v, 8'h00);
+    repeat (4) run_frame(gl, gr);
+    check("silent after the soft reset", gl, 0);
 
     // ---- 10. a console reset silences everything ----
     //  Nothing else stops a voice: the mixer runs with nobody driving it, so

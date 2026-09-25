@@ -27,15 +27,15 @@ module hx_audio_real_tb;
     .psram_wdata(FILL_WDATA), .psram_rdata(FILL_RDATA), .psram_ack(FILL_ACK),
     .sample_req(sample_req), .mix_en(MIX_EN), .mix_l(MIX_L), .mix_r(MIX_R));
 
+  wire e_active, eng_rom_we_n, aborts; wire [15:0] eng_rom_dout; wire [15:0] ROM_DATA;
   wire ARB_REQ, ARB_WE, ARB_ACK; wire [23:0] ARB_ADDR; wire [15:0] ARB_WDATA, ARB_RDATA;
   hx_psram_arb arb (.clk(clk),
     .r0_req(1'b0), .r0_we(1'b0), .r0_addr(24'd0), .r0_wdata(16'd0), .r0_ack(), .r0_rdata(),
     .r1_req(FILL_REQ), .r1_we(FILL_WE), .r1_addr(FILL_ADDR),
     .r1_wdata(FILL_WDATA), .r1_ack(FILL_ACK), .r1_rdata(FILL_RDATA),
     .p_req(ARB_REQ), .p_we(ARB_WE), .p_addr(ARB_ADDR), .p_wdata(ARB_WDATA),
-    .p_ack(ARB_ACK), .p_rdata(ARB_RDATA));
+    .p_ack(ARB_ACK), .p_rdata(ARB_RDATA), .p_active(e_active));
 
-  wire e_active, eng_rom_we_n, aborts; wire [15:0] eng_rom_dout; wire [15:0] ROM_DATA;
   hx_eng_psram #(.CYCLE_LEN(4'd7)) eng_psram (
     .clk(clk), .slot(1'b1), .blocked(1'b0), .aborts_o(aborts),
     .req(ARB_REQ), .we(ARB_WE), .wdata(ARB_WDATA), .rdata(ARB_RDATA),

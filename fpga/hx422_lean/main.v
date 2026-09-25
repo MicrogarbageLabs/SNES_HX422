@@ -500,7 +500,7 @@ hx_psram_arb arb (
   .r1_req(FILL_REQ), .r1_we(FILL_WE), .r1_addr(FILL_ADDR),
   .r1_wdata(FILL_WDATA), .r1_ack(FILL_ACK), .r1_rdata(FILL_RDATA),
   .p_req(ARB_REQ), .p_we(ARB_WE), .p_addr(ARB_ADDR), .p_wdata(ARB_WDATA),
-  .p_ack(ARB_ACK), .p_rdata(ARB_RDATA)
+  .p_ack(ARB_ACK), .p_rdata(ARB_RDATA), .p_active(ENG_ACTIVE)
 );
 
 hx_eng_psram #(.CYCLE_LEN(ROM_CYCLE_LEN)) eng_psram (

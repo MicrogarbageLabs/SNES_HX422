@@ -35,6 +35,19 @@
 #define A_CTRL    (*(volatile u8 *)0x003C40)
 #define A_CHSEL   (*(volatile u8 *)0x003C41)
 #define A_HEADRM  (*(volatile u8 *)0x003C42)
+#define A_RESET   (*(volatile u8 *)0x003C43)
+
+/* Start from silence, deterministically: every channel inactive, every
+ * voice released, the mixer off the DAC, the counters zeroed. Call this
+ * before setting any voice up. The core also silences itself when it sees
+ * a console reset, but that detection depends on how the console behaves,
+ * and this does not. */
+void hx_audio_reset(void) {
+    A_RESET = 1;
+    /* it is held a few core cycles; a couple of register writes is longer */
+    (void)A_RESET;
+    (void)A_RESET;
+}
 
 void hx_mix_enable(u16 on) {
     A_CTRL = (u8)(on ? 1 : 0);

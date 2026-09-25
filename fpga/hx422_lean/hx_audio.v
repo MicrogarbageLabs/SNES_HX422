@@ -32,6 +32,13 @@
 //    $3C40     control: bit 0 = the mixer feeds the DAC, not the tone
 //    $3C41     channel select, 0-15
 //    $3C42     headroom shift (defaults to 2: room for four loud voices)
+//    $3C43     write 1 to reset the whole audio block: every channel
+//              inactive, every voice released, the mixer off the DAC and
+//              the counters zeroed. Self-clearing, takes a few cycles.
+//              A game calls this before it sets any voice up. It is the
+//              reliable way to start from silence -- more so than the
+//              core's own reset detection, which depends on how long the
+//              console holds the CPU clock.
 //    $3C44-45  underruns, $3C46-47 filler accesses, $3C48-49 playing mask
 //    $3C4A-4B  the last frame the mixer produced, left, and $3C4C-4D right
 //    $3C4E-4F  frames rendered, so a stalled mixer is visible from the ROM
@@ -97,6 +104,11 @@ module hx_audio #(
   reg [CHW-1:0] r_chsel   = 0;
   reg     [7:0] r_ctrl    = 8'h00;
   reg     [3:0] r_headroom = 4'd2;
+
+  // A reset asked for by the 65816 ($3C43), held a few cycles so it reaches
+  // the mixer and both state machines, then clearing itself.
+  reg     [3:0] soft_rst = 0;
+  wire          aud_rst  = snes_dead | (soft_rst != 0);
   assign mix_en = r_ctrl[0];
 
   // Shadows of the selected channel's mixer fields. Only the selected
@@ -184,7 +196,7 @@ module hx_audio #(
   // of initial values, so it gets a power-on pulse of its own.
   reg [3:0] por = 4'hF;
   always @(posedge clk) if (por != 0) por <= por - 4'd1;
-  wire mx_rst = (por != 0) | snes_dead;     // a reset silences every channel
+  wire mx_rst = (por != 0) | aud_rst;       // a reset silences every channel
 
   hx_mixer_bram #(.N(N), .CHW(CHW)) mixer (
     .clk(clk), .rst(mx_rst),
@@ -269,13 +281,18 @@ module hx_audio #(
       stop_ch     <= fin_ch;
     end
 
-    if (snes_dead) r_ctrl <= 8'h00;        // and takes the mixer off the DAC
+    if (soft_rst != 0) soft_rst <= soft_rst - 4'd1;
+    // Each counter is zeroed in the block that increments it: a register
+    // driven from two always blocks is a multiple-driver error in synthesis,
+    // where simulation just picks a winner.
+    if (aud_rst) r_ctrl <= 8'h00;          // takes the mixer off the DAC
 
     if (glob_wr) begin
       case (reg_a)
         4'h0: r_ctrl     <= din;
         4'h1: r_chsel    <= din[CHW-1:0];
         4'h2: r_headroom <= din[3:0];
+        4'h3: if (din[0]) soft_rst <= 4'hF;
         default: ;
       endcase
     end
@@ -359,6 +376,7 @@ module hx_audio #(
         4'h0: dout = r_ctrl;
         4'h1: dout = {{(8-CHW){1'b0}}, r_chsel};
         4'h2: dout = {4'd0, r_headroom};
+        4'h3: dout = {7'd0, (soft_rst != 0)};
         4'h4: dout = underruns[7:0];   4'h5: dout = underruns[15:8];
         4'h6: dout = accesses[7:0];    4'h7: dout = accesses[15:8];
         4'h8: dout = f_play[7:0];      4'h9: dout = f_play[15:8];
@@ -406,6 +424,8 @@ module hx_audio #(
       fp_dout   <= fp_ram[mx_rd_ch];
     end
 
+    if (aud_rst) underruns <= 16'd0;
+
     if (rd_s2) begin
       if (rd_idx_s1 < fp_dout) begin
         mx_rd_data <= q_dout;
@@ -425,8 +445,8 @@ module hx_audio #(
   //  position, then fetches up to BURST samples while the queue has room and
   //  the span has samples left. Bursting is what makes the refill window
   //  affordable: the per-visit overhead is paid once per 32 samples.
-  localparam F_IDLE = 3'd0, F_POS = 3'd1, F_CHK = 3'd2, F_DEC = 3'd3,
-             F_REQ  = 3'd4, F_WR  = 3'd5, F_NEXT = 3'd6;
+  localparam F_IDLE = 3'd0, F_POS = 3'd1, F_CHK = 3'd2, F_SYNC = 3'd3,
+             F_DEC  = 3'd4, F_REQ = 3'd5, F_WR   = 3'd6, F_NEXT = 3'd7;
 
   reg  [2:0] fst = F_IDLE;
   reg  [CHW-1:0] fch = 0;
@@ -470,20 +490,27 @@ module hx_audio #(
       // pos_sel reaches the mixer during F_POS and pos_out lands the cycle
       // after that, so the drain pointer can only be latched in F_CHK
       F_POS: fst <= F_CHK;
+
+      //  The drain pointer only ever goes from the mixer's RAM into this
+      //  register here. Comparing it and writing the result back into the
+      //  fill-position RAM in the same cycle was a RAM-out to RAM-in path
+      //  that missed 96 MHz by 0.09 ns, so the compare waits for F_SYNC.
       F_CHK: begin
-        // If the mixer has run past what the filler produced -- a refill
-        // window that closed for too long -- the channel would otherwise sit
-        // at a fill position behind the drain for ever, since the queued
-        // count is unsigned and reads as enormous. Skip forward to where the
-        // mixer is and carry on: a stream drops the samples it missed rather
-        // than falling permanently silent. Not while a start is pending: the
-        // drain pointer is still the previous sound's until the voice primes.
-        if (!pend_start[fch] && mx_pos_out > f_pos) begin
-          f_drain     <= mx_pos_out;
-          f_pos       <= mx_pos_out;
-          fp_ram[fch] <= mx_pos_out;
-        end else begin
-          f_drain <= mx_pos_out;
+        f_drain <= mx_pos_out;
+        fst     <= F_SYNC;
+      end
+
+      //  If the mixer has run past what the filler produced -- a refill
+      //  window that closed for too long -- the channel would otherwise sit
+      //  at a fill position behind the drain for ever, since the queued
+      //  count is unsigned and reads as enormous. Skip forward to where the
+      //  mixer is and carry on: a stream drops the samples it missed rather
+      //  than falling permanently silent. Not while a start is pending: the
+      //  drain pointer is still the previous sound's until the voice primes.
+      F_SYNC: begin
+        if (!pend_start[fch] && f_drain > f_pos) begin
+          f_pos       <= f_drain;
+          fp_ram[fch] <= f_drain;
         end
         fst <= F_DEC;
       end
@@ -535,11 +562,13 @@ module hx_audio #(
     // so its write to fp_ram wins over a burst's: if the burst is inside the
     // channel being triggered its working copy is stale, and f_abort ends it
     // before it can put that stale position back.
-    if (snes_dead) begin
+    if (aud_rst) begin
       f_play     <= {N{1'b0}};
       pend_start <= {N{1'b0}};
       pend_stop  <= {N{1'b0}};
       f_done     <= {N{1'b0}};
+      accesses   <= 16'd0;
+      requests   <= 16'd0;
     end
 
     if (start_issued) pend_start[start_ch] <= 1'b0;
@@ -559,7 +588,8 @@ module hx_audio #(
   // ---- render one mixer frame per DAC sample tick ----
   always @(posedge clk) begin
     mx_render <= 1'b0;
-    if (sample_req & ~mx_busy) begin
+    if (aud_rst) renders <= 16'd0;
+    else if (sample_req & ~mx_busy) begin
       mx_render <= 1'b1;
       renders   <= renders + 16'd1;
     end

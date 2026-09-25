@@ -19,6 +19,13 @@
 //  leaves its E_ACK state only when the request drops, so granting again
 //  on the very next cycle would hold it there for ever.
 //
+//  A grant is also dropped when the client that holds it withdraws before
+//  its access has started. Without that the port deadlocks: the grant waits
+//  for an acknowledgement that will never come because nothing was ever
+//  started, and every later request from either client waits behind it for
+//  ever. Only while no access is in flight -- changing the address under a
+//  running access would hand the data to the wrong client.
+//
 //  Public domain (CC0). No warranty.
 // ============================================================
 module hx_psram_arb (
@@ -46,7 +53,8 @@ module hx_psram_arb (
   output     [23:0] p_addr,
   output     [15:0] p_wdata,
   input             p_ack,
-  input      [15:0] p_rdata
+  input      [15:0] p_rdata,
+  input             p_active        // the port has an access in flight
 );
 
   reg held   = 1'b0;                // a grant is in force
@@ -56,7 +64,10 @@ module hx_psram_arb (
   always @(posedge clk) begin
     r0_ack <= 1'b0;
     r1_ack <= 1'b0;
-    if (held) begin
+    if (held & ~p_ack & ~p_active & ~(owner ? r1_req : r0_req)) begin
+      held   <= 1'b0;                  // withdrawn before it started
+      prefer <= ~owner;
+    end else if (held) begin
       if (p_ack) begin
         // hand the result to whoever asked, then step the preference so
         // the other client goes first next time

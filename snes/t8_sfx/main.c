@@ -79,6 +79,7 @@ int main(void) {
     }
     tm_print(1, 3, "CORE REV");
     tm_dec2(10, 3, hx_core_rev);
+    hx_audio_reset();                  /* before anything can be heard */
     tm_print(1, 5, "WAKING THE APU");
     tm_screen_on();
     hx_apu_init();                     /* else the console mutes the cart */
@@ -119,12 +120,9 @@ int main(void) {
     /* The sample peaks at about a third of full scale, so halving the sum
      * leaves five voices' worth of room before the mixer starts clipping,
      * and one voice still plays loud enough to judge by ear. */
-    /* The core silences itself on a console reset (rev 0.12), but a ROM
-     * that starts any other way -- loaded over the top of a running one --
-     * would inherit whatever was still playing. */
-    {   u16 c;
-        for (c = 0; c < 16; c++) hx_voice_stop(c);
-    }
+    /* Start from silence whatever went before: this ROM, another ROM, or a
+     * reset the core did not recognise. One register write, no loop. */
+    hx_audio_reset();
     hx_mix_headroom(1);
     hx_mix_enable(1);
 
