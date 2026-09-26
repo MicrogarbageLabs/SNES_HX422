@@ -538,7 +538,7 @@ An underrun count that climbs means the filler is not keeping the queues ahead o
 would mean the vblank window is too small — the one thing this test exists to measure, since
 everything else about the path is already proven in simulation.
 
-### T8 measured on the cart, 2026-09-26
+### T8 PASSED on the cart, 2026-09-26
 
 **14 sustained voices at 22,050 Hz, looping continuously, with zero underruns**, given a 1 ms
 refill window (`hx_audio_us` = 0x3E8). That is the number T8 exists to produce: 14 × 368 fills a
@@ -549,8 +549,20 @@ voices alive by restarting each one the moment the core releases it — so it on
 release at all, and it reuses the same channels hundreds of times, which is the path that was
 playing stale ring contents.
 
+Audio is **clean by ear** at fourteen voices, which the underrun counter cannot tell you: the
+stale-ring bug delivered samples that were present and wrong, so it counted nothing.
+
+**With no hold at all the limit is exactly six voices**, and that measurement pins the cost of a
+fill. Six voices is 2,208 fills inside the handler's own ~350 µs, which is 33,600 clocks: **15.2
+clocks per fill**, against 14.7 measured in simulation. So the budget can be worked out in advance
+from now on:
+
+> A voice costs its sample rate divided by 60, times about 15 clocks of window. At 22,050 Hz that
+> is ~5,520 clocks, or **58 µs of window per voice**; a 44.1 kHz stream lane is ~115 µs. Sixteen
+> channels as planned — two lanes at 44.1 plus fourteen at 22.05 — want about **1.05 ms**.
+
 The test ROM is the pessimistic case for window size, because it uploads almost nothing: its
-handler runs for ~350 µs, which carries about six voices on its own. A real game's DMA is what
+handler runs for ~350 µs, which is where the six comes from. A real game's DMA is what
 pays for the rest — the CPU is parked for the whole of it and PSRAM is free, so the window scales
 with the upload rather than competing with it. 6 KB is ~2.4 ms; the planned 11-12 KB is ~4.5 ms.
 `hx_audio_us` buys window explicitly, in the game's own CPU time, for frames that upload little

@@ -1,7 +1,9 @@
 # HX-422 mixer
 
-Status: **integrated into the lean core at T8 (rev 0.12)** and verified in simulation against a
-model of the real PSRAM chips. The mixer itself lives in `fpga/cores/mixer/`; the queues, the queue
+Status: **PASSED on the cart at T8, 2026-09-26** (rev 0.12): fourteen sustained voices with zero
+underruns and clean audio, given a 1 ms refill window; six on the vblank handler's own ~350 µs.
+A fill costs about 15 clocks, so a voice costs its rate over 60 times that — 58 µs of window at
+22,050 Hz, ~115 µs for a 44.1 kHz lane, ~1.05 ms for the planned sixteen. The mixer itself lives in `fpga/cores/mixer/`; the queues, the queue
 filler and the control path are `fpga/hx422_lean/hx_audio.v`.
 
 It's HX-421's verified 8-channel mixer (`hx_mixer_seq`) with the per-channel context moved from
