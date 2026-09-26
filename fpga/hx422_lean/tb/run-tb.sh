@@ -84,6 +84,7 @@ mutant sys "RESET vector served"        's/& ~vec_rst;/;/'
 mutant sys "prescaler off by one"       "s/presc == 7'd95/presc == 7'd94/"
 mutant sys "tick bytes read live"       's/dout = snap\[/dout = ticks[/'
 mutant sys "reset does not disarm"      "s/      armed <= 1'b0;\$/      armed <= armed;/"
+mutant sys "a held reset condition swallows register writes (the T8 cart bug)" "s/    if (reset_ev) begin\$/    if (reset_cond) begin/"
 mutant sys "the yield bit never sets (audio would never refill)" "s/      yield <= din\[0\];/      yield <= 1'b0;/"
 mutant sys "a reset leaves the yield set"  "s/      yield <= 1'b0;                     \/\/ a reset revokes/      yield <= yield;   \/\/ a reset revokes/"
 mutant sys "flag lost if the clock died first (the rev 0.3 cart bug)" "s/if (armed) armed_at_reset <= 1'b1;/armed_at_reset <= armed;/"

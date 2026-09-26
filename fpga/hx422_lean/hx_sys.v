@@ -89,10 +89,13 @@ module hx_sys (
   // a console reset holds the CPU clock low for the full millisecond depends
   // on the console, but the RESET vector fetch happens every single time.
   // Stretched a few cycles so a one-cycle pulse cannot be missed.
-  wire reset_now = snes_dead | (rd_start & (addr_q == 24'h00FFFC));
+  reg reset_cond_d = 1'b1;
+  wire reset_cond  = snes_dead | (rd_start & (addr_q == 24'h00FFFC));
+  wire reset_ev    = reset_cond & ~reset_cond_d;
+
   reg [3:0] reset_hold = 0;
   always @(posedge clk)
-    if (reset_now)          reset_hold <= 4'hF;
+    if (reset_ev)             reset_hold <= 4'hF;
     else if (reset_hold != 0) reset_hold <= reset_hold - 4'd1;
   assign reset_o = (reset_hold != 0);
 
@@ -111,15 +114,30 @@ module hx_sys (
   // CPU in reset long enough for its clock to count as dead, then the CPU
   // fetches RESET. So armed_at_reset records "armed, then disarmed by either",
   // sticky until the game arms again (hx_init reads it before arming).
+  //  Disarm on the EVENT, not on the condition. Written as a level test --
+  //  which is how this started -- the branch sits in front of the register
+  //  writes, so for as long as the core believes the clock is dead it
+  //  silently swallows every write to ARMED and YIELD. That disables the
+  //  vblank handler and the audio refill window together, with nothing to
+  //  show for it: on the cart, pads that never read and sound that never
+  //  played, for days. A reset is an event; treat it as one, and let a
+  //  write always land.
   always @(posedge clk) begin
-    if (snes_dead | (rd_start & (addr_q == 24'h00FFFC))) begin
+    reset_cond_d <= reset_cond;
+
+    if (reset_ev) begin
       if (armed) armed_at_reset <= 1'b1;
       armed <= 1'b0;
       yield <= 1'b0;                     // a reset revokes the promise too
-    end else if (wr_end & reg_hit & (addr_q[3:0] == 4'h0)) begin
+    end
+
+    // The write comes after, so a write in the same cycle as a reset wins
+    // for that register: software's last word is never lost.
+    if (wr_end & reg_hit & (addr_q[3:0] == 4'h0)) begin
       armed <= din[0];
       if (din[0]) armed_at_reset <= 1'b0;
-    end else if (wr_end & reg_hit & (addr_q[3:0] == 4'h2)) begin
+    end
+    if (wr_end & reg_hit & (addr_q[3:0] == 4'h2)) begin
       yield <= din[0];
     end
   end

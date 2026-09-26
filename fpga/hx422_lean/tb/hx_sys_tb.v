@@ -119,6 +119,25 @@ module hx_sys_tb;
     check("dead clock disarms", armed, 0);
     rd(24'h00FFFC, b);
     rd(24'h003C01, b); check("dead then RESET fetch: flag set", b, 8'h01);
+
+    // ---- a held reset condition must not swallow writes ----
+    //  This is the bug that cost days on the cart. The disarm used to be a
+    //  level test sitting in front of these writes, so while the core
+    //  believed the clock was dead it dropped every write to ARMED and
+    //  YIELD without a trace -- no vblank handler, so no pad reads, and no
+    //  audio refill window, from one stuck signal.
+    @(negedge clk); dead = 1;
+    repeat (4) @(negedge clk);
+    wr(24'h003C00, 8'h01);
+    check("ARMED takes while the clock reads dead", armed, 1);
+    rd(24'h003C00, b); check("ARMED reads back while dead", b, 8'h01);
+    wr(24'h003C02, 8'h01);
+    check("YIELD takes while the clock reads dead", yield_o, 1);
+    @(negedge clk); dead = 0; @(negedge clk);
+    // and a fresh reset still disarms, as T4 needs
+    @(negedge clk); dead = 1; repeat (3) @(negedge clk); dead = 0; @(negedge clk);
+    check("a new reset event still disarms", armed, 0);
+    check("and still revokes the yield", yield_o, 0);
     @(negedge clk); addr = 24'h00FFEA; #1 check("NMI not served after console reset", vec_hit, 0);
 
     // ---- a fresh arm with no reset since: flag clear ----
