@@ -457,3 +457,41 @@ during gameplay.
 The build order now lives in **[plan.md](plan.md)**: a bottom-up waterfall, T0–T16, where each
 task has its own gate and closes with a whole-core refit before the next starts. The first step is
 still T0, `hx422_memtest.sfc` on the cart ([bringup.md](bringup.md)).
+
+## The frame's work: a job queue now, armed DMA channels later
+
+**Agreed with John, 2026-09-26.** T9 builds a per-frame job queue: the game posts a list into the
+BRAM scratch, the vblank handler sets the yield bit and the core walks it — fill audio, collide,
+sort, fetch metatiles — while the CPU is busy with DMA. One signal, everything behind it. The
+release should also run a **WRAM-resident callback**, so a parked CPU is doing the game's own
+WRAM-only work rather than idling, and it should start when the frame's logic ends rather than at
+vblank: vblank is the deadline, not the window.
+
+**Where it goes after that (John):** replace walking with **up to eight DMA channels armed by the
+65816 before the NMI**, which measured ~150 B/line in another context. The handler then triggers
+rather than configures. Two hardware facts shape that API, and both argue for the same shape:
+
+- **A transfer consumes its own setup.** The SNES decrements the size registers (`$4305/6`) and
+  advances the A-bus address (`$4302-4`) as it runs, so a channel cannot be armed once and re-fired
+  every frame — those five bytes are rewritten per frame whatever happens. The win is not fewer
+  writes, it is **moving them out of vblank**: the game arms during active display, on its own
+  time, and the handler's vblank cost falls to a `$2116` write and one `$420B` kick per region.
+- **The VRAM address is shared PPU state, not per channel.** `$2116` belongs to the PPU, so one
+  `$420B` mask can only cover several channels if their destinations are *contiguous* in VRAM.
+  Otherwise a `$2116` write has to sit between kicks.
+
+Which gives the design rule for the 16 KB staging window: **lay staging out in VRAM order.** Then
+the number of `$2116` writes equals the number of discontiguous VRAM regions, not the number of
+transfers, and a whole bank of staging can go up as one channel with one address write. The bank
+boundary already forces one split, so the floor is two.
+
+Planned API, to be built with T9 so the queue never has to be retrofitted around it:
+
+```c
+void hx_dma_arm(u16 ch, u16 vram_word, u16 stage_off, u16 len);  /* in the game's own time */
+void hx_dma_fire(u16 mask);                                       /* what the handler triggers */
+```
+
+`hx_dma_arm` writes the channel's registers and records its VRAM address in a small table the
+handler reads; the handler walks armed channels in order, writing `$2116` only when the
+destination is not contiguous with the previous one.
