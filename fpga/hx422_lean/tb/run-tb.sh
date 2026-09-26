@@ -132,6 +132,7 @@ mutant_audio ../hx_audio.v "a voice starts before its queue has samples"   "s/f_
 mutant_audio ../hx_audio.v "the filler fetches one sample per visit"   "s/f_burst    <= 6'd32;/f_burst    <= 6'd1;/"
 mutant_audio ../hx_audio.v "unity volume is not unity"   "s/q15 = (v == 8'hFF) ? 32'd32767/q15 = (v == 8'hFF) ? 32'd16384/"
 mutant_audio ../hx_audio.v "the queue is read at the wrong channel's base"   "s/q_dout    <= q_ram\[qbase(mx_rd_ch)/q_dout    <= q_ram[qbase(4'd0)/"
+mutant_audio ../hx_audio.v "catch-up runs before the mixer is inside the span"   "s/        if (f_started\[fch\] \&\& f_drain > f_pos) begin/        if (!pend_start[fch] \&\& f_drain > f_pos) begin/"
 mutant_audio ../hx_audio.v "a skipped-past span is never marked finished"   "s/        if (f_play\[fch\] \& (f_pos >= f_cur_len)) f_done\[fch\] <= 1'b1;/        if (1'b0) f_done[fch] <= 1'b1;/"
 mutant_audio ../hx_audio.v "release does not wait for the mixer to enter the span"   "s/        if (f_play\[fch\] \& f_started\[fch\] \& f_done\[fch\]/        if (f_play[fch] \& f_done[fch]/"
 mutant_audio ../hx_audio.v "a finished voice is never released"   "s/if (f_play\[fch\] & f_done\[fch\] & (f_drain >= f_cur_len + 24'd4))/if (1'b0)/"

@@ -509,7 +509,15 @@ module hx_audio #(
       //  than falling permanently silent. Not while a start is pending: the
       //  drain pointer is still the previous sound's until the voice primes.
       F_SYNC: begin
-        if (!pend_start[fch] && f_drain > f_pos) begin
+        //  Only once the mixer is known to be inside THIS span. Between a
+        //  start being issued and the mixer priming, the drain pointer still
+        //  reads the previous sound's position -- past the end -- and this
+        //  would "catch up" by skipping the fill position there, so
+        //  everything after the first few samples came out of stale ring
+        //  contents. On the cart that was the fifteenth press: fourteen
+        //  channels, so the fifteenth is the first reuse of one, and it
+        //  played garbage.
+        if (f_started[fch] && f_drain > f_pos) begin
           f_pos       <= f_drain;
           fp_ram[fch] <= f_drain;
         end

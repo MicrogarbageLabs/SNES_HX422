@@ -431,6 +431,37 @@ module hx_audio_tb;
     check("a retrigger plays from the first sample", gl, 16'sd1);
     wr(24'h003C3F, 8'h00);
 
+    //  And the whole of a reused channel has to be right, not just its
+    //  first sample. The previous sound has to be long enough that the
+    //  mixer's position is well past anything the filler reaches before the
+    //  new start is issued -- that gap is where the catch-up used to skip
+    //  the fill position to the old position and play stale ring contents.
+    //  Replaying from the OTHER ramp makes any stale sample read as the
+    //  wrong sign at once.
+    setup_ch(4'd11, BASE_A, 24'd2000, 8'hFF, 8'hFF);
+    start_sync;
+    repeat (600) run_frame(gl, gr);         // leave its position around 600
+    wr(24'h003C3F, 8'h00);
+
+    setup_ch(4'd11, BASE_B, 24'd600, 8'hFF, 8'hFF);
+    start_sync;
+    bad = 0;
+    if (gr !== -16'sd1) begin
+      bad = bad + 1;
+      $display("FAIL reused channel first sample: got %0d want -1", gr);
+    end
+    for (k = 1; k < 500; k = k + 1) begin
+      run_frame(gl, gr);
+      expect_s = k[15:0] + 16'd1;
+      if (gr !== -$signed(expect_s)) begin
+        if (bad < 5) $display("FAIL reused channel frame %0d: got %0d want %0d",
+                              k, gr, -$signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    check("frames wrong on a reused channel", bad, 0);
+    wr(24'h003C3F, 8'h00);
+
     // ---- 8c2. a voice that starved must still release ----
     //  The catch-up skips a starved channel's fill position forward, and it
     //  can land past the end of the span. Nothing is then fetched there, so
