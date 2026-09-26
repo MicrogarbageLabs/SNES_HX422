@@ -537,3 +537,35 @@ per-channel bitmask, so it lights up and clears as voices finish.
 An underrun count that climbs means the filler is not keeping the queues ahead of the mixer, which
 would mean the vblank window is too small — the one thing this test exists to measure, since
 everything else about the path is already proven in simulation.
+
+### T8 measured on the cart, 2026-09-26
+
+**14 sustained voices at 22,050 Hz, looping continuously, with zero underruns**, given a 1 ms
+refill window (`hx_audio_us` = 0x3E8). That is the number T8 exists to produce: 14 × 368 fills a
+frame is about 0.7 ms of PSRAM time, and a 1 ms window covers it.
+
+Sustain mode is the measurement, and it proves more than the count. It keeps a fixed number of
+voices alive by restarting each one the moment the core releases it — so it only works if voices
+release at all, and it reuses the same channels hundreds of times, which is the path that was
+playing stale ring contents.
+
+The test ROM is the pessimistic case for window size, because it uploads almost nothing: its
+handler runs for ~350 µs, which carries about six voices on its own. A real game's DMA is what
+pays for the rest — the CPU is parked for the whole of it and PSRAM is free, so the window scales
+with the upload rather than competing with it. 6 KB is ~2.4 ms; the planned 11-12 KB is ~4.5 ms.
+`hx_audio_us` buys window explicitly, in the game's own CPU time, for frames that upload little
+and mix a lot.
+
+**Five bugs on the way here, all found by instrument rather than inspection:**
+
+| What | Why it hid |
+|---|---|
+| `hx_sys` disarmed on a *level*, so a held condition silently swallowed every write to ARMED and YIELD | No handler and no audio window, from one signal, with nothing on screen to say so |
+| The PSRAM arbiter deadlocked when a client withdrew before its access started | The filler withdraws exactly that way whenever a refill window closes on it |
+| A finished voice was never released | "Finished" was recorded on a fetch, and a starved channel is skipped past its end without one |
+| A reused channel played stale ring contents | The catch-up ran before the mixer had entered the new span, so it skipped to the old position |
+| A voice could only play once | The queued-sample count is unsigned, and a rewound fill position underflowed against a stale drain |
+
+Four of those five are the same misunderstanding: **the mixer's position means nothing until the
+channel has primed.** The release, the catch-up and the hunger test each had to learn to wait for
+it, and they now share one condition.
