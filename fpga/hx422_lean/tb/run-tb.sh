@@ -28,6 +28,12 @@ for m in sys engine eng_psram; do
   vvp -n "hx_${m}_sim" | grep -q "^PASS" || { echo "TB FAIL: hx_$m"; exit 1; }
 done
 
+# the DAC stage: quiet until audio is enabled, then a fade rather than a step
+iverilog -g2012 -o hx_dac_sim hx_dac_tb.v ../hx_dac.v
+vvp -n hx_dac_sim > hx_dac.out
+grep -E "^DAC TB" hx_dac.out
+grep -q "^DAC TB PASS" hx_dac.out || { echo "TB FAIL: hx_dac"; sed -n 1,10p hx_dac.out; exit 1; }
+
 # the audio bench reports its own line and takes a minute
 iverilog -g2012 -o hx_audio_sim hx_audio_tb.v $(srcs_for audio)
 vvp -n hx_audio_sim > hx_audio.out
@@ -51,6 +57,22 @@ mutant() {
     echo "MUTANT DID NOT BUILD: $what"; sed -n 1,3p "$T/log"; bad=1; return
   fi
   if vvp -n "$T/sim" | grep -qE "^PASS|^AUDIO TB PASS"; then
+    echo "NEGATIVE CONTROL MISSED: $what"; bad=1
+  else
+    echo "negative control caught: $what"
+  fi
+}
+
+mutant_dac() {
+  what=$1; edit=$2
+  sed "$edit" ../hx_dac.v > "$T/hx_dac.v"
+  if cmp -s ../hx_dac.v "$T/hx_dac.v"; then
+    echo "MUTANT DID NOT APPLY: $what"; bad=1; return
+  fi
+  if ! iverilog -g2012 -o "$T/sim" hx_dac_tb.v "$T/hx_dac.v" 2>"$T/log"; then
+    echo "MUTANT DID NOT BUILD: $what"; sed -n 1,3p "$T/log"; bad=1; return
+  fi
+  if vvp -n "$T/sim" | grep -q "^DAC TB PASS"; then
     echo "NEGATIVE CONTROL MISSED: $what"; bad=1
   else
     echo "negative control caught: $what"
@@ -110,6 +132,8 @@ mutant_audio ../hx_audio.v "a voice starts before its queue has samples"   "s/f_
 mutant_audio ../hx_audio.v "the filler fetches one sample per visit"   "s/f_burst    <= 6'd32;/f_burst    <= 6'd1;/"
 mutant_audio ../hx_audio.v "unity volume is not unity"   "s/q15 = (v == 8'hFF) ? 32'd32767/q15 = (v == 8'hFF) ? 32'd16384/"
 mutant_audio ../hx_audio.v "the queue is read at the wrong channel's base"   "s/q_dout    <= q_ram\[qbase(mx_rd_ch)/q_dout    <= q_ram[qbase(4'd0)/"
+mutant_audio ../hx_audio.v "a skipped-past span is never marked finished"   "s/        if (f_play\[fch\] \& (f_pos >= f_cur_len)) f_done\[fch\] <= 1'b1;/        if (1'b0) f_done[fch] <= 1'b1;/"
+mutant_audio ../hx_audio.v "release does not wait for the mixer to enter the span"   "s/        if (f_play\[fch\] \& f_started\[fch\] \& f_done\[fch\]/        if (f_play[fch] \& f_done[fch]/"
 mutant_audio ../hx_audio.v "a finished voice is never released"   "s/if (f_play\[fch\] & f_done\[fch\] & (f_drain >= f_cur_len + 24'd4))/if (1'b0)/"
 mutant_audio ../hx_audio.v "a voice is released before its last samples play"   "s/(f_drain >= f_cur_len + 24'd4)/(f_drain >= f_cur_len)/"
 mutant_audio ../hx_audio.v "a console reset leaves voices playing"   "s/    if (snes_dead) begin/    if (1'b0) begin/"
@@ -118,6 +142,9 @@ mutant_audio ../hx_psram_arb.v "a withdrawn request wedges the port for ever"   
 mutant_audio ../hx_psram_arb.v "the arbiter always prefers the same client"   "s/prefer <= ~owner;/prefer <= 1'b0;/"
 mutant_audio ../../cores/mixer/hx_mixer_bram.v "a primed channel never clears its request"   "s/if (prime_now) f_prime\[cur\] <= 1'b0;/if (1'b0) f_prime[cur] <= 1'b0;/"
 mutant_audio ../../cores/mixer/hx_mixer_bram.v "the prime flag is taken from the wrong bit"   "s/f_prime\[cfg_ch\]  <= cfg_data\[4\];/f_prime[cfg_ch]  <= cfg_data[3];/"
+
+mutant_dac "the DAC drives its pins before audio is enabled"   "s/  assign mclk_out = audio_live ? ~mclk_sreg\[2\] : 1'b0;/  assign mclk_out = ~mclk_sreg[2];/"
+mutant_dac "full gain arrives as a step instead of a fade"   "s/  reg  \[7:0\] fade = 8'd0;/  reg  [7:0] fade = 8'hFF;/"
 
 rm -rf "$T"
 [ "$bad" -eq 0 ] && echo "TB PASS: directed tests + negative controls" || { echo "TB FAIL"; exit 1; }

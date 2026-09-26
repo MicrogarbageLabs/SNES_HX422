@@ -431,6 +431,20 @@ module hx_audio_tb;
     check("a retrigger plays from the first sample", gl, 16'sd1);
     wr(24'h003C3F, 8'h00);
 
+    // ---- 8c2. a voice that starved must still release ----
+    //  The catch-up skips a starved channel's fill position forward, and it
+    //  can land past the end of the span. Nothing is then fetched there, so
+    //  "done" never got set and the voice never released -- which is what
+    //  the cart showed with sixteen of them playing.
+    setup_ch(4'd13, BASE_A, 24'd400, 8'hFF, 8'hFF);
+    start_sync;
+    yield = 0;                              // starve it mid-span
+    repeat (500) run_frame(gl, gr);
+    yield = 1;
+    repeat (80) run_frame(gl, gr);           // let the filler catch up and finish
+    rd(24'h003C49, v);
+    check("a starved voice still releases when its span ends", v[5], 0);
+
     // ---- 8d. the deep queue earns its size, and the burst earns its length ----
     //  Channel 0 draining two samples a frame with the window shut for 400
     //  frames needs 800 samples of queue: a 512-sample queue cannot do it.

@@ -87,9 +87,7 @@ module hx_dac (
 
   reg [2:0] mclk_sreg = 0, lrck_sreg = 0;
   reg [1:0] sclk_sreg = 0;
-  assign mclk_out = ~mclk_sreg[2];
-  assign lrck_out = lrck_sreg[2];
-  assign sclk_out = sclk_sreg[1];
+
 
   wire lrck_rising  = ({lrck_sreg[0], lrck} == 2'b01);
   wire lrck_falling = ({lrck_sreg[0], lrck} == 2'b10);
@@ -101,6 +99,31 @@ module hx_dac (
     lrck_sreg <= {lrck_sreg[1:0], lrck};
     sclk_sreg <= {sclk_sreg[0], sclk};
   end
+
+  // ---- quiet until the game asks for audio, then fade in ----
+  //  The DAC clicks when its clocks start, and at FPGA configuration that
+  //  lands in the middle of the menu with nobody expecting a sound. So the
+  //  serial side is held at a defined idle until audio is first enabled --
+  //  once, and it stays enabled after that. The fade then keeps the first
+  //  sample from being a step: gain climbs to unity over about 11 ms, which
+  //  is far below a note and well above a click.
+  reg        audio_live = 1'b0;
+  reg  [7:0] fade = 8'd0;
+  reg  [4:0] fade_div = 5'd0;
+  wire       want_audio = mix_en | r_ctrl[0];
+  always @(posedge clk) begin
+    if (want_audio) audio_live <= 1'b1;
+    if (audio_live & lrck_rising) begin
+      if (fade_div == 5'd7) begin
+        fade_div <= 5'd0;
+        if (fade != 8'hFF) fade <= fade + 8'd1;
+      end else fade_div <= fade_div + 5'd1;
+    end
+  end
+
+  assign mclk_out = audio_live ? ~mclk_sreg[2] : 1'b0;
+  assign lrck_out = audio_live ?  lrck_sreg[2] : 1'b0;
+  assign sclk_out = audio_live ?  sclk_sreg[1] : 1'b0;
 
   // ---- the tone: one phase accumulator per channel, stepped per frame ----
   reg [15:0] phase_l = 0, phase_r = 0;
@@ -164,8 +187,12 @@ module hx_dac (
   wire signed [16:0] ip_l = $signed({ip_a_l[15], ip_a_l}) + quarter(ip_d_l, ip_q);
   wire signed [16:0] ip_r = $signed({ip_a_r[15], ip_a_r}) + quarter(ip_d_r, ip_q);
 
-  wire signed [15:0] samp_l = mix_en ? ip_l[15:0] : tone_l;
-  wire signed [15:0] samp_r = mix_en ? ip_r[15:0] : tone_r;
+  wire signed [15:0] src_l = mix_en ? ip_l[15:0] : tone_l;
+  wire signed [15:0] src_r = mix_en ? ip_r[15:0] : tone_r;
+  wire signed [23:0] fade_l = src_l * $signed({1'b0, fade});
+  wire signed [23:0] fade_r = src_r * $signed({1'b0, fade});
+  wire signed [15:0] samp_l = (fade == 8'hFF) ? src_l : fade_l[23:8];
+  wire signed [15:0] samp_r = (fade == 8'hFF) ? src_r : fade_r[23:8];
 
   // one frame per LRCK period: step the phases at its rising edge
   always @(posedge clk) begin
@@ -181,7 +208,10 @@ module hx_dac (
   assign sdout = sdout_reg;
 
   always @(posedge clk) begin
-    if (sclk_falling) begin
+    if (!audio_live) begin
+      sdout_reg <= 1'b0;                  // a defined idle, not a stale bit
+      smpshift  <= 16'd0;
+    end else if (sclk_falling) begin
       sdout_reg <= smpshift[15];
       if (lrck_rising | lrck_falling)
         smpshift <= lrck ? samp_l : samp_r;

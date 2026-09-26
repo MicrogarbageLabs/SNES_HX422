@@ -131,6 +131,7 @@ module hx_audio #(
   reg [N-1:0] f_play = 0;                            // the filler is feeding it
   reg [23:0] fp_ram [0:N-1];                         // fill position per channel
   reg [N-1:0] f_done = 0;                            // the whole span is queued
+  reg [N-1:0] f_started = 0;                         // the mixer is inside this span
   reg  [2:0] f_lead [0:N-1];                         // samples queued since a start
   reg  [1:0] st_flags [0:N-1];                       // cubic/mute, kept for the start
 
@@ -516,13 +517,32 @@ module hx_audio #(
       end
 
       F_DEC: begin
+        //  Finished is a position, not an event. It used to be set only when
+        //  a sample was actually fetched at the end of the span -- but a
+        //  starved channel gets skipped forward by the catch-up above,
+        //  possibly straight past the end, and then nothing is ever fetched
+        //  there and the span is never marked done. The voice then never
+        //  releases, so it keeps being mixed for ever and the next voice
+        //  starves worse: at sixteen on the cart, none of them released.
+        if (f_play[fch] & (f_pos >= f_cur_len)) f_done[fch] <= 1'b1;
+
+        //  A channel is only "inside its span" once the mixer's own position
+        //  is within it. Until then the drain pointer still reads the
+        //  PREVIOUS sound's, which is past the end -- so a short span that
+        //  the filler finishes before the mixer has primed would look
+        //  finished and be released before it ever sounded. Retriggering a
+        //  voice did exactly that.
+        if (f_play[fch] & ~pend_start[fch] & (f_drain < f_cur_len))
+          f_started[fch] <= 1'b1;
+
         // Finished: the whole span is queued and the mixer has played out to
         // its end. Ask for the channel to be released.
         //  The drain pointer runs ahead of what has been heard: the mixer
         //  fetches into its interpolation taps before it plays them, up to
         //  four of them for a cubic voice. Releasing the moment the pointer
         //  reaches the end would cut the last samples off.
-        if (f_play[fch] & f_done[fch] & (f_drain >= f_cur_len + 24'd4)) begin
+        if (f_play[fch] & f_started[fch] & f_done[fch]
+                        & (f_drain >= f_cur_len + 24'd4)) begin
           f_play[fch]    <= 1'b0;
           pend_stop[fch] <= 1'b1;
         end
@@ -567,6 +587,7 @@ module hx_audio #(
       pend_start <= {N{1'b0}};
       pend_stop  <= {N{1'b0}};
       f_done     <= {N{1'b0}};
+      f_started  <= {N{1'b0}};
       accesses   <= 16'd0;
       requests   <= 16'd0;
     end
@@ -578,6 +599,7 @@ module hx_audio #(
       f_play[trig_ch]     <= trig_on;
       pend_start[trig_ch] <= trig_on;
       pend_stop[trig_ch]  <= 1'b0;
+      f_started[trig_ch]  <= 1'b0;
       f_done[trig_ch]     <= 1'b0;
       fp_ram[trig_ch]     <= 24'd0;
       f_lead[trig_ch]     <= 3'd0;
