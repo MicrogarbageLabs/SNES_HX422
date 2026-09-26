@@ -105,7 +105,10 @@ module hx_engine_tb;
     @(negedge clk); addr = 24'h306000; #1 check("stage hit $30:6000", stage_hit, 1);
     @(negedge clk); addr = 24'h307FFF; #1 check("stage hit $30:7FFF", stage_hit, 1);
     @(negedge clk); addr = 24'h305FFF; #1 check("no stage at $30:5FFF", stage_hit, 0);
-    @(negedge clk); addr = 24'h316000; #1 check("no stage in bank $31", stage_hit, 0);
+    // 16 KB of staging: bank $31 is its upper half, bank $32 is not staging
+    @(negedge clk); addr = 24'h316000; #1 check("stage hit $31:6000", stage_hit, 1);
+    @(negedge clk); addr = 24'h317FFF; #1 check("stage hit $31:7FFF", stage_hit, 1);
+    @(negedge clk); addr = 24'h326000; #1 check("no stage in bank $32", stage_hit, 0);
     @(negedge clk); addr = 24'h003C10; #1 check("engine regs $3C10", ereg_hit, 1);
 
     // ---- the 65816 can use scratch and staging directly ----
@@ -115,6 +118,15 @@ module hx_engine_tb;
     rd(24'h003BFF, b); check("scratch high byte", b, 8'h22);
     rd(24'h306000, b); check("stage low byte",    b, 8'h33);
     rd(24'h307FFF, b); check("stage high byte",   b, 8'h44);
+
+    //  The upper bank is the same flat space, 8 KB further along: a byte
+    //  written at $31:6000 must not collide with $30:6000.
+    wr(24'h316000, 8'h55);
+    wr(24'h317FFF, 8'h66);
+    rd(24'h316000, b); check("stage bank 1 low byte",  b, 8'h55);
+    rd(24'h317FFF, b); check("stage bank 1 high byte", b, 8'h66);
+    rd(24'h306000, b); check("bank 0 untouched by bank 1", b, 8'h33);
+    rd(24'h307FFF, b); check("bank 0 high untouched",      b, 8'h44);
     rd(24'h803400, b); check("scratch A22 mirror", b, 8'h11);
 
     // ---- registers read back, and the busy flag starts clear ----
@@ -133,6 +145,28 @@ module hx_engine_tb;
     for (i = 0; i < 256; i = i + 29) begin
       rd(24'h306100 + i, b);
       check("scratch -> stage", b, pat(i));
+    end
+
+    //  A copy that crosses the 8 KB bank boundary inside staging. The engine
+    //  sees one flat 16 KB space, so this is the case that proves the two
+    //  banks really are halves of one window and not two separate 8 KB
+    //  blocks that happen to decode.
+    //  32 bytes either side of offset 8192: the word at that offset has its
+    //  low byte in bank $30 and its high byte in bank $31.
+    for (i = 0; i < 32; i = i + 1)
+      mem[(24'h004000 >> 1) + i] = {8'hC0 + i[7:0], 8'hA0 + i[7:0]};
+    job(24'h004000, 24'd8160, 16'd64, 2'd0, 2'd2, 8'h00, 8'h01);
+    for (i = 0; i < 16; i = i + 1) begin
+      rd(24'h307FE0 + 2*i, b);
+      check("across the bank split, low half even", b, 8'hA0 + i[7:0]);
+      rd(24'h307FE1 + 2*i, b);
+      check("across the bank split, low half odd",  b, 8'hC0 + i[7:0]);
+    end
+    for (i = 0; i < 16; i = i + 1) begin
+      rd(24'h316000 + 2*i, b);
+      check("across the bank split, high half even", b, 8'hA0 + 16 + i[7:0]);
+      rd(24'h316001 + 2*i, b);
+      check("across the bank split, high half odd",  b, 8'hC0 + 16 + i[7:0]);
     end
 
     // ---- staging -> PSRAM ----

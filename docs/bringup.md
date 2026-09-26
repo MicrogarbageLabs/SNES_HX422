@@ -581,3 +581,26 @@ and mix a lot.
 Four of those five are the same misunderstanding: **the mixer's position means nothing until the
 channel has primed.** The release, the catch-up and the hunger test each had to learn to wait for
 it, and they now share one condition.
+
+## Staging to 16 KB (core rev 0.13)
+
+`$30:6000-7FFF` and `$31:6000-7FFF`, 8 KB per bank, one flat 16 KB space to the engine. Two banks
+because **a single DMA cannot cross a bank boundary**, so a bank is the natural unit for one armed
+channel — and 11-12 KB frames are several transfers regardless.
+
+- The engine may copy across the join; the bench proves it with 64 bytes straddling offset 8192,
+  checking both halves through the SNES bus.
+- A DMA may not, so `hx_stage_upload` **clamps** a transfer to its own bank and counts it in
+  `hx_stage_over`. Wrapping silently to the start of the same bank would upload the wrong data and
+  look like a corrupt tile — the sort of fault that gets blamed on the asset tool.
+- The handler derives the bank from bit 13 of the offset, so a caller passes a flat offset and
+  never names a bank.
+- **Lay data out in VRAM order.** Then the number of `$2116` writes follows the number of
+  discontiguous VRAM regions rather than the number of transfers, and a whole bank goes up as one
+  transfer with one address write. That is what makes the armed-channel scheme worth its while.
+
+Fit: **6,824 LE (44%), 43 of 56 M9K (77%), 30 multipliers, timing met at +0.116 ns.** The +8 M9K is
+exactly what was budgeted. What is left over has to cover the collider (3), the metatile fetcher
+(2), the sorter and the optional scaler; if it gets tight the lever is the audio queues, which are
+18 M9K and sized at 1.4 frames.
+

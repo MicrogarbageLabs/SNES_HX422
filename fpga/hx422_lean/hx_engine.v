@@ -63,12 +63,17 @@ module hx_engine (
   // scratch $3400-$3BFF: two 1 KB halves, so the offset is just bit 10 flipped
   assign scratch_hit = sysbank & ((addr_q[15:10] == 6'b001101)     // $3400-$37FF
                                |  (addr_q[15:10] == 6'b001110));   // $3800-$3BFF
-  // staging $30:6000-7FFF (and its A22 mirror, $B0)
-  assign stage_hit   = sysbank & (addr_q[21:16] == 6'h30) & (addr_q[15:13] == 3'b011);
+  // Staging, 16 KB: $30:6000-7FFF and $31:6000-7FFF (and their A22 mirrors).
+  // 8 KB per bank because a single DMA cannot cross a bank boundary, so a
+  // bank is the natural unit for one armed channel. The staging OFFSET is
+  // {bank bit, address}, which keeps it one flat space for the engine and
+  // lets a game lay it out in VRAM order across the pair.
+  assign stage_hit   = sysbank & (addr_q[21:17] == 5'b11000)        // $30 or $31
+                               & (addr_q[15:13] == 3'b011);
   assign ereg_hit    = sysbank & (addr_q[15:4]  == 12'h3C1);       // $3C10-$3C1F
 
   wire [10:0] scratch_a_snes = {~addr_low[10], addr_low[9:0]};
-  wire [12:0] stage_a_snes   = addr_low[12:0];
+  wire [13:0] stage_a_snes   = {addr_q[16], addr_low[12:0]};
 
   // ---- registers ----------------------------------------------------------
   reg [23:0] r_src = 0, r_dst = 0;
@@ -97,12 +102,12 @@ module hx_engine (
 
   // ---- block RAM: port A the SNES, port B the engine ----------------------
   reg [7:0] scratch [0:2047];
-  reg [7:0] stage   [0:8191];
+  reg [7:0] stage   [0:16383];
   reg [7:0] scratch_q_snes, stage_q_snes, scratch_q_eng, stage_q_eng;
 
   reg        eng_we;
   reg        eng_sel_stage;       // which block the engine is addressing
-  reg [12:0] eng_a;
+  reg [13:0] eng_a;
   reg  [7:0] eng_d;
 
   // One always block per port, which is what infers a true dual-port M9K.
@@ -176,12 +181,12 @@ module hx_engine (
           end
         end else begin
           eng_sel_stage <= (src_space == SP_STAGE);
-          eng_a         <= cur_src[12:0];
+          eng_a         <= cur_src[13:0];
           st            <= ST_RD1;
         end
       end
       ST_RD1: begin
-        eng_a <= cur_src[12:0] + 13'd1;
+        eng_a <= cur_src[13:0] + 14'd1;
         st    <= ST_RD2;
       end
       ST_RD2: begin                                  // byte at cur_src
@@ -207,14 +212,14 @@ module hx_engine (
           end
         end else begin
           eng_sel_stage <= (dst_space == SP_STAGE);
-          eng_a         <= cur_dst[12:0];
+          eng_a         <= cur_dst[13:0];
           eng_d         <= word[7:0];
           eng_we        <= 1'b1;
           st            <= ST_WR_B;
         end
       end
       ST_WR_B: begin
-        eng_a  <= cur_dst[12:0] + 13'd1;
+        eng_a  <= cur_dst[13:0] + 14'd1;
         eng_d  <= word[15:8];
         eng_we <= 1'b1;
         st     <= ST_STEP;

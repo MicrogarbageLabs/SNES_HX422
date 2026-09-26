@@ -177,7 +177,18 @@ extern u8 hx_eng_stuck;        /* 1 = a job never reported finished */
 /* The 65816 can read and write both blocks directly, at any time,
  * including during a release: they are fabric, not PSRAM. */
 #define HX_SCRATCH_MEM  ((volatile u8 *)0x003400)   /* 2 KB */
-#define HX_STAGE_MEM    ((volatile u8 *)0x306000)   /* 8 KB */
+/* Staging is 16 KB in two banks of 8 KB: $30:6000-7FFF is offsets 0-8191
+ * and $31:6000-7FFF is 8192-16383. Two banks because a single DMA cannot
+ * cross a bank boundary, so a bank is the natural unit for one armed
+ * channel. The engine sees one flat space and may copy across the join;
+ * a DMA may not, so hx_stage_upload clamps a transfer to its own bank and
+ * counts it in hx_stage_over. Lay data out in VRAM order and a whole bank
+ * goes up as one transfer with one $2116 write. */
+#define HX_STAGE_MEM    ((volatile u8 *)0x306000)   /* offsets 0-8191   */
+#define HX_STAGE_MEM1   ((volatile u8 *)0x316000)   /* offsets 8192-... */
+#define HX_STAGE_SIZE   16384
+#define HX_STAGE_BANK   8192
+extern u16 hx_stage_over;      /* staged uploads clamped at a bank edge */
 
 /* DMAs len bytes from the staging window into VRAM at the next vblank,
  * release or no release. Uses DMA channel 0 (the handler's OAM upload

@@ -98,8 +98,8 @@ A release doesn't mask vblank. Everything the NMI touches moves off PSRAM:
   - The HX-421 scene engine (`hx_scene.v`, 415 LE, co-sim verified) writes a frame's DMA body as
     65816 code into BRAM. So the ISR can be FPGA-generated each frame.
 - **The DMA source is a BRAM staging window**, mapped where `/ROMSEL` is high and PSRAM isn't.
-  **Settled at T5: 8 KB at `$30:6000-7FFF`** (and its A22 mirror). **Growing to 16 KB after T8**
-  (John, 2026-09-25): `$30:6000-7FFF` and `$31:6000-7FFF`, 8 KB per bank because a single DMA
+  **Settled at T5: 8 KB at `$30:6000-7FFF`** (and its A22 mirror). **16 KB since core rev 0.13**
+  (John, 2026-09-25; built 2026-09-26): `$30:6000-7FFF` and `$31:6000-7FFF`, 8 KB per bank because a single DMA
   cannot cross a bank boundary, with channels armed to run in sequence across the two. It is for
   11-12 KB frames driven by an H-IRQ forced-blank trick that arms ordinary DMAs beyond the vblank
   window. Cost: +8 M9K, 43 of 56, leaving about 6 spare after the collider, metatile fetcher and

@@ -97,7 +97,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd12;   // 0.11 T7 DAC output stage + test tone; 0.12 T8 mixer, queues and filler
+localparam [7:0] HX422_REV_MINOR = 8'd13;   // 0.12 T8 mixer, queues and filler; 0.13 staging 16 KB across two banks
 
 wire CLK2;
 wire DCM_RST = 1'b0;

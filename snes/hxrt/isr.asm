@@ -55,6 +55,8 @@ hx_boot_armed     dsb 1                  ; $3C01 as read at hx_init
 hx_isr_tmp        dsw 1
 hx_tick_gen       dsw 1                  ; bumped each time the handler latches the ticks
 hx_yield_us       dsw 1                  ; how long the refill window was open, microseconds
+hx_stage_src_low  dsw 1                  ; the staged offset within its own bank
+hx_stage_over     dsw 1                  ; staged uploads clamped at a bank edge
 hx_audio_us       dsw 1                  ; hold the window open at least this long (0 = don't)
 hx_stage_ready    dsb 1                  ; 1 = upload the staged block at the next vblank
 hx_stage_vram     dsw 1                  ; VRAM word address
@@ -125,15 +127,29 @@ hx_isr_noyield:
         sta.l $002116
         lda #$1801                       ; A -> B, two registers, to $2118
         sta.l $004300
+        ; Staging is 16 KB across two banks, 8 KB each, because a DMA cannot
+        ; cross a bank boundary. Offset bit 13 picks the bank, so $30 holds
+        ; offsets 0-8191 and $31 holds 8192-16383. hx_stage_upload refuses a
+        ; length that would cross, so one transfer is always one bank.
         lda.l hx_stage_src
+        and #$1FFF
         clc
-        adc #$6000                       ; the staging window's base in bank $30
+        adc #$6000                       ; the window's base within its bank
         sta.l $004302
         lda.l hx_stage_len
         sta.l $004305
+        lda.l hx_stage_src               ; bank $30 + bit 13 of the offset
+        xba
+        and #$0020
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        clc
+        adc #$0030
         sep #$20
 .accu 8
-        lda #$30                         ; the staging window's bank
         sta.l $004304
         lda #$01
         sta.l $00420B                    ; run channel 0
@@ -400,6 +416,8 @@ hx_isr_install:
         ; the game never gets the CPU back.
         sta.l hx_audio_us
         sta.l hx_audio_us+1
+        sta.l hx_stage_over
+        sta.l hx_stage_over+1
         sta.l hx_yield_us
         sta.l hx_yield_us+1
 
@@ -494,8 +512,31 @@ hx_stage_upload:
         sta.l hx_stage_vram
         lda 7,s
         sta.l hx_stage_src
+        and #$1FFF
+        sta.l hx_stage_src_low
         lda 9,s
         sta.l hx_stage_len
+
+        ; A DMA cannot cross a bank boundary, and staging is two 8 KB banks.
+        ; A transfer that would run past the end of its own bank is clamped to
+        ; it, and the overflow recorded: silently wrapping to the start of the
+        ; same bank would upload the wrong data to VRAM, which is the kind of
+        ; fault that looks like a corrupt tile and gets blamed on the tool
+        ; that produced it.
+        lda.l hx_stage_src
+        and #$1FFF
+        clc
+        adc.l hx_stage_len
+        cmp #$2000
+        bcc hx_stage_fits
+        lda #$2000                       ; clamp to the end of this bank
+        sec
+        sbc.l hx_stage_src_low
+        sta.l hx_stage_len
+        lda.l hx_stage_over
+        inc a
+        sta.l hx_stage_over
+hx_stage_fits:
         sep #$20
 .accu 8
         lda #1
