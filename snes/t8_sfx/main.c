@@ -105,30 +105,32 @@ int main(void) {
 
     /* ---- the sample, through the file API (T3) ---- */
     blanked_print(1, 6, "LOADING T8SND BIN");
+    /* One release, not three. OPEN, READ and CLOSE each wait for the ARM's
+     * in-game loop to come round, so the round trip is paid per call; LOAD
+     * does all three on the ARM's side of one release. The two timings are
+     * shown side by side so the difference is visible rather than asserted. */
+    addr = SND_ADDR;
     t0 = hx_ticks();
-    st = hx_open(0, "t8snd.bin", HX_READ);
+    st = hx_load("t8snd.bin", addr, 65536);
     t1 = hx_ticks();
     if (st) {
-        blanked_print(1, 7, "OPEN FAILED ST");
+        blanked_print(1, 7, "LOAD FAILED ST");
         blanked_hex16(16, 7, st);
         for (;;) ;
     }
     snd_bytes   = hx_size();
     snd_samples = snd_bytes >> 1;
-    addr = SND_ADDR;
-    st = hx_read(0, 0, addr, snd_bytes);
+
+    /* and the three-call path, for comparison, into the same place */
     t2 = hx_ticks();
-    if (st) {
-        blanked_print(1, 7, "READ FAILED ST");
-        blanked_hex16(16, 7, st);
-        for (;;) ;
-    }
-    hx_close(0);
+    st = hx_open(0, "t8snd.bin", HX_READ);
+    if (!st) st = hx_read(0, 0, addr, snd_bytes);
+    if (!st) hx_close(0);
     t3 = hx_ticks();
-    blanked_print(1, 6, "LOADED  OPN RD CLS");
-    blanked_hex8(20, 6, (u16)((t1 - t0) >> 10));
-    blanked_hex8(24, 6, (u16)((t2 - t1) >> 10));
-    blanked_hex8(28, 6, (u16)((t3 - t2) >> 10));
+    blanked_print(1, 6, "LOADED  1-OP");
+    blanked_hex16(14, 6, (u16)((t1 - t0) >> 10));
+    blanked_print(20, 6, "3-OP");
+    blanked_hex16(25, 6, (u16)((t3 - t2) >> 10));
 
     hx_audio_reset();
     hx_mix_headroom(2);

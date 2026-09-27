@@ -1,5 +1,6 @@
---- a/src/fpga.h
-+++ b/src/fpga.h
+diff -ruN a/src/fpga.h b/src/fpga.h
+--- a/src/fpga.h	2026-06-19 08:15:24.000000000 -0400
++++ b/src/fpga.h	2026-09-27 08:30:02.804209100 -0400
 @@ -45,6 +45,9 @@
  
  #define FPGA_CX4 ((const uint8_t*)"/sd2snes/fpga_cx4." FPGA_CONF_EXT)
@@ -10,81 +11,9 @@
  #define FPGA_GSU ((const uint8_t*)"/sd2snes/fpga_gsu." FPGA_CONF_EXT)
  #define FPGA_SA1 ((const uint8_t*)"/sd2snes/fpga_sa1." FPGA_CONF_EXT)
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
---- a/src/smc.h
-+++ b/src/smc.h
-@@ -88,6 +88,7 @@
-   uint8_t has_sdd1;           /* S-DD1 presence flag */
-   uint8_t has_spc7110;        /* SPC7110 presence flag */
-   uint8_t has_combo;          /* Multi game presence flag */
-+  uint8_t has_hx422;          /* HX-422 coprocessor presence flag */
-   uint32_t srambase;          /* saveram base address */
-   uint32_t sramsize_bytes;    /* saveram size in bytes */
-   uint16_t fpga_features;     /* feature/peripheral enable bits */
---- a/src/smc.c
-+++ b/src/smc.c
-@@ -78,6 +78,7 @@
-   props->has_sa1 = 0;
-   props->has_sdd1 = 0;
-   props->has_combo = 0;
-+  props->has_hx422 = 0;
-   props->srambase = 0;
-   props->sramsize_bytes = 0;
-   props->fpga_features = 0;
-@@ -199,6 +200,12 @@
-         props->has_obc1 = 1;
-         props->fpga_conf = FPGA_OBC1;
-       }
-+      /* HX-422 coprocessor LoROM (map 0x30, carttype 0xE3 = ROM + coprocessor,
-+       * no cart RAM). Loads its own core, /sd2snes/fpga_hx422.bi3. */
-+      else if (header->map == 0x30 && header->carttype == 0xe3) {
-+        props->has_hx422 = 1;
-+        props->fpga_conf = FPGA_HX422;
-+      }
-       /* SuperFX LoROM */
-       else if (header->map == 0x20 && ((header->carttype >= 0x13 && header->carttype <= 0x15) ||
-           header->carttype == 0x1a)) {
-@@ -211,8 +218,14 @@
- 
-     case 0x21: /* HiROM */
-       props->mapper_id = 0;
-+      /* HX-422 coprocessor HiROM (map 0x31, carttype 0xE3). The lean core
-+       * has a fixed HiROM-style map, so its ROMs use this layout. */
-+      if (header->map == 0x31 && header->carttype == 0xe3) {
-+        props->has_hx422 = 1;
-+        props->fpga_conf = FPGA_HX422;
-+      }
-       /* DSP1B HiROM */
--      if((header->map & 0xef) == 0x21 && (header->carttype == 0x03 || header->carttype == 0x05)) {
-+      else if((header->map & 0xef) == 0x21 && (header->carttype == 0x03 || header->carttype == 0x05)) {
-         props->has_dspx = 1;
-         props->dsp_fw = DSPFW_1B;
-         props->fpga_conf = FPGA_DSP;
---- a/src/memory.c
-+++ b/src/memory.c
-@@ -549,11 +549,17 @@
- }
- 
- void init(uint8_t *filename) {
--  snescmd_prepare_nmihook();
--  if (CFG.reset_patch) snescmd_writebyte(0, SNESCMD_RESET_HOOK+1);
--  cheat_yaml_load(filename);
-+  /* HX-422: the lean core has no cheat or NMI-hook engine, so neither the
-+   * hook code nor the WRAM cheat patches could ever run. Skipping them
-+   * also keeps the command block at $2B00 clear: WRAM cheats grow upward
-+   * from $2AD8, six bytes per patch, and would otherwise reach it. */
-+  if (!romprops.has_hx422) {
-+    snescmd_prepare_nmihook();
-+    if (CFG.reset_patch) snescmd_writebyte(0, SNESCMD_RESET_HOOK+1);
-+    cheat_yaml_load(filename);
- // XXX    cheat_yaml_save(filename);
--  cheat_program();
-+    cheat_program();
-+  }
-   savestate_program();
-   fpga_set_features(romprops.fpga_features);
-   fpga_reset_srtc_state();
---- a/src/main.c
-+++ b/src/main.c
+diff -ruN a/src/main.c b/src/main.c
+--- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
++++ b/src/main.c	2026-09-27 08:30:12.886450000 -0400
 @@ -54,6 +54,422 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
@@ -508,7 +437,7 @@
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,6 +897,9 @@
+@@ -481,12 +897,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
@@ -518,3 +447,91 @@
        //usb upload/boot/lock  
        usb_cmd |= usbint_handler();
        if (usb_cmd == SNES_CMD_GAMELOOP) usb_cmd = 0;
+ 
+ //        sleep_ms(250);
+-      sram_reliable();
++      /* HX-422: stock validates cart save RAM here -- 256 four-byte PSRAM
++       * reads over SPI, with a ready-wait per byte, on every pass of this
++       * loop. This is also the loop that answers the 65816's command block,
++       * so that cost is the latency of every bus release, paid three times
++       * for an open-read-close. An HX-422 cart has no save RAM to validate. */
++      if (!romprops.has_hx422) sram_reliable();
+       
+       // loop if we are in the middle of a reset
+       if (usbint_server_reset()) continue;
+diff -ruN a/src/memory.c b/src/memory.c
+--- a/src/memory.c	2026-06-19 08:15:24.000000000 -0400
++++ b/src/memory.c	2026-09-27 08:30:02.806196600 -0400
+@@ -549,11 +549,17 @@
+ }
+ 
+ void init(uint8_t *filename) {
+-  snescmd_prepare_nmihook();
+-  if (CFG.reset_patch) snescmd_writebyte(0, SNESCMD_RESET_HOOK+1);
+-  cheat_yaml_load(filename);
++  /* HX-422: the lean core has no cheat or NMI-hook engine, so neither the
++   * hook code nor the WRAM cheat patches could ever run. Skipping them
++   * also keeps the command block at $2B00 clear: WRAM cheats grow upward
++   * from $2AD8, six bytes per patch, and would otherwise reach it. */
++  if (!romprops.has_hx422) {
++    snescmd_prepare_nmihook();
++    if (CFG.reset_patch) snescmd_writebyte(0, SNESCMD_RESET_HOOK+1);
++    cheat_yaml_load(filename);
+ // XXX    cheat_yaml_save(filename);
+-  cheat_program();
++    cheat_program();
++  }
+   savestate_program();
+   fpga_set_features(romprops.fpga_features);
+   fpga_reset_srtc_state();
+diff -ruN a/src/smc.c b/src/smc.c
+--- a/src/smc.c	2026-06-19 08:15:24.000000000 -0400
++++ b/src/smc.c	2026-09-27 08:30:02.805203100 -0400
+@@ -78,6 +78,7 @@
+   props->has_sa1 = 0;
+   props->has_sdd1 = 0;
+   props->has_combo = 0;
++  props->has_hx422 = 0;
+   props->srambase = 0;
+   props->sramsize_bytes = 0;
+   props->fpga_features = 0;
+@@ -199,6 +200,12 @@
+         props->has_obc1 = 1;
+         props->fpga_conf = FPGA_OBC1;
+       }
++      /* HX-422 coprocessor LoROM (map 0x30, carttype 0xE3 = ROM + coprocessor,
++       * no cart RAM). Loads its own core, /sd2snes/fpga_hx422.bi3. */
++      else if (header->map == 0x30 && header->carttype == 0xe3) {
++        props->has_hx422 = 1;
++        props->fpga_conf = FPGA_HX422;
++      }
+       /* SuperFX LoROM */
+       else if (header->map == 0x20 && ((header->carttype >= 0x13 && header->carttype <= 0x15) ||
+           header->carttype == 0x1a)) {
+@@ -211,8 +218,14 @@
+ 
+     case 0x21: /* HiROM */
+       props->mapper_id = 0;
++      /* HX-422 coprocessor HiROM (map 0x31, carttype 0xE3). The lean core
++       * has a fixed HiROM-style map, so its ROMs use this layout. */
++      if (header->map == 0x31 && header->carttype == 0xe3) {
++        props->has_hx422 = 1;
++        props->fpga_conf = FPGA_HX422;
++      }
+       /* DSP1B HiROM */
+-      if((header->map & 0xef) == 0x21 && (header->carttype == 0x03 || header->carttype == 0x05)) {
++      else if((header->map & 0xef) == 0x21 && (header->carttype == 0x03 || header->carttype == 0x05)) {
+         props->has_dspx = 1;
+         props->dsp_fw = DSPFW_1B;
+         props->fpga_conf = FPGA_DSP;
+diff -ruN a/src/smc.h b/src/smc.h
+--- a/src/smc.h	2026-06-19 08:15:24.000000000 -0400
++++ b/src/smc.h	2026-09-27 08:30:02.805203100 -0400
+@@ -88,6 +88,7 @@
+   uint8_t has_sdd1;           /* S-DD1 presence flag */
+   uint8_t has_spc7110;        /* SPC7110 presence flag */
+   uint8_t has_combo;          /* Multi game presence flag */
++  uint8_t has_hx422;          /* HX-422 coprocessor presence flag */
+   uint32_t srambase;          /* saveram base address */
+   uint32_t sramsize_bytes;    /* saveram size in bytes */
+   uint16_t fpga_features;     /* feature/peripheral enable bits */
