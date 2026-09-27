@@ -53,6 +53,10 @@ extern u8 hx_cmd_status;       /* 0 = OK, 1 = timed out, 2 = the ARM reported an
  *  Interrupts are off for the duration: the vectors live in ROM until T4.
  */
 u16 hx_load(const char *path, u32 dst, u32 len);   /* 0 = OK */
+/* LOAD's length is EXACT, not a maximum: ask for more than the file holds
+ * and it returns 0x20 (short) having moved the whole file. To load a file
+ * of unknown size, ask for more than it can be, accept 0x20, and take the
+ * length from hx_file_done. One release, where open/read/close is three. */
 u16 hx_release_test(void);     /* an empty release: park and return, 0 = OK */
 extern u8 hx_rel_timeout;      /* 1 = the ARM never posted DONE */
 

@@ -113,13 +113,20 @@ int main(void) {
     t0 = hx_ticks();
     st = hx_load("t8snd.bin", addr, 65536);
     t1 = hx_ticks();
-    if (st) {
+    /* LOAD treats its length as exact, so asking for more than the file holds
+     * comes back SHORT with the whole file moved -- which is what "load all of
+     * it" looks like. Take the length from what the ARM reports it moved. */
+    if (st && st != 0x20) {
         blanked_print(1, 7, "LOAD FAILED ST");
         blanked_hex16(16, 7, st);
         for (;;) ;
     }
-    snd_bytes   = hx_size();
+    snd_bytes   = hx_file_done;
     snd_samples = snd_bytes >> 1;
+    if (snd_samples == 0) {
+        blanked_print(1, 7, "LOAD MOVED NOTHING");
+        for (;;) ;
+    }
 
     /* and the three-call path, for comparison, into the same place */
     t2 = hx_ticks();
