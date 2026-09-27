@@ -88,6 +88,30 @@ module hx_engine (
   localparam ST_IDLE = 3'd0, ST_RD   = 3'd1, ST_RD1 = 3'd2, ST_RD2 = 3'd3,
              ST_RD3  = 3'd4, ST_WR   = 3'd5, ST_WR_B = 3'd6, ST_STEP = 3'd7;
   reg  [2:0] st = ST_IDLE;
+
+  // ---- the job walker (T9) ----------------------------------------------
+  //  The game posts a queue in the scratch and the handler starts it with one
+  //  write; the walker reads each entry, fills the engine's own registers,
+  //  starts it, waits, and steps on. The point is not fewer writes: it is
+  //  that the CPU is free for its DMA instead of coming back to poll an
+  //  engine from ROM, which would spend the PSRAM cycles the engines want.
+  //
+  //  Queue in the scratch: a 16-byte header, then 16-byte entries.
+  //    +0   count      entries posted this frame
+  //    +16  entries    +0 command (as written to $3C1A), +1 spaces,
+  //                    +2..4 source, +5..7 destination, +8..9 length,
+  //                    +10 fill byte, rest spare
+  //  An entry's command byte is what the 65816 would have written itself, so
+  //  another engine costs an opcode rather than a mechanism.
+  localparam Q_IDLE = 3'd0, Q_HDR = 3'd1, Q_ENT = 3'd2,
+             Q_GO   = 3'd3, Q_WAIT = 3'd4, Q_DONE = 3'd5;
+  reg  [2:0] qst = Q_IDLE;
+  reg  [7:0] q_count = 0, q_index = 0, q_cmd = 0;
+  reg  [4:0] q_byte = 0;
+  reg        q_done = 0, q_start = 0;
+  wire [10:0] q_addr = (qst == Q_HDR) ? 11'd0
+                     : (11'd16 + {q_index[6:0], 4'b0000} + {6'd0, q_byte[4:0]});
+  wire       q_reading = (qst == Q_HDR) | (qst == Q_ENT);
   reg [23:0] cur_src, cur_dst;
   reg [16:0] rem;
   // Bring-up counters, readable at $3C1C..$3C1F: how many PSRAM accesses
@@ -119,7 +143,9 @@ module hx_engine (
   end
   always @(posedge clk) begin                       // scratch, engine port
     if (eng_we & ~eng_sel_stage) scratch[eng_a[10:0]] <= eng_d;
-    scratch_q_eng <= scratch[eng_a[10:0]];
+    // The walker only reads between jobs, when the engine is not using this
+    // port, so the two share it rather than costing a third.
+    scratch_q_eng <= scratch[q_reading ? q_addr : eng_a[10:0]];
   end
   always @(posedge clk) begin                       // staging, SNES port
     if (wr_end & stage_hit) stage[stage_a_snes] <= din;
@@ -158,13 +184,14 @@ module hx_engine (
     case (st)
       ST_IDLE: begin
         psram_req <= 1'b0;
-        if (reg_wr & (reg_a == 4'hA) & (din[1:0] != 2'b00) & (r_len != 16'd0)) begin
+        if (((reg_wr & (reg_a == 4'hA) & (din[1:0] != 2'b00)) | (q_start & (q_cmd[1:0] != 2'b00)))
+            & (r_len != 16'd0)) begin
           cur_src <= {r_src[23:1], 1'b0};
           cur_dst <= {r_dst[23:1], 1'b0};
           rem     <= {1'b0, r_len[15:1], 1'b0};      // whole words only
-          is_fill <= din[1];
+          is_fill <= q_start ? q_cmd[1] : din[1];
           word    <= {r_fill, r_fill};
-          st      <= din[1] ? ST_WR : ST_RD;
+          st      <= (q_start ? q_cmd[1] : din[1]) ? ST_WR : ST_RD;
         end
       end
 
@@ -235,6 +262,67 @@ module hx_engine (
 
       default: st <= ST_IDLE;
     endcase
+
+    // ---- walk the queue ----
+    q_start <= 1'b0;
+    case (qst)
+      Q_IDLE: if (reg_wr & (reg_a == 4'hA) & din[2]) begin
+                q_index <= 8'd0;
+                q_byte  <= 5'd0;
+                q_done  <= 1'b0;
+                qst     <= Q_HDR;
+              end
+
+      // the count: one scratch read, so one cycle of address then the data
+      Q_HDR: if (q_byte == 5'd1) begin
+               q_count <= scratch_q_eng;
+               q_byte  <= 5'd0;
+               qst     <= (scratch_q_eng == 8'd0) ? Q_DONE : Q_ENT;
+             end else q_byte <= q_byte + 5'd1;
+
+      // Sixteen bytes of the entry, each landing straight in the register the
+      // 65816 would have written. The data for address N arrives while the
+      // address is already N+1, so every byte is stored one step behind.
+      Q_ENT: begin
+               case (q_byte)
+                 5'd1:  q_cmd          <= scratch_q_eng;
+                 5'd2:  r_spaces       <= scratch_q_eng;
+                 5'd3:  r_src[7:0]     <= scratch_q_eng;
+                 5'd4:  r_src[15:8]    <= scratch_q_eng;
+                 5'd5:  r_src[23:16]   <= scratch_q_eng;
+                 5'd6:  r_dst[7:0]     <= scratch_q_eng;
+                 5'd7:  r_dst[15:8]    <= scratch_q_eng;
+                 5'd8:  r_dst[23:16]   <= scratch_q_eng;
+                 5'd9:  r_len[7:0]     <= scratch_q_eng;
+                 5'd10: r_len[15:8]    <= scratch_q_eng;
+                 5'd11: r_fill         <= scratch_q_eng;
+                 default: ;
+               endcase
+               if (q_byte == 5'd11) begin
+                 q_byte <= 5'd0;
+                 qst    <= Q_GO;
+               end else q_byte <= q_byte + 5'd1;
+             end
+
+      Q_GO: begin
+              q_start <= 1'b1;             // starts the engine like a write
+              qst     <= Q_WAIT;
+            end
+
+      //  Wait for the engine to take the job and finish it. q_start is a
+      //  pulse, so the first cycle here is before busy has risen.
+      Q_WAIT: if (~q_start & (st == ST_IDLE)) begin
+                q_index <= q_index + 8'd1;
+                qst     <= ((q_index + 8'd1) >= q_count) ? Q_DONE : Q_ENT;
+              end
+
+      Q_DONE: begin
+                q_done <= 1'b1;
+                qst    <= Q_IDLE;
+              end
+
+      default: qst <= Q_IDLE;
+    endcase
   end
 
   // ---- read data ----------------------------------------------------------
@@ -251,7 +339,12 @@ module hx_engine (
         4'h7: dout = r_len[15:8];
         4'h8: dout = r_spaces;
         4'h9: dout = r_fill;
-        4'hB: dout = {7'd0, busy};
+        //  bit 0 the engine is busy, bit 1 the queue is being walked,
+        //  bit 2 the walk finished. Getting these in a different order from
+        //  the documented one made a test wait on "running" and read its
+        //  results before any job had run, while a companion check passed
+        //  against a hardwired zero -- a pass that proved nothing.
+        4'hB: dout = {5'd0, q_done, (qst != Q_IDLE), busy};
         4'hC: dout = acc_count[7:0];
         4'hD: dout = acc_count[15:8];
         4'hE: dout = abort_count[7:0];

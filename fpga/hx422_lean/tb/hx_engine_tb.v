@@ -85,6 +85,7 @@ module hx_engine_tb;
 
   reg [7:0]  b;
   integer    i;
+  integer    guard;
 
   function [7:0] pat(input integer k);
     pat = (k * 7 + 3) & 8'hFF;
@@ -189,6 +190,50 @@ module hx_engine_tb;
     check("mem after fill, next word untouched", mem[(24'h003000 >> 1) + 32], 16'h0000);
     wr(24'h003C16, 8'h00); wr(24'h003C17, 8'h00); wr(24'h003C1A, 8'h01);
     @(negedge clk); check("length 0 starts nothing", busy, 0);
+
+    // ---- the job queue: two jobs posted, one write to start them ----
+    //  Entry 0 copies PSRAM -> scratch, entry 1 fills staging. Both are what
+    //  the 65816 would have written to the engine itself, so a pass here is
+    //  the walker driving the same path rather than a second one.
+    for (i = 0; i < 64; i = i + 1) mem[(24'h006000 >> 1) + i] = {8'h70 + i[7:0], 8'h50 + i[7:0]};
+
+    wr(24'h003410, 8'h01);                       // entry 0: command = copy
+    wr(24'h003411, 8'h04);                       // spaces: PSRAM -> scratch
+    wr(24'h003412, 8'h00); wr(24'h003413, 8'h60); wr(24'h003414, 8'h00);   // src $006000
+    wr(24'h003415, 8'h00); wr(24'h003416, 8'h04); wr(24'h003417, 8'h00);   // dst 1024,
+                                                   // clear of the queue itself
+    wr(24'h003418, 8'h40); wr(24'h003419, 8'h00);                          // len 64
+    wr(24'h00341A, 8'h00);
+
+    wr(24'h003420, 8'h02);                       // entry 1: command = fill
+    wr(24'h003421, 8'h0A);                       // spaces: -> staging
+    wr(24'h003422, 8'h00); wr(24'h003423, 8'h00); wr(24'h003424, 8'h00);
+    wr(24'h003425, 8'h00); wr(24'h003426, 8'h04); wr(24'h003427, 8'h00);   // dst 1024
+    wr(24'h003428, 8'h20); wr(24'h003429, 8'h00);                          // len 32
+    wr(24'h00342A, 8'h5A);                                                 // fill $5A
+
+    wr(24'h003400, 8'h02);                       // two entries posted
+    rd(24'h003C1B, b); check("queue idle before it is started", b[2:1], 2'b00);
+    wr(24'h003C1A, 8'h04);                       // one write starts the walk
+
+    guard = 0;
+    while (guard < 200000) begin
+      rd(24'h003C1B, b);
+      if (b[2]) guard = 200000; else guard = guard + 1;
+    end
+    rd(24'h003C1B, b);
+    check("the queue reports done", b[2], 1);
+    check("and is no longer running", b[1], 0);
+
+    for (i = 0; i < 64; i = i + 8) begin
+      rd(24'h003800 + i, b);       // scratch offset 1024 reads at $3800
+      check("queue entry 0 copied PSRAM -> scratch",
+            b, (i[0]) ? (8'h70 + i[7:1]) : (8'h50 + i[7:1]));
+    end
+    for (i = 0; i < 32; i = i + 7) begin
+      rd(24'h306000 + 1024 + i, b);
+      check("queue entry 1 filled staging", b, 8'h5A);
+    end
 
     if (fails == 0) $display("PASS: hx_engine directed test");
     else            $display("FAIL: %0d checks failed", fails);
