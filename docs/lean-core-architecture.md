@@ -495,3 +495,43 @@ void hx_dma_fire(u16 mask);                                       /* what the ha
 `hx_dma_arm` writes the channel's registers and records its VRAM address in a small table the
 handler reads; the handler walks armed channels in order, writing `$2116` only when the
 destination is not contiguous with the previous one.
+
+### T9a: the job queue, concretely
+
+Proposed 2026-09-27, to be confirmed.
+
+**The queue lives in the scratch**, at a fixed offset, because the scratch is fabric the 65816 can
+write at any time and the core can read without touching PSRAM. 16 bytes of header and entries
+after it:
+
+| | |
+|---|---|
+| `$3400` | count: entries the game has posted this frame |
+| `$3401` | status: bit 0 running, bit 1 done, bits 4-7 the entry it stopped on |
+| `$3410+` | entries, 8 bytes each: opcode, spaces, 24-bit source, 24-bit destination, 16-bit length |
+
+**The core walks it; the handler only starts it.** The handler sets the yield bit and writes a go
+register; the walker reads an entry, drives the engine's registers internally, waits for that
+engine to finish, and steps on. It clears `running` and sets `done` at the end. The handler holds
+the window open until `done`, so the frame's engine work and the frame's DMA overlap for their
+whole duration — which is the thing that makes the budget work.
+
+**Audio is not a job.** The queue filler runs continuously whenever the yield bit is set; it needs
+no instruction and must not wait behind a copy. The queue is for work with a beginning and an end:
+copies, and later the collider, the metatile fetcher and the sorter.
+
+**Each engine presents the same two bits** — a start and a busy — so the walker treats them
+uniformly and a new engine costs an opcode, not a new mechanism. The copy engine already has both.
+
+**Why not have the 65816 drive the engines directly, as it does now?** It can, and for one copy it
+should. The queue earns its place when there are four or five pieces of work: the handler starts
+them with one write and the CPU is then free for its DMA, instead of returning to poll each engine
+in turn from ROM, which costs PSRAM cycles the engines want.
+
+Built alongside it:
+
+- **A WRAM-resident release callback**, so a parked CPU runs the game's own WRAM-only work rather
+  than idling. Same mechanism the FMV overlay needs.
+- **`hx_dma_arm` / `hx_dma_fire`**, so DMA setup happens in the game's own time and the handler is
+  left with a `$2116` write and a `$420B` kick per region.
+- **A cart test for the upper staging bank**, folded in here rather than standing alone.
