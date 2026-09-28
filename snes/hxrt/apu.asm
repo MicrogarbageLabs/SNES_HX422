@@ -7,9 +7,10 @@
 ;  wants nothing else from it. HX-421 lost a day to this; the handshake
 ;  below is its verified routine, ported to wla-65816.
 ;
-;  hx_apu_init uploads a 20-byte SPC-700 program to APU address $0200 and
-;  runs it. The program clears the DSP's soft-reset and mute bits, sets
-;  both main volumes to maximum, and then loops forever so the SPC keeps
+;  hx_apu_init uploads a small SPC-700 program to APU address $0200 and
+;  runs it. The program silences the DSP, clears all 128 of its registers
+;  -- which come up undefined, and the IPL ROM clears none of them -- then
+;  unmutes and sets both main volumes, and loops forever so the SPC keeps
 ;  running. Nothing else ever talks to the APU.
 ;
 ;  The upload follows the IPL ROM's protocol, the same one PVSnesLib's
@@ -103,12 +104,57 @@ hx_apu_send:
         plp
         rtl
 
-; The SPC-700 payload, loaded at $0200 and run there:
-;   MOV $F2,#$6C / MOV $F3,#$20   DSP FLG: not muted, not reset, echo off
-;   MOV $F2,#$0C / MOV $F3,#$7F   MVOL_L = maximum
-;   MOV $F2,#$1C / MOV $F3,#$7F   MVOL_R = maximum
-;   BRA *                          stay running
+; The SPC-700 payload, loaded at $0200 and run there.
+;
+;  The DSP comes up with 128 undefined registers and the IPL ROM clears
+;  none of them, so voices can be keyed on, at random pitches, pointing at
+;  a random sample directory, with the noise generator enabled. Setting
+;  both main volumes to maximum and lifting the mute -- which is all this
+;  used to do -- lets whatever that produces straight out. That is the
+;  ticking heard on the cart.
+;
+;  So: silence first, clear everything, and only then unmute.
+;
+;   off  bytes       instruction        what for
+;   +00  8F 6C F2    MOV $F2,#$6C       DSP address = FLG
+;   +03  8F E0 F3    MOV $F3,#$E0       soft reset, mute, echo writes off
+;   +06  8F 5C F2    MOV $F2,#$5C       DSP address = KOFF
+;   +09  8F FF F3    MOV $F3,#$FF       key every voice off
+;   +0C  E8 00       MOV A,#$00
+;   +0E  CD 00       MOV X,#$00
+;   +10  D8 F2       MOV $F2,X    loop  DSP address = X
+;   +12  C8 6C       CMP X,#$6C
+;   +14  F0 02       BEQ +2             leave FLG alone: it is holding the
+;   +16  C4 F3       MOV $F3,A          mute and the echo-write disable
+;   +18  3D          INC X        skip
+;   +19  C8 80       CMP X,#$80
+;   +1B  D0 F3       BNE loop
+;   +1D  8F 6C F2    MOV $F2,#$6C       FLG again
+;   +20  8F 20 F3    MOV $F3,#$20       running, not muted, echo writes off
+;   +23  8F 0C F2    MOV $F2,#$0C       MVOL_L
+;   +26  8F 7F F3    MOV $F3,#$7F
+;   +29  8F 1C F2    MOV $F2,#$1C       MVOL_R
+;   +2C  8F 7F F3    MOV $F3,#$7F
+;   +2F  2F FE       BRA *              stay running
+;
+;  The sweep runs upward, so every voice's volume is already zero by the
+;  time it reaches KOFF at $5C and releases the key-off. Echo writes stay
+;  disabled throughout, because a garbage echo address would otherwise
+;  have the DSP writing into APU RAM -- possibly over this program.
 hx_apu_prog:
+        .db $8F,$6C,$F2
+        .db $8F,$E0,$F3
+        .db $8F,$5C,$F2
+        .db $8F,$FF,$F3
+        .db $E8,$00
+        .db $CD,$00
+        .db $D8,$F2
+        .db $C8,$6C
+        .db $F0,$02
+        .db $C4,$F3
+        .db $3D
+        .db $C8,$80
+        .db $D0,$F3
         .db $8F,$6C,$F2
         .db $8F,$20,$F3
         .db $8F,$0C,$F2
