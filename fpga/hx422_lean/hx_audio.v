@@ -132,7 +132,8 @@ module hx_audio #(
   reg [23:0] fs_src [0:N-1];
   reg [23:0] fs_len [0:N-1];
   reg [N-1:0] f_play = 0;                            // the filler is feeding it
-  reg [23:0] fp_ram [0:N-1];                         // fill position per channel
+  reg [23:0] fp_ram [0:N-1];                         // queue position per channel
+  reg [23:0] fo_ram [0:N-1];                         // source offset per channel
   reg [N-1:0] f_done = 0;                            // the whole span is queued
   //  How many voices may sound at once. The filler is shared, so going over
   //  what the refill window can carry does not cost the extra voice -- it
@@ -180,7 +181,7 @@ module hx_audio #(
   integer i;
   initial begin
     for (i = 0; i < N; i = i + 1) begin
-      fs_src[i] = 24'd0; fs_len[i] = 24'd0; fp_ram[i] = 24'd0;
+      fs_src[i] = 24'd0; fs_len[i] = 24'd0; fp_ram[i] = 24'd0; fo_ram[i] = 24'd0;
       f_lead[i] = 3'd0;  st_flags[i] = 2'd0;
     end
   end
@@ -493,7 +494,14 @@ module hx_audio #(
 
   reg  [2:0] fst = F_IDLE;
   reg  [CHW-1:0] fch = 0;
-  reg [23:0] f_pos, f_drain, f_cur_src, f_cur_len;
+  //  Two counters, not one. f_pos counts samples QUEUED since the voice
+  //  started and is the only thing the mixer's drain may be compared with.
+  //  f_off is the offset INSIDE the current segment and is the only thing an
+  //  address may be formed from. With one segment they are equal and the
+  //  distinction is invisible; with a chain, f_off returns to zero at a seam
+  //  while f_pos carries on, because the mixer is still draining samples
+  //  queued before the seam and knows nothing about it. See docs/mixer.md.
+  reg [23:0] f_pos, f_off, f_drain, f_cur_src, f_cur_len;
   reg [13:0] f_base, f_mask;
   reg  [5:0] f_burst;
   reg        f_abort;                       // a trigger landed on this channel
@@ -506,11 +514,13 @@ module hx_audio #(
   // what has been fetched.
   wire [23:0] f_room  = pend_start[fch] ? f_pos : (f_pos - f_drain);
   wire [23:0] f_depth = {10'd0, f_mask} + 24'd1;
-  wire        f_hungry = f_play[fch] & (f_pos < f_cur_len) & (f_room < f_depth);
+  //  Room is a queue question, so it uses f_pos. Whether there is anything
+  //  left to fetch is a source question, so it uses f_off.
+  wire        f_hungry = f_play[fch] & (f_off < f_cur_len) & (f_room < f_depth);
 
   assign psram_req   = (fst == F_REQ) & yield;
   assign psram_we    = 1'b0;
-  assign psram_addr  = f_cur_src + {f_pos[22:0], 1'b0};
+  assign psram_addr  = f_cur_src + {f_off[22:0], 1'b0};
   assign psram_wdata = 16'd0;
 
   always @(posedge clk) begin
@@ -523,6 +533,7 @@ module hx_audio #(
         f_base     <= qbase(fch);
         f_mask     <= qmask(fch);
         f_pos      <= fp_ram[fch];
+        f_off      <= fo_ram[fch];
         f_burst    <= 6'd32;
         // A channel with nothing playing costs one cycle, not the five a
         // full visit takes. With one voice sounding out of sixteen that is
@@ -562,6 +573,8 @@ module hx_audio #(
         if (f_started[fch] && f_drain > f_pos) begin
           f_pos       <= f_drain;
           fp_ram[fch] <= f_drain;
+          f_off       <= f_off + (f_drain - f_pos);
+          fo_ram[fch] <= f_off + (f_drain - f_pos);
         end
         fst <= F_DEC;
       end
@@ -574,7 +587,7 @@ module hx_audio #(
         //  there and the span is never marked done. The voice then never
         //  releases, so it keeps being mixed for ever and the next voice
         //  starves worse: at sixteen on the cart, none of them released.
-        if (f_play[fch] & (f_pos >= f_cur_len)) f_done[fch] <= 1'b1;
+        if (f_play[fch] & (f_off >= f_cur_len)) f_done[fch] <= 1'b1;
 
         //  A channel is only "inside its span" once the mixer's own position
         //  is within it. Until then the drain pointer still reads the
@@ -609,10 +622,12 @@ module hx_audio #(
                q_ram[f_base + (f_pos[13:0] & f_mask)] <= psram_rdata;
                fp_ram[fch] <= f_pos + 24'd1;
                f_pos       <= f_pos + 24'd1;
+               fo_ram[fch] <= f_off + 24'd1;
+               f_off       <= f_off + 24'd1;
                accesses    <= accesses + 16'd1;
                f_burst     <= f_burst - 6'd1;
                if (f_lead[fch] != 3'd7) f_lead[fch] <= f_lead[fch] + 3'd1;
-               if (f_pos + 24'd1 >= f_cur_len) f_done[fch] <= 1'b1;
+               if (f_off + 24'd1 >= f_cur_len) f_done[fch] <= 1'b1;
                fst         <= F_WR;
              end else if (~yield) begin
                fst <= F_NEXT;            // the window closed mid-access
@@ -657,6 +672,7 @@ module hx_audio #(
       f_started[trig_ch]  <= 1'b0;
       f_done[trig_ch]     <= 1'b0;
       fp_ram[trig_ch]     <= 24'd0;
+      fo_ram[trig_ch]     <= 24'd0;
       f_lead[trig_ch]     <= 3'd0;
       if (trig_ch == fch) f_abort <= 1'b1;
     end

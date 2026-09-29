@@ -144,12 +144,77 @@ mono. Only channels 0–1 have queues sized for 44.1 kHz.
   that division and sets the cap, which lets a game take the number from `hx_yield_us` at runtime
   instead of hard-coding one per scene.
 
-## Still to build (T9)
+## T9: segment chains, rings and the underrun guard
 
-- **A chain of up to four entries per voice,** played back to back with no software help: a PSRAM
-  span, or the slot's ring for N samples. That covers a primed head then its ring, and a seamless
-  intro-to-loop handoff. About one more M9K.
-- **An underrun guard:** a per-ring write position, written by the ARM, which the filler never
-  reads past.
-- **Rates above the frame rate.** The step's integer register exists; the control path always
-  writes 0 to it, so a voice pitched up an octave is T9's business.
+Design, not yet built. The three pieces are one change, because they all live in the filler's
+inner loop.
+
+### A voice becomes a chain of up to four segments
+
+A streamed voice plays a **head** from PSRAM the game loaded itself, then moves to a **ring** the
+ARM keeps filling, and at a loop point it may move to a second head and ring. That is four
+segments, which is where the number comes from. Each segment is a source address, a length, and a
+flag saying whether it is linear (play once, then move on) or a ring (wrap, and never end).
+
+Storage is `{ch, seg}` → 24-bit source + 24-bit length + flags: 64 entries, about one more M9K,
+which is what was budgeted.
+
+### The counter that has to split in two
+
+Today `f_pos` means two things at once, and they only agree because a voice is a single span:
+
+- **how many samples are queued**, which is what the mixer's drain position is compared against for
+  hunger, for catch-up and for release;
+- **how far into the source** the next fetch is, which is what forms the PSRAM address.
+
+A chain separates them. At a segment boundary the source offset goes back to zero while the queue
+position must carry straight on, because the mixer is still draining samples queued from the
+previous segment and knows nothing about the seam. Keeping one counter would mean the drain
+comparison reads a position that just jumped backwards — the queued count underflows, the channel
+reads as over-full, and the filler stops. That is exactly the failure the reused-channel bug
+produced in T8, arrived at from the other direction, so it is worth naming before it is built:
+
+| Counter | Meaning | At a segment boundary | Compared against |
+|---|---|---|---|
+| `f_pos` | samples queued since the voice started | **keeps counting** | `f_drain`, for hunger, catch-up and release |
+| `f_off` | sample offset inside the current segment | **resets to 0** (or wraps, for a ring) | `f_cur_len`, to decide the seam |
+
+The PSRAM address becomes `f_cur_src + f_off*2`. Nothing that touches `f_drain` may use `f_off`,
+and nothing that forms an address may use `f_pos`. Every existing use of `f_pos` has to be sorted
+into one column or the other, and that sorting is the whole of the risk in this task.
+
+"Finished" also changes: a voice ends when the **last** segment is exhausted and the drain has
+caught up, not when any segment is. A ring segment is never exhausted, so a streamed voice ends
+only when the game stops it.
+
+### The underrun guard
+
+The ARM publishes each ring's write position into an FPGA register over SPI. The filler never
+fetches past it. Without the guard a stalled ARM does not go quiet — it plays whatever the ring
+held last, which is the previous few seconds of the same track, and the failure sounds like a
+stutter rather than a fault. With it the voice plays silence, which is both honest and diagnosable,
+and the existing underrun counter says so.
+
+The guard has to be a *distance* test, not a `<` test: both positions wrap, so the filler compares
+`write_pos - f_off` as an unsigned difference against the ring size. A plain comparison breaks the
+moment the writer wraps and the reader has not.
+
+### Rates above the frame rate
+
+The step's integer register exists and the control path always writes 0 to it. A voice pitched up
+an octave needs the filler to fetch more than one sample per mixer frame, which the burst already
+does; what is missing is only the control path honouring the integer part.
+
+### What proves it
+
+Simulation first, as T8 did, because the cart cannot show which of the two counters is wrong:
+
+- two linear segments play back to back with no gap and no repeated sample at the seam, checked
+  sample-exact against the expected ramp;
+- a head into a ring, where the ring's contents change under the filler, so a test that read the
+  head twice would fail;
+- a ring that wraps while the guard is close behind it, including the case where the write position
+  wraps and the read position has not;
+- a stalled writer gives silence and counts underruns, rather than replaying the ring;
+- negative controls for each: a seam that resets the queue position, a guard that compares instead
+  of subtracting, a chain that stops at the first segment, a ring that plays past the guard.
