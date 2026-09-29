@@ -141,11 +141,19 @@ module hx_engine (
     if (wr_end & scratch_hit) scratch[scratch_a_snes] <= din;
     scratch_q_snes <= scratch[scratch_a_snes];
   end
+  // The walker only reads between jobs, when the engine is not using this
+  // port, so the two share it rather than costing a third. They must share
+  // ONE address, not a write address and a separately muxed read address:
+  // the SNES port already reads and writes, and a second port whose read and
+  // write addresses differ asks for a third address line that an M9K does not
+  // have. Quartus answers that by building all 2 KB out of logic -- 48,000
+  // combinational nodes in a device with 15,408, so the design stops fitting
+  // at all. Sharing the address is free, because eng_we is never asserted
+  // while q_reading is set.
+  wire [10:0] scratch_a_eng = q_reading ? q_addr : eng_a[10:0];
   always @(posedge clk) begin                       // scratch, engine port
-    if (eng_we & ~eng_sel_stage) scratch[eng_a[10:0]] <= eng_d;
-    // The walker only reads between jobs, when the engine is not using this
-    // port, so the two share it rather than costing a third.
-    scratch_q_eng <= scratch[q_reading ? q_addr : eng_a[10:0]];
+    if (eng_we & ~eng_sel_stage) scratch[scratch_a_eng] <= eng_d;
+    scratch_q_eng <= scratch[scratch_a_eng];
   end
   always @(posedge clk) begin                       // staging, SNES port
     if (wr_end & stage_hit) stage[stage_a_snes] <= din;
