@@ -49,6 +49,11 @@ Standalone fit on the EP4CE15 (`synth/run-synth.ps1`, virtual pins, 96 MHz):
 | 9-bit multipliers | 24 | **22** |
 | Timing at 96 MHz | closed | **closed, +0.112 ns** (thin; watch it in the integrated build) |
 
+Integrated with the 16 KB staging, the job walker and the voice cap: **7,083 LE (46%), 62% of
+memory bits, 30 multipliers, +0.132 ns**. Getting there needed two fixes the benches could not
+have found, both in [bringup.md](bringup.md): a scratch RAM that fell out of block RAM and stopped
+the design fitting, and a voice count written as a serial adder chain.
+
 Integrated at T8, core rev 0.12: **6,789 LE (44%), 35 of 56 M9K, 26 multipliers, +0.154 ns**. The
 audio block is 4,548 of those LE, of which the mixer is 2,026 and the queues, filler and control
 path are the rest. That is about 1,400 LE more than the estimate, mostly per-channel state the
@@ -125,6 +130,19 @@ mono. Only channels 0–1 have queues sized for 44.1 kHz.
   a frame; at the DAC's own 187.5 kHz there would have been 512, and it would not have fitted.
   Straight-line interpolation at 4× from a rate that high costs no multiplier (the quarter steps
   are shifts) and does the job stock needs a CIC for, because stock is upsampling from 44.1 kHz.
+
+- **A voice cap** (`$3C57`, 1–16, 0 or over 16 meaning all sixteen; `hx_mix_max_voices()`). The
+  filler is one shared machine, so asking for more voices than the refill window carries does not
+  spoil the extra voice — it spoils every voice at once, the whole mix breaking up together. The
+  cap turns that into a start that simply does not happen: the voices that fit stay clean, and the
+  refused starts are counted at `$3C5C` (`hx_mix_drops()`) so the number can be tuned against a
+  real frame rather than guessed. A retrigger of a channel that is already sounding is not a new
+  voice and is never refused, or looping and restarted sounds would die at the cap.
+
+  The number falls straight out of the measured cost: 58 µs of window per 22,050 Hz voice, so the
+  handler's own ~350 µs affords six and a 1 ms window affords fourteen. `hx_mix_autocap(us)` does
+  that division and sets the cap, which lets a game take the number from `hx_yield_us` at runtime
+  instead of hard-coding one per scene.
 
 ## Still to build (T9)
 

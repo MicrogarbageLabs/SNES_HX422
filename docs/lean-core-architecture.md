@@ -150,6 +150,9 @@ and the mixer's configuration. **T4 took `$3C00-$3C0F`** (rev 0.3, `hx_sys.v`):
 | `$3C01` | R | bit 0 = a reset disarmed the intercept since it was last armed: a RESET vector fetch, or the SNES clock stopping (the firmware holds the CPU in reset long enough for that). Arming clears it. |
 | `$3C08-$3C0F` | R | the microsecond counter, 64-bit little-endian; reading `$3C08` latches all eight bytes |
 | `$3C10-$3C1B` | R/W | the copy engine (T5): `+0..2` source, `+3..5` destination, `+6..7` length, `+8` spaces (bits 1:0 source, 3:2 destination: 0 PSRAM, 1 scratch, 2 staging), `+9` fill byte, `+A` command (1 copy, 2 fill), `+B` bit 0 busy |
+| `$3C30-$3C3F` | R/W | the audio channel selected by `$3C41` (T8): `+0..2` source, `+3..5` length, `+6..A` step, `+B` volume, `+C..D` pan L/R, `+E` flags, `+F` trigger |
+| `$3C40-$3C4F` | | audio globals (T8): `+0` R/W mixer to the DAC, `+1` R/W channel select, `+2` R/W headroom, `+3` W soft reset, `+4..5` R underruns, `+6..7` R filler accesses, `+8..9` R playing mask, `+A..D` R last output L/R, `+E..F` R frames rendered |
+| `$3C50-$3C5F` | | audio tuning and bring-up (T8): `+0..1` R filler requests, `+2..5` R the watched channel's position and drain, `+6` R filler state, **`+7` R/W voices allowed at once** (1–16; 0 or over 16 means all sixteen), `+8..9` R yield microseconds, **`+C..D` R starts refused by the cap** |
 
 A RESET vector fetch (`$00:FFFC`) clears ARMED, and so does losing the SNES clock. So every reset,
 from any source, boots with the intercept off and reads the ROM's own vectors.

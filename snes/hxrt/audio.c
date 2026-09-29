@@ -117,3 +117,24 @@ u16 hx_voice_playing(u16 ch) {
     A_CHSEL = (u8)ch;
     return (u16)(A_TRIG & 1);
 }
+
+void hx_mix_max_voices(u16 n) {
+    HX_MIX_MAXCH = (u8)n;
+}
+
+u16 hx_mix_drops(void) {
+    return HX_MIX_DROPS;
+}
+
+u16 hx_mix_autocap(u16 window_us) {
+    u16 n = 0;
+    u16 left = window_us;
+
+    /*  58 us per 22,050 Hz voice, measured on the cart at 15.2 clocks a fill.
+     *  Sixteen subtractions is cheaper here than a divide the 65816 lacks.  */
+    while (n < 16 && left >= 58) { left -= 58; n++; }
+    if (n == 0) n = 1;
+
+    hx_mix_max_voices(n);
+    return n;
+}

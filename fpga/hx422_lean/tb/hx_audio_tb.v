@@ -156,6 +156,7 @@ module hx_audio_tb;
     end
   endtask
 
+  reg [15:0] q0v, q1v;
   reg signed [15:0] gl, gr;
   reg [7:0] v, v2;
   reg [15:0] expect_s;
@@ -476,6 +477,41 @@ module hx_audio_tb;
     rd(24'h003C49, v);
     check("a starved voice still releases when its span ends", v[5], 0);
 
+    // ---- 8c3. a reused channel must not be released before it has played ----
+    //  At a start the mixer's position is still the previous sound's. A span
+    //  that is fully fetched while that stale position still stands looks
+    //  exactly like a voice that has run its course, and gets released
+    //  without one sample reaching the DAC. Waiting for the mixer to enter
+    //  the span is what tells the two apart.
+    //
+    //  Reaching that state takes some care, and the numbers here are
+    //  measured rather than chosen. The stale position makes the queued
+    //  count underflow, so the channel reads as over-full and the filler
+    //  goes unhungry after about five samples -- which means a longer span
+    //  never gets marked finished in this window at all, and cannot show
+    //  the bug. Only a span short enough to complete during the pending
+    //  start, before hunger is ever recomputed against the stale position,
+    //  reaches it: at length 4 the voice is wrongly released, at 6 it is
+    //  not. Two earlier versions of this test used 100 and 32 and passed
+    //  against the very mutant they were written for.
+    //
+    //  Nothing is rendered between the start and the check, because
+    //  rendering is what replaces the stale position and closes the window.
+    setup_ch(4'd6, BASE_A, 24'd4000, 8'hFF, 8'hFF);
+    start_sync;
+    repeat (60) run_frame(gl, gr);          // leave the mixer past the new span
+    wr(24'h003C41, 8'd6); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
+    setup_ch(4'd6, BASE_B, 24'd4, 8'hFF, 8'hFF);
+    wr(24'h003C3F, 8'h01);                  // start it, but render nothing
+    repeat (3000) @(posedge clk);           // the filler queues the whole span
+    rd(24'h003C48, v);
+    check("a reused channel is not released before the mixer reaches it",
+          v[6], 1);
+    wr(24'h003C41, 8'd6); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
     // ---- 8d. the deep queue earns its size, and the burst earns its length ----
     //  Channel 0 draining two samples a frame with the window shut for 400
     //  frames needs 800 samples of queue: a 512-sample queue cannot do it.
@@ -494,7 +530,19 @@ module hx_audio_tb;
     check("underruns across a gap only the deep queue covers", u1 - u0, 0);
 
     yield = 1;                              // one short window to catch up
+    //  The filler counts samples fetched and visits made separately, so the
+    //  one divided by the other IS the burst length. Measuring it beats
+    //  timing the refill: a window generous enough to be stable in
+    //  simulation is also generous enough for a filler fetching one sample
+    //  per visit to keep up, which is why the timing version of this check
+    //  passed against that very mutant.
+    rd(24'h003C46, v);  rd(24'h003C47, v2);  u0  = {v2[7:0], v[7:0]};
+    rd(24'h003C50, v);  rd(24'h003C51, v2);  q0v = {v2[7:0], v[7:0]};
     repeat (12) run_frame(gl, gr);
+    rd(24'h003C46, v);  rd(24'h003C47, v2);  u1  = {v2[7:0], v[7:0]};
+    rd(24'h003C50, v);  rd(24'h003C51, v2);  q1v = {v2[7:0], v[7:0]};
+    check("the deep refill fetches a burst per visit, not a sample",
+          ((u1 - u0) >= 8 * (q1v - q0v)) && (q1v != q0v), 1);
     yield = 0;
     rd(24'h003C44, u0); rd(24'h003C45, v2); u0 = {v2[7:0], u0[7:0]};
     repeat (400) run_frame(gl, gr);         // gap two, on what that window fetched
@@ -602,6 +650,51 @@ module hx_audio_tb;
     repeat (20) run_frame(gl, gr);
     rd(24'h003C44, u1); rd(24'h003C45, v2); u1 = {v2[7:0], u1[7:0]};
     check("no underruns counted after the reset", u1 - u0, 0);
+
+    // ---- 11. the voice cap ----
+    //  The filler is shared, so a start the refill window cannot carry does
+    //  not spoil that one voice -- it spoils every voice at once. The cap is
+    //  what turns that into a start that simply does not happen, and the
+    //  drop count is what lets a game tune the number on real frames.
+    wr(24'h003C57, 8'd3);
+    rd(24'h003C57, v);   check("the cap reads back", v, 8'd3);
+    wr(24'h003C40, 8'h01);
+
+    setup_ch(4'd0, BASE_A, 24'd4000, 8'hFF, 8'hFF); wr(24'h003C3F, 8'h01);
+    setup_ch(4'd1, BASE_A, 24'd4000, 8'hFF, 8'hFF); wr(24'h003C3F, 8'h01);
+    setup_ch(4'd2, BASE_A, 24'd4000, 8'hFF, 8'hFF); wr(24'h003C3F, 8'h01);
+    rd(24'h003C48, v);   check("three voices allowed under a cap of three", v, 8'h07);
+    rd(24'h003C5C, v);   check("nothing refused yet", v, 8'd0);
+
+    setup_ch(4'd3, BASE_A, 24'd4000, 8'hFF, 8'hFF); wr(24'h003C3F, 8'h01);
+    rd(24'h003C48, v);   check("the fourth voice does not start", v, 8'h07);
+    rd(24'h003C5C, v);   check("the refused start is counted", v, 8'd1);
+
+    //  Retriggering a voice that is already sounding is not a new voice. A
+    //  cap that refused it would silently kill looping and restarted sounds.
+    wr(24'h003C41, 8'd1); wr(24'h003C3F, 8'h01);
+    rd(24'h003C48, v);   check("a retrigger at the cap is allowed", v, 8'h07);
+    rd(24'h003C5C, v);   check("a retrigger is not a refusal", v, 8'd1);
+
+    //  Freeing a voice makes room for the next one.
+    wr(24'h003C41, 8'd0); wr(24'h003C3F, 8'h00);
+    rd(24'h003C48, v);   check("stopping frees the slot", v, 8'h06);
+    setup_ch(4'd3, BASE_A, 24'd4000, 8'hFF, 8'hFF); wr(24'h003C3F, 8'h01);
+    rd(24'h003C48, v);   check("the freed slot takes the next start", v, 8'h0E);
+    rd(24'h003C5C, v);   check("nothing refused once there is room", v, 8'd1);
+
+    //  Out of range means all of them, so a game that never writes the
+    //  register behaves exactly as it did before the cap existed.
+    wr(24'h003C57, 8'd0);   rd(24'h003C57, v);
+    check("a cap of zero means all sixteen", v, 8'd16);
+    wr(24'h003C57, 8'd99);  rd(24'h003C57, v);
+    check("a cap over sixteen means sixteen", v, 8'd16);
+
+    wr(24'h003C57, 8'd3);
+    wr(24'h003C43, 8'h01);
+    repeat (32) @(posedge clk);
+    rd(24'h003C5C, v);   check("the soft reset clears the drop count", v, 8'd0);
+    rd(24'h003C57, v);   check("the soft reset restores the full cap", v, 8'd16);
 
     if (fails == 0) $display("AUDIO TB PASS");
     else            $display("AUDIO TB FAIL: %0d", fails);

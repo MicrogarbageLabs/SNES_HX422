@@ -40,6 +40,8 @@
 //              core's own reset detection, which depends on how long the
 //              console holds the CPU clock.
 //    $3C44-45  underruns, $3C46-47 filler accesses, $3C48-49 playing mask
+//    $3C57     voices allowed at once, 1-16 (0 or more than 16 means 16)
+//    $3C5C-5D  starts refused because that cap was reached
 //    $3C4A-4B  the last frame the mixer produced, left, and $3C4C-4D right
 //    $3C4E-4F  frames rendered, so a stalled mixer is visible from the ROM
 //
@@ -100,6 +102,7 @@ module hx_audio #(
   wire [3:0] reg_a = addr_q[3:0];
   wire chan_wr = wr_end & chan_hit;
   wire glob_wr = wr_end & glob_hit;
+  wire diag_wr = wr_end & diag_hit;
 
   reg [CHW-1:0] r_chsel   = 0;
   reg     [7:0] r_ctrl    = 8'h00;
@@ -131,6 +134,14 @@ module hx_audio #(
   reg [N-1:0] f_play = 0;                            // the filler is feeding it
   reg [23:0] fp_ram [0:N-1];                         // fill position per channel
   reg [N-1:0] f_done = 0;                            // the whole span is queued
+  //  How many voices may sound at once. The filler is shared, so going over
+  //  what the refill window can carry does not cost the extra voice -- it
+  //  costs ALL of them, every one breaking up together. A cap turns that
+  //  into the one thing a game can reason about: this many voices are
+  //  clean, and the next start does not happen. What it refused is counted,
+  //  so the number can be tuned against a real frame rather than guessed.
+  reg  [4:0] r_maxvoices = 5'd16;
+  reg [15:0] drops = 0;
   reg [N-1:0] f_started = 0;                         // the mixer is inside this span
   reg  [2:0] f_lead [0:N-1];                         // samples queued since a start
   reg  [1:0] st_flags [0:N-1];                       // cubic/mute, kept for the start
@@ -141,6 +152,30 @@ module hx_audio #(
   reg  [7:0] d_state = 0;                  // {channel, state}
   reg [15:0] yield_us = 0;                 // microseconds the CORE saw yield high
   reg  [6:0] us_div = 0;
+
+  //  How many voices are playing, for the admission test. Written as a
+  //  balanced tree and then registered, both on purpose. The obvious loop
+  //  -- count = count + f_play[i] for each i -- reads fine and synthesises
+  //  to sixteen 5-bit adders in series: 10.8 ns of logic, which failed
+  //  timing at -0.465 ns and was the whole of that failure. Four groups of
+  //  four summed pairwise is three levels instead of sixteen.
+  //
+  //  Registering it costs a cycle of staleness in the count the admission
+  //  test sees. That is harmless here: consecutive triggers come from SNES
+  //  register writes, which are tens of clocks apart, so the count is never
+  //  read in the cycle after it changed. It keeps the trigger path down to
+  //  one register, one compare.
+  function [2:0] pop4;
+    input [3:0] b;
+    pop4 = {2'd0, b[0]} + {2'd0, b[1]} + {2'd0, b[2]} + {2'd0, b[3]};
+  endfunction
+  wire [2:0] pg0 = pop4(f_play[3:0]);
+  wire [2:0] pg1 = pop4(f_play[7:4]);
+  wire [2:0] pg2 = pop4(f_play[11:8]);
+  wire [2:0] pg3 = pop4(f_play[15:12]);
+  wire [4:0] play_now = ({2'd0, pg0} + {2'd0, pg1}) + ({2'd0, pg2} + {2'd0, pg3});
+  reg  [4:0] play_count = 5'd0;
+  always @(posedge clk) play_count <= aud_rst ? 5'd0 : play_now;
 
   integer i;
   initial begin
@@ -298,6 +333,12 @@ module hx_audio #(
       endcase
     end
 
+    //  $3C57, read back from the same address. Out-of-range means "all of
+    //  them", so a game that never sets it behaves exactly as before.
+    if (diag_wr & (reg_a == 4'h7))
+      r_maxvoices <= (din == 8'd0 || din > 8'd16) ? 5'd16 : din[4:0];
+    if (aud_rst) r_maxvoices <= 5'd16;
+
     if (chan_wr) begin
       case (reg_a)
         4'h0: f_src[7:0]    <= din;
@@ -368,8 +409,9 @@ module hx_audio #(
         4'h0: dout = requests[7:0];    4'h1: dout = requests[15:8];
         4'h2: dout = d_pos[7:0];       4'h3: dout = d_pos[15:8];
         4'h4: dout = d_drain[7:0];     4'h5: dout = d_drain[15:8];
-        4'h6: dout = d_state;
+        4'h6: dout = d_state;          4'h7: dout = {3'd0, r_maxvoices};
         4'h8: dout = yield_us[7:0];    4'h9: dout = yield_us[15:8];
+        4'hC: dout = drops[7:0];       4'hD: dout = drops[15:8];
         default: ;
       endcase
     end else if (glob_hit) begin
@@ -603,7 +645,12 @@ module hx_audio #(
     if (start_issued) pend_start[start_ch] <= 1'b0;
     if (stop_issued)  pend_stop[stop_ch]   <= 1'b0;
 
-    if (trig_hit) begin
+    //  A start past the cap is refused outright rather than allowed to
+    //  starve the ones already sounding. Retriggering a channel that is
+    //  already playing is not a new voice, so it is always allowed.
+    if (trig_hit & trig_on & ~f_play[trig_ch] & (play_count >= r_maxvoices)) begin
+      drops <= drops + 16'd1;
+    end else if (trig_hit) begin
       f_play[trig_ch]     <= trig_on;
       pend_start[trig_ch] <= trig_on;
       pend_stop[trig_ch]  <= 1'b0;
@@ -613,6 +660,8 @@ module hx_audio #(
       f_lead[trig_ch]     <= 3'd0;
       if (trig_ch == fch) f_abort <= 1'b1;
     end
+
+    if (aud_rst) drops <= 16'd0;    // last, so a reset always wins
   end
 
   // ---- render one mixer frame per DAC sample tick ----

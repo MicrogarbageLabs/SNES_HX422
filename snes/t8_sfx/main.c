@@ -69,6 +69,7 @@ int main(void) {
     u16 next_voice = VOICE_LO;
     u16 vol = 0xFF;
     u16 nsust = 0;                     /* sustained 22 kHz voices wanted */
+    u16 cap = 0;                       /* voices allowed at once, 0 = all 16 */
     u16 sustain = 0, streams = 0, hold = 0;
     u16 fills_prev = 0, fills_rate = 0;
     u16 yld_prev = 0, yld_rate = 0;
@@ -150,6 +151,8 @@ int main(void) {
     blanked_print(1, 10, "FILLS/FR");
     blanked_print(1, 11, "WINDOW US");
     blanked_print(1, 12, "HOLD US");
+    blanked_print(18, 12, "CAP");
+    blanked_print(25, 12, "DROP");
     blanked_print(1, 13, "PLAYING");
     blanked_print(1, 14, "PAD");
     blanked_print(11, 14, "RAW");
@@ -162,7 +165,8 @@ int main(void) {
     blanked_print(1, 17, "UP DOWN  VOICES WANTED");
     blanked_print(1, 18, "Y SUSTAIN THEM   B 2X 44K");
     blanked_print(1, 19, "A ONE SHOT   L WIDEN WINDOW");
-    blanked_print(1, 20, "START SILENCE AND ZERO");
+    blanked_print(1, 20, "R CAP  SELECT CAP TO WINDOW");
+    blanked_print(1, 21, "START SILENCE AND ZERO");
 
     for (;;) {
         hx_wait_vblank();
@@ -191,6 +195,17 @@ int main(void) {
             hold = hold == 0 ? 250 : hold == 250 ? 500 : hold == 500 ? 1000 : 0;
             hx_audio_us = hold;
         }
+        /* The cap is the point of the exercise: with more voices wanted than
+         * the window carries, UNDERRUNS moves and every voice breaks up
+         * together. Cap at what the window affords and the extra starts land
+         * in DROP instead, leaving the ones that fit clean. */
+        if (pressed & PAD_R) {
+            cap = cap >= 16 ? 0 : cap + 1;
+            hx_mix_max_voices(cap);
+        }
+        /* Same thing without counting: take the cap from the window the
+         * handler actually measured last frame. */
+        if (pressed & PAD_SELECT) cap = hx_mix_autocap(yld_rate);
         if (pressed & PAD_A) {
             hx_voice_play(next_voice, addr, snd_samples, SND_RATE, vol, 255, 255);
             if (++next_voice > VOICE_HI) next_voice = VOICE_LO;
@@ -199,7 +214,7 @@ int main(void) {
             hx_audio_reset();
             hx_mix_headroom(2);
             hx_mix_enable(1);
-            sustain = 0; streams = 0; nsust = 0;
+            sustain = 0; streams = 0; nsust = 0; cap = 0;
             fills_prev = HX_MIX_ACCESSES;
         }
 
@@ -231,6 +246,8 @@ int main(void) {
             blanked_hex16(11, 10, fills_rate);
             blanked_hex16(11, 11, yld_rate);
             blanked_hex16(11, 12, hold);
+            blanked_hex8(22,  12, cap);
+            blanked_hex8(30,  12, (u8)hx_mix_drops());
             blanked_hex16(11, 13, playing);
             blanked_hex16(5,  14, held);
             blanked_hex16(15, 14, REG_JOY1);

@@ -604,3 +604,28 @@ exactly what was budgeted. What is left over has to cover the collider (3), the 
 (2), the sorter and the optional scaler; if it gets tight the lever is the audio queues, which are
 18 M9K and sized at 1.4 frames.
 
+### Two things only the fitter could say (2026-09-28)
+
+The job walker and the voice cap both passed their benches and both broke the build, in ways no
+simulation can see. Recording them because the shape recurs.
+
+**The walker stopped the core fitting at all.** 48,220 combinational nodes in a device with 15,408.
+The cause was one line: the scratch RAM's engine port wrote at `eng_a` and read at a *muxed*
+address, and since the SNES port already reads and writes, that asks for a third address line an
+M9K has not got. Quartus answers by building all 2 KB of scratch out of logic. `stage` was fine
+because it reads and writes the same address. The fix is to share one address on that port, which
+costs nothing, because `eng_we` is never asserted while the walker is reading -- the invariant the
+walker's own comment already relied on. This was committed and sat in the tree unnoticed, because
+nothing had synthesised since the staging widening.
+
+**The voice cap missed timing at -0.465 ns.** The count of playing voices was written the obvious
+way, `for (i...) if (f_play[i]) count = count + 1`, which reads like a popcount and synthesises to
+sixteen 5-bit adders in series: 10.8 ns, and every failing path in the report ran `f_play[*]` to
+that adder chain. Four groups of four, summed pairwise and registered, is three levels.
+
+Fit after both: **7,083 LE (46%), 62% of memory bits, 30 multipliers, timing met at +0.132 ns.**
+
+The lesson is the same one T5 and T8 each taught in their own way: the benches prove behaviour, and
+the fitter and the timing analyser are the only things that will tell you the RTL is buildable. The
+build script refusing to pack a core on a fit or timing failure is what caught both of these.
+
