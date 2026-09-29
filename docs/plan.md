@@ -33,12 +33,14 @@ flowchart TD
   T14["T14 · Actor sorter<br/>depth order + flicker"]
   T15["T15 · Image scaler (optional)<br/>scale + rotate to tiles"]
   T16["T16 · Full-core fit and timing"]
+  T17["T17 · Spectrum bands<br/>beat-driven mechanic"]
   T0 --> T1 --> T2 --> T3
   T2 --> T4 --> T5 --> T6
   T0 --> T7 --> T8
   T3 --> T8
   T6 --> T8 --> T9
   T9 --> T10
+  T9 --> T17
   T5 --> T10
   T6 --> T11
   T6 --> T12
@@ -51,11 +53,15 @@ flowchart TD
   T13 --> T16
   T14 --> T16
   T15 --> T16
+  T17 --> T16
 ```
 
 - **T0–T3** are almost entirely firmware plus test ROMs, with little or no RTL, so they're quick.
   They also prove the command path and the release before any engine depends on them.
 - **T13, the math unit,** needs only the core on the cart, so it can go wherever there's a gap.
+- **T17, the spectrum bands,** only needs the final mix, so it could be built any time after T7.
+  It is scheduled after T9 because the mechanic it exists for is driven by streamed music, and
+  testing it against a real track is worth more than testing it against a tone.
 - **T15, the image scaler, is optional.** It's built last, and only if the refit after T14 leaves
   room.
 
@@ -79,7 +85,8 @@ flowchart TD
 | **T13** | RTL: the math unit ([math-unit.md](math-unit.md)). CORDIC sin/cos/rotate/atan2/magnitude, a 16×16 multiply and a 32÷16 divide, in FPGA registers the 65816 can use at any time | Co-sim bit-exact to the C model across full sweeps; on the cart, a test ROM's results table matches the model's | T0 | Not started |
 | **T14** | RTL: the actor sorter ([sorter.md](sorter.md)). Depth-sorted OAM from the actor table, flickering only on overloaded scanlines, by leaving actors out rather than reordering | Co-sim bit-exact to the C model; on the cart, a top-down scene with 48 actors keeps front/back right and flickers only on overloaded lines | T6 | Not started |
 | **T15** | RTL: the image scaler ([scaler.md](scaler.md)), **optional**. Scales and rotates a chunky source image from PSRAM into 4bpp or 8bpp tiles, nearest-neighbour, clipped to a destination box | Co-sim bit-exact to the C model; on the cart, a sprite spins and zooms smoothly and its tiles match the model's | T6 | Not started; built last, if the budget allows |
-| **T16** | Everything together | Whole-core fit, timing closed at 96 MHz, LE/M9K against the budget | T10–T15 | — |
+| **T17** | RTL: the spectrum bands ([spectrum.md](spectrum.md)). A Goertzel bank on the final mix, post-volume and post-pan, summed to mono: per-band energy the game reads once a frame. For the RPG character whose mechanic charges on the beats of the background music | Co-sim bit-exact to the C model, including an overdriven input; on the cart, a tone sweep walks the bars across in order and a kick-heavy track moves the low band on the beat | T9 | Not started |
+| **T16** | Everything together | Whole-core fit, timing closed at 96 MHz, LE/M9K against the budget | T10–T15, T17 | — |
 
 ## Budget
 
@@ -90,6 +97,8 @@ full core is roughly **9,700–12,100 LE (63–79% of the EP4CE15)** and **43 of
 - **The top of the range** is where fitting at 96 MHz gets hard. That's why the scaler waits for
   measured numbers.
 - **The 16-channel mixer stays:** it's built at 2,300 LE and closes timing at 96 MHz.
+- **T17 is nearly free:** one time-shared multiplier and no M9K, because a Goertzel bank needs no
+  sample buffer. It is the one engine that does not compete for the resource under pressure.
 - **Estimates run low:** my collider estimate came in at about twice too low, so treat the new
   engines' figures as floors. Each task's refit replaces its estimate with a measured number.
 
