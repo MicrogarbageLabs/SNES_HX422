@@ -512,6 +512,100 @@ module hx_audio_tb;
     wr(24'h003C41, 8'd6); wr(24'h003C3F, 8'h00);
     repeat (4) run_frame(gl, gr);
 
+    // ---- 8e. a chain plays its segments back to back ----
+    //  A streamed voice is a head from PSRAM then a ring the ARM fills, and
+    //  this is the seam that joins them. Tested with two LINEAR segments so
+    //  the expected output is exact: BASE_A ascends and BASE_B descends, so
+    //  a sample from the wrong segment, a repeated sample or a dropped one
+    //  at the seam all show up as a wrong number rather than as a glitch
+    //  somebody has to hear.
+    //
+    //  Segment 1 is committed first, because the trigger that commits
+    //  segment 0 also starts playback.
+    wr(24'h003C41, 8'h16);                   // channel 6, segment 1
+    wr(24'h003C30, BASE_B[7:0]);  wr(24'h003C31, BASE_B[15:8]);
+    wr(24'h003C32, BASE_B[23:16]);
+    wr(24'h003C33, 8'd40); wr(24'h003C34, 8'h00); wr(24'h003C35, 8'h00);
+    wr(24'h003C3E, 8'h00);                   // the last segment: no MORE
+    wr(24'h003C3F, 8'h02);                   // commit only, do not start
+
+    setup_ch(4'd6, BASE_A, 24'd40, 8'hFF, 8'hFF);   // selects channel 6, segment 0
+    wr(24'h003C3E, 8'h20);                   // MORE: another segment follows
+    start_sync;
+
+    bad = 0;
+    if (gl !== 16'sd1) begin
+      $display("FAIL chain first frame: got %0d want 1", gl);
+      bad = bad + 1;
+    end
+    for (k = 1; k < 40; k = k + 1) begin     // the rest of segment 0
+      run_frame(gl, gr);
+      expect_s = k[15:0] + 16'd1;
+      if (gl !== $signed(expect_s)) begin
+        if (bad < 5) $display("FAIL chain seg0 frame %0d: got %0d want %0d",
+                              k, gl, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    for (k = 0; k < 40; k = k + 1) begin     // segment 1, the descending ramp
+      run_frame(gl, gr);
+      expect_s = -(k[15:0] + 16'd1);
+      if (gl !== $signed(expect_s)) begin
+        if (bad < 5) $display("FAIL chain seg1 frame %0d: got %0d want %0d",
+                              k, gl, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    check("a chain plays both segments with no gap at the seam", bad, 0);
+
+    //  And the voice ends when the LAST segment ends, not the first.
+    repeat (20) run_frame(gl, gr);
+    rd(24'h003C48, v);
+    check("a chain releases only after its last segment", v[6], 0);
+
+    // ---- 8f. a ring segment never ends ----
+    //  The ARM keeps a ring filled and the voice plays out of it until the
+    //  game stops it. A ring that behaved like a linear span would release
+    //  itself after one lap, which is a music track that stops on its own.
+    setup_ch(4'd7, BASE_A, 24'd40, 8'hFF, 8'hFF);
+    wr(24'h003C3E, 8'h10);                   // ring, no MORE
+    start_sync;
+    bad = 0;
+    for (k = 1; k < 120; k = k + 1) begin    // three laps of a 40-sample ring
+      run_frame(gl, gr);
+      expect_s = (k % 40) + 16'd1;
+      if (gl !== $signed(expect_s)) begin
+        if (bad < 5) $display("FAIL ring frame %0d: got %0d want %0d",
+                              k, gl, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    check("a ring wraps and keeps playing", bad, 0);
+    rd(24'h003C48, v);
+    check("a ring does not release itself", v[7], 1);
+    wr(24'h003C41, 8'd7); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
+    // ---- 8g. a starved ring is still a ring ----
+    //  In normal running the wrap keeps a ring's offset below its length,
+    //  so the guard that stops a ring ever being marked finished looks
+    //  redundant -- and a test of a healthy ring passes with it removed.
+    //  It earns its keep only here: a refill window that stays shut lets
+    //  the mixer run on, and the catch-up then moves the offset past the
+    //  length in one jump. Without the guard the voice is marked finished
+    //  and released, which is a music stream that stops on a lag frame.
+    setup_ch(4'd8, BASE_A, 24'd40, 8'hFF, 8'hFF);
+    wr(24'h003C3E, 8'h10);                   // ring
+    start_sync;
+    yield = 0;                               // starve it; the mixer runs on
+    repeat (200) run_frame(gl, gr);
+    yield = 1;
+    repeat (40) run_frame(gl, gr);           // let the filler catch up
+    rd(24'h003C49, v);
+    check("a starved ring is still playing", v[0], 1);
+    wr(24'h003C41, 8'd8); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
     // ---- 8d. the deep queue earns its size, and the burst earns its length ----
     //  Channel 0 draining two samples a frame with the window shut for 400
     //  frames needs 800 samples of queue: a 512-sample queue cannot do it.

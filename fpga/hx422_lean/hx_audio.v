@@ -129,11 +129,32 @@ module hx_audio #(
 
   // ---- filler state ----
   reg [23:0] f_src = 0, f_len = 0;                   // written into fs_ram
-  reg [23:0] fs_src [0:N-1];
-  reg [23:0] fs_len [0:N-1];
+  //  A streamed voice is a chain: a head the game loaded, then a ring the
+  //  ARM keeps filling, and at a loop point a second head and ring. Four
+  //  segments is where that number comes from. Indexed {ch, seg}.
+  //
+  //  The flag bit is MORE, not LAST, so that zero means "one segment" and
+  //  every voice written the T8 way keeps working untouched.
+  reg [23:0] fs_src [0:N*4-1];
+  reg [23:0] fs_len [0:N*4-1];
+  reg  [1:0] fs_flg [0:N*4-1];                       // bit0 ring, bit1 more
+  reg  [1:0] fg_ram [0:N-1];                         // current segment per channel
+  //  The queue position at which a voice ran out of source. The release
+  //  needs a fixed end point: the catch-up pins f_pos to the drain on every
+  //  visit of a starved channel, so a test of "drain has passed f_pos" is
+  //  chasing a value that moves with it and never fires.
+  reg [23:0] fe_ram [0:N-1];
   reg [N-1:0] f_play = 0;                            // the filler is feeding it
   reg [23:0] fp_ram [0:N-1];                         // queue position per channel
-  reg [23:0] fo_ram [0:N-1];                         // source offset per channel
+  //  Where the CURRENT segment started, in queue positions. Not the source
+  //  offset itself: f_off = f_pos - fd_ram[ch], and that difference only
+  //  changes at a seam or a trigger. Storing the offset directly meant
+  //  writing a 16 x 24 register array on every single sample fetched, and
+  //  the segment-length RAM read decided that write in the same cycle --
+  //  three logic levels but 3.9 ns of routing into a duplicated register,
+  //  which is what actually missed 96 MHz. Stored this way the array is
+  //  written once per segment instead of once per sample.
+  reg [23:0] fd_ram [0:N-1];
   reg [N-1:0] f_done = 0;                            // the whole span is queued
   //  How many voices may sound at once. The filler is shared, so going over
   //  what the refill window can carry does not cost the extra voice -- it
@@ -146,6 +167,7 @@ module hx_audio #(
   reg [N-1:0] f_started = 0;                         // the mixer is inside this span
   reg  [2:0] f_lead [0:N-1];                         // samples queued since a start
   reg  [1:0] st_flags [0:N-1];                       // cubic/mute, kept for the start
+  reg  [1:0] r_segsel = 2'd0;                        // $3C41 bits 5:4
 
   // bring-up: what the filler is thinking (read at $3C50-$3C5F)
   reg [15:0] requests = 0;                 // times it asked PSRAM for a sample
@@ -178,11 +200,14 @@ module hx_audio #(
   reg  [4:0] play_count = 5'd0;
   always @(posedge clk) play_count <= aud_rst ? 5'd0 : play_now;
 
-  integer i;
+  integer i, j;
   initial begin
     for (i = 0; i < N; i = i + 1) begin
-      fs_src[i] = 24'd0; fs_len[i] = 24'd0; fp_ram[i] = 24'd0; fo_ram[i] = 24'd0;
+      fp_ram[i] = 24'd0; fd_ram[i] = 24'd0; fg_ram[i] = 2'd0; fe_ram[i] = 24'd0;
       f_lead[i] = 3'd0;  st_flags[i] = 2'd0;
+    end
+    for (j = 0; j < N*4; j = j + 1) begin
+      fs_src[j] = 24'd0; fs_len[j] = 24'd0; fs_flg[j] = 2'd0;
     end
   end
 
@@ -327,7 +352,7 @@ module hx_audio #(
     if (glob_wr) begin
       case (reg_a)
         4'h0: r_ctrl     <= din;
-        4'h1: r_chsel    <= din[CHW-1:0];
+        4'h1: begin r_chsel <= din[CHW-1:0]; r_segsel <= din[5:4]; end
         4'h2: r_headroom <= din[3:0];
         4'h3: if (din[0]) soft_rst <= 4'hF;
         default: ;
@@ -374,11 +399,16 @@ module hx_audio #(
                 // Start: hand the span to the filler and rewind it. The mixer
                 // hears about it once the queue has samples (above). Stop: the
                 // mixer goes inactive at once, and the filler with it.
-                trig_hit <= 1'b1;
+                //  bit 1 commits this segment without touching playback,
+                //  which is how segments 1..3 of a chain get written. With
+                //  bit 1 clear and the segment select at its default of 0,
+                //  this is exactly what T8 did.
+                trig_hit <= ~din[1];
                 trig_ch  <= r_chsel;
                 trig_on  <= din[0];
-                fs_src[r_chsel] <= f_src;
-                fs_len[r_chsel] <= f_len;
+                fs_flg[{r_chsel, r_segsel}] <= {s_flags[5], s_flags[4]};
+                fs_src[{r_chsel, r_segsel}] <= f_src;
+                fs_len[{r_chsel, r_segsel}] <= f_len;
                 st_flags[r_chsel] <= s_flags[1:0];
                 if (!din[0]) begin
                   cfg_field_r <= 3'd2;
@@ -502,6 +532,37 @@ module hx_audio #(
   //  while f_pos carries on, because the mixer is still draining samples
   //  queued before the seam and knows nothing about it. See docs/mixer.md.
   reg [23:0] f_pos, f_off, f_drain, f_cur_src, f_cur_len;
+  reg  [1:0] f_cur_flg;                     // bit0 ring, bit1 more
+  reg [23:0] f_end;                         // queue position where the source ran out
+  //  Where this segment WILL run out, worked out a state early. The filler
+  //  writes queue slot f_pos for source offset f_off, so (f_pos - f_off) is
+  //  the mapping between the two and it survives both a burst and a
+  //  catch-up, which move the pair together. Computing it here rather than
+  //  where the end is latched keeps a 24-bit subtract off the path from the
+  //  segment-flags RAM to the end RAM -- one cycle of RAM-out, arithmetic
+  //  and RAM-in, which missed 96 MHz by 0.574 ns. The same shape is why
+  //  F_SYNC exists at all.
+  reg [23:0] f_endcand;
+  //  Everything that acts on the segment flags writes another RAM: the end
+  //  position, the segment index, the done bit. Straight from the flags RAM
+  //  that is RAM-out, decode, RAM-in in one cycle, which missed 96 MHz
+  //  twice over. A registered copy taken a state before they are used
+  //  breaks it into two ordinary paths -- the same remedy that put F_SYNC
+  //  between the drain read and the compare.
+  //  A second copy of the segment length, one state later. f_cur_len is
+  //  nominally a register, but it is the destination of an M9K read and
+  //  Quartus packs it into the RAM's own output register -- so every
+  //  comparison against it starts at the RAM's address register and has to
+  //  cross the array in the same cycle it decides a write. Copying it into
+  //  ordinary logic once gives the comparisons a plain register to start
+  //  from. The same is not needed for f_cur_src: that one feeds the PSRAM
+  //  address pins, not a register array.
+  reg [23:0] f_len_q;
+  reg [23:0] f_del;                         // fd_ram[fch], held for this visit
+  reg  [1:0] f_seg;                         // this channel's segment, registered
+  reg  [1:0] f_flg_q;
+  wire       f_ring = f_flg_q[0];
+  wire       f_more = f_flg_q[1];
   reg [13:0] f_base, f_mask;
   reg  [5:0] f_burst;
   reg        f_abort;                       // a trigger landed on this channel
@@ -516,7 +577,7 @@ module hx_audio #(
   wire [23:0] f_depth = {10'd0, f_mask} + 24'd1;
   //  Room is a queue question, so it uses f_pos. Whether there is anything
   //  left to fetch is a source question, so it uses f_off.
-  wire        f_hungry = f_play[fch] & (f_off < f_cur_len) & (f_room < f_depth);
+  wire        f_hungry = f_play[fch] & (f_off < f_len_q) & (f_room < f_depth);
 
   assign psram_req   = (fst == F_REQ) & yield;
   assign psram_we    = 1'b0;
@@ -528,12 +589,18 @@ module hx_audio #(
       F_IDLE: begin
         f_abort    <= 1'b0;
         mx_pos_sel <= fch;
-        f_cur_src  <= fs_src[fch];
-        f_cur_len  <= fs_len[fch];
+        //  Only the segment index here. Addressing the segment RAMs with
+        //  {fch, fg_ram[fch]} put a sixteen-way mux in front of a RAM
+        //  address and then the array read behind it, so one cycle had to
+        //  carry two dependent memory lookups. That is what actually missed
+        //  96 MHz; the arithmetic downstream was a symptom. F_POS was a
+        //  do-nothing spacer, so the second lookup costs no extra cycle.
+        f_seg      <= fg_ram[fch];
+        f_end      <= fe_ram[fch];
         f_base     <= qbase(fch);
         f_mask     <= qmask(fch);
         f_pos      <= fp_ram[fch];
-        f_off      <= fo_ram[fch];
+        f_del      <= fd_ram[fch];
         f_burst    <= 6'd32;
         // A channel with nothing playing costs one cycle, not the five a
         // full visit takes. With one voice sounding out of sixteen that is
@@ -543,13 +610,20 @@ module hx_audio #(
 
       // pos_sel reaches the mixer during F_POS and pos_out lands the cycle
       // after that, so the drain pointer can only be latched in F_CHK
-      F_POS: fst <= F_CHK;
+      F_POS: begin
+        f_off      <= f_pos - f_del;
+        f_cur_src  <= fs_src[{fch, f_seg}];
+        f_cur_len  <= fs_len[{fch, f_seg}];
+        f_cur_flg  <= fs_flg[{fch, f_seg}];
+        fst <= F_CHK;
+      end
 
       //  The drain pointer only ever goes from the mixer's RAM into this
       //  register here. Comparing it and writing the result back into the
       //  fill-position RAM in the same cycle was a RAM-out to RAM-in path
       //  that missed 96 MHz by 0.09 ns, so the compare waits for F_SYNC.
       F_CHK: begin
+        f_len_q <= f_cur_len;
         f_drain <= mx_pos_out;
         fst     <= F_SYNC;
       end
@@ -562,6 +636,8 @@ module hx_audio #(
       //  than falling permanently silent. Not while a start is pending: the
       //  drain pointer is still the previous sound's until the voice primes.
       F_SYNC: begin
+        f_endcand <= f_pos - f_off + f_len_q;
+        f_flg_q   <= f_cur_flg;
         //  Only once the mixer is known to be inside THIS span. Between a
         //  start being issued and the mixer priming, the drain pointer still
         //  reads the previous sound's position -- past the end -- and this
@@ -573,8 +649,7 @@ module hx_audio #(
         if (f_started[fch] && f_drain > f_pos) begin
           f_pos       <= f_drain;
           fp_ram[fch] <= f_drain;
-          f_off       <= f_off + (f_drain - f_pos);
-          fo_ram[fch] <= f_off + (f_drain - f_pos);
+          f_off       <= f_drain - f_del;   // the difference did not move
         end
         fst <= F_DEC;
       end
@@ -587,7 +662,27 @@ module hx_audio #(
         //  there and the span is never marked done. The voice then never
         //  releases, so it keeps being mixed for ever and the next voice
         //  starves worse: at sixteen on the cart, none of them released.
-        if (f_play[fch] & (f_off >= f_cur_len)) f_done[fch] <= 1'b1;
+        //  Latch once, and back off the overshoot. The catch-up drags both
+        //  counters forward together, so a starved channel arrives here with
+        //  f_off PAST the end of its span -- 93 on an 80-sample span, in the
+        //  case that found this. The queue position where the source really
+        //  ran out is that far back from f_pos. Latching f_pos raw puts the
+        //  release point beyond anything the mixer will ever reach, and the
+        //  voice never releases.
+        //  The ~f_ring term here is belt and braces and is NOT covered by a
+        //  directed test. In normal running the wrap keeps a ring's offset
+        //  below its length so this never fires for one, and after a starve
+        //  the catch-up lands the offset back inside the ring before this
+        //  state sees it -- measured at off=35 of len=40. It stays because
+        //  the window where a starved ring's offset exceeds its length is
+        //  transient rather than impossible, and a ring marked finished is
+        //  a music track that stops on a lag frame. The reachable half of
+        //  the same behaviour, the wrap itself, is covered.
+        if (f_play[fch] & ~f_done[fch] & ~f_ring & ~f_more
+                        & (f_off >= f_len_q)) begin
+          f_done[fch] <= 1'b1;
+          fe_ram[fch] <= f_endcand;
+        end
 
         //  A channel is only "inside its span" once the mixer's own position
         //  is within it. Until then the drain pointer still reads the
@@ -595,7 +690,10 @@ module hx_audio #(
         //  the filler finishes before the mixer has primed would look
         //  finished and be released before it ever sounded. Retriggering a
         //  voice did exactly that.
-        if (f_play[fch] & ~pend_start[fch] & (f_drain < f_cur_len))
+        //  Against f_pos, not the segment length: with a chain the drain
+        //  counts the whole voice while a length is only one segment's.
+        //  For a single segment the two are the same test.
+        if (f_play[fch] & ~pend_start[fch] & (f_drain < f_pos))
           f_started[fch] <= 1'b1;
 
         // Finished: the whole span is queued and the mixer has played out to
@@ -605,7 +703,7 @@ module hx_audio #(
         //  four of them for a cubic voice. Releasing the moment the pointer
         //  reaches the end would cut the last samples off.
         if (f_play[fch] & f_started[fch] & f_done[fch]
-                        & (f_drain >= f_cur_len + 24'd4)) begin
+                        & (f_drain >= f_end + 24'd4)) begin
           f_play[fch]    <= 1'b0;
           pend_stop[fch] <= 1'b1;
         end
@@ -622,12 +720,34 @@ module hx_audio #(
                q_ram[f_base + (f_pos[13:0] & f_mask)] <= psram_rdata;
                fp_ram[fch] <= f_pos + 24'd1;
                f_pos       <= f_pos + 24'd1;
-               fo_ram[fch] <= f_off + 24'd1;
                f_off       <= f_off + 24'd1;
                accesses    <= accesses + 16'd1;
                f_burst     <= f_burst - 6'd1;
                if (f_lead[fch] != 3'd7) f_lead[fch] <= f_lead[fch] + 3'd1;
-               if (f_off + 24'd1 >= f_cur_len) f_done[fch] <= 1'b1;
+               //  The seam. A ring never ends: the offset wraps and the
+               //  voice plays on until the game stops it. A linear segment
+               //  with more behind it hands over to the next one, and the
+               //  burst ends there so the reload happens through the normal
+               //  F_IDLE path rather than duplicating it in the hot loop --
+               //  a seam happens once per segment, not once per sample, so
+               //  the extra visit costs nothing. Only the last segment of a
+               //  chain marks the voice finished.
+               if (f_off + 24'd1 >= f_len_q) begin
+                 if (f_ring) begin
+                   f_off       <= 24'd0;
+                   f_del       <= f_pos + 24'd1;
+                   fd_ram[fch] <= f_pos + 24'd1;
+                 end else if (f_more) begin
+                   f_off       <= 24'd0;
+                   f_del       <= f_pos + 24'd1;
+                   fd_ram[fch] <= f_pos + 24'd1;
+                   fg_ram[fch] <= fg_ram[fch] + 2'd1;
+                   f_burst     <= 6'd0;          // end the burst at the seam
+                 end else begin
+                   f_done[fch] <= 1'b1;
+                   fe_ram[fch] <= f_endcand;
+                 end
+               end
                fst         <= F_WR;
              end else if (~yield) begin
                fst <= F_NEXT;            // the window closed mid-access
@@ -672,7 +792,9 @@ module hx_audio #(
       f_started[trig_ch]  <= 1'b0;
       f_done[trig_ch]     <= 1'b0;
       fp_ram[trig_ch]     <= 24'd0;
-      fo_ram[trig_ch]     <= 24'd0;
+      fd_ram[trig_ch]     <= 24'd0;
+      fg_ram[trig_ch]     <= 2'd0;
+      fe_ram[trig_ch]     <= 24'd0;
       f_lead[trig_ch]     <= 3'd0;
       if (trig_ch == fch) f_abort <= 1'b1;
     end
