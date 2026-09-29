@@ -172,6 +172,31 @@ void hx_engine_setup(u16 dst_space, u32 dst, u16 src_space, u32 src, u16 len);
 extern u8 hx_rel_copy;
 u16  hx_engine_busy(void);
 
+/* ---- the engine's job queue (T9a) ----
+ *  Post a list of copies and fills during the frame, then let the vblank
+ *  handler run the whole list in one go. The point is the window: the
+ *  engine may only touch PSRAM while the 65816 is provably off it, and the
+ *  handler's vblank is that window. Starting jobs one at a time from the
+ *  main loop spends the window on the 65816; the walker spends it on the
+ *  engine.
+ *
+ *  Posting writes scratch, which is fabric, so it is safe at any time with
+ *  the CPU running from PSRAM. Running is not, which is why there is no
+ *  call here that runs a job immediately -- use hx_copy/hx_fill for that,
+ *  which park the CPU properly.
+ */
+#define HX_JOBS_MAX 127
+
+void hx_jobs_clear(void);                  /* drop anything posted but not run */
+u16  hx_jobs_posted(void);                 /* entries waiting in the queue */
+u16  hx_job_copy(u16 dst_space, u32 dst, u16 src_space, u32 src, u16 len);
+u16  hx_job_fill(u16 dst_space, u32 dst, u16 value, u16 len);  /* 0 = queue full */
+void hx_jobs_at_vblank(void);              /* run the posted list next vblank */
+
+extern u8  hx_jobs_go;         /* 1 = a walk is pending at the next vblank */
+extern u8  hx_jobs_stuck;      /* a walk never reported done */
+extern u16 hx_jobs_us;         /* what the last walk cost the refill window */
+
 /* Bring-up counters in the core: PSRAM accesses the engine has completed,
  * and accesses the SD DMA interrupted (both wrap at 16 bits). */
 #define HX_ENG_ACCESSES (*(volatile u16 *)0x003C1C)
@@ -239,6 +264,19 @@ void hx_mix_headroom(u16 shift);              /* divides the sum; 2 by default *
 void hx_voice_play(u16 ch, u32 addr, u32 samples, u16 rate_hz,
                    u16 vol, u16 pan_l, u16 pan_r);
 void hx_voice_stop(u16 ch);
+
+/*  How many voices may sound at once, 1 to 16.  The filler is shared, so
+ *  asking for more than the refill window carries does not spoil the extra
+ *  voice -- it spoils all of them at once.  Capping trades the voice you
+ *  could not afford for the ones you can.  hx_mix_drops() counts the starts
+ *  that were turned away, which is how the number gets tuned on real frames.  */
+void hx_mix_max_voices(u16 n);
+u16  hx_mix_drops(void);
+
+/*  Set the cap from a measured refill window.  A 22,050 Hz voice costs about
+ *  58 us of window; pass hx_yield_us (or a smaller number, to leave margin)
+ *  and take back the cap that fits.  */
+u16  hx_mix_autocap(u16 window_us);
 void hx_voice_mix(u16 ch, u16 vol, u16 pan_l, u16 pan_r);  /* while playing */
 u16  hx_voice_playing(u16 ch);
 
@@ -260,6 +298,8 @@ u16  hx_voice_playing(u16 ch);
 #define HX_MIX_DRAIN     (*(volatile u16 *)0x003C54)
 #define HX_MIX_FSTATE    (*(volatile u8  *)0x003C56)
 #define HX_MIX_YIELD_US  (*(volatile u16 *)0x003C58)
+#define HX_MIX_MAXCH     (*(volatile u8  *)0x003C57)
+#define HX_MIX_DROPS     (*(volatile u16 *)0x003C5C)
 /* The step held for the selected channel, read back from the core: the
  * top half of the 32-bit fraction, so 22,050 Hz reads about 786B. */
 #define HX_MIX_STEP      (*(volatile u16 *)0x003C38)

@@ -33,6 +33,8 @@
 .DEFINE HX_REG_ARMED  $003C00
 .DEFINE HX_REG_RSTARM $003C01
 .DEFINE HX_REG_TICKS  $003C08
+.DEFINE HX_REG_ECMD   $003C1A            ; bit 2 starts the job walker
+.DEFINE HX_REG_ESTAT  $003C1B            ; bit 0 busy, bit 1 walking, bit 2 done
 .DEFINE HX_ISR_SIZE   $03E0              ; everything below the table
 
 .BASE $00
@@ -58,6 +60,9 @@ hx_yield_us       dsw 1                  ; how long the refill window was open, 
 hx_stage_src_low  dsw 1                  ; the staged offset within its own bank
 hx_stage_over     dsw 1                  ; staged uploads clamped at a bank edge
 hx_audio_us       dsw 1                  ; hold the window open at least this long (0 = don't)
+hx_jobs_go        dsb 1                  ; 1 = run the posted job queue at the next vblank
+hx_jobs_stuck     dsb 1                  ; a walk never reported done
+hx_jobs_us        dsw 1                  ; how long the last walk held the window
 hx_stage_ready    dsb 1                  ; 1 = upload the staged block at the next vblank
 hx_stage_vram     dsw 1                  ; VRAM word address
 hx_stage_src      dsw 1                  ; offset in the staging window
@@ -286,7 +291,59 @@ hx_isr_callback:
         sep #$20
 .accu 8
         lda.l hx_in_release
-        bne hx_isr_out                   ; in a release: the stub owns the window
+        beq +                            ; in a release: the stub owns the window
+        brl hx_isr_out
++
+
+        ; ---- run the posted job queue, if the game asked for it ----
+        ; Posting a job is writing scratch, which is fabric and safe at any
+        ; time. Running one is not: the engine takes the PSRAM bus the way
+        ; the SD DMA does, and a 65816 executing from PSRAM while that
+        ; happens dies (T6, docs/bringup.md). So the walk goes here, inside
+        ; the one window where this handler has already promised the CPU is
+        ; off PSRAM and is itself running from the ISR block in fabric.
+        ;
+        ; The engine and the audio filler share the port through the
+        ; arbiter, so a long list spends window the filler would have had.
+        ; hx_jobs_us reports how much, which makes that trade measurable
+        ; instead of something to guess at.
+        lda.l hx_jobs_go
+        beq hx_isr_nojobs
+        lda #0
+        sta.l hx_jobs_go                 ; one walk per post, not one per frame
+        lda #$04                         ; bit 2 starts the walker
+        sta.l HX_REG_ECMD
+        ; Wait for DONE, not for "not busy". Right after the start the
+        ; walker has not left idle yet, so a not-busy test passes at once
+        ; and the frame carries on over a walk that is still running --
+        ; which is exactly how the T9a queue test managed to pass against
+        ; a walker that never ran an entry.
+hx_isr_jobwait:
+        lda.l HX_REG_ESTAT
+        and #$04
+        bne hx_isr_jobdone
+        rep #$20
+.accu 16
+        lda.l HX_REG_TICKS
+        sec
+        sbc.l hx_vblank_ticks
+        cmp #4000                        ; 4 ms: longer than any sane frame
+        sep #$20
+.accu 8
+        bcc hx_isr_jobwait
+        lda #1
+        sta.l hx_jobs_stuck              ; never finished: say so, do not hang
+hx_isr_jobdone:
+        rep #$20
+.accu 16
+        lda.l HX_REG_TICKS
+        sec
+        sbc.l hx_vblank_ticks
+        sta.l hx_jobs_us
+        sep #$20
+.accu 8
+hx_isr_nojobs:
+
         ; ---- hold the window open, if the game asked for it ----
         ; The handler's own work is all the refill window a frame gets when
         ; the game never releases the bus, and that is only as long as the
@@ -420,6 +477,13 @@ hx_isr_install:
         sta.l hx_stage_over+1
         sta.l hx_yield_us
         sta.l hx_yield_us+1
+        ; Same reasoning again: a stray 1 in hx_jobs_go would have the
+        ; handler walk a job list out of uninitialised scratch on the very
+        ; first vblank, running whatever copies that garbage decodes to.
+        sta.l hx_jobs_go
+        sta.l hx_jobs_stuck
+        sta.l hx_jobs_us
+        sta.l hx_jobs_us+1
 
         ldx #0
 -       lda.l hx_isr_src,x
