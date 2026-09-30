@@ -44,10 +44,41 @@ grep -q "^AUDIO TB PASS" hx_audio.out || { echo "TB FAIL: hx_audio"; sed -n 1,20
 # mutants in the working directory instead.
 T=./mutants
 
+#  The whole sweep outgrew a fifteen-minute run: the directed benches are
+#  minutes on their own and every mutant that is CAUGHT still costs a build.
+#  So the mutants can be run in slices. With no argument everything runs, as
+#  before; with one, only the controls whose description contains it.
+#
+#      ./run-tb.sh              every control
+#      ./run-tb.sh ring         just the ones with "ring" in the name
+#      ./run-tb.sh --slice 1/3  the first of three equal slices
+#
+#  A slice still runs the directed benches first, so a slice that passes is
+#  a real statement about the RTL and not only about its own mutants.
+FILTER=""; SLICE=""; 
+case "$1" in
+  --slice) SLICE=$2 ;;
+  "")      ;;
+  *)       FILTER=$1 ;;
+esac
+MUTN=0
+want_mutant() {
+  MUTN=$((MUTN + 1))
+  if [ -n "$FILTER" ]; then
+    case "$1" in *"$FILTER"*) return 0 ;; *) return 1 ;; esac
+  fi
+  if [ -n "$SLICE" ]; then
+    n=${SLICE%%/*}; d=${SLICE##*/}
+    [ $(( (MUTN - 1) % d + 1 )) -eq "$n" ] && return 0 || return 1
+  fi
+  return 0
+}
+
 rm -rf "$T"; mkdir -p "$T"
 bad=0
 mutant() {
   mod=$1; what=$2; edit=$3
+  want_mutant "$what" || return 0
   sed "$edit" "../hx_$mod.v" > "$T/hx_$mod.v"
   if cmp -s "../hx_$mod.v" "$T/hx_$mod.v"; then
     echo "MUTANT DID NOT APPLY: $what"; bad=1; return
@@ -84,6 +115,7 @@ mutant_dac() {
 AUD_SRC="../hx_audio.v ../hx_psram_arb.v ../hx_eng_psram.v ../../cores/mixer/hx_mixer_bram.v ../../cores/mixer/hx_produce.v ../../cores/mixer/hx_cubic.v ../../cores/mixer/hx_lerp.v ../../cores/mixer/hx_scale.v ../../cores/mixer/hx_finalize.v"
 mutant_audio() {
   file=$1; what=$2; edit=$3
+  want_mutant "$what" || return 0
   base=$(basename "$file")
   sed "$edit" "$file" > "$T/$base"
   if cmp -s "$file" "$T/$base"; then
@@ -144,10 +176,12 @@ mutant_audio ../hx_audio.v "a voice is released before its last samples play"   
 mutant_audio ../hx_audio.v "a console reset never reaches the audio block"   "s/aud_rst  = snes_dead | (soft_rst != 0);/aud_rst  = (soft_rst != 0);/"
 mutant_audio ../hx_psram_arb.v "a withdrawn request wedges the port for ever"   "s/    if (held \& ~p_ack \& ~p_active \& ~(owner ? r1_req : r0_req)) begin/    if (1'b0) begin/"
 mutant_audio ../hx_psram_arb.v "the arbiter always prefers the same client"   "s/prefer <= ~owner;/prefer <= 1'b0;/"
-mutant_audio ../hx_audio.v "a chain stops at its first segment"   "s/end else if (f_more) begin/end else if (1'b0) begin/"
-mutant_audio ../hx_audio.v "the seam does not rewind the source offset"   "s/f_off       <= 24'd0;/f_off       <= f_off;/"
-mutant_audio ../hx_audio.v "a ring does not wrap"   "s/                 if (f_ring) begin/                 if (1'b0) begin/"
-mutant_audio ../hx_audio.v "the end point is the fill position, not the segment end"   "s/        f_endcand <= f_pos - f_off + f_len_q;/        f_endcand <= f_pos;/"
+mutant_audio ../hx_audio.v "the filler reads past the underrun guard"   "s/  wire        f_src_left = f_ring ? (~f_guarded | f_gahead)/  wire        f_src_left = f_ring ? (1'b1)/"
+mutant_audio ../hx_audio.v "the guard is a comparison, not a distance"   "s/wire        f_gahead = (f_gdist != 24'd0) \& ~f_gdist\[23\];/wire        f_gahead = (f_guard > f_off);/"
+mutant_audio ../hx_audio.v "a chain stops at its first segment"   "s/                 if (f_more) begin/                 if (1'b0) begin/"
+mutant_audio ../hx_audio.v "the seam does not move the segment base"   "s/                   f_del       <= f_pos + 24'd1;/                   f_del       <= f_del;/"
+mutant_audio ../hx_audio.v "a ring reads straight through instead of wrapping"   "s/wire \[23:0\] f_rdoff = f_ring ? (f_off \& f_ringmask) : f_off;/wire [23:0] f_rdoff = f_off;/"
+mutant_audio ../hx_audio.v "the end point is the fill position, not the segment end"   "s/        f_endcand  <= f_pos - f_off + f_len_q;/        f_endcand  <= f_pos;/"
 mutant_audio ../hx_audio.v "every segment reads as segment zero"   "s/f_cur_src  <= fs_src\[{fch, f_seg}\];/f_cur_src  <= fs_src[{fch, 2'd0}];/"
 mutant_audio ../hx_audio.v "the voice cap never refuses anything"   "s/(play_count >= r_maxvoices)/(1'b0)/"
 mutant_audio ../hx_audio.v "a retrigger at the cap is refused as a new voice"   "s/trig_on \& ~f_play\[trig_ch\] \&/trig_on \&/"
@@ -161,4 +195,8 @@ mutant_dac "the DAC drives its pins before audio is enabled"   "s/  assign mclk_
 mutant_dac "full gain arrives as a step instead of a fade"   "s/  reg  \[7:0\] fade = 8'd0;/  reg  [7:0] fade = 8'hFF;/"
 
 rm -rf "$T"
-[ "$bad" -eq 0 ] && echo "TB PASS: directed tests + negative controls" || { echo "TB FAIL"; exit 1; }
+if [ -n "$FILTER$SLICE" ]; then
+  [ "$bad" -eq 0 ] && echo "TB PASS (subset: ${FILTER:-slice $SLICE})" || { echo "TB FAIL"; exit 1; }
+else
+  [ "$bad" -eq 0 ] && echo "TB PASS: directed tests + negative controls" || { echo "TB FAIL"; exit 1; }
+fi

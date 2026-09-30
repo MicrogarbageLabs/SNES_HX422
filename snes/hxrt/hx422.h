@@ -299,7 +299,33 @@ u16  hx_voice_playing(u16 ch);
 #define HX_MIX_FSTATE    (*(volatile u8  *)0x003C56)
 #define HX_MIX_YIELD_US  (*(volatile u16 *)0x003C58)
 #define HX_MIX_MAXCH     (*(volatile u8  *)0x003C57)
-#define HX_MIX_DROPS     (*(volatile u16 *)0x003C5C)
+#define HX_MIX_DROPS     (*(volatile u16 *)0x003C5E)
+
+/*  The underrun guard, channels 0-3 (the stream lanes). The ARM publishes
+ *  how many samples it has written into the channel's ring, absolute and
+ *  ever-increasing; the filler never reads past it. Select the channel
+ *  with HX_MIX_CHSEL first, then write low, mid, high -- the high byte
+ *  commits. A ring with no guard written is unguarded, which is what a
+ *  game-resident loop wants.  */
+/*  A streamed voice: segment 0 is a head the game loaded into PSRAM,
+ *  segment 1 is a ring the ARM fills. The core hands over at the seam
+ *  with no software in the loop, so it never waits on the card.
+ *
+ *  ring_len must be a POWER OF TWO in samples -- the wrap is a mask, and
+ *  that is what lets the core count absolute samples through the ring so
+ *  it can compare them with the guard. Any other size reads back at the
+ *  wrong offsets without complaining.
+ *
+ *  hx_stream_guard is only honoured for channels 0-3, the stream lanes.  */
+void hx_stream_setup(u16 ch, u32 head, u32 head_len,
+                     u32 ring, u32 ring_len, u16 rate_hz,
+                     u16 vol, u16 pan_l, u16 pan_r);
+void hx_stream_guard(u16 ch, u32 written);
+void hx_stream_stop(u16 ch);
+
+#define HX_MIX_GUARD_L   (*(volatile u8  *)0x003C5A)
+#define HX_MIX_GUARD_M   (*(volatile u8  *)0x003C5B)
+#define HX_MIX_GUARD_H   (*(volatile u8  *)0x003C5C)
 /* The step held for the selected channel, read back from the core: the
  * top half of the 32-bit fraction, so 22,050 Hz reads about 786B. */
 #define HX_MIX_STEP      (*(volatile u16 *)0x003C38)

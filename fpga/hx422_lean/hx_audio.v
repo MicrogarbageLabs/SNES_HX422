@@ -41,7 +41,10 @@
 //              console holds the CPU clock.
 //    $3C44-45  underruns, $3C46-47 filler accesses, $3C48-49 playing mask
 //    $3C57     voices allowed at once, 1-16 (0 or more than 16 means 16)
-//    $3C5C-5D  starts refused because that cap was reached
+//    $3C5A-5C  the underrun guard for channels 0-3: how many samples the
+//              ARM has written into this channel's ring, absolute, written
+//              low byte first and committed on $3C5C
+//    $3C5E-5F  starts refused because that cap was reached
 //    $3C4A-4B  the last frame the mixer produced, left, and $3C4C-4D right
 //    $3C4E-4F  frames rendered, so a stalled mixer is visible from the ROM
 //
@@ -164,6 +167,20 @@ module hx_audio #(
   //  so the number can be tuned against a real frame rather than guessed.
   reg  [4:0] r_maxvoices = 5'd16;
   reg [15:0] drops = 0;
+  //  The underrun guard. The ARM publishes how far it has filled each
+  //  stream ring; the filler never reads past it. Without it a stalled ARM
+  //  does not go quiet -- it replays whatever the ring still holds, which
+  //  is the last few seconds of the same track, and the fault sounds like
+  //  a stutter instead of a fault. With it the voice goes silent and the
+  //  underrun counter says so.
+  //
+  //  Four slots, for channels 0-3: those are the stream lanes in the
+  //  channel plan, and a one-shot plays from a span the game already has
+  //  whole. Guarding all sixteen would cost four times the registers to
+  //  protect voices that cannot underrun this way.
+  reg [23:0] fg_guard [0:3];
+  reg  [3:0] guard_en = 4'd0;      // a slot counts only once the ARM writes it
+  reg [15:0] s_guard = 16'd0;      // the low two bytes, waiting for the third
   reg [N-1:0] f_started = 0;                         // the mixer is inside this span
   reg  [2:0] f_lead [0:N-1];                         // samples queued since a start
   reg  [1:0] st_flags [0:N-1];                       // cubic/mute, kept for the start
@@ -206,6 +223,7 @@ module hx_audio #(
       fp_ram[i] = 24'd0; fd_ram[i] = 24'd0; fg_ram[i] = 2'd0; fe_ram[i] = 24'd0;
       f_lead[i] = 3'd0;  st_flags[i] = 2'd0;
     end
+    for (i = 0; i < 4; i = i + 1) fg_guard[i] = 24'd0;
     for (j = 0; j < N*4; j = j + 1) begin
       fs_src[j] = 24'd0; fs_len[j] = 24'd0; fs_flg[j] = 2'd0;
     end
@@ -361,6 +379,14 @@ module hx_audio #(
 
     //  $3C57, read back from the same address. Out-of-range means "all of
     //  them", so a game that never sets it behaves exactly as before.
+    if (diag_wr & (reg_a == 4'hA)) s_guard[7:0]  <= din;
+    if (diag_wr & (reg_a == 4'hB)) s_guard[15:8] <= din;
+    if (diag_wr & (reg_a == 4'hC) & (r_chsel < 4)) begin
+      fg_guard[r_chsel[1:0]] <= {din, s_guard};
+      guard_en[r_chsel[1:0]] <= 1'b1;
+    end
+    if (aud_rst) guard_en <= 4'd0;
+
     if (diag_wr & (reg_a == 4'h7))
       r_maxvoices <= (din == 8'd0 || din > 8'd16) ? 5'd16 : din[4:0];
     if (aud_rst) r_maxvoices <= 5'd16;
@@ -442,7 +468,7 @@ module hx_audio #(
         4'h4: dout = d_drain[7:0];     4'h5: dout = d_drain[15:8];
         4'h6: dout = d_state;          4'h7: dout = {3'd0, r_maxvoices};
         4'h8: dout = yield_us[7:0];    4'h9: dout = yield_us[15:8];
-        4'hC: dout = drops[7:0];       4'hD: dout = drops[15:8];
+        4'hE: dout = drops[7:0];       4'hF: dout = drops[15:8];
         default: ;
       endcase
     end else if (glob_hit) begin
@@ -558,6 +584,15 @@ module hx_audio #(
   //  from. The same is not needed for f_cur_src: that one feeds the PSRAM
   //  address pins, not a register array.
   reg [23:0] f_len_q;
+  //  A ring's size is a power of two, so wrapping is a mask rather than a
+  //  comparison. That is not just cheaper: it lets f_off keep counting
+  //  ABSOLUTE samples read from the ring instead of being rewound every
+  //  lap. The underrun guard needs exactly that count, because what it
+  //  compares against is how many samples the ARM has written -- a number
+  //  that also only goes up. Rewinding the offset each lap threw the
+  //  information away and left nothing to compare.
+  reg [23:0] f_ringmask;
+  reg [23:0] f_guard;                       // this channel's guard, held for the visit
   reg [23:0] f_del;                         // fd_ram[fch], held for this visit
   reg  [1:0] f_seg;                         // this channel's segment, registered
   reg  [1:0] f_flg_q;
@@ -577,11 +612,27 @@ module hx_audio #(
   wire [23:0] f_depth = {10'd0, f_mask} + 24'd1;
   //  Room is a queue question, so it uses f_pos. Whether there is anything
   //  left to fetch is a source question, so it uses f_off.
-  wire        f_hungry = f_play[fch] & (f_off < f_len_q) & (f_room < f_depth);
+  //  A linear segment runs out of source at its length. A ring never does:
+  //  what bounds it is how far the ARM has filled, which is the underrun
+  //  guard, and until that exists a ring is simply always willing.
+  //  A distance, not a comparison. Both counters wrap at 24 bits, so a
+  //  plain "<" reads backwards the moment the writer wraps and the reader
+  //  has not. The difference taken as a signed quantity is how far ahead
+  //  the writer is, and only a positive distance means there is anything
+  //  there to read.
+  wire [23:0] f_gdist  = f_guard - f_off;
+  wire        f_gahead = (f_gdist != 24'd0) & ~f_gdist[23];
+  wire        f_guarded = (fch < 4) & guard_en[fch[1:0]];
+  wire        f_src_left = f_ring ? (~f_guarded | f_gahead)
+                                  : (f_off < f_len_q);
+  wire        f_hungry = f_play[fch] & f_src_left & (f_room < f_depth);
 
   assign psram_req   = (fst == F_REQ) & yield;
   assign psram_we    = 1'b0;
-  assign psram_addr  = f_cur_src + {f_off[22:0], 1'b0};
+  //  A ring reads at its offset modulo the ring size; a linear segment
+  //  reads straight through. f_off counts absolute samples either way.
+  wire [23:0] f_rdoff = f_ring ? (f_off & f_ringmask) : f_off;
+  assign psram_addr  = f_cur_src + {f_rdoff[22:0], 1'b0};
   assign psram_wdata = 16'd0;
 
   always @(posedge clk) begin
@@ -601,6 +652,7 @@ module hx_audio #(
         f_mask     <= qmask(fch);
         f_pos      <= fp_ram[fch];
         f_del      <= fd_ram[fch];
+        f_guard    <= fg_guard[fch[1:0]];
         f_burst    <= 6'd32;
         // A channel with nothing playing costs one cycle, not the five a
         // full visit takes. With one voice sounding out of sixteen that is
@@ -636,7 +688,8 @@ module hx_audio #(
       //  than falling permanently silent. Not while a start is pending: the
       //  drain pointer is still the previous sound's until the voice primes.
       F_SYNC: begin
-        f_endcand <= f_pos - f_off + f_len_q;
+        f_endcand  <= f_pos - f_off + f_len_q;
+        f_ringmask <= f_len_q - 24'd1;
         f_flg_q   <= f_cur_flg;
         //  Only once the mixer is known to be inside THIS span. Between a
         //  start being issued and the mixer priming, the drain pointer still
@@ -732,12 +785,8 @@ module hx_audio #(
                //  a seam happens once per segment, not once per sample, so
                //  the extra visit costs nothing. Only the last segment of a
                //  chain marks the voice finished.
-               if (f_off + 24'd1 >= f_len_q) begin
-                 if (f_ring) begin
-                   f_off       <= 24'd0;
-                   f_del       <= f_pos + 24'd1;
-                   fd_ram[fch] <= f_pos + 24'd1;
-                 end else if (f_more) begin
+               if (~f_ring & (f_off + 24'd1 >= f_len_q)) begin
+                 if (f_more) begin
                    f_off       <= 24'd0;
                    f_del       <= f_pos + 24'd1;
                    fd_ram[fch] <= f_pos + 24'd1;

@@ -131,7 +131,7 @@ mono. Only channels 0–1 have queues sized for 44.1 kHz.
   Straight-line interpolation at 4× from a rate that high costs no multiplier (the quarter steps
   are shifts) and does the job stock needs a CIC for, because stock is upsampling from 44.1 kHz.
 
-- **A voice cap** (`$3C57`, 1–16, 0 or over 16 meaning all sixteen; `hx_mix_max_voices()`). The
+- **A voice cap**, PASSED on the cart 2026-09-29 (`$3C57`, 1–16, 0 or over 16 meaning all sixteen; `hx_mix_max_voices()`). The
   filler is one shared machine, so asking for more voices than the refill window carries does not
   spoil the extra voice — it spoils every voice at once, the whole mix breaking up together. The
   cap turns that into a start that simply does not happen: the voices that fit stay clean, and the
@@ -186,6 +186,15 @@ into one column or the other, and that sorting is the whole of the risk in this 
 "Finished" also changes: a voice ends when the **last** segment is exhausted and the drain has
 caught up, not when any segment is. A ring segment is never exhausted, so a streamed voice ends
 only when the game stops it.
+
+### A ring's size is a power of two
+
+The wrap is then a mask rather than a comparison, and that is not merely cheaper. It lets the
+source offset keep counting **absolute** samples read from the ring, instead of being rewound to
+zero every lap. The guard below compares against how many samples the ARM has written, which is
+also a number that only goes up; rewinding the offset each lap threw away the one quantity the
+comparison needs. The constraint costs the ARM nothing — it allocates the rings — and it removes
+the per-lap rewrite of the segment base, which was a per-sample write to a register array.
 
 ### The underrun guard
 

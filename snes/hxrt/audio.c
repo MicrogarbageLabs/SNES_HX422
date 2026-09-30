@@ -138,3 +138,79 @@ u16 hx_mix_autocap(u16 window_us) {
     hx_mix_max_voices(n);
     return n;
 }
+
+/* ============================================================
+ *  Streamed voices (T9): a head then a ring.
+ *
+ *  A streamed voice is a chain. Segment 0 is a head the game loaded
+ *  into PSRAM itself, as an ordinary file read; segment 1 is a ring the
+ *  ARM keeps filling from SD. The head buys the time the ARM needs to
+ *  open the file and deliver its first chunk, and the core makes the
+ *  handover with no software in the loop, so the seam never waits on a
+ *  card.
+ *
+ *  Two things the caller has to respect, both of them enforced by the
+ *  hardware rather than by this code:
+ *
+ *  - A RING'S LENGTH MUST BE A POWER OF TWO in samples. The wrap is a
+ *    mask, which is what lets the core count absolute samples through
+ *    the ring and so compare them against how far the ARM has written.
+ *    A ring of any other size reads back at the wrong offsets, quietly.
+ *  - THE GUARD ONLY EXISTS FOR CHANNELS 0-3. Those are the stream lanes
+ *    in the channel plan; a one-shot plays from a span the game already
+ *    holds whole and cannot underrun this way.
+ * ============================================================ */
+
+void hx_stream_setup(u16 ch, u32 head, u32 head_len,
+                     u32 ring, u32 ring_len, u16 rate_hz,
+                     u16 vol, u16 pan_l, u16 pan_r) {
+    u16 step = step_for(rate_hz);
+
+    /*  Segment 1 first. The write that commits segment 0 is the same
+     *  write that starts the voice, so anything the voice will need
+     *  afterwards has to be in place before it.  */
+    A_CHSEL = (u8)(ch | 0x10);           /* segment 1 */
+    A_SRC_L = (u8)ring;
+    A_SRC_M = (u8)(ring >> 8);
+    A_SRC_H = (u8)(ring >> 16);
+    A_LEN_L = (u8)ring_len;
+    A_LEN_M = (u8)(ring_len >> 8);
+    A_LEN_H = (u8)(ring_len >> 16);
+    A_FLAGS = 0x10;                      /* a ring: wraps, never ends */
+    A_TRIG  = 0x02;                      /* commit only, do not start */
+
+    A_CHSEL = (u8)ch;                    /* segment 0, the head */
+    A_SRC_L = (u8)head;
+    A_SRC_M = (u8)(head >> 8);
+    A_SRC_H = (u8)(head >> 16);
+    A_LEN_L = (u8)head_len;
+    A_LEN_M = (u8)(head_len >> 8);
+    A_LEN_H = (u8)(head_len >> 16);
+    A_STEP0 = 0;
+    A_STEP1 = 0;
+    A_STEP2 = (u8)step;
+    A_STEP3 = (u8)(step >> 8);
+    A_STEPI = 0;
+    A_VOL   = (u8)vol;
+    A_PANL  = (u8)pan_l;
+    A_PANR  = (u8)pan_r;
+    A_FLAGS = 0x20;                      /* MORE: the ring follows */
+    A_TRIG  = 1;
+}
+
+/*  How many samples the writer has put into this channel's ring, counted
+ *  from the start of the stream and only ever going up. The core will not
+ *  read past it, so a writer that stalls produces silence instead of the
+ *  last few seconds of the same track played again -- which sounds like a
+ *  stutter rather than like a fault, and is most of why this exists.  */
+void hx_stream_guard(u16 ch, u32 written) {
+    A_CHSEL       = (u8)ch;
+    HX_MIX_GUARD_L = (u8)written;
+    HX_MIX_GUARD_M = (u8)(written >> 8);
+    HX_MIX_GUARD_H = (u8)(written >> 16);   /* commits */
+}
+
+void hx_stream_stop(u16 ch) {
+    A_CHSEL = (u8)ch;
+    A_TRIG  = 0;
+}

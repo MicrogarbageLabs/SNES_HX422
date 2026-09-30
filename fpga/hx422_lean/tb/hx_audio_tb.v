@@ -567,13 +567,16 @@ module hx_audio_tb;
     //  The ARM keeps a ring filled and the voice plays out of it until the
     //  game stops it. A ring that behaved like a linear span would release
     //  itself after one lap, which is a music track that stops on its own.
-    setup_ch(4'd7, BASE_A, 24'd40, 8'hFF, 8'hFF);
+    //  A ring's size must be a power of two: the wrap is a mask, which is
+    //  what lets the offset keep counting absolute samples for the underrun
+    //  guard instead of being rewound every lap.
+    setup_ch(4'd7, BASE_A, 24'd32, 8'hFF, 8'hFF);
     wr(24'h003C3E, 8'h10);                   // ring, no MORE
     start_sync;
     bad = 0;
-    for (k = 1; k < 120; k = k + 1) begin    // three laps of a 40-sample ring
+    for (k = 1; k < 96; k = k + 1) begin     // three laps of a 32-sample ring
       run_frame(gl, gr);
-      expect_s = (k % 40) + 16'd1;
+      expect_s = (k % 32) + 16'd1;
       if (gl !== $signed(expect_s)) begin
         if (bad < 5) $display("FAIL ring frame %0d: got %0d want %0d",
                               k, gl, $signed(expect_s));
@@ -594,7 +597,7 @@ module hx_audio_tb;
     //  the mixer run on, and the catch-up then moves the offset past the
     //  length in one jump. Without the guard the voice is marked finished
     //  and released, which is a music stream that stops on a lag frame.
-    setup_ch(4'd8, BASE_A, 24'd40, 8'hFF, 8'hFF);
+    setup_ch(4'd8, BASE_A, 24'd32, 8'hFF, 8'hFF);
     wr(24'h003C3E, 8'h10);                   // ring
     start_sync;
     yield = 0;                               // starve it; the mixer runs on
@@ -604,6 +607,63 @@ module hx_audio_tb;
     rd(24'h003C49, v);
     check("a starved ring is still playing", v[0], 1);
     wr(24'h003C41, 8'd8); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
+    // ---- 8h. the underrun guard ----
+    //  A ring is only as good as the ARM keeping it filled. If the ARM
+    //  stalls and nothing stops the filler, the voice does not go quiet --
+    //  it reads on round the ring and replays the last few seconds of the
+    //  same track, which sounds like a stutter rather than like a fault and
+    //  is very hard to diagnose from the sofa. The guard makes a stalled
+    //  writer produce silence and count underruns instead.
+    setup_ch(4'd1, BASE_A, 24'd32, 8'hFF, 8'hFF);
+    wr(24'h003C3E, 8'h10);                   // ring
+    wr(24'h003C41, 8'd1);
+    wr(24'h003C5A, 8'd64); wr(24'h003C5B, 8'h00); wr(24'h003C5C, 8'h00);
+    start_sync;                              // 64 samples are available
+    repeat (40) run_frame(gl, gr);
+    rd(24'h003C48, v);
+    check("a guarded ring plays what the writer has written", v[1], 1);
+
+    //  Past the guard: the filler must stop, so the queue drains and the
+    //  voice goes silent. Not stale audio, and not a channel that quietly
+    //  releases itself either -- the stream is still live, just starved.
+    u0 = 0;
+    repeat (200) run_frame(gl, gr);
+    rd(24'h003C44, v); rd(24'h003C45, v2); u0 = {v2[7:0], v[7:0]};
+    check("silence once the filler reaches the guard", gl, 0);
+    check("underruns counted while the writer is stalled", (u0 != 0), 1);
+    rd(24'h003C48, v);
+    check("a starved guarded ring is still playing", v[1], 1);
+
+    //  The writer catches up and the voice comes back on its own.
+    wr(24'h003C41, 8'd1);
+    wr(24'h003C5A, 8'h00); wr(24'h003C5B, 8'h10); wr(24'h003C5C, 8'h00);
+    repeat (30) run_frame(gl, gr);
+    check("it comes back when the writer does", (gl != 0), 1);
+    wr(24'h003C41, 8'd1); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
+    // ---- 8i. the guard is a distance, and here is why that matters ----
+    //  Both counters wrap at 24 bits. A guard that reads numerically far
+    //  ahead of the read position -- more than half the range -- has in
+    //  fact wrapped and is BEHIND it, because no ring is eight million
+    //  samples deep. A plain "greater than" reads that as "plenty
+    //  available" and unblocks the filler at exactly the moment it should
+    //  block, once per wrap for as long as the track plays.
+    setup_ch(4'd2, BASE_A, 24'd32, 8'hFF, 8'hFF);
+    wr(24'h003C3E, 8'h10);                   // ring
+    wr(24'h003C41, 8'd2);
+    wr(24'h003C5A, 8'd64); wr(24'h003C5B, 8'h00); wr(24'h003C5C, 8'h00);
+    start_sync;
+    repeat (20) run_frame(gl, gr);
+    check("a guarded ring is audible before the wrap", (gl != 0), 1);
+
+    wr(24'h003C41, 8'd2);                    // a guard 2^23 + a bit ahead
+    wr(24'h003C5A, 8'h00); wr(24'h003C5B, 8'h01); wr(24'h003C5C, 8'h80);
+    repeat (200) run_frame(gl, gr);
+    check("a wrapped guard reads as behind, not as plenty", gl, 0);
+    wr(24'h003C41, 8'd2); wr(24'h003C3F, 8'h00);
     repeat (4) run_frame(gl, gr);
 
     // ---- 8d. the deep queue earns its size, and the burst earns its length ----
@@ -758,24 +818,24 @@ module hx_audio_tb;
     setup_ch(4'd1, BASE_A, 24'd4000, 8'hFF, 8'hFF); wr(24'h003C3F, 8'h01);
     setup_ch(4'd2, BASE_A, 24'd4000, 8'hFF, 8'hFF); wr(24'h003C3F, 8'h01);
     rd(24'h003C48, v);   check("three voices allowed under a cap of three", v, 8'h07);
-    rd(24'h003C5C, v);   check("nothing refused yet", v, 8'd0);
+    rd(24'h003C5E, v);   check("nothing refused yet", v, 8'd0);
 
     setup_ch(4'd3, BASE_A, 24'd4000, 8'hFF, 8'hFF); wr(24'h003C3F, 8'h01);
     rd(24'h003C48, v);   check("the fourth voice does not start", v, 8'h07);
-    rd(24'h003C5C, v);   check("the refused start is counted", v, 8'd1);
+    rd(24'h003C5E, v);   check("the refused start is counted", v, 8'd1);
 
     //  Retriggering a voice that is already sounding is not a new voice. A
     //  cap that refused it would silently kill looping and restarted sounds.
     wr(24'h003C41, 8'd1); wr(24'h003C3F, 8'h01);
     rd(24'h003C48, v);   check("a retrigger at the cap is allowed", v, 8'h07);
-    rd(24'h003C5C, v);   check("a retrigger is not a refusal", v, 8'd1);
+    rd(24'h003C5E, v);   check("a retrigger is not a refusal", v, 8'd1);
 
     //  Freeing a voice makes room for the next one.
     wr(24'h003C41, 8'd0); wr(24'h003C3F, 8'h00);
     rd(24'h003C48, v);   check("stopping frees the slot", v, 8'h06);
     setup_ch(4'd3, BASE_A, 24'd4000, 8'hFF, 8'hFF); wr(24'h003C3F, 8'h01);
     rd(24'h003C48, v);   check("the freed slot takes the next start", v, 8'h0E);
-    rd(24'h003C5C, v);   check("nothing refused once there is room", v, 8'd1);
+    rd(24'h003C5E, v);   check("nothing refused once there is room", v, 8'd1);
 
     //  Out of range means all of them, so a game that never writes the
     //  register behaves exactly as it did before the cap existed.
@@ -787,7 +847,7 @@ module hx_audio_tb;
     wr(24'h003C57, 8'd3);
     wr(24'h003C43, 8'h01);
     repeat (32) @(posedge clk);
-    rd(24'h003C5C, v);   check("the soft reset clears the drop count", v, 8'd0);
+    rd(24'h003C5E, v);   check("the soft reset clears the drop count", v, 8'd0);
     rd(24'h003C57, v);   check("the soft reset restores the full cap", v, 8'd16);
 
     if (fails == 0) $display("AUDIO TB PASS");
