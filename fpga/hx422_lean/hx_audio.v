@@ -140,7 +140,16 @@ module hx_audio #(
   //  every voice written the T8 way keeps working untouched.
   reg [23:0] fs_src [0:N*4-1];
   reg [23:0] fs_len [0:N*4-1];
-  reg  [1:0] fs_flg [0:N*4-1];                       // bit0 ring, bit1 more
+  //  bit0 ring, bit1 more, bit2 loop.
+  //
+  //  Two ways to repeat, because they serve different things. A RING is
+  //  filled by the ARM and wraps by MASK, so its length must be a power of
+  //  two -- that is what keeps the source offset counting absolute samples,
+  //  which is the number the underrun guard compares against. A LOOP is
+  //  resident in PSRAM with nobody filling it, so it needs no guard and can
+  //  wrap by comparison at any length. Requiring a musical loop body to be
+  //  65,536 samples long to satisfy a mask would be absurd.
+  reg  [2:0] fs_flg [0:N*4-1];
   reg  [1:0] fg_ram [0:N-1];                         // current segment per channel
   //  The queue position at which a voice ran out of source. The release
   //  needs a fixed end point: the catch-up pins f_pos to the drain on every
@@ -225,7 +234,7 @@ module hx_audio #(
     end
     for (i = 0; i < 4; i = i + 1) fg_guard[i] = 24'd0;
     for (j = 0; j < N*4; j = j + 1) begin
-      fs_src[j] = 24'd0; fs_len[j] = 24'd0; fs_flg[j] = 2'd0;
+      fs_src[j] = 24'd0; fs_len[j] = 24'd0; fs_flg[j] = 3'd0;
     end
   end
 
@@ -432,7 +441,7 @@ module hx_audio #(
                 trig_hit <= ~din[1];
                 trig_ch  <= r_chsel;
                 trig_on  <= din[0];
-                fs_flg[{r_chsel, r_segsel}] <= {s_flags[5], s_flags[4]};
+                fs_flg[{r_chsel, r_segsel}] <= {s_flags[6], s_flags[5], s_flags[4]};
                 fs_src[{r_chsel, r_segsel}] <= f_src;
                 fs_len[{r_chsel, r_segsel}] <= f_len;
                 st_flags[r_chsel] <= s_flags[1:0];
@@ -558,7 +567,7 @@ module hx_audio #(
   //  while f_pos carries on, because the mixer is still draining samples
   //  queued before the seam and knows nothing about it. See docs/mixer.md.
   reg [23:0] f_pos, f_off, f_drain, f_cur_src, f_cur_len;
-  reg  [1:0] f_cur_flg;                     // bit0 ring, bit1 more
+  reg  [2:0] f_cur_flg;                     // bit0 ring, bit1 more, bit2 loop
   reg [23:0] f_end;                         // queue position where the source ran out
   //  Where this segment WILL run out, worked out a state early. The filler
   //  writes queue slot f_pos for source offset f_off, so (f_pos - f_off) is
@@ -595,9 +604,10 @@ module hx_audio #(
   reg [23:0] f_guard;                       // this channel's guard, held for the visit
   reg [23:0] f_del;                         // fd_ram[fch], held for this visit
   reg  [1:0] f_seg;                         // this channel's segment, registered
-  reg  [1:0] f_flg_q;
+  reg  [2:0] f_flg_q;
   wire       f_ring = f_flg_q[0];
   wire       f_more = f_flg_q[1];
+  wire       f_loop = f_flg_q[2];
   reg [13:0] f_base, f_mask;
   reg  [5:0] f_burst;
   reg        f_abort;                       // a trigger landed on this channel
@@ -624,6 +634,7 @@ module hx_audio #(
   wire        f_gahead = (f_gdist != 24'd0) & ~f_gdist[23];
   wire        f_guarded = (fch < 4) & guard_en[fch[1:0]];
   wire        f_src_left = f_ring ? (~f_guarded | f_gahead)
+                         : f_loop ? 1'b1
                                   : (f_off < f_len_q);
   wire        f_hungry = f_play[fch] & f_src_left & (f_room < f_depth);
 
@@ -731,7 +742,7 @@ module hx_audio #(
         //  transient rather than impossible, and a ring marked finished is
         //  a music track that stops on a lag frame. The reachable half of
         //  the same behaviour, the wrap itself, is covered.
-        if (f_play[fch] & ~f_done[fch] & ~f_ring & ~f_more
+        if (f_play[fch] & ~f_done[fch] & ~f_ring & ~f_loop & ~f_more
                         & (f_off >= f_len_q)) begin
           f_done[fch] <= 1'b1;
           fe_ram[fch] <= f_endcand;
@@ -786,7 +797,15 @@ module hx_audio #(
                //  the extra visit costs nothing. Only the last segment of a
                //  chain marks the voice finished.
                if (~f_ring & (f_off + 24'd1 >= f_len_q)) begin
-                 if (f_more) begin
+                 if (f_loop) begin
+                   //  Back to the top of the body, sample-exact: the next
+                   //  fetch is its first sample, with nothing skipped and
+                   //  nothing repeated. Same rewind a seam does, which is
+                   //  why an intro handing over to a loop is seamless.
+                   f_off       <= 24'd0;
+                   f_del       <= f_pos + 24'd1;
+                   fd_ram[fch] <= f_pos + 24'd1;
+                 end else if (f_more) begin
                    f_off       <= 24'd0;
                    f_del       <= f_pos + 24'd1;
                    fd_ram[fch] <= f_pos + 24'd1;

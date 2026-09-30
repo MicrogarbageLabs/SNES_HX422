@@ -214,3 +214,60 @@ void hx_stream_stop(u16 ch) {
     A_CHSEL = (u8)ch;
     A_TRIG  = 0;
 }
+
+/*  Music that lives wholly in PSRAM: an intro played once, then a body that
+ *  repeats for ever. The core rewinds the body sample-exactly at its end, so
+ *  both joins -- intro into body, and body back to its own start -- are
+ *  seamless without the 65816 or the ARM being involved at all.
+ *
+ *  body_len is in samples and may be ANY length. That is the difference
+ *  between this and a streamed ring: a ring wraps by mask and so must be a
+ *  power of two, which is what lets the core count absolute samples for the
+ *  underrun guard. A resident body has nobody filling it and needs no guard,
+ *  so it wraps by comparison instead and a musical loop can be whatever
+ *  length the composer wrote.
+ *
+ *  Pass intro_len 0 for a body with no intro.  */
+void hx_music_loop(u16 ch, u32 intro, u32 intro_len,
+                   u32 body, u32 body_len, u16 rate_hz,
+                   u16 vol, u16 pan_l, u16 pan_r) {
+    u16 step = step_for(rate_hz);
+
+    if (intro_len == 0) {
+        /*  No intro: the body alone, as segment 0.  */
+        A_CHSEL = (u8)ch;
+        A_SRC_L = (u8)body;  A_SRC_M = (u8)(body >> 8);  A_SRC_H = (u8)(body >> 16);
+        A_LEN_L = (u8)body_len;
+        A_LEN_M = (u8)(body_len >> 8);
+        A_LEN_H = (u8)(body_len >> 16);
+        A_STEP0 = 0; A_STEP1 = 0;
+        A_STEP2 = (u8)step; A_STEP3 = (u8)(step >> 8);
+        A_STEPI = 0;
+        A_VOL = (u8)vol; A_PANL = (u8)pan_l; A_PANR = (u8)pan_r;
+        A_FLAGS = 0x40;                  /* LOOP */
+        A_TRIG  = 1;
+        return;
+    }
+
+    /*  Segment 1 first: the trigger that commits segment 0 also starts the
+     *  voice, so the body has to be in place before the intro begins.  */
+    A_CHSEL = (u8)(ch | 0x10);
+    A_SRC_L = (u8)body;  A_SRC_M = (u8)(body >> 8);  A_SRC_H = (u8)(body >> 16);
+    A_LEN_L = (u8)body_len;
+    A_LEN_M = (u8)(body_len >> 8);
+    A_LEN_H = (u8)(body_len >> 16);
+    A_FLAGS = 0x40;                      /* LOOP: repeats, any length */
+    A_TRIG  = 0x02;                      /* commit only */
+
+    A_CHSEL = (u8)ch;
+    A_SRC_L = (u8)intro; A_SRC_M = (u8)(intro >> 8); A_SRC_H = (u8)(intro >> 16);
+    A_LEN_L = (u8)intro_len;
+    A_LEN_M = (u8)(intro_len >> 8);
+    A_LEN_H = (u8)(intro_len >> 16);
+    A_STEP0 = 0; A_STEP1 = 0;
+    A_STEP2 = (u8)step; A_STEP3 = (u8)(step >> 8);
+    A_STEPI = 0;
+    A_VOL = (u8)vol; A_PANL = (u8)pan_l; A_PANR = (u8)pan_r;
+    A_FLAGS = 0x20;                      /* MORE: the body follows */
+    A_TRIG  = 1;
+}

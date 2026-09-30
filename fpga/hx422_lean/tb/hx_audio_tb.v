@@ -296,6 +296,55 @@ module hx_audio_tb;
     rd(24'h003C48, v);
     check("a chain releases only after its last segment", v[6], 0);
 
+    // ---- 3a2. an intro hands over to a resident loop, seamlessly ----
+    //  The shape a piece of music wants when it lives in PSRAM: an intro
+    //  played once, then a body that repeats for ever. The body length is
+    //  deliberately 37 -- not a power of two, and not a multiple of
+    //  anything -- because a musical loop is whatever length the composer
+    //  wrote, and the masked wrap a streamed ring uses could not do this.
+    //
+    //  Both joins are checked sample by sample: intro to body, and body
+    //  back to its own start. A skipped or repeated sample at either is a
+    //  click the player hears once a loop, for ever.
+    wr(24'h003C41, 8'h19);                   // channel 9, segment 1
+    wr(24'h003C30, BASE_B[7:0]);  wr(24'h003C31, BASE_B[15:8]);
+    wr(24'h003C32, BASE_B[23:16]);
+    wr(24'h003C33, 8'd37); wr(24'h003C34, 8'h00); wr(24'h003C35, 8'h00);
+    wr(24'h003C3E, 8'h40);                   // LOOP: wraps by comparison
+    wr(24'h003C3F, 8'h02);                   // commit only
+
+    setup_ch(4'd9, BASE_A, 24'd20, 8'hFF, 8'hFF);   // the intro
+    wr(24'h003C3E, 8'h20);                   // MORE: the body follows
+    start_sync;
+
+    bad = 0;
+    if (gl !== 16'sd1) begin
+      $display("FAIL loop intro first frame: got %0d want 1", gl); bad = bad + 1;
+    end
+    for (k = 1; k < 20; k = k + 1) begin     // the rest of the intro
+      run_frame(gl, gr);
+      expect_s = k[15:0] + 16'd1;
+      if (gl !== $signed(expect_s)) begin
+        if (bad < 5) $display("FAIL loop intro %0d: got %0d want %0d",
+                              k, gl, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    for (k = 0; k < 37*3; k = k + 1) begin   // three times round the body
+      run_frame(gl, gr);
+      expect_s = -((k % 37) + 16'd1);
+      if (gl !== $signed(expect_s)) begin
+        if (bad < 5) $display("FAIL loop body %0d: got %0d want %0d",
+                              k, gl, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    check("an intro hands over to a resident loop with no seam", bad, 0);
+    rd(24'h003C49, v);
+    check("a resident loop does not release itself", v[1], 1);
+    wr(24'h003C41, 8'd9); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
     // ---- 3b. a ring segment never ends ----
     //  The ARM keeps a ring filled and the voice plays out of it until the
     //  game stops it. A ring that behaved like a linear span would release

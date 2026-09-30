@@ -321,6 +321,18 @@ void hx_stream_setup(u16 ch, u32 head, u32 head_len,
                      u32 ring, u32 ring_len, u16 rate_hz,
                      u16 vol, u16 pan_l, u16 pan_r);
 void hx_stream_guard(u16 ch, u32 written);
+
+/*  Music resident in PSRAM: an intro played once, then a body repeating for
+ *  ever, both joins seamless and neither the 65816 nor the ARM involved.
+ *  body_len may be ANY length -- unlike a streamed ring, which wraps by mask
+ *  and must be a power of two. Pass intro_len 0 for a body with no intro.
+ *
+ *  Use this for a short loop small enough to keep resident; use
+ *  hx_stream_setup for anything streamed from the card, where the ARM makes
+ *  the intro-to-loop handover by simply carrying on writing into the ring.  */
+void hx_music_loop(u16 ch, u32 intro, u32 intro_len,
+                   u32 body, u32 body_len, u16 rate_hz,
+                   u16 vol, u16 pan_l, u16 pan_r);
 void hx_stream_stop(u16 ch);
 
 #define HX_MIX_GUARD_L   (*(volatile u8  *)0x003C5A)
