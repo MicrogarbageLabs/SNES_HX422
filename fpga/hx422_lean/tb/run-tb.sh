@@ -189,7 +189,7 @@ mutant_audio ../hx_psram_arb.v "the arbiter always prefers the same client"   "s
 mutant_audio ../hx_audio.v "the filler reads past the underrun guard"   "s/  wire        f_src_left = f_ring ? (~f_guarded | f_gahead)/  wire        f_src_left = f_ring ? (1'b1)/"
 mutant_audio ../hx_audio.v "the guard is a comparison, not a distance"   "s/wire        f_gahead = (f_gdist != 24'd0) \& ~f_gdist\[23\];/wire        f_gahead = (f_guard > f_off);/"
 mutant_audio ../hx_audio.v "a chain stops at its first segment"   "s/                 if (f_more) begin/                 if (1'b0) begin/"
-mutant_audio ../hx_audio.v "the seam does not move the segment base"   "s/                   f_del       <= f_pos + 24'd1;/                   f_del       <= f_del;/"
+mutant_audio ../hx_audio.v "the seam does not move the segment base"   "s/                   fd_ram\[fch\] <= f_pos + 24'd1;/                   fd_ram[fch] <= fd_ram[fch];/"
 mutant_audio ../hx_audio.v "a ring reads straight through instead of wrapping"   "s/wire \[23:0\] f_rdoff = f_ring ? (f_off \& f_ringmask) : f_off;/wire [23:0] f_rdoff = f_off;/"
 mutant_audio ../hx_audio.v "the end point is the fill position, not the segment end"   "s/        f_endcand  <= f_pos - f_off + f_len_q;/        f_endcand  <= f_pos;/"
 mutant_audio ../hx_audio.v "every segment reads as segment zero"   "s/f_cur_src  <= fs_src\[{fch, f_seg}\];/f_cur_src  <= fs_src[{fch, 2'd0}];/"
