@@ -604,6 +604,42 @@ exactly what was budgeted. What is left over has to cover the collider (3), the 
 (2), the sorter and the optional scaler; if it gets tight the lever is the audio queues, which are
 18 M9K and sized at 1.4 frames.
 
+### The verification sweep, and what it cost (2026-09-30)
+
+After the T9 chain and underrun guard went in, a full sweep of the negative controls had stopped
+fitting in any single run. The cause was not the number of controls but the cost of each one: a
+mutant caught by the **first** check still simulated all 3,100 frames, because the bench recorded
+failures and carried on to the end.
+
+| change | effect |
+|---|---|
+| `+failfast` on mutant runs only | an early-caught control went ~5 min → **12.5 s** |
+| chain/ring/guard tests moved ahead of the starve and queue-wrap sections | worst control 4m51 → **41 s** |
+| `--mutants-only` | drops six minutes of directed benches per slice |
+| `--slice N/M`, name filter | a sweep that fit in no run completes in bounded chunks |
+
+The directed run deliberately does **not** fail fast, so a real breakage still reports every failure
+at once rather than only its first symptom.
+
+**Result: all 55 distinct controls exercised, all caught, none missed and none stale.** That was
+checked by name across the slice logs rather than inferred from "every slice passed", which does not
+by itself prove every control ran — the first attempt at that check silently missed five definitions
+through a sloppy pattern.
+
+**What was deliberately not done** is the obvious split, a fast bench for the controls and a slow one
+run once. Most of the long sections carry controls of their own: the deep-queue gap catches the
+queue-sizing and burst-length mutants, the starves catch the release ones. Running controls against a
+fast half would have bought speed by deleting coverage. Measured honestly — extracting the expensive
+scenarios into their own bench — it came to about 30% on a third of the controls, because those are
+slow for a legitimate reason: proving an 800-sample gap means simulating 800 samples.
+
+**Two bugs fell out of the work, both in things that looked fine.** The queue-wrap test asserted on
+the *cumulative* underrun counter, so it passed because of where it sat in the file rather than what
+it measured — the tests that deliberately starve a ring ran after it. It now measures a delta. And
+the seam control needed re-aiming three times; each earlier target turned out to be a **dead
+assignment in the RTL** — a source offset the next visit recomputes, then a segment-base register the
+burst never reads again. The controls are mapping which writes actually do anything.
+
 ### Two things only the fitter could say (2026-09-28)
 
 The job walker and the voice cap both passed their benches and both broke the build, in ways no
