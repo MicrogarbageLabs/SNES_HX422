@@ -22,23 +22,39 @@ srcs_for() {
   esac
 }
 
-for m in sys engine eng_psram; do
-  iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
-  vvp -n "hx_${m}_sim" | grep -E "^(PASS|FAIL)"
-  vvp -n "hx_${m}_sim" | grep -q "^PASS" || { echo "TB FAIL: hx_$m"; exit 1; }
+#  --mutants-only skips the directed benches. They are six minutes and they
+#  do not change between slices, so re-running them once per slice is the
+#  bulk of what a sliced sweep wastes. Use it only straight after a run that
+#  DID execute them: a slice on its own proves nothing about the RTL.
+FILTER=""; SLICE=""; SKIP_DIRECTED=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --slice)        SLICE=$2; shift 2 ;;
+    --mutants-only) SKIP_DIRECTED=1; shift ;;
+    *)              FILTER=$1; shift ;;
+  esac
 done
+if [ "$SKIP_DIRECTED" -eq 0 ]; then
+  for m in sys engine eng_psram; do
+    iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
+    vvp -n "hx_${m}_sim" | grep -E "^(PASS|FAIL)"
+    vvp -n "hx_${m}_sim" | grep -q "^PASS" || { echo "TB FAIL: hx_$m"; exit 1; }
+  done
 
-# the DAC stage: quiet until audio is enabled, then a fade rather than a step
-iverilog -g2012 -o hx_dac_sim hx_dac_tb.v ../hx_dac.v
-vvp -n hx_dac_sim > hx_dac.out
-grep -E "^DAC TB" hx_dac.out
-grep -q "^DAC TB PASS" hx_dac.out || { echo "TB FAIL: hx_dac"; sed -n 1,10p hx_dac.out; exit 1; }
+  # the DAC stage: quiet until audio is enabled, then a fade rather than a step
+  iverilog -g2012 -o hx_dac_sim hx_dac_tb.v ../hx_dac.v
+  vvp -n hx_dac_sim > hx_dac.out
+  grep -E "^DAC TB" hx_dac.out
+  grep -q "^DAC TB PASS" hx_dac.out || { echo "TB FAIL: hx_dac"; sed -n 1,10p hx_dac.out; exit 1; }
 
-# the audio bench reports its own line and takes a minute
-iverilog -g2012 -o hx_audio_sim hx_audio_tb.v $(srcs_for audio)
-vvp -n hx_audio_sim > hx_audio.out
-grep -E "^AUDIO TB" hx_audio.out
-grep -q "^AUDIO TB PASS" hx_audio.out || { echo "TB FAIL: hx_audio"; sed -n 1,20p hx_audio.out; exit 1; }
+  # the audio bench reports its own line and takes a minute
+  iverilog -g2012 -o hx_audio_sim hx_audio_tb.v $(srcs_for audio)
+  vvp -n hx_audio_sim > hx_audio.out
+  grep -E "^AUDIO TB" hx_audio.out
+  grep -q "^AUDIO TB PASS" hx_audio.out || { echo "TB FAIL: hx_audio"; sed -n 1,20p hx_audio.out; exit 1; }
+else
+  echo "(directed benches skipped: --mutants-only)"
+fi
 
 # mktemp -d gives an MSYS path the native tools cannot open, so keep the
 # mutants in the working directory instead.
@@ -55,12 +71,6 @@ T=./mutants
 #
 #  A slice still runs the directed benches first, so a slice that passes is
 #  a real statement about the RTL and not only about its own mutants.
-FILTER=""; SLICE=""; 
-case "$1" in
-  --slice) SLICE=$2 ;;
-  "")      ;;
-  *)       FILTER=$1 ;;
-esac
 MUTN=0
 want_mutant() {
   MUTN=$((MUTN + 1))
@@ -87,7 +97,7 @@ mutant() {
   if ! iverilog -g2012 -o "$T/sim" "hx_${mod}_tb.v" "$T/hx_$mod.v" $others 2>"$T/log"; then
     echo "MUTANT DID NOT BUILD: $what"; sed -n 1,3p "$T/log"; bad=1; return
   fi
-  if vvp -n "$T/sim" | grep -qE "^PASS|^AUDIO TB PASS"; then
+  if vvp -n "$T/sim" +failfast | grep -qE "^PASS|^AUDIO TB PASS"; then
     echo "NEGATIVE CONTROL MISSED: $what"; bad=1
   else
     echo "negative control caught: $what"
@@ -103,7 +113,7 @@ mutant_dac() {
   if ! iverilog -g2012 -o "$T/sim" hx_dac_tb.v "$T/hx_dac.v" 2>"$T/log"; then
     echo "MUTANT DID NOT BUILD: $what"; sed -n 1,3p "$T/log"; bad=1; return
   fi
-  if vvp -n "$T/sim" | grep -q "^DAC TB PASS"; then
+  if vvp -n "$T/sim" +failfast | grep -q "^DAC TB PASS"; then
     echo "NEGATIVE CONTROL MISSED: $what"; bad=1
   else
     echo "negative control caught: $what"
@@ -127,7 +137,7 @@ mutant_audio() {
   if ! iverilog -g2012 -o "$T/sim" hx_audio_tb.v "$T/$base" $others 2>"$T/log"; then
     echo "MUTANT DID NOT BUILD: $what"; sed -n 1,3p "$T/log"; bad=1; return
   fi
-  if vvp -n "$T/sim" | grep -q "^AUDIO TB PASS"; then
+  if vvp -n "$T/sim" +failfast | grep -q "^AUDIO TB PASS"; then
     echo "NEGATIVE CONTROL MISSED: $what"; bad=1
   else
     echo "negative control caught: $what"

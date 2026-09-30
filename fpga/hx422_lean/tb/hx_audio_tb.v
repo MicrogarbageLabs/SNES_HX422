@@ -120,11 +120,25 @@ module hx_audio_tb;
     end
   endtask
 
+  reg failfast = 1'b0;
+  initial failfast = $test$plusargs("failfast");
+
   task check(input [511:0] what, input integer got, input integer want);
     begin
       if (got !== want) begin
         $display("FAIL %0s: got %0d want %0d", what, got, want);
         fails = fails + 1;
+        //  A negative control only has to FAIL; once it has, simulating the
+        //  rest of the bench tells nobody anything. Without this a mutant
+        //  caught by the first check still ran all 3,100 frames, which is
+        //  what made a full sweep take hours: the cost of a control was the
+        //  whole bench regardless of where it was caught. The directed run
+        //  does not pass +failfast, so it still reports every failure at
+        //  once, which is what you want when something real breaks.
+        if (failfast) begin
+          $display("%0s FAIL: %0d", "AUDIO TB", fails);
+          $finish;
+        end
       end else $display("  ok  %0s = %0d", what, got);
     end
   endtask
@@ -231,10 +245,170 @@ module hx_audio_tb;
     for (k = 0; k < 8; k = k + 1) run_frame(gl, gr);
     check("silent past the end", gl, 0);
 
+    // ---- 3a. a chain plays its segments back to back ----
+    //  A streamed voice is a head from PSRAM then a ring the ARM fills, and
+    //  this is the seam that joins them. Tested with two LINEAR segments so
+    //  the expected output is exact: BASE_A ascends and BASE_B descends, so
+    //  a sample from the wrong segment, a repeated sample or a dropped one
+    //  at the seam all show up as a wrong number rather than as a glitch
+    //  somebody has to hear.
+    //
+    //  Segment 1 is committed first, because the trigger that commits
+    //  segment 0 also starts playback.
+    wr(24'h003C41, 8'h16);                   // channel 6, segment 1
+    wr(24'h003C30, BASE_B[7:0]);  wr(24'h003C31, BASE_B[15:8]);
+    wr(24'h003C32, BASE_B[23:16]);
+    wr(24'h003C33, 8'd40); wr(24'h003C34, 8'h00); wr(24'h003C35, 8'h00);
+    wr(24'h003C3E, 8'h00);                   // the last segment: no MORE
+    wr(24'h003C3F, 8'h02);                   // commit only, do not start
+
+    setup_ch(4'd6, BASE_A, 24'd40, 8'hFF, 8'hFF);   // selects channel 6, segment 0
+    wr(24'h003C3E, 8'h20);                   // MORE: another segment follows
+    start_sync;
+
+    bad = 0;
+    if (gl !== 16'sd1) begin
+      $display("FAIL chain first frame: got %0d want 1", gl);
+      bad = bad + 1;
+    end
+    for (k = 1; k < 40; k = k + 1) begin     // the rest of segment 0
+      run_frame(gl, gr);
+      expect_s = k[15:0] + 16'd1;
+      if (gl !== $signed(expect_s)) begin
+        if (bad < 5) $display("FAIL chain seg0 frame %0d: got %0d want %0d",
+                              k, gl, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    for (k = 0; k < 40; k = k + 1) begin     // segment 1, the descending ramp
+      run_frame(gl, gr);
+      expect_s = -(k[15:0] + 16'd1);
+      if (gl !== $signed(expect_s)) begin
+        if (bad < 5) $display("FAIL chain seg1 frame %0d: got %0d want %0d",
+                              k, gl, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    check("a chain plays both segments with no gap at the seam", bad, 0);
+
+    //  And the voice ends when the LAST segment ends, not the first.
+    repeat (20) run_frame(gl, gr);
+    rd(24'h003C48, v);
+    check("a chain releases only after its last segment", v[6], 0);
+
+    // ---- 3b. a ring segment never ends ----
+    //  The ARM keeps a ring filled and the voice plays out of it until the
+    //  game stops it. A ring that behaved like a linear span would release
+    //  itself after one lap, which is a music track that stops on its own.
+    //  A ring's size must be a power of two: the wrap is a mask, which is
+    //  what lets the offset keep counting absolute samples for the underrun
+    //  guard instead of being rewound every lap.
+    setup_ch(4'd7, BASE_A, 24'd32, 8'hFF, 8'hFF);
+    wr(24'h003C3E, 8'h10);                   // ring, no MORE
+    start_sync;
+    bad = 0;
+    for (k = 1; k < 96; k = k + 1) begin     // three laps of a 32-sample ring
+      run_frame(gl, gr);
+      expect_s = (k % 32) + 16'd1;
+      if (gl !== $signed(expect_s)) begin
+        if (bad < 5) $display("FAIL ring frame %0d: got %0d want %0d",
+                              k, gl, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    check("a ring wraps and keeps playing", bad, 0);
+    rd(24'h003C48, v);
+    check("a ring does not release itself", v[7], 1);
+    wr(24'h003C41, 8'd7); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
+    // ---- 3c. a starved ring is still a ring ----
+    //  In normal running the wrap keeps a ring's offset below its length,
+    //  so the guard that stops a ring ever being marked finished looks
+    //  redundant -- and a test of a healthy ring passes with it removed.
+    //  It earns its keep only here: a refill window that stays shut lets
+    //  the mixer run on, and the catch-up then moves the offset past the
+    //  length in one jump. Without the guard the voice is marked finished
+    //  and released, which is a music stream that stops on a lag frame.
+    setup_ch(4'd8, BASE_A, 24'd32, 8'hFF, 8'hFF);
+    wr(24'h003C3E, 8'h10);                   // ring
+    start_sync;
+    yield = 0;                               // starve it; the mixer runs on
+    repeat (200) run_frame(gl, gr);
+    yield = 1;
+    repeat (40) run_frame(gl, gr);           // let the filler catch up
+    rd(24'h003C49, v);
+    check("a starved ring is still playing", v[0], 1);
+    wr(24'h003C41, 8'd8); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
+    // ---- 3d. the underrun guard ----
+    //  A ring is only as good as the ARM keeping it filled. If the ARM
+    //  stalls and nothing stops the filler, the voice does not go quiet --
+    //  it reads on round the ring and replays the last few seconds of the
+    //  same track, which sounds like a stutter rather than like a fault and
+    //  is very hard to diagnose from the sofa. The guard makes a stalled
+    //  writer produce silence and count underruns instead.
+    setup_ch(4'd1, BASE_A, 24'd32, 8'hFF, 8'hFF);
+    wr(24'h003C3E, 8'h10);                   // ring
+    wr(24'h003C41, 8'd1);
+    wr(24'h003C5A, 8'd64); wr(24'h003C5B, 8'h00); wr(24'h003C5C, 8'h00);
+    start_sync;                              // 64 samples are available
+    repeat (40) run_frame(gl, gr);
+    rd(24'h003C48, v);
+    check("a guarded ring plays what the writer has written", v[1], 1);
+
+    //  Past the guard: the filler must stop, so the queue drains and the
+    //  voice goes silent. Not stale audio, and not a channel that quietly
+    //  releases itself either -- the stream is still live, just starved.
+    u0 = 0;
+    repeat (200) run_frame(gl, gr);
+    rd(24'h003C44, v); rd(24'h003C45, v2); u0 = {v2[7:0], v[7:0]};
+    check("silence once the filler reaches the guard", gl, 0);
+    check("underruns counted while the writer is stalled", (u0 != 0), 1);
+    rd(24'h003C48, v);
+    check("a starved guarded ring is still playing", v[1], 1);
+
+    //  The writer catches up and the voice comes back on its own.
+    wr(24'h003C41, 8'd1);
+    wr(24'h003C5A, 8'h00); wr(24'h003C5B, 8'h10); wr(24'h003C5C, 8'h00);
+    repeat (30) run_frame(gl, gr);
+    check("it comes back when the writer does", (gl != 0), 1);
+    wr(24'h003C41, 8'd1); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
+    // ---- 3e. the guard is a distance, and here is why that matters ----
+    //  Both counters wrap at 24 bits. A guard that reads numerically far
+    //  ahead of the read position -- more than half the range -- has in
+    //  fact wrapped and is BEHIND it, because no ring is eight million
+    //  samples deep. A plain "greater than" reads that as "plenty
+    //  available" and unblocks the filler at exactly the moment it should
+    //  block, once per wrap for as long as the track plays.
+    setup_ch(4'd2, BASE_A, 24'd32, 8'hFF, 8'hFF);
+    wr(24'h003C3E, 8'h10);                   // ring
+    wr(24'h003C41, 8'd2);
+    wr(24'h003C5A, 8'd64); wr(24'h003C5B, 8'h00); wr(24'h003C5C, 8'h00);
+    start_sync;
+    repeat (20) run_frame(gl, gr);
+    check("a guarded ring is audible before the wrap", (gl != 0), 1);
+
+    wr(24'h003C41, 8'd2);                    // a guard 2^23 + a bit ahead
+    wr(24'h003C5A, 8'h00); wr(24'h003C5B, 8'h01); wr(24'h003C5C, 8'h80);
+    repeat (200) run_frame(gl, gr);
+    check("a wrapped guard reads as behind, not as plenty", gl, 0);
+    wr(24'h003C41, 8'd2); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
     // ---- 4. the queue wraps: 512 samples deep, played well past that ----
     wr(24'h003C3F, 8'h00);                     // stop
     setup_ch(4'd3, BASE_A, 24'd1200, 8'hFF, 8'hFF);
     start_sync;
+    //  A DELTA, not the absolute count. The underrun counter is cumulative,
+    //  and the tests above deliberately starve a ring and stall a writer, so
+    //  reading it absolutely made this section quietly depend on running
+    //  before those -- it passed by position rather than by property. What
+    //  it means is "no underruns DURING the wrap", which is this.
+    rd(24'h003C44, v); rd(24'h003C45, v2); u0 = {v2[7:0], v[7:0]};
     bad = 0;
     if (gl !== 16'sd1) begin bad = bad + 1; $display("FAIL wrap start: %0d", gl); end
     for (k = 1; k < 1200; k = k + 1) begin
@@ -246,8 +420,8 @@ module hx_audio_tb;
       end
     end
     check("frames wrong across queue wraps", bad, 0);
-    rd(24'h003C44, v); rd(24'h003C45, v2);
-    check("underruns across wraps", {v2, v}, 0);
+    rd(24'h003C44, v); rd(24'h003C45, v2); u1 = {v2[7:0], v[7:0]};
+    check("underruns across wraps", u1 - u0, 0);
     wr(24'h003C3F, 8'h00);
 
     // ---- 5. pan: a channel panned hard reaches only that side ----
@@ -510,160 +684,6 @@ module hx_audio_tb;
     check("a reused channel is not released before the mixer reaches it",
           v[6], 1);
     wr(24'h003C41, 8'd6); wr(24'h003C3F, 8'h00);
-    repeat (4) run_frame(gl, gr);
-
-    // ---- 8e. a chain plays its segments back to back ----
-    //  A streamed voice is a head from PSRAM then a ring the ARM fills, and
-    //  this is the seam that joins them. Tested with two LINEAR segments so
-    //  the expected output is exact: BASE_A ascends and BASE_B descends, so
-    //  a sample from the wrong segment, a repeated sample or a dropped one
-    //  at the seam all show up as a wrong number rather than as a glitch
-    //  somebody has to hear.
-    //
-    //  Segment 1 is committed first, because the trigger that commits
-    //  segment 0 also starts playback.
-    wr(24'h003C41, 8'h16);                   // channel 6, segment 1
-    wr(24'h003C30, BASE_B[7:0]);  wr(24'h003C31, BASE_B[15:8]);
-    wr(24'h003C32, BASE_B[23:16]);
-    wr(24'h003C33, 8'd40); wr(24'h003C34, 8'h00); wr(24'h003C35, 8'h00);
-    wr(24'h003C3E, 8'h00);                   // the last segment: no MORE
-    wr(24'h003C3F, 8'h02);                   // commit only, do not start
-
-    setup_ch(4'd6, BASE_A, 24'd40, 8'hFF, 8'hFF);   // selects channel 6, segment 0
-    wr(24'h003C3E, 8'h20);                   // MORE: another segment follows
-    start_sync;
-
-    bad = 0;
-    if (gl !== 16'sd1) begin
-      $display("FAIL chain first frame: got %0d want 1", gl);
-      bad = bad + 1;
-    end
-    for (k = 1; k < 40; k = k + 1) begin     // the rest of segment 0
-      run_frame(gl, gr);
-      expect_s = k[15:0] + 16'd1;
-      if (gl !== $signed(expect_s)) begin
-        if (bad < 5) $display("FAIL chain seg0 frame %0d: got %0d want %0d",
-                              k, gl, $signed(expect_s));
-        bad = bad + 1;
-      end
-    end
-    for (k = 0; k < 40; k = k + 1) begin     // segment 1, the descending ramp
-      run_frame(gl, gr);
-      expect_s = -(k[15:0] + 16'd1);
-      if (gl !== $signed(expect_s)) begin
-        if (bad < 5) $display("FAIL chain seg1 frame %0d: got %0d want %0d",
-                              k, gl, $signed(expect_s));
-        bad = bad + 1;
-      end
-    end
-    check("a chain plays both segments with no gap at the seam", bad, 0);
-
-    //  And the voice ends when the LAST segment ends, not the first.
-    repeat (20) run_frame(gl, gr);
-    rd(24'h003C48, v);
-    check("a chain releases only after its last segment", v[6], 0);
-
-    // ---- 8f. a ring segment never ends ----
-    //  The ARM keeps a ring filled and the voice plays out of it until the
-    //  game stops it. A ring that behaved like a linear span would release
-    //  itself after one lap, which is a music track that stops on its own.
-    //  A ring's size must be a power of two: the wrap is a mask, which is
-    //  what lets the offset keep counting absolute samples for the underrun
-    //  guard instead of being rewound every lap.
-    setup_ch(4'd7, BASE_A, 24'd32, 8'hFF, 8'hFF);
-    wr(24'h003C3E, 8'h10);                   // ring, no MORE
-    start_sync;
-    bad = 0;
-    for (k = 1; k < 96; k = k + 1) begin     // three laps of a 32-sample ring
-      run_frame(gl, gr);
-      expect_s = (k % 32) + 16'd1;
-      if (gl !== $signed(expect_s)) begin
-        if (bad < 5) $display("FAIL ring frame %0d: got %0d want %0d",
-                              k, gl, $signed(expect_s));
-        bad = bad + 1;
-      end
-    end
-    check("a ring wraps and keeps playing", bad, 0);
-    rd(24'h003C48, v);
-    check("a ring does not release itself", v[7], 1);
-    wr(24'h003C41, 8'd7); wr(24'h003C3F, 8'h00);
-    repeat (4) run_frame(gl, gr);
-
-    // ---- 8g. a starved ring is still a ring ----
-    //  In normal running the wrap keeps a ring's offset below its length,
-    //  so the guard that stops a ring ever being marked finished looks
-    //  redundant -- and a test of a healthy ring passes with it removed.
-    //  It earns its keep only here: a refill window that stays shut lets
-    //  the mixer run on, and the catch-up then moves the offset past the
-    //  length in one jump. Without the guard the voice is marked finished
-    //  and released, which is a music stream that stops on a lag frame.
-    setup_ch(4'd8, BASE_A, 24'd32, 8'hFF, 8'hFF);
-    wr(24'h003C3E, 8'h10);                   // ring
-    start_sync;
-    yield = 0;                               // starve it; the mixer runs on
-    repeat (200) run_frame(gl, gr);
-    yield = 1;
-    repeat (40) run_frame(gl, gr);           // let the filler catch up
-    rd(24'h003C49, v);
-    check("a starved ring is still playing", v[0], 1);
-    wr(24'h003C41, 8'd8); wr(24'h003C3F, 8'h00);
-    repeat (4) run_frame(gl, gr);
-
-    // ---- 8h. the underrun guard ----
-    //  A ring is only as good as the ARM keeping it filled. If the ARM
-    //  stalls and nothing stops the filler, the voice does not go quiet --
-    //  it reads on round the ring and replays the last few seconds of the
-    //  same track, which sounds like a stutter rather than like a fault and
-    //  is very hard to diagnose from the sofa. The guard makes a stalled
-    //  writer produce silence and count underruns instead.
-    setup_ch(4'd1, BASE_A, 24'd32, 8'hFF, 8'hFF);
-    wr(24'h003C3E, 8'h10);                   // ring
-    wr(24'h003C41, 8'd1);
-    wr(24'h003C5A, 8'd64); wr(24'h003C5B, 8'h00); wr(24'h003C5C, 8'h00);
-    start_sync;                              // 64 samples are available
-    repeat (40) run_frame(gl, gr);
-    rd(24'h003C48, v);
-    check("a guarded ring plays what the writer has written", v[1], 1);
-
-    //  Past the guard: the filler must stop, so the queue drains and the
-    //  voice goes silent. Not stale audio, and not a channel that quietly
-    //  releases itself either -- the stream is still live, just starved.
-    u0 = 0;
-    repeat (200) run_frame(gl, gr);
-    rd(24'h003C44, v); rd(24'h003C45, v2); u0 = {v2[7:0], v[7:0]};
-    check("silence once the filler reaches the guard", gl, 0);
-    check("underruns counted while the writer is stalled", (u0 != 0), 1);
-    rd(24'h003C48, v);
-    check("a starved guarded ring is still playing", v[1], 1);
-
-    //  The writer catches up and the voice comes back on its own.
-    wr(24'h003C41, 8'd1);
-    wr(24'h003C5A, 8'h00); wr(24'h003C5B, 8'h10); wr(24'h003C5C, 8'h00);
-    repeat (30) run_frame(gl, gr);
-    check("it comes back when the writer does", (gl != 0), 1);
-    wr(24'h003C41, 8'd1); wr(24'h003C3F, 8'h00);
-    repeat (4) run_frame(gl, gr);
-
-    // ---- 8i. the guard is a distance, and here is why that matters ----
-    //  Both counters wrap at 24 bits. A guard that reads numerically far
-    //  ahead of the read position -- more than half the range -- has in
-    //  fact wrapped and is BEHIND it, because no ring is eight million
-    //  samples deep. A plain "greater than" reads that as "plenty
-    //  available" and unblocks the filler at exactly the moment it should
-    //  block, once per wrap for as long as the track plays.
-    setup_ch(4'd2, BASE_A, 24'd32, 8'hFF, 8'hFF);
-    wr(24'h003C3E, 8'h10);                   // ring
-    wr(24'h003C41, 8'd2);
-    wr(24'h003C5A, 8'd64); wr(24'h003C5B, 8'h00); wr(24'h003C5C, 8'h00);
-    start_sync;
-    repeat (20) run_frame(gl, gr);
-    check("a guarded ring is audible before the wrap", (gl != 0), 1);
-
-    wr(24'h003C41, 8'd2);                    // a guard 2^23 + a bit ahead
-    wr(24'h003C5A, 8'h00); wr(24'h003C5B, 8'h01); wr(24'h003C5C, 8'h80);
-    repeat (200) run_frame(gl, gr);
-    check("a wrapped guard reads as behind, not as plenty", gl, 0);
-    wr(24'h003C41, 8'd2); wr(24'h003C3F, 8'h00);
     repeat (4) run_frame(gl, gr);
 
     // ---- 8d. the deep queue earns its size, and the burst earns its length ----
