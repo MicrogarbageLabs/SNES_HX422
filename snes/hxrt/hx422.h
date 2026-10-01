@@ -359,6 +359,13 @@ void hx_stream_setup(u16 ch, u32 head, u32 head_len,
                      u16 vol, u16 pan_l, u16 pan_r);
 void hx_stream_guard(u16 ch, u32 written);
 
+/*  A streamed voice with no head, for when the ring is already filling.
+ *  Starting one on an EMPTY ring deadlocks -- the deferred start waits for
+ *  four queued samples and the guard will not let the filler fetch any
+ *  until the writer has published -- so let the ARM fill first.  */
+void hx_stream_ring_only(u16 ch, u32 ring, u32 ring_samples, u16 rate_hz,
+                         u16 vol, u16 pan_l, u16 pan_r);
+
 /* ---- the stream command block, $2B50 (T9) ----
  *  Posted, not called: the 65816 fills the block, bumps the sequence and
  *  carries on. Starting a stream needs no bus release, because nothing has

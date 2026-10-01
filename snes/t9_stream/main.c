@@ -151,11 +151,20 @@ static u16 check_arena(void) {
  */
 #define JOB_LEN 256
 
+/*  Read back through scratch at offset 1024, NOT offset 0. The job queue
+ *  lives at the bottom of scratch -- a count byte at 0 and 16-byte entries
+ *  from 16 -- so verifying into offset 0 overwrites the count with the test
+ *  pattern. That is what made the first cart run report 0040: the copies
+ *  were fine and the count had been clobbered by the check that was
+ *  reading them.  */
+#define VERIFY_AT 1024
+
 static u16 verify_psram(u32 at, u8 want) {
     u16 i, bad = 0;
-    for (i = 0; i < JOB_LEN; i++) HX_SCRATCH_MEM[i] = 0xEE;
-    hx_copy(HX_SCRATCH, 0UL, HX_PSRAM, at, JOB_LEN);
-    for (i = 0; i < JOB_LEN; i++) if (HX_SCRATCH_MEM[i] != want) bad++;
+    for (i = 0; i < JOB_LEN; i++) HX_SCRATCH_MEM[VERIFY_AT + i] = 0xEE;
+    hx_copy(HX_SCRATCH, (u32)VERIFY_AT, HX_PSRAM, at, JOB_LEN);
+    for (i = 0; i < JOB_LEN; i++)
+        if (HX_SCRATCH_MEM[VERIFY_AT + i] != want) bad++;
     return bad;
 }
 
@@ -232,9 +241,9 @@ int main(void) {
     u16 pressed, raw, raw_prev = 0;
     u16 a_bad = 0, j_bad = 0, s_bad = 0;
     u16 streaming = 0;
-    u32 head0, head1, ring0, ring1;
+    u32 ring0, ring1;
     u32 t_start = 0, pos0_prev = 0, pos1_prev = 0;
-    u16 kbs = 0, secs = 0, worst = 0xFFFF;
+    u16 kbs = 0, secs = 0, worst = 0xFFFF, prime = 0;
     hx_arena arena;
 
     tm_setup();
@@ -250,11 +259,17 @@ int main(void) {
 
     /*  The console mutes cartridge audio until the APU's DSP is running,
      *  so without this everything else works perfectly and silently --
-     *  which is exactly what the first cart run showed: 280 KB/s flowing
-     *  into no sound at all. The HX-421 learned this once already.  */
+     *  which is what the first cart run showed: 280 KB/s flowing into no
+     *  sound at all. The HX-421 learned this once already.
+     *
+     *  Printed with tm_print, NOT blanked_print. blanked_print ends by
+     *  setting INIDISP to 0x0F, which turns the screen ON -- so using it
+     *  before tm_screen_on() means every plain tm_print after it writes
+     *  VRAM while the screen is live, and those writes are simply dropped.
+     *  That cost most of this ROM's labels on the second cart run.  */
     tm_print(1, 3, "WAKING THE APU");
     hx_apu_init();
-    blanked_print(1, 3, "APU AWAKE     ");
+    tm_print(1, 3, "APU AWAKE     ");
 
     hx_audio_reset();
     hx_mix_headroom(2);
@@ -281,8 +296,6 @@ int main(void) {
     hx_arena_init(&arena, ARENA_BASE, ARENA_SIZE);
     ring0 = hx_arena_alloc(&arena, RING_SAMPLES * 2);
     ring1 = hx_arena_alloc(&arena, RING_SAMPLES * 2);
-    head0 = hx_arena_alloc(&arena, HEAD_SAMPLES * 2);
-    head1 = hx_arena_alloc(&arena, HEAD_SAMPLES * 2);
 
     tm_screen_on();
 
@@ -299,22 +312,27 @@ int main(void) {
         }
 
         if ((pressed & PAD_A) && !streaming) {
-            /*  Heads first, as ordinary file reads, so both voices have
-             *  something to play while the ARM opens the file.  */
-            if (hx_load(MUSIC_PATH, head0, HEAD_SAMPLES * 2) <= 0x20) {
-                hx_stream_setup(0, head0, HEAD_SAMPLES,
-                                ring0, RING_SAMPLES, SND_RATE, 0xFF, 0xFF, 0x00);
-                hx_stream_setup(1, head1, HEAD_SAMPLES,
-                                ring1, RING_SAMPLES, SND_RATE, 0xFF, 0x00, 0xFF);
-                hx_music(0, 0, MUSIC_PATH, 0UL, 0x400000UL, 0,
-                         ring0, RING_LOG2, BLOCK_BYTES, BLOCK_BYTES * 2, 1, 0);
-                hx_music(1, 1, MUSIC_PATH, BLOCK_BYTES, 0x400000UL, 0,
-                         ring1, RING_LOG2, BLOCK_BYTES, BLOCK_BYTES * 2, 1, 0);
-                streaming = 1;
-                t_start   = hx_ticks();
-                pos0_prev = 0; pos1_prev = 0;
-                secs = 0; kbs = 0; worst = 0xFFFF;
-            }
+            /*  No heads. A head has to hold THIS lane's samples contiguously,
+             *  and in a block-interleaved file the first 22 KB is alternating
+             *  left and right -- so loading it raw gives each voice the other
+             *  lane's audio every other block. De-interleaving a head on the
+             *  65816 would be real work for no benefit here, because a head
+             *  exists only to cover the ARM's file-open latency.
+             *
+             *  So: let the ARM fill the rings first, then start the voices
+             *  straight on the rings. The cost is a fraction of a second of
+             *  silence at the start, which at 280 KB/s into a 1.49 s ring is
+             *  nothing. A shipping game that wants instant music bakes a
+             *  separate mono head per lane, which mkaudio can emit.  */
+            hx_music(0, 0, MUSIC_PATH, 0UL, 0x400000UL, 0,
+                     ring0, RING_LOG2, BLOCK_BYTES, BLOCK_BYTES * 2, 1, 0);
+            hx_music(1, 1, MUSIC_PATH, BLOCK_BYTES, 0x400000UL, 0,
+                     ring1, RING_LOG2, BLOCK_BYTES, BLOCK_BYTES * 2, 1, 0);
+            streaming = 1;
+            prime     = 40;              /* frames to let the rings fill */
+            t_start   = hx_ticks();
+            pos0_prev = 0; pos1_prev = 0;
+            secs = 0; kbs = 0; worst = 0xFFFF;
         }
         if ((pressed & PAD_B) && streaming) {
             hx_music_stop(0);
@@ -333,6 +351,19 @@ int main(void) {
         /*  The relay has to run every frame or the ARM never learns how far
          *  the core has read and stops refilling.  */
         if (streaming) hx_stream_pump();
+
+        /*  Once the rings hold something, start both voices on them. Doing
+         *  it the other way round deadlocks: a voice started on an empty
+         *  ring waits for four queued samples, and the guard -- still zero
+         *  until the ARM publishes -- will not let the filler fetch any.  */
+        if (streaming && prime) {
+            if (--prime == 0) {
+                hx_stream_ring_only(0, ring0, RING_SAMPLES, SND_RATE,
+                                    0xFF, 0xFF, 0x00);
+                hx_stream_ring_only(1, ring1, RING_SAMPLES, SND_RATE,
+                                    0xFF, 0x00, 0xFF);
+            }
+        }
 
         frame_count++;
         if ((frame_count & 31) == 0) {

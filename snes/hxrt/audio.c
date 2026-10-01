@@ -271,3 +271,35 @@ void hx_music_loop(u16 ch, u32 intro, u32 intro_len,
     A_FLAGS = 0x20;                      /* MORE: the body follows */
     A_TRIG  = 1;
 }
+
+/*  A streamed voice with no head: segment 0 IS the ring.
+ *
+ *  For when the ring is already being filled. Start a voice on an EMPTY
+ *  ring and it deadlocks: the deferred start waits for four queued
+ *  samples, and the guard -- zero until the writer publishes -- will not
+ *  let the filler fetch any. So fill first, then call this.
+ *
+ *  ring_samples must be a power of two, and the guard only applies to
+ *  channels 0-3.  */
+void hx_stream_ring_only(u16 ch, u32 ring, u32 ring_samples, u16 rate_hz,
+                         u16 vol, u16 pan_l, u16 pan_r) {
+    u16 step = step_for(rate_hz);
+
+    A_CHSEL = (u8)ch;                    /* segment 0 */
+    A_SRC_L = (u8)ring;
+    A_SRC_M = (u8)(ring >> 8);
+    A_SRC_H = (u8)(ring >> 16);
+    A_LEN_L = (u8)ring_samples;
+    A_LEN_M = (u8)(ring_samples >> 8);
+    A_LEN_H = (u8)(ring_samples >> 16);
+    A_STEP0 = 0;
+    A_STEP1 = 0;
+    A_STEP2 = (u8)step;
+    A_STEP3 = (u8)(step >> 8);
+    A_STEPI = 0;
+    A_VOL   = (u8)vol;
+    A_PANL  = (u8)pan_l;
+    A_PANR  = (u8)pan_r;
+    A_FLAGS = 0x10;                      /* RING: wraps by mask, guarded */
+    A_TRIG  = 1;
+}
