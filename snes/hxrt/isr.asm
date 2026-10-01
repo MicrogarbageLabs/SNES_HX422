@@ -334,6 +334,13 @@ hx_isr_jobwait:
         lda #1
         sta.l hx_jobs_stuck              ; never finished: say so, do not hang
 hx_isr_jobdone:
+        ; The list has run, so it is no longer posted. Without this the
+        ; count stays and the next hx_jobs_at_vblank runs the SAME copies
+        ; again -- found on the cart, where the T9 ROM checks the queue is
+        ; empty afterwards and it was not. The count is the first byte of
+        ; scratch, which is fabric and writable from here.
+        lda #0
+        sta.l $003400
         rep #$20
 .accu 16
         lda.l HX_REG_TICKS

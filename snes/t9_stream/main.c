@@ -248,6 +248,14 @@ int main(void) {
     tm_print(1, 2, "CORE REV");
     tm_dec2(10, 2, hx_core_rev);
 
+    /*  The console mutes cartridge audio until the APU's DSP is running,
+     *  so without this everything else works perfectly and silently --
+     *  which is exactly what the first cart run showed: 280 KB/s flowing
+     *  into no sound at all. The HX-421 learned this once already.  */
+    tm_print(1, 3, "WAKING THE APU");
+    hx_apu_init();
+    blanked_print(1, 3, "APU AWAKE     ");
+
     hx_audio_reset();
     hx_mix_headroom(2);
     hx_mix_enable(1);

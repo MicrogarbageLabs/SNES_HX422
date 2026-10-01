@@ -224,6 +224,8 @@ u16  hx_engine_busy(void);
 
 void hx_jobs_clear(void);                  /* drop anything posted but not run */
 u16  hx_jobs_posted(void);                 /* entries waiting in the queue */
+/*  The handler zeroes the count once the walk completes, so "posted" means
+ *  waiting to run and a list is never run twice.  */
 u16  hx_job_copy(u16 dst_space, u32 dst, u16 src_space, u32 src, u16 len);
 u16  hx_job_fill(u16 dst_space, u32 dst, u16 value, u16 len);  /* 0 = queue full */
 void hx_jobs_at_vblank(void);              /* run the posted list next vblank */
