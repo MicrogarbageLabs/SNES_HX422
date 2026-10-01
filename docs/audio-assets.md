@@ -35,6 +35,19 @@ plus an index. That is also the right place to enforce the rules the hardware im
 leaving them to be discovered on the cart: resample, de-interleave, round ring sizes up to a power
 of two, and record rate, length and loop points.
 
+`tools/mkaudio.c` is that tool. It reads a PCM WAV (walking the chunks, rather than assuming data
+starts at byte 44 — plenty of encoders put a LIST chunk in front and the naive version bakes
+metadata as audio), resamples, and writes mono or block-interleaved stereo. It prints the `hx_music`
+numbers including span and stride, so they never have to be worked out by hand.
+
+It will also generate a file from nothing, which is how the T9 test signal is made:
+
+    mkaudio -o t9music.raw -tone 440,660 -secs 30 -r 44100 -b 4096
+
+A different frequency per lane is deliberate. On the cart a mis-split block then sounds wrong rather
+than merely odd, and a lane aliased onto the other gives the same pitch in both ears instead of two
+— both failures become audible rather than subtle.
+
 **Still to decide:** whether the index is one file loaded at boot, or a small header on each asset.
 One index is a single read and lets the game look assets up by ID; per-asset headers are easier to
 regenerate when one sound changes. Given how much the SD latency work cost, the single index looks
