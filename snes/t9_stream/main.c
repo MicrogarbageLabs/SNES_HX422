@@ -290,6 +290,17 @@ int main(void) {
     tm_print(1, 12, "  SECONDS");
     tm_print(1, 13, "  UNDERRUNS");
     tm_print(1, 14, "  ARM STATUS");
+    /*  Where "no sound" actually breaks. Each of these fails differently:
+     *    PLAYING 0      the voices never started -- look at the guard
+     *    RENDERS 0      the DAC never ticked the mixer, so nothing is mixed
+     *    MIX OUT 0      mixing, but silence in: queues empty or volume lost
+     *    GUARD   0      the ARM published nothing, so the filler is blocked
+     *  Without them, silence is one symptom with four causes.  */
+    tm_print(1, 18, "PLAYING");
+    tm_print(1, 19, "RENDERS");
+    tm_print(1, 20, "MIX OUT L");
+    tm_print(1, 21, "GUARD CH0");
+    tm_print(1, 22, "RDPOS CH0");
     tm_print(1, 16, "A START  B STOP  X RECHECK");
 
     /* ---- the stream's memory, from the arena the checks just validated ---- */
@@ -403,6 +414,17 @@ int main(void) {
             blanked_dec5(13, 12, secs);
             blanked_hex16(13, 13, HX_MIX_UNDERRUNS);
             blanked_hex16(13, 14, hx_music_done() ? hx_music_status : 0xFFFF);
+
+            blanked_hex16(13, 18, HX_MIX_PLAYING);
+            blanked_hex16(13, 19, HX_MIX_RENDERS);
+            blanked_hex16(13, 20, HX_MIX_OUT_L);
+            {   /*  What the ARM has published for channel 0, straight out of
+                 *  the mailbox, so a stalled relay is visible as a figure
+                 *  that never moves.  */
+                volatile u8 *r = HX_RELAY(0);
+                blanked_hex16(13, 21, (u16)((u32)r[0] | ((u32)r[1] << 8)));
+                blanked_hex16(13, 22, (u16)read_pos(0));
+            }
         }
     }
     return 0;
