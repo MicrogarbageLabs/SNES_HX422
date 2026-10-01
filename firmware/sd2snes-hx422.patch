@@ -1,6 +1,18 @@
+diff -ruN a/src/Makefile b/src/Makefile
+--- a/src/Makefile	2026-06-19 08:15:24.000000000 -0400
++++ b/src/Makefile	2026-10-01 12:59:14.777786200 -0400
+@@ -76,7 +76,7 @@
+ include version.mk
+ 
+ # List C source files here. (C dependencies are automatically generated.)
+-SRC  = main.c ff.c ccsbcs.c
++SRC  = main.c ff.c ccsbcs.c hx422_stream.c
+ SRC += printf.c fileops.c fpga.c fpga_spi.c snes.c smc.c
+ SRC += memory.c filetypes.c faulthandler.c sort.c crc32.c cic.c
+ SRC += cli.c ymodem.c rle.c msu1.c crc16.c sysinfo.c
 diff -ruN a/src/fpga.h b/src/fpga.h
 --- a/src/fpga.h	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/fpga.h	2026-09-27 08:30:02.804209100 -0400
++++ b/src/fpga.h	2026-10-01 12:59:14.490990500 -0400
 @@ -45,6 +45,9 @@
  
  #define FPGA_CX4 ((const uint8_t*)"/sd2snes/fpga_cx4." FPGA_CONF_EXT)
@@ -13,8 +25,16 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-09-27 08:30:12.886450000 -0400
-@@ -54,6 +54,422 @@
++++ b/src/main.c	2026-10-01 12:59:14.685299400 -0400
+@@ -14,6 +14,7 @@
+ #include "fpga_spi.h"
+ #include "filetypes.h"
+ #include "memory.h"
++#include "hx422_stream.h"
+ #include "snes.h"
+ #include "led.h"
+ #include "sort.h"
+@@ -54,6 +55,609 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -105,6 +125,111 @@ diff -ruN a/src/main.c b/src/main.c
 +  snescmd_writebyte(val & 0xff, addr);
 +  snescmd_writebyte((val >> 8) & 0xff, addr + 1);
 +  snescmd_writebyte((val >> 16) & 0xff, addr + 2);
++}
++
++/* ---- streaming (T9) ------------------------------------------------------
++ *  The 65816 posts a request at $2B50 and carries on; nothing here blocks
++ *  it. The arbiter in hx422_stream.c decides which ring to top up, and the
++ *  three seams below do the moving.
++ *
++ *  The refill CANNOT use the bus-seizing SD DMA that hx_op_read uses:
++ *  streaming happens during gameplay with the 65816 executing from PSRAM,
++ *  and taking the bus under it kills the CPU (T6). So it bounces through
++ *  SRAM -- f_read here, then sram_writeblock, whose writes go through the
++ *  FPGA slot arbiter and are safe while the SNES runs.
++ *
++ *  The guard and the filler position go through the 65816, not straight to
++ *  the audio registers: hx_audio is on the SNES bus only and there is no MCU
++ *  port into it. The mailbox at $2BA0 is the crossing point, and
++ *  hx_stream_pump() on the 65816 side moves both values once a frame.
++ */
++#define HX_STRM_BLOCK  0x2b50
++#define HX_S_SEQ       (HX_STRM_BLOCK + 0)
++#define HX_S_OP        (HX_STRM_BLOCK + 1)
++#define HX_S_ACK       (HX_STRM_BLOCK + 2)
++#define HX_S_STATUS    (HX_STRM_BLOCK + 3)
++#define HX_S_SLOT      (HX_STRM_BLOCK + 4)
++#define HX_S_CHAN      (HX_STRM_BLOCK + 5)
++#define HX_S_FLAGS     (HX_STRM_BLOCK + 6)
++#define HX_S_PRIO      (HX_STRM_BLOCK + 7)
++#define HX_S_RLOG2     (HX_STRM_BLOCK + 8)
++#define HX_S_RBASE     (HX_STRM_BLOCK + 9)
++#define HX_S_DOFF      (HX_STRM_BLOCK + 12)
++#define HX_S_DLEN      (HX_STRM_BLOCK + 15)
++#define HX_S_LOOP      (HX_STRM_BLOCK + 18)
++#define HX_S_SPAN      (HX_STRM_BLOCK + 21)
++#define HX_S_STRIDE    (HX_STRM_BLOCK + 23)
++#define HX_S_PATH      (HX_STRM_BLOCK + 32)
++
++#define HX_RELAY_BASE  0x2ba0
++#define HX_RELAY(ch)   (HX_RELAY_BASE + (ch) * 8)
++
++#define HX_SOP_START   1
++#define HX_SOP_STOP    2
++#define HX_SOP_ALLOFF  3
++
++static Hx422StreamArb hx_arb;
++static FIL      hx_sfil[HX422_STREAM_MAX];
++static uint8_t  hx_sfil_open[HX422_STREAM_MAX];
++static uint8_t  hx_strm_seq;
++static int      hx_strm_inited;
++
++/*  Seam 1: move bytes from the card into a PSRAM ring, through SRAM.  */
++static int hx_stream_offload(void *ctx, int slot, uint32_t dst,
++                             uint32_t src, uint32_t bytes) {
++  FIL *fp;
++  UINT n, br;
++  uint32_t done = 0;
++  (void)ctx;
++
++  if (slot < 0 || slot >= HX422_STREAM_MAX || !hx_sfil_open[slot]) return 1;
++  fp = &hx_sfil[slot];
++
++  if (f_lseek(fp, src) != FR_OK) return 1;
++  while (done < bytes) {
++    n = (bytes - done > sizeof(hx_buf)) ? sizeof(hx_buf) : (UINT)(bytes - done);
++    if (f_read(fp, hx_buf, n, &br) != FR_OK) return 1;
++    if (br == 0) break;
++    sram_writeblock(hx_buf, dst + done, br);
++    done += br;
++    if (br < n) break;
++  }
++  /*  A short move is not a failure to retry: the arbiter was told how much
++   *  it could have, and less than that means the file ended there. Saying
++   *  busy would have it ask again for ever.  */
++  return (done == 0) ? 1 : 0;
++}
++
++/*  Seam 2: how far the core has read, as the 65816 last published it.  */
++static uint32_t hx_stream_read_samples(void *ctx, int chan) {
++  (void)ctx;
++  return hx_rd24(HX_RELAY(chan) + 4);
++}
++
++/*  Seam 3: publish how far we have written, for the 65816 to hand on. The
++ *  sequence goes odd first and even after, so a 65816 read landing mid-write
++ *  can tell it caught one and come back next frame. A torn 24-bit value that
++ *  read HIGH would let the core take samples still in flight from the card.
++ */
++static void hx_stream_publish(void *ctx, int chan, uint32_t written) {
++  uint16_t base = HX_RELAY(chan);
++  uint8_t sq = snescmd_readbyte(base + 3);
++  (void)ctx;
++  snescmd_writebyte(sq | 1, base + 3);
++  hx_wr24(written, base);
++  snescmd_writebyte((sq | 1) + 1, base + 3);
++}
++
++static const Hx422StreamPlat hx_stream_plat = {
++  NULL, hx_stream_offload, hx_stream_read_samples, hx_stream_publish
++};
++
++static void hx_stream_closeall(void) {
++  int i;
++  for (i = 0; i < HX422_STREAM_MAX; i++) {
++    if (hx_sfil_open[i]) { f_close(&hx_sfil[i]); hx_sfil_open[i] = 0; }
++    hx422_stream_stop(&hx_arb, i);
++  }
 +}
 +
 +static void hx_wr32(uint32_t val, uint16_t addr) {
@@ -335,6 +460,77 @@ diff -ruN a/src/main.c b/src/main.c
 +  return status;
 +}
 +
++/*  The posted stream request at $2B50. A changed sequence means the block is
++ *  complete, which is why the 65816 writes the sequence last.  */
++static void hx422_stream_cmd(void) {
++  uint8_t seq = snescmd_readbyte(HX_S_SEQ);
++  uint8_t op, slot, chan, status = 0;
++  uint32_t rbase, doff, dlen, loop;
++  uint16_t span, stride;
++  int rc, i;
++
++  if (seq == hx_strm_seq) return;
++  hx_strm_seq = seq;
++  op = snescmd_readbyte(HX_S_OP);
++
++  if (op == HX_SOP_ALLOFF) {
++    hx_stream_closeall();
++  } else if (op == HX_SOP_STOP) {
++    slot = snescmd_readbyte(HX_S_SLOT);
++    if (slot < HX422_STREAM_MAX) {
++      hx422_stream_stop(&hx_arb, slot);
++      if (hx_sfil_open[slot]) { f_close(&hx_sfil[slot]); hx_sfil_open[slot] = 0; }
++    } else status = 0xF0;
++  } else if (op == HX_SOP_START) {
++    slot = snescmd_readbyte(HX_S_SLOT);
++    chan = snescmd_readbyte(HX_S_CHAN);
++    if (slot >= HX422_STREAM_MAX) {
++      status = 0xF0;
++    } else {
++      for (i = 0; i < 47; i++) {
++        hx_path[i] = snescmd_readbyte(HX_S_PATH + i);
++        if (!hx_path[i]) break;
++      }
++      hx_path[47] = 0;
++
++      if (hx_sfil_open[slot]) { f_close(&hx_sfil[slot]); hx_sfil_open[slot] = 0; }
++      if (f_open(&hx_sfil[slot], (char *)hx_path, FA_READ) != FR_OK) {
++        status = 0xF1;
++      } else {
++        hx_sfil_open[slot] = 1;
++        rbase  = hx_rd24(HX_S_RBASE);
++        doff   = hx_rd24(HX_S_DOFF);
++        dlen   = hx_rd24(HX_S_DLEN);
++        loop   = hx_rd24(HX_S_LOOP);
++        span   = snescmd_readbyte(HX_S_SPAN)
++               | (snescmd_readbyte(HX_S_SPAN + 1) << 8);
++        stride = snescmd_readbyte(HX_S_STRIDE)
++               | (snescmd_readbyte(HX_S_STRIDE + 1) << 8);
++
++        rc = hx422_stream_start(&hx_arb, slot, chan, rbase,
++                                1u << snescmd_readbyte(HX_S_RLOG2),
++                                doff, dlen, loop, span, stride,
++                                snescmd_readbyte(HX_S_FLAGS) & 1,
++                                snescmd_readbyte(HX_S_PRIO));
++        if (rc != 0) {
++          /*  Pass the arbiter own refusal code back rather than a generic
++           *  failure: the difference between "ring is not a power of two"
++           *  and "loop point past the data" is the difference between a
++           *  five-minute fix and an afternoon.  */
++          status = (uint8_t)(0x80 | (-rc));
++          f_close(&hx_sfil[slot]);
++          hx_sfil_open[slot] = 0;
++        }
++      }
++    }
++  } else {
++    status = 0xF2;
++  }
++
++  snescmd_writebyte(status, HX_S_STATUS);
++  snescmd_writebyte(seq, HX_S_ACK);
++}
++
 +static void hx422_service(void) {
 +  uint8_t seq, op, status;
 +  uint16_t payload, reply;
@@ -344,9 +540,20 @@ diff -ruN a/src/main.c b/src/main.c
 +     * game left open, and forget the sequence — the next game starts its
 +     * own, and a reconfigured FPGA hands it a zeroed block */
 +    if (hx_fil_open[0] | hx_fil_open[1]) hx_close_all();
++    if (hx_strm_inited) { hx_stream_closeall(); hx_strm_seq = 0; }
 +    hx_seq_valid = 0;
 +    return;
 +  }
++
++  if (!hx_strm_inited) {
++    /*  4 KB a service call. The bounce path real rate is unmeasured and
++     *  in-game stereo music needs about 265 KB/s, so this is a number to
++     *  measure from rather than a considered choice.  */
++    hx422_stream_arb_init(&hx_arb, &hx_stream_plat, 4096);
++    hx_strm_inited = 1;
++  }
++  hx422_stream_cmd();
++  hx422_stream_service(&hx_arb);
 +
 +  seq = snescmd_readbyte(HX_CMD_BLOCK + 0);
 +  op = snescmd_readbyte(HX_CMD_BLOCK + 1);
@@ -437,7 +644,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +897,20 @@
+@@ -481,12 +1085,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
@@ -461,7 +668,7 @@ diff -ruN a/src/main.c b/src/main.c
        if (usbint_server_reset()) continue;
 diff -ruN a/src/memory.c b/src/memory.c
 --- a/src/memory.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/memory.c	2026-09-27 08:30:02.806196600 -0400
++++ b/src/memory.c	2026-10-01 12:59:14.491995100 -0400
 @@ -549,11 +549,17 @@
  }
  
@@ -486,7 +693,7 @@ diff -ruN a/src/memory.c b/src/memory.c
    fpga_reset_srtc_state();
 diff -ruN a/src/smc.c b/src/smc.c
 --- a/src/smc.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/smc.c	2026-09-27 08:30:02.805203100 -0400
++++ b/src/smc.c	2026-10-01 12:59:14.491995100 -0400
 @@ -78,6 +78,7 @@
    props->has_sa1 = 0;
    props->has_sdd1 = 0;
@@ -526,7 +733,7 @@ diff -ruN a/src/smc.c b/src/smc.c
          props->fpga_conf = FPGA_DSP;
 diff -ruN a/src/smc.h b/src/smc.h
 --- a/src/smc.h	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/smc.h	2026-09-27 08:30:02.805203100 -0400
++++ b/src/smc.h	2026-10-01 12:59:14.492986600 -0400
 @@ -88,6 +88,7 @@
    uint8_t has_sdd1;           /* S-DD1 presence flag */
    uint8_t has_spc7110;        /* SPC7110 presence flag */

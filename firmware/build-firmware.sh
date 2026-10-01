@@ -53,6 +53,12 @@ echo "=== apply sd2snes-hx422.patch ==="
 ( cd "$out" && GIT_CEILING_DIRECTORIES="$(cygpath -m "$repo/build")" \
     git -c core.autocrlf=false apply -v "$(cygpath -m "$here/sd2snes-hx422.patch")" )
 
+echo "=== our own firmware sources into the build tree ==="
+# The stream arbiter is OURS, not a patch against stock, so it is versioned in
+# firmware/audio/ and copied in. Keeping it out of the patch means it can be
+# host-tested (tools/hx422_stream_test.c) without a firmware tree at all.
+cp "$here/audio/hx422_stream.c" "$here/audio/hx422_stream.h" "$out/src/"
+
 echo "=== host helpers (bin2c for cfgware, genhdr for the firmware header) ==="
 gcc -O2 -o "$out/utils/bin2c" "$out/utils/bin2c.c"
 gcc -O2 -o "$out/src/utils/genhdr" "$out/src/utils/genhdr.c"
