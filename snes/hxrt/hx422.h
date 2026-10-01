@@ -418,6 +418,42 @@ void hx_music_stop_all(void);
 u16  hx_music_done(void);
 extern u8 hx_music_status;
 
+/* ---- the stream relay, $2BA0 (T9) ----
+ *  The ARM cannot reach the audio registers. hx_audio is wired to the SNES
+ *  bus only -- there is no MCU port into it -- so the ARM can neither write
+ *  the underrun guard at $3C5A nor read the filler position at $3C60, which
+ *  are the two things its arbiter needs.
+ *
+ *  Rather than add an MCU port to the audio block, which costs logic in a
+ *  core already at 57%, the 65816 brokers it. That also fits the division
+ *  of labour everywhere else here: the 65816 owns memory and policy, the
+ *  ARM holds no state. Both sides can reach the snescmd BRAM, so it is the
+ *  mailbox, and hx_stream_pump() moves values across once a frame.
+ *
+ *  The cost is a frame of latency each way. The guard reaches the core up
+ *  to 16.7 ms late, so the core is held slightly further back than it needs
+ *  to be; the position reaches the ARM up to 16.7 ms stale, so it refills
+ *  slightly conservatively. Against a ring holding seconds of audio neither
+ *  matters.
+ *
+ *  Per channel, at $2BA0 + chan*8:
+ *      +0..2  guard: samples written, ARM -> 65816
+ *      +3     sequence, bumped before and after the write: odd means a
+ *             write is in flight and the value must not be trusted yet
+ *      +4..6  filler position, 65816 -> ARM
+ */
+#define HX_RELAY_BASE  0x002BA0
+#define HX_RELAY(ch)   ((volatile u8 *)(HX_RELAY_BASE + (ch) * 8))
+
+/*  Move the guard and the position across, for every channel that has a
+ *  stream running. Call once a frame from the main loop.
+ *
+ *  It touches ONLY channels with a live stream. Writing the guard for a
+ *  channel that has none would arm its guard, and an armed guard with
+ *  nothing publishing to it stops that channel's ring dead -- which would
+ *  silence a resident loop sharing the channel.  */
+void hx_stream_pump(void);
+
 /*  Music resident in PSRAM: an intro played once, then a body repeating for
  *  ever, both joins seamless and neither the 65816 nor the ARM involved.
  *  body_len may be ANY length -- unlike a streamed ring, which wraps by mask
@@ -431,6 +467,11 @@ void hx_music_loop(u16 ch, u32 intro, u32 intro_len,
                    u16 vol, u16 pan_l, u16 pan_r);
 void hx_stream_stop(u16 ch);
 
+#define HX_MIX_CHSEL     (*(volatile u8  *)0x003C41)
+#define HX_MIX_RDPOS_L   (*(volatile u8  *)0x003C60)
+#define HX_MIX_RDPOS_M   (*(volatile u8  *)0x003C61)
+#define HX_MIX_RDPOS_H   (*(volatile u8  *)0x003C62)
+#define HX_MIX_RDVALID   (*(volatile u8  *)0x003C63)
 #define HX_MIX_GUARD_L   (*(volatile u8  *)0x003C5A)
 #define HX_MIX_GUARD_M   (*(volatile u8  *)0x003C5B)
 #define HX_MIX_GUARD_H   (*(volatile u8  *)0x003C5C)

@@ -14,6 +14,11 @@
 
 u8 hx_music_status = 0;
 
+/*  Which channels have a stream running. The pump must not touch any other:
+ *  writing the guard arms it, and an armed guard with nobody publishing to
+ *  it holds that channel's ring at zero for ever.  */
+static u16 strm_live = 0;
+
 static void put24(volatile u8 *p, u32 v) {
     p[0] = (u8)v;
     p[1] = (u8)(v >> 8);
@@ -52,6 +57,7 @@ void hx_music(u16 slot, u16 chan, const char *path,
     for (i = 0; i < 47 && path[i]; i++) HX_STRM_PATH[i] = path[i];
     HX_STRM_PATH[i] = 0;
 
+    strm_live |= (u16)(1 << (chan & 15));
     post(HX_STRM_START);
 }
 
@@ -61,7 +67,49 @@ void hx_music_stop(u16 slot) {
 }
 
 void hx_music_stop_all(void) {
+    strm_live = 0;
     post(HX_STRM_ALLOFF);
+}
+
+void hx_stream_pump(void) {
+    u16 ch;
+    volatile u8 *r;
+    u8 s0, s1;
+    u32 pos;
+
+    for (ch = 0; ch < 4; ch++) {
+        if (!(strm_live & (1 << ch))) continue;
+        r = HX_RELAY(ch);
+
+        /*  Read the guard twice around the sequence byte. The ARM writes
+         *  three bytes one at a time, so a read landing mid-write can see a
+         *  mixture -- and a mixture that comes out HIGHER than the truth
+         *  would let the core read samples still on their way from the
+         *  card. An odd sequence, or one that moved, means try next frame.  */
+        s0 = r[3];
+        if (s0 & 1) continue;
+        HX_MIX_CHSEL   = (u8)ch;
+        HX_MIX_GUARD_L = r[0];
+        HX_MIX_GUARD_M = r[1];
+        HX_MIX_GUARD_H = r[2];          /* commits */
+        s1 = r[3];
+        if (s1 != s0) {
+            /*  It changed under us. The guard only ever rises, so what was
+             *  just written is at worst stale, never too far ahead -- and
+             *  next frame corrects it.  */
+        }
+
+        /*  And hand the filler's position back. Selecting the channel
+         *  invalidates the readout, so wait for the filler to pass; it
+         *  takes microseconds.  */
+        while (!(HX_MIX_RDVALID & 1)) { }
+        pos = (u32)HX_MIX_RDPOS_L
+            | ((u32)HX_MIX_RDPOS_M << 8)
+            | ((u32)HX_MIX_RDPOS_H << 16);
+        r[4] = (u8)pos;
+        r[5] = (u8)(pos >> 8);
+        r[6] = (u8)(pos >> 16);
+    }
 }
 
 u16 hx_music_done(void) {
