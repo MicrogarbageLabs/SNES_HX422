@@ -138,6 +138,41 @@ extern u16 hx_audio_us;
 
 u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for ms */
 
+/* ---- bump arenas in PSRAM (T9) ----
+ *  The ARM holds no memory state: it copies where it is told. So the game
+ *  owns the layout, and a bump arena is all that needs: a pointer that only
+ *  goes up, and a mark to wind back to when a scene ends.
+ *
+ *      hx_arena scene;
+ *      hx_arena_init(&scene, 0x200000, 0x100000);      // 1 MB at 2 MB
+ *      u32 mark = hx_arena_mark(&scene);               // start of this scene
+ *      hx_arena_load(&scene, "music.raw", &addr, &len);
+ *      ...
+ *      hx_arena_release(&scene, mark);                 // the whole scene, gone
+ *
+ *  Allocations are rounded up to even: PSRAM is 16 bits wide, the copy
+ *  engine rounds lengths down to even, and an audio sample is two bytes, so
+ *  an odd address would split every sample across two words.
+ */
+typedef struct { u32 base, next, end; } hx_arena;
+
+#define HX_ARENA_FULL              0x81   /* nothing left to allocate */
+#define HX_ARENA_MAYBE_TRUNCATED   0x82   /* the file filled every byte offered */
+
+void hx_arena_init(hx_arena *a, u32 base, u32 size);
+u32  hx_arena_alloc(hx_arena *a, u32 bytes);   /* 0 = no room */
+u32  hx_arena_mark(hx_arena *a);
+void hx_arena_release(hx_arena *a, u32 mark);
+u32  hx_arena_used(hx_arena *a);
+u32  hx_arena_left(hx_arena *a);
+
+/*  Load a whole file to the top of the arena without knowing its size
+ *  first, in ONE bus release rather than the three that open/size/read
+ *  costs. It offers the file all the room that is left and then trims the
+ *  pointer to what actually arrived, which a bump arena can do for free.
+ *  Returns 0, a file status, or one of the two codes above.  */
+u16  hx_arena_load(hx_arena *a, const char *path, u32 *addr_out, u32 *len_out);
+
 /* ---- copy engine, scratch and staging (T5, core rev 0.5+) ----
  *  Spaces: PSRAM, the 2 KB scratch, and the 8 KB staging window. PSRAM
  *  addresses and lengths round down to even; the two blocks are byte

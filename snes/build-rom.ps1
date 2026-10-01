@@ -107,7 +107,7 @@ try {
     }
 
     # ---- runtime C sources: same chain, but out of hxrt ----
-    foreach ($name in @("audio", "jobs")) {
+    foreach ($name in @("audio", "jobs", "arena")) {
         $c   = "$rt\$name.c"
         $ps  = Join-Path $obj ("rt_" + $name + ".ps")
         $asp = Join-Path $obj ("rt_" + $name + ".asp")
