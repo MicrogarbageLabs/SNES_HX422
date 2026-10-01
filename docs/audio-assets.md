@@ -1,0 +1,103 @@
+# HX-422 audio assets: formats and loading
+
+Status: **decided, partly built.** The core and the 65816 API exist; the bake tool and the ARM
+stream slots do not.
+
+## Who owns what
+
+The ARM holds no memory state. It copies where it is told and nothing else, so the **65816 owns the
+PSRAM layout** and manages it with bump arenas ([api.md](api.md), `hx_arena_*`). Asking a file's
+length is `hx_open` then `hx_size`; placing it is `hx_read` to an address the game chose. For a
+whole file there is a shortcut worth knowing about: `hx_arena_load` offers the file all the room
+left in the arena and then trims the pointer to what arrived, which costs **one bus release instead
+of three**, because trimming is free when allocation is a pointer bump.
+
+## What the core actually reads
+
+**Raw signed 16-bit mono, two bytes per sample, and nothing else.** A voice reads a contiguous run
+of samples at `addr + n*2`. There is no stride, no interleave and no header.
+
+That last point decides the whole format question: **a normal interleaved stereo WAV cannot be
+played by two voices pointing into it.** Stereo has to be two separate runs.
+
+## Formats
+
+| Asset | On the card | Why |
+|---|---|---|
+| SFX, dialogue | raw mono, 22.05 kHz | see rates below |
+| Resident music | raw mono: intro run, then body run | the core loops the body itself |
+| Streamed music, one channel | raw mono | the ARM fills a ring from it |
+| Streamed music, stereo | one file, **block**-interleaved: a block of left, a block of right | the ARM splits each chunk into two rings as it fills them |
+
+WAV is a fine *source* format but not a cart format: the header would have to be skipped and
+interleaved stereo would not work at all. So **bake on the PC** — a tool takes WAV in and emits raw
+plus an index. That is also the right place to enforce the rules the hardware imposes rather than
+leaving them to be discovered on the cart: resample, de-interleave, round ring sizes up to a power
+of two, and record rate, length and loop points.
+
+**Still to decide:** whether the index is one file loaded at boot, or a small header on each asset.
+One index is a single read and lets the game look assets up by ID; per-asset headers are easier to
+regenerate when one sound changes. Given how much the SD latency work cost, the single index looks
+better.
+
+## Rates
+
+The mixer resamples every channel independently — `step = rate / 46,875` in Q16 — so **any source
+rate works** and nothing requires 44.1 kHz. What makes channels 0 and 1 the stream lanes is a
+deeper queue: 1024 samples against 512 for the rest.
+
+Convert SFX to **22.05 kHz** anyway, for two measured reasons rather than a format rule:
+
+- the 512-sample queue on channels 2-15 is 23 ms of slack at 22.05 kHz but only 11.6 ms at 44.1, so
+  one lag frame starves a 44.1 kHz effect;
+- refill costs 58 us of window per 22.05 kHz voice and about 115 us at 44.1, and the voice cap is
+  calibrated in 22 kHz voices — so a 44.1 kHz effect quietly costs two of them.
+
+The useful corollary is that **rate is a per-voice budget dial in both directions**: an 11 kHz
+ambience costs about 29 us, so twice as many of those fit.
+
+## Music is mono per channel
+
+A stereo WAV bakes into two mono runs; two separate WAVs behave identically, and the core cannot
+tell the difference. Pan them where you like — hard apart for stereo, together for dual mono, or
+treat them as two unrelated streams.
+
+That last case is the point of the decision: it leaves channel 0 for music and channel 1 free for
+**dialogue triggered at offsets into one concatenated file**, which is just a one-shot with a base
+and a length. A retrigger rewinds the chain, so there is nothing to clean up between lines. All of
+channels 0-3 sit inside the underrun guard either way.
+
+## Repeating: two mechanisms, because they are two problems
+
+| | wrap | length | guard | for |
+|---|---|---|---|---|
+| **ring** | mask | power of two | yes | ARM-filled streams |
+| **loop** | compare | any | no | resident bodies |
+
+A ring wraps by mask, which is what keeps the source offset counting *absolute* samples — the
+number the underrun guard compares against. That forces a power-of-two length, which is free for a
+ring the ARM allocates and absurd for a musical loop body. A resident body has nobody filling it,
+needs no guard, and so wraps by comparison at whatever length the composer wrote.
+
+### Intro into loop, solved twice
+
+- **Streamed:** there is no seam. The ARM writes the intro into the ring, reaches its end, seeks to
+  the loop point and carries on writing into the same ring. The core only ever sees a ring. Heads
+  are not the mechanism here — a head exists to cover the ARM's file-open latency at the *start*.
+- **Resident:** the core does it. Segment 0 is the intro with MORE, segment 1 is the body with
+  LOOP, and `hx_music_loop()` sets both up. Checked sample-exact across both joins, intro into body
+  and body back to its own start, on a 37-sample body chosen because it is not a power of two.
+
+Forcing one mechanism to serve both would have meant padding every musical loop to a power of two.
+
+## What is built
+
+| Call | Does | State |
+|---|---|---|
+| `hx_voice_play` | one-shot from a resident run: SFX, dialogue at an offset | works |
+| `hx_music_loop` | resident intro + any-length looping body | works, sample-exact |
+| `hx_stream_setup` / `hx_stream_guard` | head + ARM-filled ring | core and API only |
+| `hx_arena_*` | bump arenas, one-release whole-file load | compiles; **not yet exercised** |
+
+The stream slots, the round-robin filler and the `hx_music` command on the ARM are **not built**, so
+streaming does not work end to end yet. Resident music, loops and one-shots do.
