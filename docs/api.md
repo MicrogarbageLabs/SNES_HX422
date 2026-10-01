@@ -225,6 +225,25 @@ Both live in the snescmd BRAM, which the ARM reaches through the stock path. The
 | +4..6 | month, day, weekday |
 | +7..9 | hour, minute, second |
 
+**Stream block, `$2B50` (T9).** Posted, not called: the 65816 fills it, bumps the sequence and
+carries on. Starting a stream needs no bus release, because nothing has to move before the game
+continues — the head is already in PSRAM and playing, and the ARM has the whole of the head's
+duration to open the file.
+
+| Offset | Field |
+|---|---|
+| +0 | sequence: the 65816 bumps it **last**, after every other field, since a changed sequence is what tells the ARM the request is complete |
+| +1 | op: 1 START, 2 STOP, 3 STOP ALL |
+| +2 | ack: the ARM echoes the sequence |
+| +3 | status: the arbiter's return, 0 = OK |
+| +4..7 | slot, mixer channel, flags (bit 0 = loop), priority |
+| +8 | ring size as a **log2**: samples = `1 << this`. One byte rather than three, which it can be because the core wraps a ring by mask and so demands a power of two anyway — and that is what makes the request fit the window |
+| +9..11 | ring base, PSRAM byte address |
+| +12..17 | data offset and length within the file |
+| +18..20 | loop point: the byte to go back to at the end, which is what gives a track an intro |
+| +21..24 | span and stride, for interleave: span 0 is a contiguous mono file; span = block with stride = 2×block is one side of a block-interleaved stereo pair |
+| +32..79 | path, NUL terminated |
+
 ## Time
 
 **Wall clock (T1).**

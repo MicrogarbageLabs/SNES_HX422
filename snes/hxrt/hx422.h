@@ -357,6 +357,67 @@ void hx_stream_setup(u16 ch, u32 head, u32 head_len,
                      u16 vol, u16 pan_l, u16 pan_r);
 void hx_stream_guard(u16 ch, u32 written);
 
+/* ---- the stream command block, $2B50 (T9) ----
+ *  Posted, not called: the 65816 fills the block, bumps the sequence and
+ *  carries on. Starting a stream needs no bus release, because nothing has
+ *  to move before the game can continue -- the head is already in PSRAM and
+ *  the ARM has the whole of the head's duration to open the file.
+ *
+ *  The ring size travels as a LOG2 in one byte rather than as a count in
+ *  three, which it can because the core wraps a ring by mask and so demands
+ *  a power of two anyway. That is what makes the whole request fit in the
+ *  80 bytes left in the snescmd window.
+ */
+#define HX_STRM_SEQ    (*(volatile u8  *)0x002B50)
+#define HX_STRM_OP     (*(volatile u8  *)0x002B51)
+#define HX_STRM_ACK    (*(volatile u8  *)0x002B52)
+#define HX_STRM_STATUS (*(volatile u8  *)0x002B53)
+#define HX_STRM_SLOT   (*(volatile u8  *)0x002B54)
+#define HX_STRM_CHAN   (*(volatile u8  *)0x002B55)
+#define HX_STRM_FLAGS  (*(volatile u8  *)0x002B56)   /* bit0 = loop the file */
+#define HX_STRM_PRIO   (*(volatile u8  *)0x002B57)   /* 0..3; FMV above music */
+#define HX_STRM_RLOG2  (*(volatile u8  *)0x002B58)   /* ring samples = 1 << this */
+#define HX_STRM_RBASE  ((volatile u8  *)0x002B59)    /* 24-bit, little endian */
+#define HX_STRM_DOFF   ((volatile u8  *)0x002B5C)
+#define HX_STRM_DLEN   ((volatile u8  *)0x002B5F)
+#define HX_STRM_LOOP   ((volatile u8  *)0x002B62)
+#define HX_STRM_SPAN   (*(volatile u16 *)0x002B65)
+#define HX_STRM_STRIDE (*(volatile u16 *)0x002B67)
+#define HX_STRM_PATH   ((volatile char *)0x002B70)   /* NUL terminated, 48 bytes */
+
+#define HX_STRM_START  1
+#define HX_STRM_STOP   2
+#define HX_STRM_ALLOFF 3
+
+/*  Start a stream filling the ring behind `chan`. The game has already put
+ *  the head in PSRAM and set the voice up with hx_stream_setup; this tells
+ *  the ARM to keep the ring behind it full.
+ *
+ *  ring_samples must be a power of two. span and stride describe interleave:
+ *  pass span 0 for a contiguous mono file, or span = block and
+ *  stride = 2*block for one side of a block-interleaved stereo pair, with
+ *  data_off pointing at that side's first block.
+ *
+ *  loop_bytes is where to go back to at the end, which is what gives a track
+ *  an intro: the ARM simply carries on writing into the same ring, so the
+ *  core never sees a seam. Pass 0 to loop the whole thing.
+ *
+ *  Returns at once. hx_music_done() says whether the ARM has picked it up.  */
+void hx_music(u16 slot, u16 chan, const char *path,
+              u32 data_off, u32 data_bytes, u32 loop_bytes,
+              u32 ring_base, u16 ring_log2,
+              u16 span, u16 stride, u16 looping, u16 prio);
+
+void hx_music_stop(u16 slot);
+void hx_music_stop_all(void);
+
+/*  0 while the ARM has not acknowledged, 1 once it has. The status byte is
+ *  then the arbiter's own return: 0 is good, negative values are the
+ *  constraint it refused on (a ring that is not a power of two, a ring too
+ *  small for two chunks, a loop point past the data).  */
+u16  hx_music_done(void);
+extern u8 hx_music_status;
+
 /*  Music resident in PSRAM: an intro played once, then a body repeating for
  *  ever, both joins seamless and neither the 65816 nor the ARM involved.
  *  body_len may be ANY length -- unlike a streamed ring, which wraps by mask
