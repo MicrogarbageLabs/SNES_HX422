@@ -45,6 +45,18 @@
 //              ARM has written into this channel's ring, absolute, written
 //              low byte first and committed on $3C5C
 //    $3C5E-5F  starts refused because that cap was reached
+//    $3C60-62  how many samples the FILLER has taken from the channel
+//              selected by $3C41, absolute. This is what the ARM's arbiter
+//              compares its own written count against, because what it must
+//              not overwrite is whatever the filler has not collected yet.
+//              It is NOT a playback cursor: the filler runs ahead to keep
+//              the queue full, so it leads what the listener hears by up to
+//              the queue depth -- about 23 ms at 22 kHz.
+//    $3C63     bit 0: the above is valid. Selecting a channel clears it and
+//              the filler sets it when it next passes, which takes a filler
+//              round. Read it before trusting $3C60: a stale count that
+//              reads high makes a refill look unnecessary and starves the
+//              stream.
 //    $3C4A-4B  the last frame the mixer produced, left, and $3C4C-4D right
 //    $3C4E-4F  frames rendered, so a stalled mixer is visible from the ROM
 //
@@ -100,7 +112,8 @@ module hx_audio #(
   wire chan_hit = sysbank & (addr_q[15:4] == 12'h3C3);   // $3C30-$3C3F
   wire glob_hit = sysbank & (addr_q[15:4] == 12'h3C4);   // $3C40-$3C4F
   wire diag_hit = sysbank & (addr_q[15:4] == 12'h3C5);   // $3C50-$3C5F
-  assign areg_hit = chan_hit | glob_hit | diag_hit;
+  wire strm_hit = sysbank & (addr_q[15:4] == 12'h3C6);   // $3C60-$3C6F
+  assign areg_hit = chan_hit | glob_hit | diag_hit | strm_hit;
 
   wire [3:0] reg_a = addr_q[3:0];
   wire chan_wr = wr_end & chan_hit;
@@ -167,6 +180,25 @@ module hx_audio #(
   //  which is what actually missed 96 MHz. Stored this way the array is
   //  written once per segment instead of once per sample.
   reg [23:0] fd_ram [0:N-1];
+  //  The selected channel's filler position, for $3C60. Latched by the
+  //  filler as it passes that channel, NOT muxed out of the arrays on
+  //  demand: reading fp_ram[r_chsel] - fd_ram[r_chsel] directly meant two
+  //  more sixteen-way 24-bit muxes, and measured 560 LE -- 3.6% of the
+  //  device for one subtraction. The filler already holds both values in
+  //  plain registers for the channel it is visiting, and it visits all
+  //  sixteen in microseconds, which is far faster than the ARM can read
+  //  this over SPI.
+  reg [23:0] r_rdpos;
+  //  The latch is only meaningful once the filler has passed the selected
+  //  channel, which takes a filler round -- microseconds, far less than the
+  //  ARM needs to read it over SPI, but not instant. Reading before then
+  //  returns the PREVIOUS channel's count, and that is dangerous in a way
+  //  worth a bit of hardware to prevent: a count that reads high makes the
+  //  arbiter believe the ring is full, so it stops refilling and the stream
+  //  starves. So selecting a channel invalidates this, and the filler
+  //  validates it when it next passes. Poll $3C63 bit 0 before trusting
+  //  $3C60.
+  reg        rdpos_valid = 1'b0;
   reg [N-1:0] f_done = 0;                            // the whole span is queued
   //  How many voices may sound at once. The filler is shared, so going over
   //  what the refill window can carry does not cost the extra voice -- it
@@ -470,6 +502,14 @@ module hx_audio #(
         4'hE: dout = s_flags;       4'hF: dout = {7'd0, f_play[r_chsel]};
         default: ;
       endcase
+    end else if (strm_hit) begin
+      case (reg_a)
+        4'h0: dout = r_rdpos[7:0];
+        4'h1: dout = r_rdpos[15:8];
+        4'h2: dout = r_rdpos[23:16];
+        4'h3: dout = {7'd0, rdpos_valid};
+        default: ;
+      endcase
     end else if (diag_hit) begin
       case (reg_a)
         4'h0: dout = requests[7:0];    4'h1: dout = requests[15:8];
@@ -578,6 +618,7 @@ module hx_audio #(
   //  and RAM-in, which missed 96 MHz by 0.574 ns. The same shape is why
   //  F_SYNC exists at all.
   reg [23:0] f_endcand;
+
   //  Everything that acts on the segment flags writes another RAM: the end
   //  position, the segment index, the done bit. Straight from the flags RAM
   //  that is RAM-out, decode, RAM-in in one cycle, which missed 96 MHz
@@ -663,6 +704,14 @@ module hx_audio #(
         f_mask     <= qmask(fch);
         f_pos      <= fp_ram[fch];
         f_del      <= fd_ram[fch];
+        //  An idle channel never reaches F_POS -- the filler skips it in one
+        //  cycle -- so without this the readout would keep whatever that
+        //  channel held when it last played, and the ARM would size a refill
+        //  for a stream that had stopped.
+        if ((fch == r_chsel) & ~f_play[fch]) begin
+          r_rdpos     <= 24'd0;
+          rdpos_valid <= 1'b1;
+        end
         f_guard    <= fg_guard[fch[1:0]];
         f_burst    <= 6'd32;
         // A channel with nothing playing costs one cycle, not the five a
@@ -675,6 +724,11 @@ module hx_audio #(
       // after that, so the drain pointer can only be latched in F_CHK
       F_POS: begin
         f_off      <= f_pos - f_del;
+        //  Free: the same subtraction this state already does.
+        if (fch == r_chsel) begin
+          r_rdpos     <= f_pos - f_del;
+          rdpos_valid <= 1'b1;
+        end
         f_cur_src  <= fs_src[{fch, f_seg}];
         f_cur_len  <= fs_len[{fch, f_seg}];
         f_cur_flg  <= fs_flg[{fch, f_seg}];
@@ -866,6 +920,9 @@ module hx_audio #(
       f_lead[trig_ch]     <= 3'd0;
       if (trig_ch == fch) f_abort <= 1'b1;
     end
+
+    //  Last, so a select always wins over a latch landing in the same cycle.
+    if (glob_wr & (reg_a == 4'h1)) rdpos_valid <= 1'b0;
 
     if (aud_rst) drops <= 16'd0;    // last, so a reset always wins
   end

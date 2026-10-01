@@ -345,6 +345,63 @@ module hx_audio_tb;
     wr(24'h003C41, 8'd9); wr(24'h003C3F, 8'h00);
     repeat (4) run_frame(gl, gr);
 
+    // ---- 3a3. the ARM can read how far the FILLER has got ----
+    //  The arbiter on the ARM decides which ring to top up by comparing what
+    //  it has written against what the core has taken, so it needs the
+    //  core's source position.
+    //
+    //  This is the FILLER's position, not the playback position, and the
+    //  difference is the point. The filler runs ahead to keep the queue
+    //  full, so after 100 rendered frames it has fetched about 614 samples:
+    //  the 100 played plus the ~512 sitting in the queue. That lead is
+    //  exactly what the ARM wants, because what it must not overwrite is
+    //  whatever the filler has not collected yet -- not what the listener
+    //  has not heard yet. Anything wanting a playback cursor, subtitles for
+    //  instance, needs the mixer's position instead, which this is not.
+    //
+    //  Bounded rather than exact: at least what has been played, at most
+    //  that plus the queue. A readout stuck at zero would convince the
+    //  arbiter nothing is ever consumed and stop it refilling at all.
+    setup_ch(4'd10, BASE_A, 24'd2000, 8'hFF, 8'hFF);
+    start_sync;
+    repeat (99) run_frame(gl, gr);           // 100 samples rendered
+    wr(24'h003C41, 8'd10);
+    //  Wait for the filler to pass this channel, as the ARM must.
+    v = 0;
+    while (v[0] !== 1'b1) begin rd(24'h003C63, v); end
+    rd(24'h003C60, v);  rd(24'h003C61, v2);
+    check("the filler position leads playback by no more than the queue",
+          ({v2, v} >= 16'd100) && ({v2, v} <= 16'd100 + 16'd544), 1);
+
+    //  A channel that has never played must read zero, not whatever the
+    //  previously selected one happened to hold.
+    //  Selecting a channel must invalidate the readout at once, or a read
+    //  landing before the filler passes gets the PREVIOUS channel's count --
+    //  and a count that reads high makes a refill look unnecessary, which
+    //  starves the stream.
+    //
+    //  Observed on the PLAYING channel, with the filler frozen. An idle
+    //  channel cannot show it: validating one needs no filler pass at all,
+    //  because zero is the right answer for a stopped channel whatever the
+    //  filler is doing, so the idle path revalidates immediately. A playing
+    //  channel has to reach F_POS, which needs a refill window, so closing
+    //  the window holds the readout invalid for as long as we like.
+    yield = 0;
+    wr(24'h003C41, 8'd10);
+    rd(24'h003C63, v);
+    check("selecting a channel invalidates the readout", v[0], 0);
+    yield = 1;
+
+    //  And an idle channel reads zero rather than whatever the previously
+    //  selected one held.
+    wr(24'h003C41, 8'd11);
+    v = 0;
+    while (v[0] !== 1'b1) begin rd(24'h003C63, v); end
+    rd(24'h003C60, v);  rd(24'h003C61, v2);
+    check("an idle channel reads zero", {v2, v}, 0);
+    wr(24'h003C41, 8'd10); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
     // ---- 3b. a ring segment never ends ----
     //  The ARM keeps a ring filled and the voice plays out of it until the
     //  game stops it. A ring that behaved like a linear span would release
