@@ -49,16 +49,34 @@
 #define REG_INIDISP (*(volatile u8 *)0x002100)
 #define REG_JOY1    (*(volatile u16 *)0x004218)
 
-/*  PSRAM layout. The ROM image lives low, so everything here sits well
- *  above it. The ring must be a power of two in SAMPLES: 32,768 samples is
- *  64 KB, about 1.5 s at 22,050 Hz, which is far more slack than the
- *  arbiter needs and leaves the measurement unaffected by ring size.  */
+/*  The two stream lanes are budgeted at 44,100 Hz EACH, whatever is
+ *  actually played on them. Guaranteeing the worst case is the point: a
+ *  game that can rely on two full-rate lanes can put anything on them, and
+ *  the queue depth on channels 0 and 1 -- 1024 samples against 512
+ *  elsewhere -- was sized for exactly this.
+ *
+ *      2 lanes x 44,100 samples/s x 2 bytes = 176.4 KB/s
+ *
+ *  So that is the number to beat, and this measures the real worst case
+ *  rather than a convenient one: two lanes at full rate out of a
+ *  block-interleaved file, which is what shipping stereo music will be.
+ *
+ *  Rings are a power of two in SAMPLES. 65,536 is 1.49 s at 44,100 Hz and
+ *  128 KB each, so two of them plus heads fit the arena with room over,
+ *  and the ring is deep enough that its size does not colour the result.
+ */
 #define ARENA_BASE  0x200000UL
 #define ARENA_SIZE  0x100000UL
-#define RING_LOG2   15
+#define RING_LOG2   16
 #define RING_SAMPLES (1UL << RING_LOG2)
-#define HEAD_SAMPLES 5512UL            /* a quarter second at 22,050 Hz */
-#define SND_RATE     22050
+#define HEAD_SAMPLES 11025UL           /* a quarter second at 44,100 Hz */
+#define SND_RATE     44100
+#define TARGET_KBS   176               /* two 44.1 kHz mono lanes, in KB/s */
+
+/*  Block-interleaved: a block of left, a block of right, repeating. Each
+ *  lane reads only its own blocks, so the two sides are one span and one
+ *  stride apart and there is no stereo case anywhere in the arbiter.  */
+#define BLOCK_BYTES  4096UL
 
 #define MUSIC_PATH  "t9music.raw"
 
@@ -199,13 +217,24 @@ static u16 check_staging(void) {
     return bad;
 }
 
+/*  A channel's filler position. Selecting a channel invalidates the
+ *  readout, so the validity bit must be polled: the filler needs a round
+ *  to come past, which is microseconds.  */
+static u32 read_pos(u16 ch) {
+    HX_MIX_CHSEL = (u8)ch;
+    while (!(HX_MIX_RDVALID & 1)) { }
+    return (u32)HX_MIX_RDPOS_L
+         | ((u32)HX_MIX_RDPOS_M << 8)
+         | ((u32)HX_MIX_RDPOS_H << 16);
+}
+
 int main(void) {
     u16 pressed, raw, raw_prev = 0;
     u16 a_bad = 0, j_bad = 0, s_bad = 0;
     u16 streaming = 0;
-    u32 head_addr, ring_addr, music_bytes = 0;
-    u32 t_start = 0, pos_prev = 0;
-    u16 kbs = 0, secs = 0;
+    u32 head0, head1, ring0, ring1;
+    u32 t_start = 0, pos0_prev = 0, pos1_prev = 0;
+    u16 kbs = 0, secs = 0, worst = 0xFFFF;
     hx_arena arena;
 
     tm_setup();
@@ -231,18 +260,21 @@ int main(void) {
     tm_print(1, 4,  "ARENA");
     tm_print(1, 5,  "JOBS");
     tm_print(1, 6,  "STAGING");
-    tm_print(1, 8,  "THROUGHPUT");
-    tm_print(1, 9,  "  KB/S");
-    tm_print(1, 10, "  SECONDS");
-    tm_print(1, 11, "  RING POS");
-    tm_print(1, 12, "  UNDERRUNS");
-    tm_print(1, 13, "  ARM STATUS");
-    tm_print(1, 15, "A START  B STOP  X RECHECK");
+    tm_print(1, 8,  "2 LANES AT 44 1 KHZ");
+    tm_print(1, 9,  "  KB/S NOW");
+    tm_print(1, 10, "  KB/S WORST");
+    tm_print(1, 11, "  NEED 176");
+    tm_print(1, 12, "  SECONDS");
+    tm_print(1, 13, "  UNDERRUNS");
+    tm_print(1, 14, "  ARM STATUS");
+    tm_print(1, 16, "A START  B STOP  X RECHECK");
 
     /* ---- the stream's memory, from the arena the checks just validated ---- */
     hx_arena_init(&arena, ARENA_BASE, ARENA_SIZE);
-    ring_addr = hx_arena_alloc(&arena, RING_SAMPLES * 2);
-    head_addr = hx_arena_alloc(&arena, HEAD_SAMPLES * 2);
+    ring0 = hx_arena_alloc(&arena, RING_SAMPLES * 2);
+    ring1 = hx_arena_alloc(&arena, RING_SAMPLES * 2);
+    head0 = hx_arena_alloc(&arena, HEAD_SAMPLES * 2);
+    head1 = hx_arena_alloc(&arena, HEAD_SAMPLES * 2);
 
     tm_screen_on();
 
@@ -259,25 +291,28 @@ int main(void) {
         }
 
         if ((pressed & PAD_A) && !streaming) {
-            /*  The head first, as an ordinary file read, so the voice has
+            /*  Heads first, as ordinary file reads, so both voices have
              *  something to play while the ARM opens the file.  */
-            if (hx_load(MUSIC_PATH, head_addr, HEAD_SAMPLES * 2) <= 0x20) {
-                music_bytes = hx_file_done;
-                hx_stream_setup(0, head_addr, HEAD_SAMPLES,
-                                ring_addr, RING_SAMPLES, SND_RATE,
-                                0xFF, 0xFF, 0xFF);
-                hx_music(0, 0, MUSIC_PATH,
-                         HEAD_SAMPLES * 2, 0x400000UL, 0,
-                         ring_addr, RING_LOG2, 0, 0, 1, 0);
+            if (hx_load(MUSIC_PATH, head0, HEAD_SAMPLES * 2) <= 0x20) {
+                hx_stream_setup(0, head0, HEAD_SAMPLES,
+                                ring0, RING_SAMPLES, SND_RATE, 0xFF, 0xFF, 0x00);
+                hx_stream_setup(1, head1, HEAD_SAMPLES,
+                                ring1, RING_SAMPLES, SND_RATE, 0xFF, 0x00, 0xFF);
+                hx_music(0, 0, MUSIC_PATH, 0UL, 0x400000UL, 0,
+                         ring0, RING_LOG2, BLOCK_BYTES, BLOCK_BYTES * 2, 1, 0);
+                hx_music(1, 1, MUSIC_PATH, BLOCK_BYTES, 0x400000UL, 0,
+                         ring1, RING_LOG2, BLOCK_BYTES, BLOCK_BYTES * 2, 1, 0);
                 streaming = 1;
                 t_start   = hx_ticks();
-                pos_prev  = 0;
-                secs = 0; kbs = 0;
+                pos0_prev = 0; pos1_prev = 0;
+                secs = 0; kbs = 0; worst = 0xFFFF;
             }
         }
         if ((pressed & PAD_B) && streaming) {
             hx_music_stop(0);
+            hx_music_stop(1);
             hx_stream_stop(0);
+            hx_stream_stop(1);
             streaming = 0;
         }
         if (pressed & PAD_START) {
@@ -301,27 +336,34 @@ int main(void) {
             blanked_print(16, 6, s_bad ? "FAIL" : "OK  ");
 
             if (streaming) {
-                /*  KB/s from the ring position, which counts samples the
-                 *  core has actually consumed -- so this measures what the
-                 *  bounce path really delivered, not what was asked for.  */
+                /*  Both lanes, summed, from the RING POSITIONS -- samples
+                 *  the core actually consumed, which is what the bounce
+                 *  path really delivered rather than what was asked of it.
+                 *
+                 *  The worst second is kept as well as the current one. An
+                 *  average that clears 176 while dipping below it every few
+                 *  seconds is a track that audibly drops out, so the dip is
+                 *  the number that decides this, not the mean.  */
                 u32 now = hx_ticks();
-                u32 el  = now - t_start;
-                if (el >= 1000000UL) {
-                    u32 pos = (u32)HX_MIX_RDPOS_L
-                            | ((u32)HX_MIX_RDPOS_M << 8)
-                            | ((u32)HX_MIX_RDPOS_H << 16);
-                    u32 d   = (pos - pos_prev) * 2UL;      /* bytes */
-                    kbs      = (u16)(d >> 10);
-                    pos_prev = pos;
-                    t_start  = now;
+                if (now - t_start >= 1000000UL) {
+                    u32 p0 = read_pos(0);
+                    u32 p1 = read_pos(1);
+                    u32 d  = ((p0 - pos0_prev) + (p1 - pos1_prev)) * 2UL;
+                    kbs = (u16)(d >> 10);
+                    if (secs > 1 && kbs < worst) worst = kbs;   /* skip spin-up */
+                    pos0_prev = p0;
+                    pos1_prev = p1;
+                    t_start = now;
                     secs++;
                 }
             }
-            blanked_dec5(12, 9,  kbs);
-            blanked_dec5(12, 10, secs);
-            blanked_hex16(12, 11, (u16)pos_prev);
-            blanked_hex16(12, 12, HX_MIX_UNDERRUNS);
-            blanked_hex16(12, 13, hx_music_done() ? hx_music_status : 0xFFFF);
+            blanked_dec5(13, 9,  kbs);
+            blanked_dec5(13, 10, (worst == 0xFFFF) ? 0 : worst);
+            blanked_print(13, 11, (worst != 0xFFFF && worst >= TARGET_KBS)
+                                  ? "PASS " : "     ");
+            blanked_dec5(13, 12, secs);
+            blanked_hex16(13, 13, HX_MIX_UNDERRUNS);
+            blanked_hex16(13, 14, hx_music_done() ? hx_music_status : 0xFFFF);
         }
     }
     return 0;

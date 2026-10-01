@@ -40,6 +40,26 @@ One index is a single read and lets the game look assets up by ID; per-asset hea
 regenerate when one sound changes. Given how much the SD latency work cost, the single index looks
 better.
 
+## The two stream lanes are budgeted at 44.1 kHz each
+
+Whatever is actually played on them. Guaranteeing the worst case is the point: a game that can rely
+on two full-rate lanes can put anything on them without first working out whether the bandwidth is
+there. The queue depth on channels 0 and 1 — 1024 samples against 512 elsewhere — was sized for
+exactly this.
+
+    2 lanes x 44,100 samples/s x 2 bytes = 176.4 KB/s
+
+That is the figure the SD path has to sustain, and it is **lower** than the 265 KB/s quoted earlier
+in bring-up, because that came from the older plan where stream A was stereo at 44.1 kHz *and*
+stream B stereo at 22.05. With mono per channel and only channels 0–1 as lanes, the worst case is
+smaller.
+
+There is a cost worth stating plainly. A 44.1 kHz voice takes about 115 µs of refill window, so two
+full-rate lanes take ~230 µs of the vblank handler's own ~350 µs. That leaves room for roughly two
+22 kHz one-shots, no more. A game wanting many simultaneous effects on top of full-rate music has to
+buy a wider window with `hx_audio_us`, and the voice cap is the honest way to hold it to what the
+window can carry.
+
 ## Rates
 
 The mixer resamples every channel independently — `step = rate / 46,875` in Q16 — so **any source
