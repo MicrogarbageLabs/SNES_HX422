@@ -92,12 +92,34 @@ Forcing one mechanism to serve both would have meant padding every musical loop 
 
 ## What is built
 
-| Call | Does | State |
+| Piece | Does | State |
 |---|---|---|
 | `hx_voice_play` | one-shot from a resident run: SFX, dialogue at an offset | works |
-| `hx_music_loop` | resident intro + any-length looping body | works, sample-exact |
-| `hx_stream_setup` / `hx_stream_guard` | head + ARM-filled ring | core and API only |
+| `hx_music_loop` | resident intro + any-length looping body | works, seam checked sample-exact |
+| `hx_stream_setup` / `hx_stream_guard` | head + ARM-filled ring, 65816 side | works |
 | `hx_arena_*` | bump arenas, one-release whole-file load | compiles; **not yet exercised** |
+| `$3C60-63` | the filler's position per channel, for the arbiter | works |
+| `hx422_stream.c` | the ARM's SD-to-ring arbiter | built, **24 host checks pass** |
 
-The stream slots, the round-robin filler and the `hx_music` command on the ARM are **not built**, so
-streaming does not work end to end yet. Resident music, loops and one-shots do.
+**Not built, so streaming does not work end to end yet:**
+
+- the stream command block, by which the 65816 posts a `hx_music` request
+  (path, offsets, ring addresses, loop point, span and stride) without needing
+  a bus release;
+- the arbiter's three platform seams: `offload` onto the SD DMA or the SRAM
+  bounce path, `publish_guard` writing `$3C5A` over SPI, and `read_samples`
+  reading `$3C60`;
+- the firmware patch itself, which needs the arbiter plus one
+  `hx422_stream_service()` per pass of the in-game loop.
+
+Resident music, resident loops and one-shots do work today, and so does the
+underrun guard once something is filling a ring.
+
+## The index
+
+One file, loaded at boot, rather than a header on each asset. It carries each
+asset's offset, length, rate and loop point, so the game can size an arena
+allocation and set up a voice without touching the card first, and nothing on
+the cart has to parse anything. The alternative -- a header per asset -- costs
+a read before every load, and the SD latency work earlier in bring-up is the
+argument against that.
