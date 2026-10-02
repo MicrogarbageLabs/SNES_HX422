@@ -97,6 +97,18 @@
  *  stride apart and there is no stereo case anywhere in the arbiter.  */
 #define BLOCK_BYTES  4096UL
 
+/*  Bytes of audio belonging to ONE lane. mkaudio reported 2,646,000 per
+ *  lane for the 30 s test file. Passing a round 4 MB instead, as the first
+ *  version did, walks the interleave arithmetic past the end of the file:
+ *  src_of maps a lane offset through the stride, so 4 MB of lane becomes
+ *  8 MB of file against a 5.29 MB file, and the reads come back empty.  */
+#define LANE_BYTES   2646000UL
+
+/*  A single mono lane, for bisecting. Two tones block-interleaved across
+ *  two lanes has four things that can be wrong at once; one contiguous
+ *  mono file at half the bandwidth has almost none.  */
+#define MONO_PATH    "t9mono.raw"
+
 #define MUSIC_PATH  "t9music.raw"
 
 /*  This has to exist, and not only because the display cadence wants it:
@@ -270,7 +282,7 @@ int main(void) {
     u32 ring0, ring1;
     u32 t_start = 0, pos0_prev = 0, pos1_prev = 0;
     u16 kbs = 0, secs = 0, worst = 0xFFFF, prime = 0;
-    u16 burst_kbs = 0;
+    u16 burst_kbs = 0, lanes = 2;
     u32 g0_prev = 0, g1_prev = 0, burst_t0 = 0;
     u16 burst_done = 0;
     hx_arena arena;
@@ -331,7 +343,7 @@ int main(void) {
     tm_print(1, 20, "MIX OUT L");
     tm_print(1, 21, "GUARD CH0");
     tm_print(1, 22, "RDPOS CH0");
-    tm_print(1, 16, "A START  B STOP  X RECHECK");
+    tm_print(1, 16, "A 2 LANES  Y 1 MONO  B STOP");
 
     /* ---- the stream's memory, from the arena the checks just validated ---- */
     hx_arena_init(&arena, ARENA_BASE, ARENA_SIZE);
@@ -345,6 +357,23 @@ int main(void) {
         raw      = REG_JOY1;
         pressed  = raw & ~raw_prev;
         raw_prev = raw;
+
+        /*  One lane, one mono file, contiguous. If this is clean and two
+         *  interleaved lanes are not, the fault is in the interleave or in
+         *  running two at once; if this flutters too, it is the ring, the
+         *  guard or the refill path. Either answer halves the search.  */
+        if ((pressed & PAD_Y) && !streaming) {
+            hx_music(0, 0, MONO_PATH, 0UL, LANE_BYTES, 0,
+                     ring0, RING_LOG2, 0, 0, 1, 0);
+            streaming  = 1;
+            lanes      = 1;
+            prime      = 40;
+            t_start    = hx_ticks();
+            burst_t0   = t_start;
+            burst_done = 0; burst_kbs = 0;
+            g0_prev = 0; g1_prev = 0;
+            secs = 0; kbs = 0; worst = 0xFFFF;
+        }
 
         if (pressed & PAD_X) {
             a_bad = check_arena();
@@ -365,10 +394,11 @@ int main(void) {
              *  silence at the start, which at 280 KB/s into a 1.49 s ring is
              *  nothing. A shipping game that wants instant music bakes a
              *  separate mono head per lane, which mkaudio can emit.  */
-            hx_music(0, 0, MUSIC_PATH, 0UL, 0x400000UL, 0,
+            hx_music(0, 0, MUSIC_PATH, 0UL, LANE_BYTES, 0,
                      ring0, RING_LOG2, BLOCK_BYTES, BLOCK_BYTES * 2, 1, 0);
-            hx_music(1, 1, MUSIC_PATH, BLOCK_BYTES, 0x400000UL, 0,
+            hx_music(1, 1, MUSIC_PATH, BLOCK_BYTES, LANE_BYTES, 0,
                      ring1, RING_LOG2, BLOCK_BYTES, BLOCK_BYTES * 2, 1, 0);
+            lanes = 2;
             streaming  = 1;
             prime      = 40;             /* frames to let the rings fill */
             t_start    = hx_ticks();
@@ -402,10 +432,15 @@ int main(void) {
          *  until the ARM publishes -- will not let the filler fetch any.  */
         if (streaming && prime) {
             if (--prime == 0) {
-                hx_stream_ring_only(0, ring0, RING_SAMPLES, SND_RATE,
-                                    0xFF, 0xFF, 0x00);
-                hx_stream_ring_only(1, ring1, RING_SAMPLES, SND_RATE,
-                                    0xFF, 0x00, 0xFF);
+                if (lanes == 1) {
+                    hx_stream_ring_only(0, ring0, RING_SAMPLES, SND_RATE,
+                                        0xFF, 0xFF, 0xFF);
+                } else {
+                    hx_stream_ring_only(0, ring0, RING_SAMPLES, SND_RATE,
+                                        0xFF, 0xFF, 0x00);
+                    hx_stream_ring_only(1, ring1, RING_SAMPLES, SND_RATE,
+                                        0xFF, 0x00, 0xFF);
+                }
             }
         }
 
@@ -419,7 +454,8 @@ int main(void) {
             blanked_print(16, 6, s_bad ? "FAIL" : "OK  ");
 
             if (streaming) {
-                u32 g0 = guard_of(0), g1 = guard_of(1);
+                u32 g0 = guard_of(0);
+                u32 g1 = (lanes == 2) ? guard_of(1) : 0;
                 u32 now = hx_ticks();
 
                 /*  BURST: both rings from empty, flat out. The only window
@@ -441,11 +477,18 @@ int main(void) {
                     kbs = (u16)(d >> 10);
                     if (secs > 2 && kbs < worst) worst = kbs;
                     g0_prev = g0; g1_prev = g1;
-                    pos0_prev = read_pos(0);
-                    pos1_prev = read_pos(1);
                     t_start = now;
                     secs++;
                 }
+                /*  read_pos() used to be called here and must not be. It
+                 *  busy-waits on the validity bit, and the filler only
+                 *  advances inside a yield window -- so it can hold the
+                 *  main loop for a whole frame. That stalls
+                 *  hx_stream_pump(), the guard stops advancing, the core
+                 *  reaches it and goes briefly silent: an audible tick,
+                 *  once a second, exactly in step with this measurement.
+                 *  The guard alone gives the rate, so the poll bought
+                 *  nothing but the fault.  */
             }
             blanked_dec5(15, 9,  kbs);
             blanked_dec5(15, 10, (worst == 0xFFFF) ? 0 : worst);
@@ -464,7 +507,9 @@ int main(void) {
                  *  that never moves.  */
                 volatile u8 *r = HX_RELAY(0);
                 blanked_hex16(13, 21, (u16)((u32)r[0] | ((u32)r[1] << 8)));
-                blanked_hex16(13, 22, (u16)read_pos(0));
+                /*  From the mailbox, which the pump fills, rather than by
+                 *  polling the core -- a display must never stall audio.  */
+                blanked_hex16(13, 22, (u16)((u32)r[4] | ((u32)r[5] << 8)));
             }
         }
     }
