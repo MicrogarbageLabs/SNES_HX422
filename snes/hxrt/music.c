@@ -81,23 +81,29 @@ void hx_stream_pump(void) {
         if (!(strm_live & (1 << ch))) continue;
         r = HX_RELAY(ch);
 
-        /*  Read the guard twice around the sequence byte. The ARM writes
-         *  three bytes one at a time, so a read landing mid-write can see a
-         *  mixture -- and a mixture that comes out HIGHER than the truth
-         *  would let the core read samples still on their way from the
-         *  card. An odd sequence, or one that moved, means try next frame.  */
+        /*  Read, VALIDATE, then commit -- in that order, which the first
+         *  version got wrong. The ARM writes the three guard bytes one at a
+         *  time, so a read landing mid-write sees a mixture; the old code
+         *  spotted that afterwards, having already handed the value to the
+         *  core. A torn value that reads HIGH lets the core read ring
+         *  samples the ARM has not written yet, which is audible noise --
+         *  and it is noise on a single mono lane too, which is how it was
+         *  finally caught.
+         *
+         *  An odd sequence means a write is in flight; a changed sequence
+         *  means one happened while we read. Either way, skip this frame.
+         *  The guard only ever rises, so a frame of staleness costs nothing
+         *  -- the core is simply held slightly further back.  */
         s0 = r[3];
         if (s0 & 1) continue;
-        HX_MIX_CHSEL   = (u8)ch;
-        HX_MIX_GUARD_L = r[0];
-        HX_MIX_GUARD_M = r[1];
-        HX_MIX_GUARD_H = r[2];          /* commits */
+        pos = (u32)r[0] | ((u32)r[1] << 8) | ((u32)r[2] << 16);
         s1 = r[3];
-        if (s1 != s0) {
-            /*  It changed under us. The guard only ever rises, so what was
-             *  just written is at worst stale, never too far ahead -- and
-             *  next frame corrects it.  */
-        }
+        if (s1 != s0) continue;
+
+        HX_MIX_CHSEL   = (u8)ch;
+        HX_MIX_GUARD_L = (u8)pos;
+        HX_MIX_GUARD_M = (u8)(pos >> 8);
+        HX_MIX_GUARD_H = (u8)(pos >> 16);   /* commits */
 
         /*  And hand the filler's position back. Selecting the channel
          *  invalidates the readout, so wait for the filler to pass; it
