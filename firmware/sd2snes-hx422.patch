@@ -25,7 +25,7 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-02 09:30:32.193477500 -0400
++++ b/src/main.c	2026-10-02 09:40:10.183078400 -0400
 @@ -14,6 +14,7 @@
  #include "fpga_spi.h"
  #include "filetypes.h"
@@ -34,7 +34,7 @@ diff -ruN a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +55,632 @@
+@@ -54,6 +55,649 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -270,6 +270,12 @@ diff -ruN a/src/main.c b/src/main.c
 + *  the game's folder -- which is simply never where the file is. That cost
 + *  a cart run: the open failed, the slot stayed shut, offload reported
 + *  busy for ever and the guard never moved.  */
++/*  How many bytes the echo may write back. The file block's path field has
++ *  64 to play with; the stream block's has 48, because the relay mailbox
++ *  begins immediately after it at $2BA0 -- and a 63-byte echo there
++ *  overwrites the guard and position bytes for channels 0 and 1.  */
++#define HX_ECHO_MAX(reg)  (((reg) == HX_S_PATH) ? 47 : 62)
++
 +static int hx_resolve_at(uint16_t path_reg) {
 +  uint8_t rel[64];
 +  char *slash;
@@ -301,7 +307,11 @@ diff -ruN a/src/main.c b/src/main.c
 +
 +  /* Echo what we resolved back into the path field, so a test ROM can
 +   * show the exact name we tried. The game has no other way to see it. */
-+  for (i = 0; i < 63; i++) snescmd_writebyte(i < n ? hx_path[i] : 0, path_reg + i);
++  {
++    int lim = HX_ECHO_MAX(path_reg);
++    for (i = 0; i < lim; i++)
++      snescmd_writebyte(i < n ? hx_path[i] : 0, path_reg + i);
++  }
 +  return 1;
 +}
 +
@@ -499,9 +509,15 @@ diff -ruN a/src/main.c b/src/main.c
 +      if (hx_sfil_open[slot]) { f_close(&hx_sfil[slot]); hx_sfil_open[slot] = 0; }
 +      if (!hx_resolve_at(HX_S_PATH)) {
 +        status = 0xF3;                 /* the path itself was refused */
-+      } else if (f_open(&hx_sfil[slot], (TCHAR *)hx_path, FA_READ) != FR_OK) {
-+        status = 0xF1;                 /* resolved, but would not open */
 +      } else {
++        FRESULT fr = f_open(&hx_sfil[slot], (TCHAR *)hx_path, FA_READ);
++        if (fr != FR_OK) {
++          /*  FatFs's own code, as the file API already reports it: 0x44 is
++           *  no such file, 0x45 no such path, 0x47 denied, 0x49 invalid
++           *  object. A blanket "would not open" told us nothing and cost a
++           *  cart run -- the point of a status byte is to name the cause.  */
++          status = 0x40 | (uint8_t)fr;
++        } else {
 +        hx_sfil_open[slot] = 1;
 +
 +        /*  Zero this channel's whole relay entry before the arbiter sees
@@ -543,6 +559,7 @@ diff -ruN a/src/main.c b/src/main.c
 +          status = (uint8_t)(0x80 | (-rc));
 +          f_close(&hx_sfil[slot]);
 +          hx_sfil_open[slot] = 0;
++        }
 +        }
 +      }
 +    }
@@ -667,7 +684,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1108,20 @@
+@@ -481,12 +1125,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
