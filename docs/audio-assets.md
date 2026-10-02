@@ -67,6 +67,19 @@ in bring-up, because that came from the older plan where stream A was stereo at 
 stream B stereo at 22.05. With mono per channel and only channels 0–1 as lanes, the worst case is
 smaller.
 
+**MEASURED ON THE CART, 2026-10-02: the SRAM bounce path tops out at about 90 KB/s.** One lane at
+44.1 kHz needs 88.2, so a single lane is marginal and audibly glitches; two need 176.4, so they are
+starved by a factor of two. Burst — both rings filling flat out from empty — came in at 87 KB/s,
+*below* sustain, which is what proves 90 is a ceiling rather than a workload.
+
+So full-rate stereo streaming does not work on the bounce path as built, and the rework is not
+optional. The path is an SD read (bit-banged) followed by an SPI write to PSRAM (polled, with a
+ready-wait per byte), and those want different fixes: SDIO or the FPGA SD engine for the read, TX
+DMA for the write. The ARM now publishes the split so the choice is made on the measurement.
+
+Resident playback is unaffected and verified clean at 44.1 kHz, including the looping body, so
+anything small enough to live in PSRAM works today.
+
 There is a cost worth stating plainly. A 44.1 kHz voice takes about 115 µs of refill window, so two
 full-rate lanes take ~230 µs of the vblank handler's own ~350 µs. That leaves room for roughly two
 22 kHz one-shots, no more. A game wanting many simultaneous effects on top of full-rate music has to

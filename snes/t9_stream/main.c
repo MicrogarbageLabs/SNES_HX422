@@ -126,6 +126,13 @@
  *  wraps by comparison rather than by mask.  */
 #define RESIDENT_SAMPLES  65536UL
 
+/*  Where the bounce path spends its time, published by the ARM. Ticks are
+ *  10 ms. The write half is timed directly; the read half is TOTAL minus
+ *  WRITE. Whichever dominates decides which rework is worth doing -- SDIO
+ *  or the FPGA SD engine for the read, SPI TX DMA for the write -- and
+ *  guessing would mean possibly doing the larger job for no gain.  */
+#define HX_PERF   ((volatile u8 *)0x002BC0)
+
 #define MUSIC_PATH  "t9music.raw"
 
 /*  This has to exist, and not only because the display cadence wants it:
@@ -364,6 +371,9 @@ int main(void) {
     tm_print(1, 16, "A 2 LANES  Y 1 MONO");
     tm_print(1, 17, "L RESIDENT NO ARM  B STOP");
     tm_print(1, 23, "LOAD ST");
+    tm_print(18, 19, "TICK TOT");
+    tm_print(18, 20, "TICK WR");
+    tm_print(18, 21, "KB MOVED");
 
     /* ---- the stream's memory, from the arena the checks just validated ---- */
     hx_arena_init(&arena, ARENA_BASE, ARENA_SIZE);
@@ -537,6 +547,9 @@ int main(void) {
             blanked_hex16(15, 15, hx_music_done() ? hx_music_status : 0xFFFF);
 
             blanked_hex16(13, 23, load_st);
+            blanked_hex16(27, 19, (u16)((u32)HX_PERF[0] | ((u32)HX_PERF[1] << 8)));
+            blanked_hex16(27, 20, (u16)((u32)HX_PERF[2] | ((u32)HX_PERF[3] << 8)));
+            blanked_hex16(27, 21, (u16)((u32)HX_PERF[4] | ((u32)HX_PERF[5] << 8)));
             blanked_hex16(13, 18, HX_MIX_PLAYING);
             blanked_hex16(13, 19, HX_MIX_RENDERS);
             blanked_hex16(13, 20, HX_MIX_OUT_L);

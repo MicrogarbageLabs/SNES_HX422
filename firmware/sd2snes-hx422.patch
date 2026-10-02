@@ -25,7 +25,7 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-02 09:40:10.183078400 -0400
++++ b/src/main.c	2026-10-02 18:11:42.660396900 -0400
 @@ -14,6 +14,7 @@
  #include "fpga_spi.h"
  #include "filetypes.h"
@@ -34,7 +34,7 @@ diff -ruN a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +55,649 @@
+@@ -54,6 +55,685 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -161,12 +161,28 @@ diff -ruN a/src/main.c b/src/main.c
 +#define HX_S_STRIDE    (HX_STRM_BLOCK + 23)
 +#define HX_S_PATH      (HX_STRM_BLOCK + 32)
 +
++/*  Beyond the four relay entries, which end at $2BBF.  */
++#define HX_PERF_BASE   0x2bc0
 +#define HX_RELAY_BASE  0x2ba0
 +#define HX_RELAY(ch)   (HX_RELAY_BASE + (ch) * 8)
 +
 +#define HX_SOP_START   1
 +#define HX_SOP_STOP    2
 +#define HX_SOP_ALLOFF  3
++
++/*  Where the bounce path's time actually goes. The cart measured its
++ *  ceiling at about 90 KB/s against the 176 KB/s two full-rate lanes need,
++ *  so it is short by a factor of two -- but the path is an SD read followed
++ *  by an SPI write to PSRAM, and those are fixed by completely different
++ *  work. SDIO or the FPGA SD engine for the read; TX DMA for the write.
++ *  Guessing wrong here means doing the larger job for no gain.
++ *
++ *  Ticks are 10 ms, which is crude against a single 512-byte read, but
++ *  these accumulate across hundreds of calls so the ratio is sound. The
++ *  write half is timed directly and the read half comes out by
++ *  subtraction, which avoids a second timer call in the inner loop.  */
++static tick_t hx_t_total, hx_t_write;
++static uint32_t hx_bytes_moved;
 +
 +static Hx422StreamArb hx_arb;
 +static FIL      hx_sfil[HX422_STREAM_MAX];
@@ -185,14 +201,24 @@ diff -ruN a/src/main.c b/src/main.c
 +  if (slot < 0 || slot >= HX422_STREAM_MAX || !hx_sfil_open[slot]) return 1;
 +  fp = &hx_sfil[slot];
 +
-+  if (f_lseek(fp, src) != FR_OK) return 1;
-+  while (done < bytes) {
-+    n = (bytes - done > sizeof(hx_buf)) ? sizeof(hx_buf) : (UINT)(bytes - done);
-+    if (f_read(fp, hx_buf, n, &br) != FR_OK) return 1;
-+    if (br == 0) break;
-+    sram_writeblock(hx_buf, dst + done, br);
-+    done += br;
-+    if (br < n) break;
++  {
++    tick_t t0 = getticks();
++
++    if (f_lseek(fp, src) != FR_OK) return 1;
++    while (done < bytes) {
++      tick_t tw;
++      n = (bytes - done > sizeof(hx_buf)) ? sizeof(hx_buf) : (UINT)(bytes - done);
++      if (f_read(fp, hx_buf, n, &br) != FR_OK) return 1;
++      if (br == 0) break;
++      tw = getticks();
++      sram_writeblock(hx_buf, dst + done, br);
++      hx_t_write += getticks() - tw;
++      done += br;
++      if (br < n) break;
++    }
++
++    hx_t_total     += getticks() - t0;
++    hx_bytes_moved += done;
 +  }
 +  /*  A short move is not a failure to retry: the arbiter was told how much
 +   *  it could have, and less than that means the file ended there. Saying
@@ -536,6 +562,7 @@ diff -ruN a/src/main.c b/src/main.c
 +          int k;
 +          for (k = 0; k < 8; k++) snescmd_writebyte(0, rb + k);
 +        }
++        hx_t_total = 0; hx_t_write = 0; hx_bytes_moved = 0;
 +
 +        rbase  = hx_rd24(HX_S_RBASE);
 +        doff   = hx_rd24(HX_S_DOFF);
@@ -594,6 +621,15 @@ diff -ruN a/src/main.c b/src/main.c
 +  }
 +  hx422_stream_cmd();
 +  hx422_stream_service(&hx_arb);
++
++  /*  Publish the split: total ticks, write-half ticks, and KB moved. The
++     read half is total minus write. Cheap enough to do every pass.  */
++  snescmd_writebyte(hx_t_total & 0xff,        HX_PERF_BASE + 0);
++  snescmd_writebyte((hx_t_total >> 8) & 0xff, HX_PERF_BASE + 1);
++  snescmd_writebyte(hx_t_write & 0xff,        HX_PERF_BASE + 2);
++  snescmd_writebyte((hx_t_write >> 8) & 0xff, HX_PERF_BASE + 3);
++  snescmd_writebyte((hx_bytes_moved >> 10) & 0xff,        HX_PERF_BASE + 4);
++  snescmd_writebyte(((hx_bytes_moved >> 10) >> 8) & 0xff, HX_PERF_BASE + 5);
 +
 +  seq = snescmd_readbyte(HX_CMD_BLOCK + 0);
 +  op = snescmd_readbyte(HX_CMD_BLOCK + 1);
@@ -684,7 +720,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1125,20 @@
+@@ -481,12 +1161,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
