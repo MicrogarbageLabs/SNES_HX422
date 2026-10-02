@@ -45,6 +45,7 @@
 #define PAD_START  0x1000
 #define PAD_A      0x0080
 #define PAD_X      0x0040
+#define PAD_L      0x0020
 
 #define REG_INIDISP (*(volatile u8 *)0x002100)
 #define REG_JOY1    (*(volatile u16 *)0x004218)
@@ -108,6 +109,22 @@
  *  two lanes has four things that can be wrong at once; one contiguous
  *  mono file at half the bandwidth has almost none.  */
 #define MONO_PATH    "t9mono.raw"
+
+/*  A resident loop, for deciding whether the ARM is involved at all.
+ *
+ *  This uses only parts already proven on hardware: hx_load puts the tone
+ *  in PSRAM the way T8 loads its sample, and hx_music_loop plays it as a
+ *  body that repeats. No ARM, no guard, no relay, no refill -- the core
+ *  reads a span of PSRAM it already holds whole.
+ *
+ *      clean here  -> the fault is in the streaming path
+ *      noisy here  -> the fault is the core playing a 44.1 kHz loop, and
+ *                     note T8 only ever proved 22 kHz one-shots
+ *
+ *  It also exercises hx_music_loop, which has never run on hardware.
+ *  65,536 samples is 1.49 s, and a loop body may be any length because it
+ *  wraps by comparison rather than by mask.  */
+#define RESIDENT_SAMPLES  65536UL
 
 #define MUSIC_PATH  "t9music.raw"
 
@@ -282,7 +299,8 @@ int main(void) {
     u32 ring0, ring1;
     u32 t_start = 0, pos0_prev = 0, pos1_prev = 0;
     u16 kbs = 0, secs = 0, worst = 0xFFFF, prime = 0;
-    u16 burst_kbs = 0, lanes = 2;
+    u16 burst_kbs = 0, lanes = 2, resident_on = 0, load_st = 0xFF;
+    u32 resident;
     u32 g0_prev = 0, g1_prev = 0, burst_t0 = 0;
     u16 burst_done = 0;
     hx_arena arena;
@@ -343,12 +361,15 @@ int main(void) {
     tm_print(1, 20, "MIX OUT L");
     tm_print(1, 21, "GUARD CH0");
     tm_print(1, 22, "RDPOS CH0");
-    tm_print(1, 16, "A 2 LANES  Y 1 MONO  B STOP");
+    tm_print(1, 16, "A 2 LANES  Y 1 MONO");
+    tm_print(1, 17, "L RESIDENT NO ARM  B STOP");
+    tm_print(1, 23, "LOAD ST");
 
     /* ---- the stream's memory, from the arena the checks just validated ---- */
     hx_arena_init(&arena, ARENA_BASE, ARENA_SIZE);
-    ring0 = hx_arena_alloc(&arena, RING_SAMPLES * 2);
-    ring1 = hx_arena_alloc(&arena, RING_SAMPLES * 2);
+    ring0    = hx_arena_alloc(&arena, RING_SAMPLES * 2);
+    ring1    = hx_arena_alloc(&arena, RING_SAMPLES * 2);
+    resident = hx_arena_alloc(&arena, RESIDENT_SAMPLES * 2);
 
     tm_screen_on();
 
@@ -373,6 +394,18 @@ int main(void) {
             burst_done = 0; burst_kbs = 0;
             g0_prev = 0; g1_prev = 0;
             secs = 0; kbs = 0; worst = 0xFFFF;
+        }
+
+        /*  L: resident loop, no ARM anywhere in the path.  */
+        if ((pressed & PAD_L) && !streaming) {
+            u16 st = hx_load(MONO_PATH, resident, RESIDENT_SAMPLES * 2);
+            if (st == 0 || st == 0x20) {
+                hx_music_loop(0, 0UL, 0UL,
+                              resident, RESIDENT_SAMPLES, SND_RATE,
+                              0xFF, 0xFF, 0xFF);
+                resident_on = 1;
+            }
+            load_st = st;
         }
 
         if (pressed & PAD_X) {
@@ -407,6 +440,10 @@ int main(void) {
             pos0_prev = 0; pos1_prev = 0;
             g0_prev = 0; g1_prev = 0;
             secs = 0; kbs = 0; worst = 0xFFFF;
+        }
+        if ((pressed & PAD_B) && resident_on) {
+            hx_stream_stop(0);
+            resident_on = 0;
         }
         if ((pressed & PAD_B) && streaming) {
             hx_music_stop(0);
@@ -499,6 +536,7 @@ int main(void) {
             blanked_hex16(15, 14, HX_MIX_UNDERRUNS);
             blanked_hex16(15, 15, hx_music_done() ? hx_music_status : 0xFFFF);
 
+            blanked_hex16(13, 23, load_st);
             blanked_hex16(13, 18, HX_MIX_PLAYING);
             blanked_hex16(13, 19, HX_MIX_RENDERS);
             blanked_hex16(13, 20, HX_MIX_OUT_L);
