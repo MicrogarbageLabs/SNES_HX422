@@ -73,6 +73,25 @@
 #define SND_RATE     44100
 #define TARGET_KBS   176               /* two 44.1 kHz mono lanes, in KB/s */
 
+/*  Two different things get measured, because one number cannot be both.
+ *
+ *  SUSTAINED is taken from the GUARD, which counts samples the ARM has
+ *  WRITTEN -- so its rate is what the SD path actually delivers. In steady
+ *  state it settles at the playback rate, because the arbiter stops once
+ *  the ring is full; that is the number that says "the stream keeps up".
+ *
+ *  BURST is the initial fill: both rings from empty, timed. That is the
+ *  only moment the SD path runs flat out, so it is the only way to see the
+ *  real ceiling and therefore the headroom.
+ *
+ *  The first version of this ROM measured neither. It took the rate from
+ *  the FILLER's position, and the filler only reads as fast as the mixer
+ *  consumes -- so it reported the playback rate by construction, and the
+ *  280 KB/s I claimed as 60% headroom was a startup transient while the
+ *  queues filled. Worth stating plainly: that measurement could not have
+ *  shown a throughput problem even if there were one.  */
+#define FILL_TARGET  (RING_SAMPLES * 2UL)   /* bytes per lane to fill */
+
 /*  Block-interleaved: a block of left, a block of right, repeating. Each
  *  lane reads only its own blocks, so the two sides are one span and one
  *  stride apart and there is no stereo case anywhere in the arbiter.  */
@@ -226,6 +245,13 @@ static u16 check_staging(void) {
     return bad;
 }
 
+/*  What the ARM has published for a channel: samples WRITTEN. Its rate is
+ *  the SD path's rate, which is the thing worth measuring.  */
+static u32 guard_of(u16 ch) {
+    volatile u8 *r = HX_RELAY(ch);
+    return (u32)r[0] | ((u32)r[1] << 8) | ((u32)r[2] << 16);
+}
+
 /*  A channel's filler position. Selecting a channel invalidates the
  *  readout, so the validity bit must be polled: the filler needs a round
  *  to come past, which is microseconds.  */
@@ -244,6 +270,9 @@ int main(void) {
     u32 ring0, ring1;
     u32 t_start = 0, pos0_prev = 0, pos1_prev = 0;
     u16 kbs = 0, secs = 0, worst = 0xFFFF, prime = 0;
+    u16 burst_kbs = 0;
+    u32 g0_prev = 0, g1_prev = 0, burst_t0 = 0;
+    u16 burst_done = 0;
     hx_arena arena;
 
     tm_setup();
@@ -284,12 +313,13 @@ int main(void) {
     tm_print(1, 5,  "JOBS");
     tm_print(1, 6,  "STAGING");
     tm_print(1, 8,  "2 LANES AT 44 1 KHZ");
-    tm_print(1, 9,  "  KB/S NOW");
-    tm_print(1, 10, "  KB/S WORST");
-    tm_print(1, 11, "  NEED 176");
-    tm_print(1, 12, "  SECONDS");
-    tm_print(1, 13, "  UNDERRUNS");
-    tm_print(1, 14, "  ARM STATUS");
+    tm_print(1, 9,  "  SUSTAIN KB/S");
+    tm_print(1, 10, "  WORST KB/S");
+    tm_print(1, 11, "  BURST KB/S");
+    tm_print(1, 12, "  NEED 176");
+    tm_print(1, 13, "  SECONDS");
+    tm_print(1, 14, "  UNDERRUNS");
+    tm_print(1, 15, "  ARM STATUS");
     /*  Where "no sound" actually breaks. Each of these fails differently:
      *    PLAYING 0      the voices never started -- look at the guard
      *    RENDERS 0      the DAC never ticked the mixer, so nothing is mixed
@@ -339,10 +369,13 @@ int main(void) {
                      ring0, RING_LOG2, BLOCK_BYTES, BLOCK_BYTES * 2, 1, 0);
             hx_music(1, 1, MUSIC_PATH, BLOCK_BYTES, 0x400000UL, 0,
                      ring1, RING_LOG2, BLOCK_BYTES, BLOCK_BYTES * 2, 1, 0);
-            streaming = 1;
-            prime     = 40;              /* frames to let the rings fill */
-            t_start   = hx_ticks();
+            streaming  = 1;
+            prime      = 40;             /* frames to let the rings fill */
+            t_start    = hx_ticks();
+            burst_t0   = t_start;
+            burst_done = 0; burst_kbs = 0;
             pos0_prev = 0; pos1_prev = 0;
+            g0_prev = 0; g1_prev = 0;
             secs = 0; kbs = 0; worst = 0xFFFF;
         }
         if ((pressed & PAD_B) && streaming) {
@@ -386,34 +419,42 @@ int main(void) {
             blanked_print(16, 6, s_bad ? "FAIL" : "OK  ");
 
             if (streaming) {
-                /*  Both lanes, summed, from the RING POSITIONS -- samples
-                 *  the core actually consumed, which is what the bounce
-                 *  path really delivered rather than what was asked of it.
-                 *
-                 *  The worst second is kept as well as the current one. An
-                 *  average that clears 176 while dipping below it every few
-                 *  seconds is a track that audibly drops out, so the dip is
-                 *  the number that decides this, not the mean.  */
+                u32 g0 = guard_of(0), g1 = guard_of(1);
                 u32 now = hx_ticks();
+
+                /*  BURST: both rings from empty, flat out. The only window
+                 *  in which the SD path is the limit rather than the
+                 *  playback rate, so the only one that shows headroom.  */
+                if (!burst_done && (g0 + g1) * 2UL >= FILL_TARGET) {
+                    u32 us = now - burst_t0;
+                    if (us == 0) us = 1;
+                    /*  KB/s without overflowing 32 bits: bytes/1024 first,
+                     *  then scale by a million microseconds.  */
+                    burst_kbs  = (u16)((((g0 + g1) * 2UL) >> 10) * 1000000UL / us);
+                    burst_done = 1;
+                }
+
+                /*  SUSTAINED: from the GUARD, which counts what the ARM has
+                 *  written -- the SD path's own rate, not the mixer's.  */
                 if (now - t_start >= 1000000UL) {
-                    u32 p0 = read_pos(0);
-                    u32 p1 = read_pos(1);
-                    u32 d  = ((p0 - pos0_prev) + (p1 - pos1_prev)) * 2UL;
+                    u32 d = ((g0 - g0_prev) + (g1 - g1_prev)) * 2UL;
                     kbs = (u16)(d >> 10);
-                    if (secs > 1 && kbs < worst) worst = kbs;   /* skip spin-up */
-                    pos0_prev = p0;
-                    pos1_prev = p1;
+                    if (secs > 2 && kbs < worst) worst = kbs;
+                    g0_prev = g0; g1_prev = g1;
+                    pos0_prev = read_pos(0);
+                    pos1_prev = read_pos(1);
                     t_start = now;
                     secs++;
                 }
             }
-            blanked_dec5(13, 9,  kbs);
-            blanked_dec5(13, 10, (worst == 0xFFFF) ? 0 : worst);
-            blanked_print(13, 11, (worst != 0xFFFF && worst >= TARGET_KBS)
+            blanked_dec5(15, 9,  kbs);
+            blanked_dec5(15, 10, (worst == 0xFFFF) ? 0 : worst);
+            blanked_dec5(15, 11, burst_kbs);
+            blanked_print(15, 12, (worst != 0xFFFF && worst >= TARGET_KBS)
                                   ? "PASS " : "     ");
-            blanked_dec5(13, 12, secs);
-            blanked_hex16(13, 13, HX_MIX_UNDERRUNS);
-            blanked_hex16(13, 14, hx_music_done() ? hx_music_status : 0xFFFF);
+            blanked_dec5(15, 13, secs);
+            blanked_hex16(15, 14, HX_MIX_UNDERRUNS);
+            blanked_hex16(15, 15, hx_music_done() ? hx_music_status : 0xFFFF);
 
             blanked_hex16(13, 18, HX_MIX_PLAYING);
             blanked_hex16(13, 19, HX_MIX_RENDERS);

@@ -1,6 +1,6 @@
 diff -ruN a/src/Makefile b/src/Makefile
 --- a/src/Makefile	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/Makefile	2026-10-01 12:59:14.777786200 -0400
++++ b/src/Makefile	2026-10-02 08:22:58.718097600 -0400
 @@ -76,7 +76,7 @@
  include version.mk
  
@@ -12,7 +12,7 @@ diff -ruN a/src/Makefile b/src/Makefile
  SRC += cli.c ymodem.c rle.c msu1.c crc16.c sysinfo.c
 diff -ruN a/src/fpga.h b/src/fpga.h
 --- a/src/fpga.h	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/fpga.h	2026-10-01 12:59:14.490990500 -0400
++++ b/src/fpga.h	2026-10-02 08:22:58.718097600 -0400
 @@ -45,6 +45,9 @@
  
  #define FPGA_CX4 ((const uint8_t*)"/sd2snes/fpga_cx4." FPGA_CONF_EXT)
@@ -25,7 +25,7 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-01 12:59:14.685299400 -0400
++++ b/src/main.c	2026-10-02 08:22:59.149048300 -0400
 @@ -14,6 +14,7 @@
  #include "fpga_spi.h"
  #include "filetypes.h"
@@ -34,7 +34,7 @@ diff -ruN a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +55,609 @@
+@@ -54,6 +55,627 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -498,6 +498,24 @@ diff -ruN a/src/main.c b/src/main.c
 +        status = 0xF1;
 +      } else {
 +        hx_sfil_open[slot] = 1;
++
++        /*  Zero this channel's whole relay entry before the arbiter sees
++         *  it. read_samples() takes the core's position out of the mailbox,
++         *  which lives in snescmd BRAM and comes up holding whatever was
++         *  there -- and if that reads large, fill = written - position
++         *  underflows to a huge unsigned value, the arbiter decides the ring
++         *  is already full, and it never refills. Permanently, because
++         *  nothing then changes it. That is exactly what the cart showed:
++         *  both voices playing, the guard at zero for ever, silence.
++         *
++         *  Zero is also the only safe starting value: fill = written - 0 =
++         *  written, which is the truth at a start.  */
++        {
++          uint16_t rb = HX_RELAY(chan);
++          int k;
++          for (k = 0; k < 8; k++) snescmd_writebyte(0, rb + k);
++        }
++
 +        rbase  = hx_rd24(HX_S_RBASE);
 +        doff   = hx_rd24(HX_S_DOFF);
 +        dlen   = hx_rd24(HX_S_DLEN);
@@ -644,7 +662,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1085,20 @@
+@@ -481,12 +1103,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
@@ -668,7 +686,7 @@ diff -ruN a/src/main.c b/src/main.c
        if (usbint_server_reset()) continue;
 diff -ruN a/src/memory.c b/src/memory.c
 --- a/src/memory.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/memory.c	2026-10-01 12:59:14.491995100 -0400
++++ b/src/memory.c	2026-10-02 08:22:58.719097200 -0400
 @@ -549,11 +549,17 @@
  }
  
@@ -693,7 +711,7 @@ diff -ruN a/src/memory.c b/src/memory.c
    fpga_reset_srtc_state();
 diff -ruN a/src/smc.c b/src/smc.c
 --- a/src/smc.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/smc.c	2026-10-01 12:59:14.491995100 -0400
++++ b/src/smc.c	2026-10-02 08:22:58.719097200 -0400
 @@ -78,6 +78,7 @@
    props->has_sa1 = 0;
    props->has_sdd1 = 0;
@@ -733,7 +751,7 @@ diff -ruN a/src/smc.c b/src/smc.c
          props->fpga_conf = FPGA_DSP;
 diff -ruN a/src/smc.h b/src/smc.h
 --- a/src/smc.h	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/smc.h	2026-10-01 12:59:14.492986600 -0400
++++ b/src/smc.h	2026-10-02 08:22:58.719097200 -0400
 @@ -88,6 +88,7 @@
    uint8_t has_sdd1;           /* S-DD1 presence flag */
    uint8_t has_spc7110;        /* SPC7110 presence flag */
