@@ -25,7 +25,7 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-02 08:22:59.149048300 -0400
++++ b/src/main.c	2026-10-02 09:30:32.193477500 -0400
 @@ -14,6 +14,7 @@
  #include "fpga_spi.h"
  #include "filetypes.h"
@@ -34,7 +34,7 @@ diff -ruN a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +55,627 @@
+@@ -54,6 +55,632 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -263,12 +263,19 @@ diff -ruN a/src/main.c b/src/main.c
 +  return 1;
 +}
 +
-+static int hx_resolve(void) {
++/*  Resolve a relative name from one of the command blocks into hx_path:
++ *  the game's own folder in front, components sanitised. Takes the field
++ *  address because there are now two blocks that carry a path, and a
++ *  stream that skips this looks in FatFs's current directory instead of
++ *  the game's folder -- which is simply never where the file is. That cost
++ *  a cart run: the open failed, the slot stayed shut, offload reported
++ *  busy for ever and the guard never moved.  */
++static int hx_resolve_at(uint16_t path_reg) {
 +  uint8_t rel[64];
 +  char *slash;
 +  int i, n, start;
 +
-+  for (i = 0; i < 63; i++) rel[i] = snescmd_readbyte(HX_B_PATH + i);
++  for (i = 0; i < 63; i++) rel[i] = snescmd_readbyte(path_reg + i);
 +  rel[63] = 0;
 +
 +  slash = strrchr(current_filename, '/');
@@ -294,9 +301,11 @@ diff -ruN a/src/main.c b/src/main.c
 +
 +  /* Echo what we resolved back into the path field, so a test ROM can
 +   * show the exact name we tried. The game has no other way to see it. */
-+  for (i = 0; i < 63; i++) snescmd_writebyte(i < n ? hx_path[i] : 0, HX_B_PATH + i);
++  for (i = 0; i < 63; i++) snescmd_writebyte(i < n ? hx_path[i] : 0, path_reg + i);
 +  return 1;
 +}
++
++static int hx_resolve(void) { return hx_resolve_at(HX_B_PATH); }
 +
 +static void hx_close_all(void) {
 +  int s;
@@ -467,7 +476,7 @@ diff -ruN a/src/main.c b/src/main.c
 +  uint8_t op, slot, chan, status = 0;
 +  uint32_t rbase, doff, dlen, loop;
 +  uint16_t span, stride;
-+  int rc, i;
++  int rc;
 +
 +  if (seq == hx_strm_seq) return;
 +  hx_strm_seq = seq;
@@ -487,15 +496,11 @@ diff -ruN a/src/main.c b/src/main.c
 +    if (slot >= HX422_STREAM_MAX) {
 +      status = 0xF0;
 +    } else {
-+      for (i = 0; i < 47; i++) {
-+        hx_path[i] = snescmd_readbyte(HX_S_PATH + i);
-+        if (!hx_path[i]) break;
-+      }
-+      hx_path[47] = 0;
-+
 +      if (hx_sfil_open[slot]) { f_close(&hx_sfil[slot]); hx_sfil_open[slot] = 0; }
-+      if (f_open(&hx_sfil[slot], (char *)hx_path, FA_READ) != FR_OK) {
-+        status = 0xF1;
++      if (!hx_resolve_at(HX_S_PATH)) {
++        status = 0xF3;                 /* the path itself was refused */
++      } else if (f_open(&hx_sfil[slot], (TCHAR *)hx_path, FA_READ) != FR_OK) {
++        status = 0xF1;                 /* resolved, but would not open */
 +      } else {
 +        hx_sfil_open[slot] = 1;
 +
@@ -662,7 +667,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1103,20 @@
+@@ -481,12 +1108,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
