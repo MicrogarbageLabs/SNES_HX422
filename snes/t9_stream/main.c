@@ -420,6 +420,20 @@ int main(void) {
     tm_print(18, 25, "OV23");
     tm_print(18, 26, "PASS");
 
+    /*  Cold start, which sizes the PRIMED HEAD rather than the stream
+     *  BRAM -- a different buffer answering a different number.
+     *
+     *    OPEN US  resolve + f_open + arbiter start
+     *    COLD US  START command through to the first bytes in the ring
+     *
+     *  The head has to play for COLD US unaided, so its length in samples
+     *  is COLD US * rate / 1e6, and at 44.1 kHz every 10 ms of cold start
+     *  is 441 samples (882 bytes) of head. If OPEN dominates COLD then
+     *  priming more heads is not the fix and holding the file handles open
+     *  is.  */
+    tm_print(1, 27, "OPEN US");
+    tm_print(18, 27, "COLD");
+
     /* ---- the stream's memory, from the arena the checks just validated ---- */
     hx_arena_init(&arena, ARENA_BASE, ARENA_SIZE);
     ring0    = hx_arena_alloc(&arena, RING_SAMPLES * 2);
@@ -606,6 +620,8 @@ int main(void) {
             blanked_dec6(23, 26, perf24(15));
             blanked_dec6(23, 24, perf24(18));
             blanked_dec6(23, 25, perf24(21));
+            blanked_dec6(9,  27, perf24(24));
+            blanked_dec6(23, 27, perf24(27));
             blanked_hex16(13, 18, HX_MIX_PLAYING);
             blanked_hex16(13, 19, HX_MIX_RENDERS);
             blanked_hex16(13, 20, HX_MIX_OUT_L);

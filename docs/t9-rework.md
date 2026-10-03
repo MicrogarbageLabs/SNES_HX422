@@ -64,7 +64,46 @@ The two buffers do different jobs, and separating them is the point:
 - **The stream BRAM absorbs the ARM's service jitter only** — the interval between passes of the
   in-game loop, which is milliseconds. So it can be small, which is what makes this fit.
 
-PSRAM leaves the audio path entirely for streams. Resident spans and loops keep using it, unchanged.
+PSRAM leaves the audio path entirely for the streamed *body*. Resident spans and loops keep using it
+unchanged — and so do the primed heads, which matter more here than they first appear.
+
+### The primed head is the big buffer, and it stays in PSRAM
+
+There are three buffers in this design, not two, and the third is the largest:
+
+| buffer | lives in | covers | scale |
+|---|---|---|---|
+| stream BRAM | FPGA | ARM service jitter | ~23 ms |
+| ARM SRAM ring | ARM | SD read latency | ~139 ms |
+| **primed head** | **PSRAM** | **cold start: open + seek + first read** | **to be measured** |
+
+A voice line triggered mid-scene has nothing to hide its cold start behind. The core starts playing
+the instant it is triggered, so the head must play unaided for the whole of a file open, a seek and
+a first read on a cold cache. Nothing about moving the ring into block RAM shortens that, because
+none of it is the ring's fault — so **the head does not shrink in this rework, and it is sized by a
+number an order of magnitude larger than the BRAM's.**
+
+The arithmetic is simple enough to do once the latency is known: at 44.1 kHz mono, every 10 ms of
+cold start is **441 samples, or 882 bytes, of head.** A 200 ms cold start is a 17.6 KB head. For N
+pre-primed voice positions in one concatenated file that is N x 17.6 KB, which is why heads belong
+in PSRAM — 16 MB absorbs dozens of them without noticing, while 4 M9K of block RAM would not hold
+one.
+
+Two consequences worth stating:
+
+- **The segment chain already expresses this.** Segment 0 is the head: PSRAM, `more` set. Segment 1
+  is the body: the stream BRAM, `ring` set. Because the BRAM source flag is **per segment** rather
+  than per channel, a single voice reads its head out of PSRAM and then crosses into block RAM with
+  no special case in the filler. The seam is the one the chain logic already handles, and the body
+  simply has to start at the file offset where the head ended.
+- **A head long enough is a head that may be the whole asset.** Any line shorter than the head
+  length needs no streaming at all — it is an ordinary resident one-shot on the path the cart has
+  already verified. That gives a natural threshold rather than two code paths fighting over short
+  lines.
+
+What is not yet known is the cold-start latency itself, so the T9 ROM now measures it (`OPEN US` and
+`COLD US` on row 27). The split matters: if the open dominates, more or bigger heads is the wrong
+fix and **holding the file handles open** is the right one.
 
 ## What this deletes
 
@@ -220,7 +259,10 @@ is 16 M9K, 29% of the device in one object.** Worth a look before anything else 
 
 ## Order
 
-1. Measure the ARM's main-loop period. It sizes the buffer and could change the sizing above.
+1. **Measure, on one cart run** (all four figures are on the T9 readout, rows 24-27): the ARM's
+   service interval, which sizes the stream BRAM; the longest single `f_read`, which says how small
+   the read chunks have to be; and the cold start, which sizes the primed head. Everything below
+   depends on these, and any of them could change the sizing above.
 2. Merge the three `fs_*` RAMs — recover 2 M9K before spending 4, and it is independent of
    everything else here.
 3. Stream BRAM + `STREAM_ADDR`/`STREAM_DATA`/`STREAM_RDPOS`, with bench tests. Use the plain
@@ -229,8 +271,9 @@ is 16 M9K, 29% of the device in one object.** Worth a look before anything else 
 5. Firmware: the SRAM ring, the two-stage offload, the new seams.
 6. Delete the guard, the relay, the mailbox and the pump.
 7. T9 ROM: re-point at the new API. Keep BURST — it is the only honest throughput figure we have.
-8. Only if wanted: the streaming bulk command, and `spi_tx_block` with DMA. Not needed to ship.
+8. Only once streaming works end to end: ch0/ch1 queues back to 512, recovering the other 2 M9K.
+9. Only if wanted: the streaming bulk command, and `spi_tx_block` with DMA. Not needed to ship.
 
-Step 2's queue shrink is listed as free, and it is — but it is also the one change here that
-touches a part the cart has already validated. Do it with the queue-wrap tests, and not alongside
-the filler work, so that a regression has only one possible cause.
+Step 8 is last on purpose. It is listed in the budget as free, and it is — but it is the one change
+here that touches a part the cart has already validated, so it goes in on its own, with the
+queue-wrap tests, and never alongside the filler work. A regression then has one possible cause.

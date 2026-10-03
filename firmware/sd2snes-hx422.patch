@@ -34,7 +34,7 @@ diff --git a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +55,771 @@ extern volatile tick_t ticks;
+@@ -54,6 +55,813 @@ extern volatile tick_t ticks;
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -218,6 +218,27 @@ diff --git a/src/main.c b/src/main.c
 +static uint32_t hx_rd_max;      /* longest single f_read, microseconds */
 +static uint8_t  hx_lp_armed;    /* a gap needs a previous timestamp    */
 +
++/*  Cold start: how long from a START command to the first audio bytes
++ *  being somewhere the core can read them.
++ *
++ *  This is a different number from the loop gap, and it sizes a different
++ *  buffer. The stream BRAM covers the ARM's service jitter, milliseconds.
++ *  The PRIMED HEAD in PSRAM covers this, which is a file open, a seek and
++ *  a first read on a cold cache -- and for a voice line triggered mid
++ *  scene there is nothing to hide it behind, so the head has to be long
++ *  enough to play for the whole of it. The head is therefore the larger
++ *  buffer of the two, by an order of magnitude, and it does not shrink
++ *  because the ring moved to block RAM. See docs/t9-rework.md.
++ *
++ *  hx_open_max is the open path alone (resolve, f_open, arbiter start) and
++ *  hx_cold_max is the whole thing through to bytes landing. Both, because
++ *  if the open dominates then priming more heads does not help and the fix
++ *  is to keep the file handles open instead.  */
++static uint32_t hx_open_max;    /* resolve + f_open + start, us  */
++static uint32_t hx_cold_max;    /* START to first bytes, us      */
++static uint32_t hx_cold_t0;
++static uint8_t  hx_cold_pend;
++
 +static void hx_cyc_init(void) {
 +  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
 +  DWT->CYCCNT = 0;
@@ -227,6 +248,11 @@ diff --git a/src/main.c b/src/main.c
 +static void hx_loop_reset(void) {
 +  hx_lp_max = 0; hx_lp_sum = 0; hx_lp_passes = 0;
 +  hx_lp_over12 = 0; hx_lp_over23 = 0; hx_rd_max = 0;
++  /*  hx_open_max / hx_cold_max are deliberately NOT cleared here. This
++   *  runs inside the START op, between the cold-start stamp and the first
++   *  read that completes it, so clearing them would discard the very
++   *  measurement being taken -- and the worst cold start across a session
++   *  is what sizes the head, not the most recent one.  */
 +  /*  The gap spanning the reset belongs to neither run, so drop it.  */
 +  hx_lp_armed = 0;
 +}
@@ -288,6 +314,14 @@ diff --git a/src/main.c b/src/main.c
 +
 +    hx_t_total     += getticks() - t0;
 +    hx_bytes_moved += done;
++
++    /*  First bytes of this stream are in the ring: the head only has to
++     *  cover up to here.  */
++    if (hx_cold_pend && done) {
++      uint32_t cus = (DWT->CYCCNT - hx_cold_t0) / HX_CYC_PER_US;
++      if (cus > hx_cold_max) hx_cold_max = cus;
++      hx_cold_pend = 0;
++    }
 +  }
 +  /*  A short move is not a failure to retry: the arbiter was told how much
 +   *  it could have, and less than that means the file ended there. Saying
@@ -596,6 +630,7 @@ diff --git a/src/main.c b/src/main.c
 +      if (hx_sfil_open[slot]) { f_close(&hx_sfil[slot]); hx_sfil_open[slot] = 0; }
 +    } else status = 0xF0;
 +  } else if (op == HX_SOP_START) {
++    hx_cold_t0 = DWT->CYCCNT;
 +    slot = snescmd_readbyte(HX_S_SLOT);
 +    chan = snescmd_readbyte(HX_S_CHAN);
 +    if (slot >= HX422_STREAM_MAX) {
@@ -656,6 +691,11 @@ diff --git a/src/main.c b/src/main.c
 +          status = (uint8_t)(0x80 | (-rc));
 +          f_close(&hx_sfil[slot]);
 +          hx_sfil_open[slot] = 0;
++        } else {
++          uint32_t ous = (DWT->CYCCNT - hx_cold_t0) / HX_CYC_PER_US;
++          if (ous > hx_open_max) hx_open_max = ous;
++          /*  Left running: the offload seam stops it when bytes land.  */
++          hx_cold_pend = 1;
 +        }
 +        }
 +      }
@@ -715,6 +755,8 @@ diff --git a/src/main.c b/src/main.c
 +    hx_wr24(hx_lp_passes,  HX_PERF_BASE + 15);
 +    hx_wr24(hx_lp_over12,  HX_PERF_BASE + 18);
 +    hx_wr24(hx_lp_over23,  HX_PERF_BASE + 21);
++    hx_wr24(hx_open_max,   HX_PERF_BASE + 24);
++    hx_wr24(hx_cold_max,   HX_PERF_BASE + 27);
 +  }
 +
 +  seq = snescmd_readbyte(HX_CMD_BLOCK + 0);
@@ -806,7 +848,7 @@ diff --git a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -127,6 +893,7 @@ int main(void) {
+@@ -127,6 +935,7 @@ int main(void) {
    cic_init(0);
  
    fpga_init();
@@ -814,7 +856,7 @@ diff --git a/src/main.c b/src/main.c
    firstboot = 1;
    while(1) {
      snes_boot_configured = 0;
-@@ -481,12 +1248,21 @@ int main(void) {
+@@ -481,12 +1290,21 @@ int main(void) {
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

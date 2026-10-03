@@ -137,6 +137,14 @@ needs no guard, and so wraps by comparison at whatever length the composer wrote
 - **Streamed:** there is no seam. The ARM writes the intro into the ring, reaches its end, seeks to
   the loop point and carries on writing into the same ring. The core only ever sees a ring. Heads
   are not the mechanism here — a head exists to cover the ARM's file-open latency at the *start*.
+
+  Which means the head has to be **sized by that latency**, and it is the largest of the three
+  buffers in the streaming path rather than an incidental one: at 44.1 kHz mono, every 10 ms of
+  cold start is 441 samples (882 bytes) of head, so a 200 ms open-seek-read is a 17.6 KB head, and
+  a concatenated voice file with N pre-primed positions needs that N times over. Heads therefore
+  stay in PSRAM, where 16 MB absorbs dozens of them, and they do **not** shrink when the streaming
+  ring moves into block RAM — none of the cold start is the ring's fault. Sizing and the measured
+  figures are in [t9-rework.md](t9-rework.md).
 - **Resident:** the core does it. Segment 0 is the intro with MORE, segment 1 is the body with
   LOOP, and `hx_music_loop()` sets both up. Checked sample-exact across both joins, intro into body
   and body back to its own start, on a 37-sample body chosen because it is not a power of two.
