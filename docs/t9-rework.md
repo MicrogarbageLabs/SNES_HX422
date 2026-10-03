@@ -145,6 +145,14 @@ BRAM keeps draining from what is already there. With the write half at 62% and t
 decoupling them alone would lift capability from 150 to ~240 KB/s even before the BRAM path's own
 ~6x speedup.
 
+**But the ring hides SD latency from the card, not from the loop.** The drain into BRAM runs once
+per game-loop pass, so if one pass blocks 80 ms inside `f_read` the drain does not run for 80 ms
+either, and a 23 ms buffer starves regardless of how much the SRAM ring is holding. Buffering alone
+does not fix that; the reads also have to be **chunked**, so that no single pass blocks longer than
+the BRAM covers. Concretely: cap each `offload` call at a read size whose worst-case duration fits
+the buffer, and let the arbiter come back for more on the next pass rather than filling the ring in
+one go. `RMAX US` on the T9 readout is the number that says how small that cap has to be.
+
 ## 65816 API
 
 Smaller than it is now. `hx_music()` is unchanged — path, offsets, loop point, span and stride.
