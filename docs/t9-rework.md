@@ -1,0 +1,228 @@
+# T9 rework: streams through BRAM, not PSRAM
+
+Status: **scoped, nothing built.** This replaces the streaming half of T9. The core's segment
+chains, rings, resident loops and the mixer are verified on the cart and are not touched.
+
+Every figure below is either measured on the cart or read out of the current build
+(`build/fpga/lean`, 1 Oct, 8,733 LE, 44/56 M9K) or the firmware sources. Where an earlier estimate
+of mine was wrong, the correction is noted — two were wrong in the plan's favour.
+
+## Why
+
+Measured on the cart, 2 Oct:
+
+| figure | value |
+|---|---|
+| PSRAM bounce path, two lanes (BURST) | **150 KB/s** |
+| one lane (BURST) | 87 KB/s |
+| needed, two lanes at 44.1 kHz | **176.4 KB/s** |
+| share of ARM time in the SPI write half | **62%** (129 of 208 ticks) |
+
+The path is ~17% short and the write half dominates. The cause is not SPI speed. Each PSRAM byte
+costs a full slot round trip — `MCU_WRQ` raises a pending flag, drops `RDY`, waits for a slot
+against the SNES's ROM fetches and the queue filler, writes, raises `RDY` — and PSRAM is 16 bits
+wide, so a byte at a time wastes half of every access as well. ARM-side TX DMA cannot fix that: the
+per-byte handshake *is* the arbitration backpressure.
+
+The BRAM path has no handshake. `fpga_write_snescmd` is select, command, data, dummy, deselect —
+no slot wait, no polling.
+
+### How fast the BRAM path actually is
+
+SPI runs at **42 MHz** — `stm32f4xx/spi.c:46` sets `SPI_CR1_BR = 0b000`, pclk/2, with pclk at
+84 MHz. That is **5.25 MB/s** raw. (I had assumed 18 MHz from the mk3 LPC; the mk3-stm32 is more
+than twice that.)
+
+And `mcu_cmd.v:283` shows the snescmd MCU port **already auto-increments** its address after each
+write. The firmware throws that away: `snescmd_writebyte` (`snes.c:510`) re-sends `set_addr` before
+every byte, so each payload byte costs two CS transactions and six SPI bytes.
+
+| form | SPI bytes per payload byte | rate | vs the 176.4 KB/s needed |
+|---|---|---|---|
+| as the firmware uses it today | 6 | ~875 KB/s | **5.0x** |
+| `set_addr` once, then 3-byte writes | 3 | ~1.75 MB/s | 9.9x |
+| a streaming command (data every byte) | ~1 | ~5 MB/s | 28x |
+
+**The headroom is there before any new RTL.** Even the laziest possible use of a mechanism that
+already exists and is already proven on this hardware clears the requirement five times over. So
+the bulk streaming command is an optimisation, not a prerequisite — the risky part of this plan can
+be deferred until after it works. And `spi_tx_block` already exists if we later want the burst
+handed to DMA with no CPU cost per byte at all.
+
+## Shape
+
+    SD  --->  ARM SRAM ring  --SPI-->  stream BRAM  --->  filler  --->  queues  --->  mixer
+              (~139 ms)                 (~23 ms)
+
+The two buffers do different jobs, and separating them is the point:
+
+- **The ARM SRAM ring absorbs SD latency.** That is the job the PSRAM ring was doing, and the only
+  reason it had to hold seconds. `stm32f401.ld:16` gives 64 KB; the map file puts the end of `.bss`
+  at `0x20005F18` against a stack top of `0x20010000`, so **~40 KB is free** below the stack. 12 KB
+  per lane is 139 ms at full rate, comfortably past the SD spec's 100 ms worst-case read, and leaves
+  ~16 KB for stack and growth.
+- **The stream BRAM absorbs the ARM's service jitter only** — the interval between passes of the
+  in-game loop, which is milliseconds. So it can be small, which is what makes this fit.
+
+PSRAM leaves the audio path entirely for streams. Resident spans and loops keep using it, unchanged.
+
+## What this deletes
+
+Worth listing, because it is most of the value and all of it is code that has already bitten:
+
+- the underrun guard registers (`$3C5A-5C`) and `guard_en`
+- the per-channel read-position readback (`$3C60-63`) and its validity bit
+- the `$2BA0` relay mailbox
+- `hx_stream_pump()` and its once-per-frame latency in both directions
+- the torn-read sequence protocol, the uninitialised-mailbox hazard and the stale-channel-readout
+  hazard — three separate cart bugs, all artefacts of shuttling a write pointer through the 65816
+  because the ARM cannot reach the audio registers
+
+The FPGA tracks the write pointer itself, because the write auto-increments and the hardware
+therefore *is* the pointer. Nothing has to be published, so nothing can tear, lag, or come up
+uninitialised. The ARM reads the filler's read position back over SPI and needs no broker either.
+
+## FPGA
+
+### The buffer
+
+One BRAM, **2048 samples x 16 bits = 4 M9K**, as two 1024-sample lanes selected by the top address
+bit. 1024 samples is 23.2 ms at 44.1 kHz.
+
+Two ports and no more: **ARM writes, filler reads.** That is a true dual-port M9K. A third port
+would push all four blocks into logic, which is exactly how the scratch RAM cost the core its fit
+earlier in bring-up — one address per port, always.
+
+That rule is also why the ARM does **not** write the mixer queues directly, tempting as that is:
+`q_ram` already has the filler writing and the mixer reading, and a third port there turns 18 M9K
+into logic.
+
+The snescmd BRAM cannot be reused either: it is 1,536 bytes (768 samples, a third of what is
+needed) and its SNES port already carries the command blocks, so the filler would be a third port
+there too. Only the *write mechanism* is borrowed.
+
+### Registers (MCU/SPI side, new)
+
+| command | does |
+|---|---|
+| `STREAM_ADDR` | set the write pointer: lane + sample offset |
+| `STREAM_DATA` | write a byte, auto-incrementing — modelled directly on `mcu_cmd.v`'s `0xd2` |
+| `STREAM_RDPOS` | read a lane's filler read position |
+
+These sit on the MCU path by design, so the ARM reaches them directly; the relay exists only
+because `hx_audio` is wired to the SNES bus alone. The later bulk form is the same command with the
+byte-count case removed, so every byte from count 2 onward writes and increments.
+
+### The filler
+
+A fourth segment flag, **bit 3 = source is the stream BRAM** (joining ring, more, loop). `fs_flg` is
+3 bits today and becomes 4. For such a segment:
+
+- the read address is `f_off & 1023` within the lane's half, not `f_cur_src + f_off*2` in PSRAM;
+- the read completes in a cycle or two with no arbitration, so `psram_req` is never raised;
+- the filler must not read past the hardware write pointer — the same rule the guard enforced, but
+  compared against a register in its own clock domain rather than a value relayed through two CPUs;
+- **and it needs no yield window.** A BRAM read touches no PSRAM, so the 65816 need not be parked.
+  That is the second large win: streams stop competing for the refill window, which is what
+  currently holds the voice count to six against the handler's ~350 us.
+
+This is a change to the filler's fetch path, the most delicate code in the project — it carries
+three guards that each cost a cart session to find. All 55 existing negative controls must still
+pass, and the new path needs its own.
+
+## ARM firmware
+
+`hx422_stream.c` keeps its structure; the seams change:
+
+| seam | now | becomes |
+|---|---|---|
+| `offload` | `f_read` then `sram_writeblock` to PSRAM | `f_read` into the SRAM ring; a separate burst drains ring to stream BRAM |
+| `read_samples` | the `$2BA0` mailbox, via the 65816 | `STREAM_RDPOS` over SPI, directly |
+| `publish_guard` | writes the mailbox | **gone** — the hardware is the pointer |
+
+Splitting `offload` in two is what lets SD latency hide: a long read fills the SRAM ring while the
+BRAM keeps draining from what is already there. With the write half at 62% and the read at 38%,
+decoupling them alone would lift capability from 150 to ~240 KB/s even before the BRAM path's own
+~6x speedup.
+
+## 65816 API
+
+Smaller than it is now. `hx_music()` is unchanged — path, offsets, loop point, span and stride.
+`hx_stream_pump()` goes away entirely, and `hx_stream_setup()` no longer takes a PSRAM ring address:
+a streamed voice is a lane number.
+
+## Budget
+
+Per-RAM, from the current fit report — the part worth reading closely, because it changes the
+conclusion I reached before checking:
+
+| RAM | M9K | bits used | packing |
+|---|---|---|---|
+| `q_ram` (mixer queues) | **18** | 147,456 | full |
+| `hx_engine` `stage` | **16** | 131,072 | full |
+| `hx_engine` `scratch` | 2 | 16,384 | full |
+| `snescmd_buf` | 1 | 8,192 | full |
+| `hx_sys` `ram` | 1 | 8,192 | full |
+| mixer `cfg_ram` | 1 | 4,096 | half |
+| mixer `st_ram` | 1 | 2,048 | a quarter |
+| `fs_len` | 1 | 1,536 | a sixth |
+| `fs_src` | 1 | 1,472 | a sixth |
+| mixer `pos_ram` | 1 | 384 | a twenty-fourth |
+| `fs_flg` | 1 | **192** | a forty-eighth |
+| | **44** | | |
+
+Two things fall out:
+
+1. **The three `fs_*` RAMs occupy 3 whole M9K to hold 3,200 bits.** A RAM that does not fill a block
+   still takes one, and `fs_flg` is the worst offender in the design at 192 bits in a 9,216-bit
+   block. Merged into one 64 x 51-bit RAM they fit in one block. **Recovers 2 M9K**, no functional
+   change.
+2. **`q_ram`'s 18 blocks are 18 because of the streams.** It holds 2x1024 + 14x512 = 9,216 samples
+   (147,456 bits exactly) — channels 0 and 1 carry double-depth queues *for the stream lanes*. Once
+   a stream is buffered in its own BRAM that depth is redundant; back at 512 the array is 8,192
+   samples = 131,072 bits = 16 M9K. **Recovers another 2.**
+
+So the honest budget is:
+
+    44  current
+    -2  merge the three fs_* RAMs
+    -2  ch0/ch1 queues back to 512, now that streams buffer elsewhere
+    +4  stream BRAM
+    ---
+    44  net zero
+
+The feature costs no block RAM. I had written "48 and watch it" before reading the report; that was
+wrong, and wrong in the direction that matters.
+
+If T12/T14/T15 later need room, the lever is not the audio block at all: **`hx_engine`'s `stage` RAM
+is 16 M9K, 29% of the device in one object.** Worth a look before anything else is cut. Dropping to
+10 channels would free 6 M9K but cost six voices, and is a worse trade than either item above.
+
+## Risks, and what to measure first
+
+- **The ARM's main-loop period is unmeasured**, and it sets the stream BRAM's minimum size. The loop
+  does USB, CLI, cheats and the command block. Measure it *before* sizing the buffer — a tick
+  counter around one pass is enough, and it is the one number the design rests on. If it comes in
+  well under 11 ms the buffer halves to 2 M9K and the budget goes net negative.
+- **The filler change is delicate.** Mitigation is the existing controls plus new ones for the BRAM
+  source, the write-pointer limit and the no-yield path.
+- **Three masters becomes two.** The ARM stops touching PSRAM during gameplay, which also retires
+  the never-verified assumption in `arm-filestream-manager.md` that the bounce path is safe
+  alongside the 65816 executing from PSRAM.
+
+## Order
+
+1. Measure the ARM's main-loop period. It sizes the buffer and could change the sizing above.
+2. Merge the three `fs_*` RAMs — recover 2 M9K before spending 4, and it is independent of
+   everything else here.
+3. Stream BRAM + `STREAM_ADDR`/`STREAM_DATA`/`STREAM_RDPOS`, with bench tests. Use the plain
+   per-byte write first; at ~875 KB/s it is already 5x the requirement.
+4. Filler: BRAM source flag, write-pointer limit, no-yield path. A control for each.
+5. Firmware: the SRAM ring, the two-stage offload, the new seams.
+6. Delete the guard, the relay, the mailbox and the pump.
+7. T9 ROM: re-point at the new API. Keep BURST — it is the only honest throughput figure we have.
+8. Only if wanted: the streaming bulk command, and `spi_tx_block` with DMA. Not needed to ship.
+
+Step 2's queue shrink is listed as free, and it is — but it is also the one change here that
+touches a part the cart has already validated. Do it with the queue-wrap tests, and not alongside
+the filler work, so that a regression has only one possible cause.

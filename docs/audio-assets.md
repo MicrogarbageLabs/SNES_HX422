@@ -77,6 +77,13 @@ optional. The path is an SD read (bit-banged) followed by an SPI write to PSRAM 
 ready-wait per byte), and those want different fixes: SDIO or the FPGA SD engine for the read, TX
 DMA for the write. The ARM now publishes the split so the choice is made on the measurement.
 
+**The split came back: 62% of the time is in the SPI write** (129 of 208 ticks), with two lanes
+bursting at 150 KB/s against the 176.4 needed. So the answer is neither of the two fixes above —
+the write is slow because every PSRAM byte costs an arbitration round trip, which TX DMA cannot
+help. The fix is to leave PSRAM out of the audio path and stream into block RAM instead, where
+the write has no handshake at all and the measured headroom is 5x the requirement before any new
+RTL. Scoped in **[t9-rework.md](t9-rework.md)**, which supersedes this section.
+
 Resident playback is unaffected and verified clean at 44.1 kHz, including the looping body, so
 anything small enough to live in PSRAM works today.
 
