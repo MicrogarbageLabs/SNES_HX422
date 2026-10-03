@@ -159,6 +159,29 @@ static void blanked_dec5(u16 x, u16 y, u16 v) {
     REG_INIDISP = 0x8F; tm_print(x, y, b); REG_INIDISP = 0x0F;
 }
 
+/*  Microseconds want six digits: 999,999 is a whole second, and anything
+ *  longer than that is a different kind of broken. Split once so the digit
+ *  loop runs on u16, which on 816-tcc is a register pair rather than the
+ *  long-long helper every u32 divide goes through.  */
+static void blanked_dec6(u16 x, u16 y, u32 v) {
+    char b[7];
+    u16 hi, lo, i;
+    if (v > 999999UL) v = 999999UL;
+    hi = (u16)(v / 1000UL);
+    lo = (u16)(v % 1000UL);
+    for (i = 3; i > 0; i--) { b[i - 1]     = (char)('0' + (hi % 10)); hi /= 10; }
+    for (i = 3; i > 0; i--) { b[3 + i - 1] = (char)('0' + (lo % 10)); lo /= 10; }
+    b[6] = 0;
+    REG_INIDISP = 0x8F; tm_print(x, y, b); REG_INIDISP = 0x0F;
+}
+
+/*  The loop meter publishes 24-bit microseconds and 24-bit counts.  */
+static u32 perf24(u16 off) {
+    return (u32)HX_PERF[off]
+         | ((u32)HX_PERF[off + 1] << 8)
+         | ((u32)HX_PERF[off + 2] << 16);
+}
+
 /* ---- check 2: the arena ----------------------------------------------
  *  Every line here is a property that must hold whatever the compiler
  *  does with u32. The values are chosen so a lost high byte or a wrong
@@ -375,6 +398,28 @@ int main(void) {
     tm_print(18, 20, "TICK WR");
     tm_print(18, 21, "KB MOVED");
 
+    /*  How long the ARM goes between servicing the stream path, which is
+     *  what sizes the stream BRAM in the rework (docs/t9-rework.md).
+     *
+     *    LMAX US   worst gap between two passes of the ARM game loop
+     *    LAVG US   mean gap
+     *    RMAX US   longest single f_read -- a blocking read delays the
+     *              drain just as much as a slow one, so it is separate
+     *    OV12      gaps that would have starved 512 samples (11.6 ms)
+     *    OV23      gaps that would have starved 1024 samples (23.2 ms)
+     *    PASS      passes counted, so a zero average is distinguishable
+     *              from no data at all
+     *
+     *  Both OV counters zero means the 1024-sample buffer is safe; OV12
+     *  zero as well means it can be halved to 2 M9K. They reset when a
+     *  stream starts, so a run measures itself.  */
+    tm_print(1, 24, "LMAX US");
+    tm_print(1, 25, "LAVG US");
+    tm_print(1, 26, "RMAX US");
+    tm_print(18, 24, "OV12");
+    tm_print(18, 25, "OV23");
+    tm_print(18, 26, "PASS");
+
     /* ---- the stream's memory, from the arena the checks just validated ---- */
     hx_arena_init(&arena, ARENA_BASE, ARENA_SIZE);
     ring0    = hx_arena_alloc(&arena, RING_SAMPLES * 2);
@@ -550,6 +595,17 @@ int main(void) {
             blanked_hex16(27, 19, (u16)((u32)HX_PERF[0] | ((u32)HX_PERF[1] << 8)));
             blanked_hex16(27, 20, (u16)((u32)HX_PERF[2] | ((u32)HX_PERF[3] << 8)));
             blanked_hex16(27, 21, (u16)((u32)HX_PERF[4] | ((u32)HX_PERF[5] << 8)));
+
+            /*  Deliberately not inside the `streaming` gate: the idle
+             *  figure is the floor the loop never beats, and comparing it
+             *  against the streaming figure is what separates "the loop is
+             *  slow" from "streaming makes it slow".  */
+            blanked_dec6(9,  24, perf24(6));
+            blanked_dec6(9,  25, perf24(9));
+            blanked_dec6(9,  26, perf24(12));
+            blanked_dec6(23, 26, perf24(15));
+            blanked_dec6(23, 24, perf24(18));
+            blanked_dec6(23, 25, perf24(21));
             blanked_hex16(13, 18, HX_MIX_PLAYING);
             blanked_hex16(13, 19, HX_MIX_RENDERS);
             blanked_hex16(13, 20, HX_MIX_OUT_L);

@@ -1,7 +1,7 @@
-diff -ruN a/src/Makefile b/src/Makefile
---- a/src/Makefile	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/Makefile	2026-10-02 08:22:58.718097600 -0400
-@@ -76,7 +76,7 @@
+diff --git a/src/Makefile b/src/Makefile
+--- a/src/Makefile
++++ b/src/Makefile
+@@ -76,7 +76,7 @@ export FLASH_SIZE=$(CONFIG_FLASH_SIZE)
  include version.mk
  
  # List C source files here. (C dependencies are automatically generated.)
@@ -10,10 +10,10 @@ diff -ruN a/src/Makefile b/src/Makefile
  SRC += printf.c fileops.c fpga.c fpga_spi.c snes.c smc.c
  SRC += memory.c filetypes.c faulthandler.c sort.c crc32.c cic.c
  SRC += cli.c ymodem.c rle.c msu1.c crc16.c sysinfo.c
-diff -ruN a/src/fpga.h b/src/fpga.h
---- a/src/fpga.h	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/fpga.h	2026-10-02 08:22:58.718097600 -0400
-@@ -45,6 +45,9 @@
+diff --git a/src/fpga.h b/src/fpga.h
+--- a/src/fpga.h
++++ b/src/fpga.h
+@@ -45,6 +45,9 @@ extern const uint8_t *fpga_config;
  
  #define FPGA_CX4 ((const uint8_t*)"/sd2snes/fpga_cx4." FPGA_CONF_EXT)
  #define FPGA_OBC1 ((const uint8_t*)"/sd2snes/fpga_obc1." FPGA_CONF_EXT)
@@ -23,9 +23,9 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_GSU ((const uint8_t*)"/sd2snes/fpga_gsu." FPGA_CONF_EXT)
  #define FPGA_SA1 ((const uint8_t*)"/sd2snes/fpga_sa1." FPGA_CONF_EXT)
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
-diff -ruN a/src/main.c b/src/main.c
---- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-02 18:11:42.660396900 -0400
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
 @@ -14,6 +14,7 @@
  #include "fpga_spi.h"
  #include "filetypes.h"
@@ -34,7 +34,7 @@ diff -ruN a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +55,685 @@
+@@ -54,6 +55,771 @@ extern volatile tick_t ticks;
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -184,6 +184,69 @@ diff -ruN a/src/main.c b/src/main.c
 +static tick_t hx_t_total, hx_t_write;
 +static uint32_t hx_bytes_moved;
 +
++/*  How long the ARM goes between servicing the stream path.
++ *
++ *  This is the number the BRAM rework rests on (docs/t9-rework.md). The
++ *  plan is to stream into a small block RAM instead of PSRAM, and its size
++ *  is set by the WORST gap between two passes of the game loop, not the
++ *  average: 1024 samples per lane covers 23.2 ms at 44.1 kHz, 512 covers
++ *  11.6 ms. If the worst gap fits in 512 the buffer is 2 M9K instead of 4.
++ *
++ *  Ticks cannot measure this. SYSTICK_DESIRED_MS is 10, so a tick is 10 ms
++ *  -- the same order as the thing being measured. DWT->CYCCNT is a
++ *  free-running 32-bit cycle counter in the Cortex-M4 core: 11.9 ns a
++ *  count at 84 MHz, wrapping every 51 s. Nothing else in this firmware
++ *  touches it, unlike TIM2, which delay_us() and sdnative.c both drive and
++ *  reconfigure. Unsigned subtraction crosses the wrap correctly, so no
++ *  special case is needed for it.
++ *
++ *  hx_rd_max is the longest single f_read(). It matters separately,
++ *  because an SRAM ring hides SD latency from the card but not from the
++ *  loop: if one pass blocks 80 ms inside f_read, the drain into BRAM does
++ *  not run for 80 ms either, and a 23 ms buffer starves anyway. A large
++ *  value here means the reads have to be chunked, not just buffered.  */
++#define HX_CYC_PER_US  (CONFIG_CPU_FREQUENCY / 1000000)   /* 84 */
++#define HX_US_12MS     11610   /* 512 samples at 44.1 kHz */
++#define HX_US_23MS     23220   /* 1024 samples */
++
++static uint32_t hx_lp_prev;     /* CYCCNT at the last service entry  */
++static uint32_t hx_lp_max;      /* worst gap, microseconds           */
++static uint32_t hx_lp_sum;      /* accumulated gaps, microseconds    */
++static uint32_t hx_lp_passes;
++static uint32_t hx_lp_over12;   /* gaps that would starve 512 samples  */
++static uint32_t hx_lp_over23;   /* gaps that would starve 1024 samples */
++static uint32_t hx_rd_max;      /* longest single f_read, microseconds */
++static uint8_t  hx_lp_armed;    /* a gap needs a previous timestamp    */
++
++static void hx_cyc_init(void) {
++  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
++  DWT->CYCCNT = 0;
++  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
++}
++
++static void hx_loop_reset(void) {
++  hx_lp_max = 0; hx_lp_sum = 0; hx_lp_passes = 0;
++  hx_lp_over12 = 0; hx_lp_over23 = 0; hx_rd_max = 0;
++  /*  The gap spanning the reset belongs to neither run, so drop it.  */
++  hx_lp_armed = 0;
++}
++
++/*  Called once at the top of every game-loop pass.  */
++static void hx_loop_mark(void) {
++  uint32_t now = DWT->CYCCNT;
++  if (hx_lp_armed) {
++    uint32_t us = (now - hx_lp_prev) / HX_CYC_PER_US;
++    if (us > hx_lp_max) hx_lp_max = us;
++    if (us > HX_US_12MS) hx_lp_over12++;
++    if (us > HX_US_23MS) hx_lp_over23++;
++    /*  Capped so a long run cannot wrap the sum before the mean is read:
++     *  2^32 us is 71 minutes of accumulated gap.  */
++    if (hx_lp_sum < 0xF0000000UL) { hx_lp_sum += us; hx_lp_passes++; }
++  }
++  hx_lp_prev = now;
++  hx_lp_armed = 1;
++}
++
 +static Hx422StreamArb hx_arb;
 +static FIL      hx_sfil[HX422_STREAM_MAX];
 +static uint8_t  hx_sfil_open[HX422_STREAM_MAX];
@@ -207,8 +270,14 @@ diff -ruN a/src/main.c b/src/main.c
 +    if (f_lseek(fp, src) != FR_OK) return 1;
 +    while (done < bytes) {
 +      tick_t tw;
++      uint32_t rc0;
 +      n = (bytes - done > sizeof(hx_buf)) ? sizeof(hx_buf) : (UINT)(bytes - done);
++      rc0 = DWT->CYCCNT;
 +      if (f_read(fp, hx_buf, n, &br) != FR_OK) return 1;
++      {
++        uint32_t rus = (DWT->CYCCNT - rc0) / HX_CYC_PER_US;
++        if (rus > hx_rd_max) hx_rd_max = rus;
++      }
 +      if (br == 0) break;
 +      tw = getticks();
 +      sram_writeblock(hx_buf, dst + done, br);
@@ -563,6 +632,7 @@ diff -ruN a/src/main.c b/src/main.c
 +          for (k = 0; k < 8; k++) snescmd_writebyte(0, rb + k);
 +        }
 +        hx_t_total = 0; hx_t_write = 0; hx_bytes_moved = 0;
++        hx_loop_reset();
 +
 +        rbase  = hx_rd24(HX_S_RBASE);
 +        doff   = hx_rd24(HX_S_DOFF);
@@ -622,14 +692,30 @@ diff -ruN a/src/main.c b/src/main.c
 +  hx422_stream_cmd();
 +  hx422_stream_service(&hx_arb);
 +
-+  /*  Publish the split: total ticks, write-half ticks, and KB moved. The
-+     read half is total minus write. Cheap enough to do every pass.  */
-+  snescmd_writebyte(hx_t_total & 0xff,        HX_PERF_BASE + 0);
-+  snescmd_writebyte((hx_t_total >> 8) & 0xff, HX_PERF_BASE + 1);
-+  snescmd_writebyte(hx_t_write & 0xff,        HX_PERF_BASE + 2);
-+  snescmd_writebyte((hx_t_write >> 8) & 0xff, HX_PERF_BASE + 3);
-+  snescmd_writebyte((hx_bytes_moved >> 10) & 0xff,        HX_PERF_BASE + 4);
-+  snescmd_writebyte(((hx_bytes_moved >> 10) >> 8) & 0xff, HX_PERF_BASE + 5);
++  /*  Publish the counters. NOT every pass: each snescmd_writebyte is two
++     CS transactions, because snescmd_writebyte re-sends the address every
++     time, and 21 bytes of readout cost about 25 us. That is a large
++     fraction of a fast loop pass, so publishing every pass would inflate
++     the very gap being measured. Every 16th pass costs a sixteenth of
++     that, and nothing is lost: these are maxima and running totals, so a
++     late read still sees every event.  */
++  if ((hx_lp_passes & 15) == 0) {
++    snescmd_writebyte(hx_t_total & 0xff,        HX_PERF_BASE + 0);
++    snescmd_writebyte((hx_t_total >> 8) & 0xff, HX_PERF_BASE + 1);
++    snescmd_writebyte(hx_t_write & 0xff,        HX_PERF_BASE + 2);
++    snescmd_writebyte((hx_t_write >> 8) & 0xff, HX_PERF_BASE + 3);
++    snescmd_writebyte((hx_bytes_moved >> 10) & 0xff,        HX_PERF_BASE + 4);
++    snescmd_writebyte(((hx_bytes_moved >> 10) >> 8) & 0xff, HX_PERF_BASE + 5);
++
++    /*  24-bit microseconds: 16.7 s of range, so a long SD stall reads out
++       as itself instead of saturating at the one value that matters.  */
++    hx_wr24(hx_lp_max, HX_PERF_BASE + 6);
++    hx_wr24(hx_lp_passes ? (hx_lp_sum / hx_lp_passes) : 0, HX_PERF_BASE + 9);
++    hx_wr24(hx_rd_max, HX_PERF_BASE + 12);
++    hx_wr24(hx_lp_passes,  HX_PERF_BASE + 15);
++    hx_wr24(hx_lp_over12,  HX_PERF_BASE + 18);
++    hx_wr24(hx_lp_over23,  HX_PERF_BASE + 21);
++  }
 +
 +  seq = snescmd_readbyte(HX_CMD_BLOCK + 0);
 +  op = snescmd_readbyte(HX_CMD_BLOCK + 1);
@@ -720,12 +806,21 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1161,20 @@
+@@ -127,6 +893,7 @@ int main(void) {
+   cic_init(0);
+ 
+   fpga_init();
++  hx_cyc_init();
+   firstboot = 1;
+   while(1) {
+     snes_boot_configured = 0;
+@@ -481,12 +1248,21 @@ int main(void) {
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
 +      /* HX-422: poll the command window on every pass. The 25-tick gate
 +       * further down is 250 ms, far too slow for a command block. */
++      hx_loop_mark();
 +      hx422_service();
        //usb upload/boot/lock  
        usb_cmd |= usbint_handler();
@@ -742,10 +837,10 @@ diff -ruN a/src/main.c b/src/main.c
        
        // loop if we are in the middle of a reset
        if (usbint_server_reset()) continue;
-diff -ruN a/src/memory.c b/src/memory.c
---- a/src/memory.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/memory.c	2026-10-02 08:22:58.719097200 -0400
-@@ -549,11 +549,17 @@
+diff --git a/src/memory.c b/src/memory.c
+--- a/src/memory.c
++++ b/src/memory.c
+@@ -549,11 +549,17 @@ void assert_reset() {
  }
  
  void init(uint8_t *filename) {
@@ -767,10 +862,10 @@ diff -ruN a/src/memory.c b/src/memory.c
    savestate_program();
    fpga_set_features(romprops.fpga_features);
    fpga_reset_srtc_state();
-diff -ruN a/src/smc.c b/src/smc.c
---- a/src/smc.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/smc.c	2026-10-02 08:22:58.719097200 -0400
-@@ -78,6 +78,7 @@
+diff --git a/src/smc.c b/src/smc.c
+--- a/src/smc.c
++++ b/src/smc.c
+@@ -78,6 +78,7 @@ void smc_id(snes_romprops_t* props, uint32_t file_offset) {
    props->has_sa1 = 0;
    props->has_sdd1 = 0;
    props->has_combo = 0;
@@ -778,7 +873,7 @@ diff -ruN a/src/smc.c b/src/smc.c
    props->srambase = 0;
    props->sramsize_bytes = 0;
    props->fpga_features = 0;
-@@ -199,6 +200,12 @@
+@@ -199,6 +200,12 @@ void smc_id(snes_romprops_t* props, uint32_t file_offset) {
          props->has_obc1 = 1;
          props->fpga_conf = FPGA_OBC1;
        }
@@ -791,7 +886,7 @@ diff -ruN a/src/smc.c b/src/smc.c
        /* SuperFX LoROM */
        else if (header->map == 0x20 && ((header->carttype >= 0x13 && header->carttype <= 0x15) ||
            header->carttype == 0x1a)) {
-@@ -211,8 +218,14 @@
+@@ -211,8 +218,14 @@ void smc_id(snes_romprops_t* props, uint32_t file_offset) {
  
      case 0x21: /* HiROM */
        props->mapper_id = 0;
@@ -807,10 +902,10 @@ diff -ruN a/src/smc.c b/src/smc.c
          props->has_dspx = 1;
          props->dsp_fw = DSPFW_1B;
          props->fpga_conf = FPGA_DSP;
-diff -ruN a/src/smc.h b/src/smc.h
---- a/src/smc.h	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/smc.h	2026-10-02 08:22:58.719097200 -0400
-@@ -88,6 +88,7 @@
+diff --git a/src/smc.h b/src/smc.h
+--- a/src/smc.h
++++ b/src/smc.h
+@@ -88,6 +88,7 @@ typedef struct __attribute__ ((__packed__)) _snes_romprops {
    uint8_t has_sdd1;           /* S-DD1 presence flag */
    uint8_t has_spc7110;        /* SPC7110 presence flag */
    uint8_t has_combo;          /* Multi game presence flag */
