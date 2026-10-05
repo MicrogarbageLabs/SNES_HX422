@@ -101,9 +101,9 @@ Two consequences worth stating:
   already verified. That gives a natural threshold rather than two code paths fighting over short
   lines.
 
-What is not yet known is the cold-start latency itself, so the T9 ROM now measures it (`OPEN US` and
-`COLD US` on row 27). The split matters: if the open dominates, more or bigger heads is the wrong
-fix and **holding the file handles open** is the right one.
+The cold-start latency has since been measured at 11.8 ms, so a head is about **1 KB**, or 601
+bytes with the handle held open. See [Measured, 3 Oct](#measured-3-oct) below -- the 17.6 KB figure
+above was a 200 ms guess and the real number is an order of magnitude smaller.
 
 ## What this deletes
 
@@ -244,6 +244,54 @@ wrong, and wrong in the direction that matters.
 If T12/T14/T15 later need room, the lever is not the audio block at all: **`hx_engine`'s `stage` RAM
 is 16 M9K, 29% of the device in one object.** Worth a look before anything else is cut. Dropping to
 10 channels would free 6 M9K but cost six voices, and is a worse trade than either item above.
+
+## Measured, 3 Oct
+
+From the T9 loop meter on the cart, during a two-lane streaming run:
+
+| figure | value | means |
+|---|---|---|
+| `COLD US` | 11,805 | cold start: START to first bytes in the ring |
+| `OPEN US` | 4,988 | of which the open path (resolve + `f_open` + arbiter start) |
+| `RMAX US` | 1,144 | longest single `f_read` of 512 bytes = **447 KB/s** read rate |
+| `OV23` | **0** | no service gap reached 23.2 ms |
+| `OV12` | climbing | gaps pass 11.6 ms repeatedly |
+
+Three things settle:
+
+1. **The primed head is ~1 KB, not the 17.6 KB sketched above.** 11,805 us at 44.1 kHz mono is 521
+   samples, 1,041 bytes. With the file handle held open across a concatenated voice file the
+   per-trigger figure is `COLD - OPEN` = 6,817 us, 301 samples, **601 bytes**. Since `OPEN` is 42% of
+   the cold start, holding handles open is worth doing and nearly halves the head.
+2. **Per-read chunking is not needed.** The worst single read is 1.14 ms, so the
+   "an 80 ms read starves the buffer" hazard above does not occur on this card. The concern was
+   real in principle and the measurement retires it. 447 KB/s also cross-checks the earlier split:
+   2.24 us/byte of read against a 6.6 us/byte total is 34% read, against the 62% write measured
+   independently.
+3. **The stream BRAM must be 1024 samples a lane, 4 M9K.** `OV12` climbing rules out 512.
+
+### Why that third number deserves less weight than it looks
+
+The service gap is not an independent property of the loop — it is set by the bounce path being
+slow, and the bounce path is what this rework deletes.
+
+`hx422_stream.c:144` is `run = umin(a->chunk_bytes, room)`, and in steady state `room` is just what
+playback consumed since the last service. So the gap feeds itself: the service moves what was
+consumed, and moving it costs time in proportion. Stability needs
+`consume_rate x bounce_cost < 1`, and today that product is `176,400 x 6.6e-6 = 1.16` — just over,
+which is the starvation being measured. Remove the PSRAM write (62% of the time, ~6x faster into
+BRAM) and the per-byte cost falls to about 2.4 us, the product to **0.42**, and the gap collapses
+with it.
+
+So **today's gap is measured on the path being removed, and overstates the post-rework gap.** The
+call is still to build 1024 samples, because that is what the evidence supports and 4 M9K is
+already in the net-zero budget — but after the rework, re-measure. If gaps then fall below 11.6 ms
+the buffer halves to 2 M9K as a pure win, and the budget goes net negative after all.
+
+If the margin turns out thin, the lever is `chunk_bytes` at `main.c:746`, currently 4096 and
+documented in-tree as "a number to measure from rather than a considered choice". It bounds how
+much one service call can move and therefore how long it can block, so lowering it lowers the worst
+gap directly, for the cost of more calls over the same bytes.
 
 ## Risks, and what to measure first
 
