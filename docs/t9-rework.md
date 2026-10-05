@@ -1,11 +1,10 @@
-# T9 rework: streams through BRAM, not PSRAM
+# T9 rework: streams through BRAM, with the drain off the game loop
 
-Status: **scoped, nothing built.** This replaces the streaming half of T9. The core's segment
-chains, rings, resident loops and the mixer are verified on the cart and are not touched.
+Status: **scoped and measured, nothing built.** This replaces the streaming half of T9. The core's
+segment chains, rings, resident loops and the mixer are verified on the cart and are not touched.
 
-Every figure below is either measured on the cart or read out of the current build
-(`build/fpga/lean`, 1 Oct, 8,733 LE, 44/56 M9K) or the firmware sources. Where an earlier estimate
-of mine was wrong, the correction is noted — two were wrong in the plan's favour.
+Every figure here is measured on the cart, read out of the current build (`build/fpga/lean`, 1 Oct,
+8,733 LE, 44/56 M9K), or taken from the firmware sources with a file and line.
 
 ## Why
 
@@ -21,104 +20,212 @@ Measured on the cart, 2 Oct:
 The path is ~17% short and the write half dominates. The cause is not SPI speed. Each PSRAM byte
 costs a full slot round trip — `MCU_WRQ` raises a pending flag, drops `RDY`, waits for a slot
 against the SNES's ROM fetches and the queue filler, writes, raises `RDY` — and PSRAM is 16 bits
-wide, so a byte at a time wastes half of every access as well. ARM-side TX DMA cannot fix that: the
-per-byte handshake *is* the arbitration backpressure.
+wide, so a byte at a time wastes half of every access as well. ARM-side TX DMA cannot fix *that*:
+the per-byte handshake **is** the arbitration backpressure.
 
-The BRAM path has no handshake. `fpga_write_snescmd` is select, command, data, dummy, deselect —
-no slot wait, no polling.
+The BRAM path has no handshake. `fpga_write_snescmd` is select, command, data, dummy, deselect — no
+slot wait, no polling.
 
-### How fast the BRAM path actually is
+### How fast the BRAM path is
 
-SPI runs at **42 MHz** — `stm32f4xx/spi.c:46` sets `SPI_CR1_BR = 0b000`, pclk/2, with pclk at
-84 MHz. That is **5.25 MB/s** raw. (I had assumed 18 MHz from the mk3 LPC; the mk3-stm32 is more
-than twice that.)
+SPI runs at **42 MHz** — `stm32f4xx/spi.c:46` sets `SPI_CR1_BR = 0b000`, pclk/2, pclk at 84 MHz.
+That is **5.25 MB/s** raw.
 
 And `mcu_cmd.v:283` shows the snescmd MCU port **already auto-increments** its address after each
 write. The firmware throws that away: `snescmd_writebyte` (`snes.c:510`) re-sends `set_addr` before
 every byte, so each payload byte costs two CS transactions and six SPI bytes.
 
-| form | SPI bytes per payload byte | rate | vs the 176.4 KB/s needed |
+| form | SPI bytes per payload byte | rate | vs 176.4 KB/s |
 |---|---|---|---|
 | as the firmware uses it today | 6 | ~875 KB/s | **5.0x** |
 | `set_addr` once, then 3-byte writes | 3 | ~1.75 MB/s | 9.9x |
-| a streaming command (data every byte) | ~1 | ~5 MB/s | 28x |
+| a streaming command, data every byte | ~1 | ~5 MB/s | 28x |
 
-**The headroom is there before any new RTL.** Even the laziest possible use of a mechanism that
-already exists and is already proven on this hardware clears the requirement five times over. So
-the bulk streaming command is an optimisation, not a prerequisite — the risky part of this plan can
-be deferred until after it works. And `spi_tx_block` already exists if we later want the burst
-handed to DMA with no CPU cost per byte at all.
+Throughput is therefore not the hard part, and never was after the first row of that table. **The
+hard part is latency**, which the rest of this document is about.
 
 ## Shape
 
-    SD  --->  ARM SRAM ring  --SPI-->  stream BRAM  --->  filler  --->  queues  --->  mixer
-              (~139 ms)                 (~23 ms)
+    SD ──► ARM SRAM ring ──DMA/SPI──► stream BRAM ──► filler ──► queues ──► mixer
+           (~139 ms)        ▲          (23.2 ms)
+                            │
+                  SysTick, every 10 ms —
+                  NOT the game loop
 
-The two buffers do different jobs, and separating them is the point:
+Three buffers, each answering a different number. Getting these confused is the main way to
+mis-size this thing, so they are worth stating plainly:
 
-- **The ARM SRAM ring absorbs SD latency.** That is the job the PSRAM ring was doing, and the only
-  reason it had to hold seconds. `stm32f401.ld:16` gives 64 KB; the map file puts the end of `.bss`
-  at `0x20005F18` against a stack top of `0x20010000`, so **~40 KB is free** below the stack. 12 KB
-  per lane is 139 ms at full rate, comfortably past the SD spec's 100 ms worst-case read, and leaves
-  ~16 KB for stack and growth.
-- **The stream BRAM absorbs the ARM's service jitter only** — the interval between passes of the
-  in-game loop, which is milliseconds. So it can be small, which is what makes this fit.
-
-PSRAM leaves the audio path entirely for the streamed *body*. Resident spans and loops keep using it
-unchanged — and so do the primed heads, which matter more here than they first appear.
-
-### The primed head is the big buffer, and it stays in PSRAM
-
-There are three buffers in this design, not two, and the third is the largest:
-
-| buffer | lives in | covers | scale |
+| buffer | lives in | covers | size |
 |---|---|---|---|
-| stream BRAM | FPGA | ARM service jitter | ~23 ms |
-| ARM SRAM ring | ARM | SD read latency | ~139 ms |
-| **primed head** | **PSRAM** | **cold start: open + seek + first read** | **to be measured** |
+| primed head | PSRAM | cold start: open + seek + first read | **~1 KB** (measured) |
+| ARM SRAM ring | ARM SRAM | SD read latency and its outliers | 12 KB/lane = **139 ms** |
+| stream BRAM | FPGA | **the drain interval, nothing else** | 1024 samples = **23.2 ms** |
 
-A voice line triggered mid-scene has nothing to hide its cold start behind. The core starts playing
-the instant it is triggered, so the head must play unaided for the whole of a file open, a seek and
-a first read on a cold cache. Nothing about moving the ring into block RAM shortens that, because
-none of it is the ring's fault — so **the head does not shrink in this rework, and it is sized by a
-number an order of magnitude larger than the BRAM's.**
+`stm32f401.ld:16` gives 64 KB of SRAM; the map file puts the end of `.bss` at `0x20005F18` against
+a stack top of `0x20010000`, so ~40 KB is free below the stack. 12 KB a lane is 139 ms at full
+rate, past the SD spec's 100 ms worst-case read, and leaves ~16 KB for stack and growth.
 
-The arithmetic is simple enough to do once the latency is known: at 44.1 kHz mono, every 10 ms of
-cold start is **441 samples, or 882 bytes, of head.** A 200 ms cold start is a 17.6 KB head. For N
-pre-primed voice positions in one concatenated file that is N x 17.6 KB, which is why heads belong
-in PSRAM — 16 MB absorbs dozens of them without noticing, while 4 M9K of block RAM would not hold
-one.
+PSRAM leaves the audio path for the streamed *body*. Resident spans, resident loops and the primed
+heads all keep using it, unchanged.
 
-Two consequences worth stating:
+## The drain must not live in the game loop
 
-- **The segment chain already expresses this.** Segment 0 is the head: PSRAM, `more` set. Segment 1
-  is the body: the stream BRAM, `ring` set. Because the BRAM source flag is **per segment** rather
-  than per channel, a single voice reads its head out of PSRAM and then crosses into block RAM with
-  no special case in the filler. The seam is the one the chain logic already handles, and the body
-  simply has to start at the file offset where the head ended.
-- **A head long enough is a head that may be the whole asset.** Any line shorter than the head
-  length needs no streaming at all — it is an ordinary resident one-shot on the path the cart has
-  already verified. That gives a natural threshold rather than two code paths fighting over short
-  lines.
+This is the part the first draft of this plan got wrong, and it is the reason the design has an ISR
+in it at all.
 
-The cold-start latency has since been measured at 11.8 ms, so a head is about **1 KB**, or 601
-bytes with the handle held open. See [Measured, 3 Oct](#measured-3-oct) below -- the 17.6 KB figure
-above was a 200 ms guess and the real number is an order of magnitude smaller.
+The two-stage split — SD into SRAM, SRAM into BRAM — only works if the two stages can run
+*independently*. Put both in one sequential main-loop pass, as the first draft did, and a stall in
+stage 1 pauses stage 2: the loop sits inside `f_read`, nothing moves bytes into the BRAM, and the
+BRAM starves. **The ring's 139 ms of depth cannot help, because during the stall nothing is
+draining it.** The depth is there; the mover is not.
+
+That coupling, not SD itself, is what set the buffer size. Measured on the cart with the drain in
+the loop, the worst service gap was **18.4 ms against a 23.2 ms buffer — 79% utilised**, and that
+18.4 ms is a property of one SD card on one day. Sizing a block RAM against it would be sizing
+against the slowest card any user ever plugs in, and covering the spec's 100 ms worst case needs
+4,410 samples a lane, about **16 M9K against the 12 we have free.** There is no affordable buffer
+that survives a worst-case stall while a blocking read shares the loop.
+
+So decouple it. The drain runs from **SysTick, every 10 ms**, and the buffer then sizes against a
+hardware tick instead of a card:
+
+| drain runs from | worst interval | what the number depends on |
+|---|---|---|
+| game loop | 18.4 ms measured | the SD card, unbounded |
+| **SysTick** | **10 ms** | the tick, and nothing else |
+
+The ring then genuinely does the job it was put there for: absorb SD variance, while the drain
+keeps feeding the BRAM straight through a stalled read.
+
+### Why this is safe on this part
+
+Two independent peripherals, which is what makes it work at all:
+
+- The FPGA is on **SPI1**, a hardware peripheral (`config-mk3-stm32:149`).
+- The SD card is **bit-banged on GPIO** — `sdnative.c` toggles `SD_CLKREG` with `__NOP()`/`__DSB()`
+  padding, and contains **no DMA at all**.
+
+So there is no SD DMA to contend with, and the ISR can push SRAM into the stream BRAM while the
+main loop is parked inside a stalled SD read.
+
+What the F401's multi-AHB bus matrix does arbitrate: accesses to *different* slaves run genuinely
+in parallel; accesses to the *same* slave are round-robin per cycle. The TX DMA touches SRAM1
+(read) and APB2/SPI1 (write); the bit-banged SD touches GPIOC on AHB1 and its SRAM1 buffer. **The
+only overlap is SRAM1**, and SPI1 at 42 MHz wants a byte every 190 ns, so with word-sized memory
+reads the DMA steals roughly **1 SRAM cycle in 63, about 1.6%.**
+
+And that is safe rather than merely small, because the **SD clock is software-generated**. A cycle
+lost to arbitration stretches it, and SPI-mode SD has no minimum clock rate and tolerates arbitrary
+stretching — so bus contention cannot corrupt an SD transfer, only make it imperceptibly slower.
+This would need much more care if SD were on SDIO with hardware timing. It is not.
+
+### What the ISR actually does
+
+Not byte-pushing. It sets up a DMA and returns:
+
+1. work out how many bytes to move (SRAM ring fill against BRAM space), clamped at the ring's wrap;
+2. assert CS, poll out the command and address bytes — a few microseconds;
+3. point DMA2 at the ring: `PAR = &SPI1->DR`, `M0AR` = ring tail, `NDTR` = count, memory-to-
+   peripheral, `MINC`, enable; set `SPI_CR2_TXDMAEN`;
+4. return.
+
+A DMA-complete interrupt deasserts CS and advances the ring tail. So the periodic ISR is **~2 us of
+register writes, not 2 ms of byte-pushing** — the obvious objection to doing this in an interrupt
+goes away.
+
+Three implementation notes:
+
+- **`SysTick_Hook()` already exists for this.** `timer.c:22` defines it weak and noinline and
+  `timer.c:48` calls it at the end of `SysTick_Handler`; nothing overrides it today. Defining a
+  strong `SysTick_Hook()` in `main.c` hooks the drain in with **no patching of the handler**, and
+  `main.c` is already a patched file, so this adds no new one.
+- **DMA2 Stream 0 is taken.** `spi.c:159` uses it for SPI1_RX. TX goes on **DMA2 Stream 3 or 5,
+  channel 3**, both of which map to SPI1_TX on the F401.
+- **A burst split across ticks costs nothing**, because the FPGA's write pointer auto-increments:
+  the next burst resumes exactly where the last ended. So clamping at the ring wrap needs no
+  special case.
+
+This is also what makes the streaming bulk command **load-bearing rather than optional**. Draining
+10 ms of two lanes is 1,764 bytes: byte-at-a-time that is 2.0 ms per tick, 20% of the CPU sitting
+in an interrupt, which is not acceptable. As a single DMA burst it is 0.35 ms of transfer that the
+CPU does not participate in. The bulk command is simply the natural format for that burst.
+
+### The one new contention to manage
+
+Not the bus — **SPI1 itself.** The main loop also drives it for FPGA access, including
+`spi_rx_block`, which already owns DMA2 Stream 0. Two masters on one peripheral needs a guard: the
+main loop sets a flag around its FPGA transactions and the ISR skips its tick if the flag is set.
+Transactions are microseconds, so skips are rare, and a 23.2 ms buffer against a 10 ms tick absorbs
+a skipped tick without noticing.
+
+That headroom is the argument for keeping 1024 samples rather than trimming to 512. At a guaranteed
+10 ms drain interval, 512 samples (11.6 ms) is 1.16x and 1024 (23.2 ms) is 2.3x. The 2 M9K saved is
+not worth spending the entire margin on ISR jitter and skipped ticks.
+
+## Measured, 3 Oct
+
+From the T9 loop meter, two-lane streaming run, drain still in the game loop:
+
+| figure | value | means |
+|---|---|---|
+| `LMAX US` | 18,441 | worst gap between services — **the reason for the ISR** |
+| `COLD US` | 11,805 | cold start: START to first bytes in the ring |
+| `OPEN US` | 4,988 | of which the open path (resolve + `f_open` + arbiter start) |
+| `RMAX US` | 1,144 | longest single 512-byte `f_read` = **447 KB/s** read rate |
+| `OV23` | 0 | no gap reached 23.2 ms |
+| `OV12` | climbing | gaps pass 11.6 ms repeatedly |
+
+Four things settle:
+
+1. **The primed head is ~1 KB.** 11,805 us at 44.1 kHz mono is 521 samples, 1,041 bytes. With the
+   file handle held open across a concatenated voice file the per-trigger figure is
+   `COLD - OPEN` = 6,817 us, 301 samples, **601 bytes**. `OPEN` being 42% of the cold start makes
+   holding handles open worth doing on its own.
+2. **`RMAX` does not generalise, and must not be used as a bound.** 1.14 ms is one card, nearly new,
+   read-only, on an unfragmented file — close to the *best* case. Controllers do wear-levelling and
+   block remapping at unpredictable moments, and that varies by card, by fill level and by age.
+   `RMAX` shows the path is not inherently slow; it bounds nothing about other cards. This is
+   precisely why the drain is decoupled rather than the reads chunked: **chunking cannot help**, a
+   512-byte read is already the smallest unit and is exactly the read that can stall.
+3. **447 KB/s cross-checks the earlier split independently.** 2.24 us/byte of read against a
+   6.6 us/byte total is 34% read, against 62% write measured separately. Two measurements agreeing
+   is reason to trust both.
+4. **The stream BRAM is 1024 samples a lane, 4 M9K** — on the 10 ms tick, with margin for skipped
+   ticks, rather than on `LMAX`.
+
+### The gap was self-inflicted, which is worth knowing
+
+`hx422_stream.c:144` is `run = umin(a->chunk_bytes, room)`, and in steady state `room` is just what
+playback consumed since the last service. So the gap feeds itself: the service moves what was
+consumed, and moving it costs time in proportion. Stability needs `consume_rate x bounce_cost < 1`:
+
+| path | per-byte cost | product |
+|---|---|---|
+| today, through PSRAM | 6.6 us | **1.16** — just over, and this *is* the measured starvation |
+| after, into BRAM | ~2.4 us | **0.42** |
+
+That 1.16 is the 17% shortfall showing up from a second direction. It also means the measured
+18.4 ms gap is partly an artefact of the slow path being deleted — but that is now beside the
+point, because with the drain on SysTick the buffer does not size against the gap at all.
+
+If the margin ever does need trimming, the lever is `chunk_bytes` at `main.c:746`, currently 4096
+and documented in-tree as "a number to measure from rather than a considered choice". It bounds how
+much one service call can move, and therefore how long it can block.
 
 ## What this deletes
 
-Worth listing, because it is most of the value and all of it is code that has already bitten:
+Most of the value, and all of it code that has already bitten:
 
 - the underrun guard registers (`$3C5A-5C`) and `guard_en`
 - the per-channel read-position readback (`$3C60-63`) and its validity bit
 - the `$2BA0` relay mailbox
 - `hx_stream_pump()` and its once-per-frame latency in both directions
 - the torn-read sequence protocol, the uninitialised-mailbox hazard and the stale-channel-readout
-  hazard — three separate cart bugs, all artefacts of shuttling a write pointer through the 65816
-  because the ARM cannot reach the audio registers
+  hazard — three separate cart bugs, every one an artefact of shuttling a write pointer through the
+  65816 because the ARM cannot reach the audio registers
 
 The FPGA tracks the write pointer itself, because the write auto-increments and the hardware
-therefore *is* the pointer. Nothing has to be published, so nothing can tear, lag, or come up
+therefore *is* the pointer. Nothing has to be published, so nothing can tear, lag or come up
 uninitialised. The ARM reads the filler's read position back over SPI and needs no broker either.
 
 ## FPGA
@@ -126,48 +233,57 @@ uninitialised. The ARM reads the filler's read position back over SPI and needs 
 ### The buffer
 
 One BRAM, **2048 samples x 16 bits = 4 M9K**, as two 1024-sample lanes selected by the top address
-bit. 1024 samples is 23.2 ms at 44.1 kHz.
+bit.
 
 Two ports and no more: **ARM writes, filler reads.** That is a true dual-port M9K. A third port
-would push all four blocks into logic, which is exactly how the scratch RAM cost the core its fit
-earlier in bring-up — one address per port, always.
+would push all four blocks into logic, which is how the scratch RAM cost the core its fit earlier
+in bring-up — one address per port, always.
 
-That rule is also why the ARM does **not** write the mixer queues directly, tempting as that is:
+That rule is also why the ARM does **not** write the mixer queues directly, tempting as it is:
 `q_ram` already has the filler writing and the mixer reading, and a third port there turns 18 M9K
-into logic.
-
-The snescmd BRAM cannot be reused either: it is 1,536 bytes (768 samples, a third of what is
-needed) and its SNES port already carries the command blocks, so the filler would be a third port
-there too. Only the *write mechanism* is borrowed.
+into logic. The snescmd BRAM cannot be reused either — 1,536 bytes is 768 samples, a third of what
+is needed, and its SNES port already carries the command blocks. Only the *write mechanism* is
+borrowed from it.
 
 ### Registers (MCU/SPI side, new)
 
 | command | does |
 |---|---|
 | `STREAM_ADDR` | set the write pointer: lane + sample offset |
-| `STREAM_DATA` | write a byte, auto-incrementing — modelled directly on `mcu_cmd.v`'s `0xd2` |
+| `STREAM_DATA` | write a byte, auto-incrementing — modelled on `mcu_cmd.v`'s `0xd2` |
+| `STREAM_BURST` | as `STREAM_DATA` but every byte from count 2 onward writes and increments, so a whole DMA burst lands under one CS |
 | `STREAM_RDPOS` | read a lane's filler read position |
 
 These sit on the MCU path by design, so the ARM reaches them directly; the relay exists only
-because `hx_audio` is wired to the SNES bus alone. The later bulk form is the same command with the
-byte-count case removed, so every byte from count 2 onward writes and increments.
+because `hx_audio` is wired to the SNES bus alone.
 
 ### The filler
 
-A fourth segment flag, **bit 3 = source is the stream BRAM** (joining ring, more, loop). `fs_flg` is
-3 bits today and becomes 4. For such a segment:
+A fourth segment flag, **bit 3 = source is the stream BRAM** (joining ring, more, loop). `fs_flg`
+is 3 bits today and becomes 4. For such a segment:
 
 - the read address is `f_off & 1023` within the lane's half, not `f_cur_src + f_off*2` in PSRAM;
 - the read completes in a cycle or two with no arbitration, so `psram_req` is never raised;
-- the filler must not read past the hardware write pointer — the same rule the guard enforced, but
-  compared against a register in its own clock domain rather than a value relayed through two CPUs;
+- the filler must not read past the hardware write pointer — the rule the guard used to enforce,
+  but against a register in its own clock domain rather than a value relayed through two CPUs;
 - **and it needs no yield window.** A BRAM read touches no PSRAM, so the 65816 need not be parked.
-  That is the second large win: streams stop competing for the refill window, which is what
-  currently holds the voice count to six against the handler's ~350 us.
+  Streams stop competing for the refill window, which is what holds the voice count to six against
+  the handler's ~350 us.
 
 This is a change to the filler's fetch path, the most delicate code in the project — it carries
 three guards that each cost a cart session to find. All 55 existing negative controls must still
 pass, and the new path needs its own.
+
+### The head/body seam needs no new mechanism
+
+The segment chain already expresses it. Segment 0 is the head: PSRAM, `more` set. Segment 1 is the
+body: stream BRAM, `ring` set. Because the BRAM source flag is **per segment** rather than per
+channel, a voice reads its head out of PSRAM and crosses into block RAM on the seam the chain logic
+already handles. The body simply has to start at the file offset where the head ended.
+
+A corollary worth having: **any line shorter than the head length needs no streaming at all.** It
+is an ordinary resident one-shot, on the path the cart has already verified. That is a natural
+threshold rather than two code paths arguing over short lines.
 
 ## ARM firmware
 
@@ -175,33 +291,23 @@ pass, and the new path needs its own.
 
 | seam | now | becomes |
 |---|---|---|
-| `offload` | `f_read` then `sram_writeblock` to PSRAM | `f_read` into the SRAM ring; a separate burst drains ring to stream BRAM |
+| `offload` | `f_read` then `sram_writeblock` to PSRAM | `f_read` into the SRAM ring, from the game loop |
+| *(new)* drain | — | SRAM ring to stream BRAM by DMA, from `SysTick_Hook()` |
 | `read_samples` | the `$2BA0` mailbox, via the 65816 | `STREAM_RDPOS` over SPI, directly |
 | `publish_guard` | writes the mailbox | **gone** — the hardware is the pointer |
 
-Splitting `offload` in two is what lets SD latency hide: a long read fills the SRAM ring while the
-BRAM keeps draining from what is already there. With the write half at 62% and the read at 38%,
-decoupling them alone would lift capability from 150 to ~240 KB/s even before the BRAM path's own
-~6x speedup.
-
-**But the ring hides SD latency from the card, not from the loop.** The drain into BRAM runs once
-per game-loop pass, so if one pass blocks 80 ms inside `f_read` the drain does not run for 80 ms
-either, and a 23 ms buffer starves regardless of how much the SRAM ring is holding. Buffering alone
-does not fix that; the reads also have to be **chunked**, so that no single pass blocks longer than
-the BRAM covers. Concretely: cap each `offload` call at a read size whose worst-case duration fits
-the buffer, and let the arbiter come back for more on the next pass rather than filling the ring in
-one go. `RMAX US` on the T9 readout is the number that says how small that cap has to be.
+The split is the whole design: the game loop owns the card, the ISR owns the drain, and neither
+waits for the other.
 
 ## 65816 API
 
 Smaller than it is now. `hx_music()` is unchanged — path, offsets, loop point, span and stride.
-`hx_stream_pump()` goes away entirely, and `hx_stream_setup()` no longer takes a PSRAM ring address:
-a streamed voice is a lane number.
+`hx_stream_pump()` goes away entirely, and `hx_stream_setup()` no longer takes a PSRAM ring
+address: a streamed voice is a lane number plus a head.
 
 ## Budget
 
-Per-RAM, from the current fit report — the part worth reading closely, because it changes the
-conclusion I reached before checking:
+Per-RAM, from the current fit report:
 
 | RAM | M9K | bits used | packing |
 |---|---|---|---|
@@ -220,16 +326,16 @@ conclusion I reached before checking:
 
 Two things fall out:
 
-1. **The three `fs_*` RAMs occupy 3 whole M9K to hold 3,200 bits.** A RAM that does not fill a block
-   still takes one, and `fs_flg` is the worst offender in the design at 192 bits in a 9,216-bit
-   block. Merged into one 64 x 51-bit RAM they fit in one block. **Recovers 2 M9K**, no functional
-   change.
+1. **The three `fs_*` RAMs occupy 3 whole M9K to hold 3,200 bits.** A RAM that does not fill a
+   block still takes one, and `fs_flg` is the worst offender in the design at 192 bits in a
+   9,216-bit block. Merged into one 64 x 51-bit RAM they fit in one. **Recovers 2 M9K**, no
+   functional change.
 2. **`q_ram`'s 18 blocks are 18 because of the streams.** It holds 2x1024 + 14x512 = 9,216 samples
    (147,456 bits exactly) — channels 0 and 1 carry double-depth queues *for the stream lanes*. Once
    a stream is buffered in its own BRAM that depth is redundant; back at 512 the array is 8,192
    samples = 131,072 bits = 16 M9K. **Recovers another 2.**
 
-So the honest budget is:
+So:
 
     44  current
     -2  merge the three fs_* RAMs
@@ -238,89 +344,43 @@ So the honest budget is:
     ---
     44  net zero
 
-The feature costs no block RAM. I had written "48 and watch it" before reading the report; that was
-wrong, and wrong in the direction that matters.
+The feature costs no block RAM.
 
-If T12/T14/T15 later need room, the lever is not the audio block at all: **`hx_engine`'s `stage` RAM
-is 16 M9K, 29% of the device in one object.** Worth a look before anything else is cut. Dropping to
-10 channels would free 6 M9K but cost six voices, and is a worse trade than either item above.
+If T12/T14/T15 later need room, the lever is not the audio block at all: **`hx_engine`'s `stage`
+RAM is 16 M9K, 29% of the device in one object.** Worth a look before anything else is cut.
+Dropping to 10 channels would free 6 M9K but cost six voices, and is a worse trade than either item
+above.
 
-## Measured, 3 Oct
+## Risks
 
-From the T9 loop meter on the cart, during a two-lane streaming run:
-
-| figure | value | means |
-|---|---|---|
-| `COLD US` | 11,805 | cold start: START to first bytes in the ring |
-| `OPEN US` | 4,988 | of which the open path (resolve + `f_open` + arbiter start) |
-| `RMAX US` | 1,144 | longest single `f_read` of 512 bytes = **447 KB/s** read rate |
-| `OV23` | **0** | no service gap reached 23.2 ms |
-| `OV12` | climbing | gaps pass 11.6 ms repeatedly |
-
-Three things settle:
-
-1. **The primed head is ~1 KB, not the 17.6 KB sketched above.** 11,805 us at 44.1 kHz mono is 521
-   samples, 1,041 bytes. With the file handle held open across a concatenated voice file the
-   per-trigger figure is `COLD - OPEN` = 6,817 us, 301 samples, **601 bytes**. Since `OPEN` is 42% of
-   the cold start, holding handles open is worth doing and nearly halves the head.
-2. **Per-read chunking is not needed.** The worst single read is 1.14 ms, so the
-   "an 80 ms read starves the buffer" hazard above does not occur on this card. The concern was
-   real in principle and the measurement retires it. 447 KB/s also cross-checks the earlier split:
-   2.24 us/byte of read against a 6.6 us/byte total is 34% read, against the 62% write measured
-   independently.
-3. **The stream BRAM must be 1024 samples a lane, 4 M9K.** `OV12` climbing rules out 512.
-
-### Why that third number deserves less weight than it looks
-
-The service gap is not an independent property of the loop — it is set by the bounce path being
-slow, and the bounce path is what this rework deletes.
-
-`hx422_stream.c:144` is `run = umin(a->chunk_bytes, room)`, and in steady state `room` is just what
-playback consumed since the last service. So the gap feeds itself: the service moves what was
-consumed, and moving it costs time in proportion. Stability needs
-`consume_rate x bounce_cost < 1`, and today that product is `176,400 x 6.6e-6 = 1.16` — just over,
-which is the starvation being measured. Remove the PSRAM write (62% of the time, ~6x faster into
-BRAM) and the per-byte cost falls to about 2.4 us, the product to **0.42**, and the gap collapses
-with it.
-
-So **today's gap is measured on the path being removed, and overstates the post-rework gap.** The
-call is still to build 1024 samples, because that is what the evidence supports and 4 M9K is
-already in the net-zero budget — but after the rework, re-measure. If gaps then fall below 11.6 ms
-the buffer halves to 2 M9K as a pure win, and the budget goes net negative after all.
-
-If the margin turns out thin, the lever is `chunk_bytes` at `main.c:746`, currently 4096 and
-documented in-tree as "a number to measure from rather than a considered choice". It bounds how
-much one service call can move and therefore how long it can block, so lowering it lowers the worst
-gap directly, for the cost of more calls over the same bytes.
-
-## Risks, and what to measure first
-
-- **The ARM's main-loop period is unmeasured**, and it sets the stream BRAM's minimum size. The loop
-  does USB, CLI, cheats and the command block. Measure it *before* sizing the buffer — a tick
-  counter around one pass is enough, and it is the one number the design rests on. If it comes in
-  well under 11 ms the buffer halves to 2 M9K and the budget goes net negative.
-- **The filler change is delicate.** Mitigation is the existing controls plus new ones for the BRAM
-  source, the write-pointer limit and the no-yield path.
+- **The filler change is delicate.** Mitigation is the existing 55 controls plus new ones for the
+  BRAM source, the write-pointer limit and the no-yield path.
+- **SPI1 now has two masters.** The guard flag is the mitigation and the buffer's 2.3x headroom is
+  the backstop. The failure mode to watch for is a *long* main-loop transaction — `spi_rx_block`
+  busy-waits, so a ROM load could hold SPI1 for many ticks. That does not happen during gameplay
+  streaming, but it wants an assertion rather than an assumption.
+- **DMA completion handling is new code in an interrupt.** A missed completion leaves CS asserted
+  and wedges SPI1 for everything. Wants a watchdog: if a burst has not completed by the next tick,
+  force CS high and resynchronise from `STREAM_RDPOS`.
 - **Three masters becomes two.** The ARM stops touching PSRAM during gameplay, which also retires
   the never-verified assumption in `arm-filestream-manager.md` that the bounce path is safe
   alongside the 65816 executing from PSRAM.
 
 ## Order
 
-1. **Measure, on one cart run** (all four figures are on the T9 readout, rows 24-27): the ARM's
-   service interval, which sizes the stream BRAM; the longest single `f_read`, which says how small
-   the read chunks have to be; and the cold start, which sizes the primed head. Everything below
-   depends on these, and any of them could change the sizing above.
-2. Merge the three `fs_*` RAMs — recover 2 M9K before spending 4, and it is independent of
+1. Merge the three `fs_*` RAMs — recovers 2 M9K before any is spent, and is independent of
    everything else here.
-3. Stream BRAM + `STREAM_ADDR`/`STREAM_DATA`/`STREAM_RDPOS`, with bench tests. Use the plain
-   per-byte write first; at ~875 KB/s it is already 5x the requirement.
-4. Filler: BRAM source flag, write-pointer limit, no-yield path. A control for each.
-5. Firmware: the SRAM ring, the two-stage offload, the new seams.
+2. Stream BRAM + `STREAM_ADDR`/`STREAM_DATA`/`STREAM_BURST`/`STREAM_RDPOS`, with bench tests.
+   `STREAM_BURST` is in from the start now, not deferred: it is the format the DMA drain needs.
+3. Filler: BRAM source flag, write-pointer limit, no-yield path. A control for each.
+4. Firmware, game-loop side: SD into the SRAM ring, with the old PSRAM write removed.
+5. Firmware, ISR side: `SysTick_Hook()`, the DMA drain on DMA2 Stream 3, the completion handler,
+   the SPI1 guard flag and the wedged-burst watchdog.
 6. Delete the guard, the relay, the mailbox and the pump.
 7. T9 ROM: re-point at the new API. Keep BURST — it is the only honest throughput figure we have.
+   Keep the loop meter too, and re-measure: the gap should collapse, and that is the check that the
+   decoupling actually worked rather than merely compiled.
 8. Only once streaming works end to end: ch0/ch1 queues back to 512, recovering the other 2 M9K.
-9. Only if wanted: the streaming bulk command, and `spi_tx_block` with DMA. Not needed to ship.
 
 Step 8 is last on purpose. It is listed in the budget as free, and it is — but it is the one change
 here that touches a part the cart has already validated, so it goes in on its own, with the

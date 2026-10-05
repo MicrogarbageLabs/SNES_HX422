@@ -80,9 +80,14 @@ DMA for the write. The ARM now publishes the split so the choice is made on the 
 **The split came back: 62% of the time is in the SPI write** (129 of 208 ticks), with two lanes
 bursting at 150 KB/s against the 176.4 needed. So the answer is neither of the two fixes above —
 the write is slow because every PSRAM byte costs an arbitration round trip, which TX DMA cannot
-help. The fix is to leave PSRAM out of the audio path and stream into block RAM instead, where
-the write has no handshake at all and the measured headroom is 5x the requirement before any new
-RTL. Scoped in **[t9-rework.md](t9-rework.md)**, which supersedes this section.
+help. The fix is to leave PSRAM out of the audio path and stream into block RAM instead, where the
+write has no handshake at all and the headroom is 5x the requirement before any new RTL.
+
+Throughput turned out not to be the hard part, though. **Latency is**: with the drain sharing the
+game loop, a stalled SD read stops it, and no affordable block RAM survives a worst-case stall. So
+the drain moves off the loop onto a DMA burst from `SysTick`, and the buffer sizes against a 10 ms
+hardware tick rather than against whatever card the user owns. Scoped in
+**[t9-rework.md](t9-rework.md)**, which supersedes this section.
 
 Resident playback is unaffected and verified clean at 44.1 kHz, including the looping body, so
 anything small enough to live in PSRAM works today.
@@ -138,13 +143,13 @@ needs no guard, and so wraps by comparison at whatever length the composer wrote
   the loop point and carries on writing into the same ring. The core only ever sees a ring. Heads
   are not the mechanism here — a head exists to cover the ARM's file-open latency at the *start*.
 
-  Which means the head has to be **sized by that latency**, and it is the largest of the three
-  buffers in the streaming path rather than an incidental one: at 44.1 kHz mono, every 10 ms of
-  cold start is 441 samples (882 bytes) of head, so a 200 ms open-seek-read is a 17.6 KB head, and
-  a concatenated voice file with N pre-primed positions needs that N times over. Heads therefore
-  stay in PSRAM, where 16 MB absorbs dozens of them, and they do **not** shrink when the streaming
-  ring moves into block RAM — none of the cold start is the ring's fault. Sizing and the measured
-  figures are in [t9-rework.md](t9-rework.md).
+  Which means the head has to be **sized by that latency**, and it does not shrink when the
+  streaming ring moves into block RAM — none of the cold start is the ring's fault. Measured on the
+  cart at 11.8 ms, which at 44.1 kHz mono is 521 samples, **1,041 bytes**; or 301 samples, **601
+  bytes**, with the file handle held open across a concatenated voice file, which is the realistic
+  case and worth doing since the open alone is 42% of the cold start. Heads stay in PSRAM — a
+  concatenated voice file with N pre-primed positions needs that N times over, and 32 positions is
+  about 20 KB of 16 MB. Full figures in [t9-rework.md](t9-rework.md).
 - **Resident:** the core does it. Segment 0 is the intro with MORE, segment 1 is the body with
   LOOP, and `hx_music_loop()` sets both up. Checked sample-exact across both joins, intro into body
   and body back to its own start, on a 37-sample body chosen because it is not a power of two.
