@@ -111,6 +111,65 @@ collider was measured.
 more than the entire collider costs. That is the cheapest frame time available anywhere in the
 design, and it is in the one block already built and verified.
 
+## The frame schedule
+
+Release-gating is not a tax to be minimised but the structure the frame is built on, so it is worth
+writing down as a schedule rather than leaving each engine to find a moment. Decided 6 Oct.
+
+| phase | code runs from | `yield` | who owns PSRAM |
+|---|---|---|---|
+| vblank DMA to VRAM | nothing (CPU halted by the DMA) | **closed** | the DMA |
+| joypad read, wait for ready | WRAM | closed | nobody |
+| **engine phase** | parked | **open** | filler, then metatile fetcher, then collider |
+| game logic | PSRAM at FastROM | closed | the CPU |
+
+The core's invariant is that **`yield` is open if and only if the CPU is not touching PSRAM** --
+that is why `isr.asm` can open it at line 107, because the ISR executes from the BRAM block at
+`$3000-$33FF` ("the code itself runs from the ISR block, so PSRAM is free"). Breaking that
+invariant is what killed the CPU three times in T6, and a single engine access was enough.
+
+### What the ordering buys
+
+**DMA straight out of PSRAM, with no staging copy.** A PSRAM-sourced DMA and the filler must not
+overlap, or the filler corrupts the DMA's reads -- but they only overlap if they are scheduled
+together. Putting the DMA in vblank and the engines after it separates them in time, so the DMA may
+read PSRAM directly and the PSRAM-to-BRAM copy that existed only to give the DMA an uncontended
+source disappears. With 16 MB of PSRAM, and everything above offset `0x080000` SNES-writable
+(`main.v:151`, `IS_WRITABLE`), overworld assets, reusable actor frames and stacked dungeon tilemaps
+can simply stay resident. The win is **latency** -- no copy before use -- rather than bandwidth.
+
+**No force-blanking anywhere.** With tilemaps resident and DMA'd in vblank, nothing needs to write
+VRAM mid-frame, which is the only reason `blanked_*` and its screen flicker exist in the test ROMs.
+
+### Three constraints to design around
+
+**The PSRAM arbiter is two-client.** `hx_psram_arb.v` is `r0`/`r1` with round-robin preference:
+filler plus copy engine. Filler, collider, metatile fetcher and copy engine is four. Run them
+**sequentially** inside the phase, each to its own `done` -- the collider already has
+`start`/`busy`/`done` -- and the arbiter needs no widening, while the phase's cost becomes simply
+the sum of its parts. The alternative, a four-port arbiter, buys overlap the budget does not need.
+
+**The queue floor.** One refill per frame means the queue must hold at least one refill interval of
+*playback*, and this is a duration, not frame time the CPU gives up:
+
+| | 512 samples | 1024 samples | needed for one refill a frame |
+|---|---|---|---|
+| 44.1 kHz | 11.6 ms -- **starves** | 23.2 ms | 16.6 ms |
+| 22.05 kHz | 23.2 ms | 46.4 ms | 16.6 ms |
+
+A 512-sample queue at full rate runs dry 5 ms before the next refill. That is why channels 0 and 1
+carry 1024 and the other fourteen do not, and it is the dependency behind the queue shrink in
+[t9-rework.md](t9-rework.md): shrinking ch0/ch1 is safe only because a BRAM-sourced stream lane
+needs no yield window and can be topped up continuously.
+
+The frame-time cost is a different number entirely: fetching those 734 samples takes 734 x 15.2
+clocks = **116 us**, about 0.7% of a frame. Fetching audio is cheap; it only has to happen often
+enough, and queue depth is what buys the slack.
+
+**The DMA budget does not move.** ~6064 B a vblank, measured, whatever the source. Keeping assets
+resident in PSRAM removes the copy step but not this ceiling, which is why T12's strip builder
+wants to produce dirty rows rather than whole maps.
+
 ## When to revisit
 
 The decision is sound while `E < 4,176 us`. Re-check if any of these change:
@@ -123,6 +182,9 @@ The decision is sound while `E < 4,176 us`. Re-check if any of these change:
 - **Voice count or sample rates rise.** Audio is the largest claimant, so it moves the total most.
 - **A mode appears that runs FMV staging and gameplay together.** The two budgets above are
   disjoint today, and that is load-bearing.
+- **The engine phase stops being sequential.** The sum-of-parts costing above assumes each engine
+  owns PSRAM in turn. Overlapping them needs a wider arbiter and makes the phase cost harder to
+  predict than to measure.
 
 If the pivot ever does become right, it gets more expensive the longer it waits: T0-T11's test ROMs
 all assume PSRAM execution, and the 816-tcc build environment would need a WRAM kernel, a loader
