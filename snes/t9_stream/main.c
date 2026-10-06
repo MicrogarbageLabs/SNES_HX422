@@ -490,6 +490,7 @@ int main(void) {
     tm_print(20, 13, "WINMIN");
     tm_print(20, 14, "URDELT");
     tm_print(20, 15, "YDUTY%");
+    tm_print(20, 10, "LAGF");
     tm_print(20, 11, "REQD");
     tm_print(20, 12, "ACCD");
     /*  Where "no sound" actually breaks. Each of these fails differently:
@@ -547,6 +548,31 @@ int main(void) {
     tm_print(18, 27, "COLD");
 
     /* ---- the stream's memory, from the arena the checks just validated ---- */
+    /*  Floor the refill window. THIS is what the periodic stutter was.
+     *
+     *  The yield window's length is the ISR's own duration: it opens at
+     *  isr.asm:107 and closes at 375, and what fills the gap on a normal
+     *  frame is the 544-byte OAM DMA plus the auto-joypad wait. That is
+     *  where the measured 355 us comes from. But on a LAG frame -- one
+     *  where the game was not parked in hx_wait_vblank when NMI fired --
+     *  the branch at isr.asm:172 jumps past both of those, so the window
+     *  collapses to bare bookkeeping, under the ~116 us a single 44.1 kHz
+     *  voice needs. The queue drains and the mixer underruns.
+     *
+     *  This ROM prints ~28 force-blanked diagnostics every 32 frames, which
+     *  overruns the frame and so manufactures lag frames on a schedule --
+     *  hence a stutter with a period, which is what made it look like the
+     *  blanking itself.
+     *
+     *  hx_audio_us is the floor, and leaving it 0 means "take whatever the
+     *  handler's own work gives". 300 us covers two 44.1 kHz lanes (232 us)
+     *  with margin and is below the natural 355, so it costs nothing on a
+     *  normal frame and rescues the window on a lag frame. A real game
+     *  wants this set too: any frame it lags through starves audio without
+     *  it, which is precisely what the window was built to prevent
+     *  (isr.asm:97).  */
+    hx_audio_us = 300;
+
     hx_arena_init(&arena, ARENA_BASE, ARENA_SIZE);
     ring0    = hx_arena_alloc(&arena, RING_SAMPLES * 2);
     ring1    = hx_arena_alloc(&arena, RING_SAMPLES * 2);
@@ -710,6 +736,7 @@ int main(void) {
             blanked_dec5(27, 15, yduty);
             blanked_dec5(26, 11, reqd);
             blanked_dec5(26, 12, accd);
+            blanked_dec5(26, 10, hx_lag_frames);
         }
 
         if (!quiet && (frame_count & 31) == 0) {
@@ -800,6 +827,7 @@ int main(void) {
             blanked_dec5(27, 15, yduty);
             blanked_dec5(26, 11, reqd);
             blanked_dec5(26, 12, accd);
+            blanked_dec5(26, 10, hx_lag_frames);
             blanked_hex16(13, 18, HX_MIX_PLAYING);
             blanked_hex16(13, 19, HX_MIX_RENDERS);
             blanked_hex16(13, 20, HX_MIX_OUT_L);

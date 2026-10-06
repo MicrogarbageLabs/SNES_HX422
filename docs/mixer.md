@@ -229,3 +229,38 @@ Simulation first, as T8 did, because the cart cannot show which of the two count
 - a stalled writer gives silence and counts underruns, rather than replaying the ring;
 - negative controls for each: a seam that resets the queue position, a guard that compares instead
   of subtracting, a chain that stops at the first segment, a ring that plays past the guard.
+
+## A lag frame starves audio unless `hx_audio_us` is set
+
+Found on the cart, 6 Oct, as a periodic stutter in the T9 ROM.
+
+The refill window's length **is the ISR's own duration**. It opens at `isr.asm:107` and closes at
+`375`, and on a normal frame what fills that gap is the 544-byte OAM DMA on channel 7 plus the
+auto-joypad wait. That is where a measured 355 us comes from -- it is a side effect of the
+handler's other work, not a budget anyone chose.
+
+On a **lag frame** -- one where the game was not parked in `hx_wait_vblank` when NMI fired -- the
+branch at `isr.asm:172` jumps past both (lines 176-288). The window collapses to bare bookkeeping,
+below the ~116 us a single 44.1 kHz voice needs, and the queue drains.
+
+`hx_audio_us` is the floor, and it defaults to 0, meaning "take whatever the handler's own work
+gives". **Any game that lags a frame starves its audio until this is set**, which is exactly what
+the window exists to prevent -- `isr.asm:97` calls it "the window that keeps audio alive on a frame
+the game lagged through and never released on", and the hold is what makes that true.
+
+Set it to cover the voices in use: roughly 54 us per 22.05 kHz voice, double at 44.1 kHz. A value
+below the natural window costs nothing on a normal frame and only bites when the frame was already
+late.
+
+### Why it took three cart runs to find
+
+Both instruments were biased away from it, which is worth remembering next time:
+
+- **WINMIN** sampled `hx_yield_us` from the main loop. On a lag frame the main loop is by
+  definition *not* waiting, so it systematically missed exactly the frames that were short. It read
+  355 us while the fault was happening.
+- **YDUTY** averaged the window over 32 frames. A minority of collapsed frames barely moves an
+  average, so it read a healthy 21 throughout.
+
+`hx_lag_frames` already existed and counts precisely the frames at fault. Reading it first would
+have found this immediately; it is now on the T9 readout as `LAGF`.
