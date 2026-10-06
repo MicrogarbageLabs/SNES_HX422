@@ -402,6 +402,49 @@ module hx_audio_tb;
     wr(24'h003C41, 8'd10); wr(24'h003C3F, 8'h00);
     repeat (4) run_frame(gl, gr);
 
+    //  ---- the read position is an offset into the CURRENT segment ----
+    //  r_rdpos is f_pos - f_del, where f_del is this visit's copy of
+    //  fd_ram[fch]: the base of the segment being filled. Every check above
+    //  uses a single-segment voice, where that base is zero -- so they would
+    //  all pass just as well with the subtraction deleted. Seeing it needs a
+    //  voice with a seam in it.
+    //
+    //  Which is why this exists. The negative control for the subtraction
+    //  was pointed at an implementation that no longer existed, so it never
+    //  applied; and run-tb.sh's check for a mutant that fails to apply was
+    //  itself broken (cmp is not installed in this MSYS2, so `cmp -s` came
+    //  back "command not found" -- non-zero, read as "the files differ").
+    //  Two failures in series, and the net effect was a control that had
+    //  tested nothing for as long as both were true.
+    //
+    //  Segment 0 is 1,000 samples, so after the seam the base is 1,001.
+    //  1,200 frames puts PLAYBACK itself 200 samples into segment 1, so the
+    //  seam is certainly crossed rather than merely probably: the filler
+    //  leads playback by at most the queue plus a little (544), so the fill
+    //  position is somewhere in 1,200..1,744 and the offset must be
+    //  199..743. Without the subtraction it reads the absolute 1,200+, so a
+    //  bound of 1,000 separates them with ~250 samples to spare either way.
+    wr(24'h003C41, 8'h1C);                   // channel 12, segment 1
+    wr(24'h003C30, BASE_B[7:0]);  wr(24'h003C31, BASE_B[15:8]);
+    wr(24'h003C32, BASE_B[23:16]);
+    wr(24'h003C33, 8'hD0); wr(24'h003C34, 8'h07); wr(24'h003C35, 8'h00);  // 2000
+    wr(24'h003C3E, 8'h00);                   // the last segment: no MORE
+    wr(24'h003C3F, 8'h02);                   // commit only, do not start
+
+    setup_ch(4'd12, BASE_A, 24'd1000, 8'hFF, 8'hFF);
+    wr(24'h003C3E, 8'h20);                   // MORE: segment 1 follows
+    start_sync;
+    repeat (1200) run_frame(gl, gr);
+
+    wr(24'h003C41, 8'd12);
+    v = 0;
+    while (v[0] !== 1'b1) begin rd(24'h003C63, v); end
+    rd(24'h003C60, v);  rd(24'h003C61, v2);
+    check("the read position is an offset into the current segment",
+          {v2, v} < 16'd1000, 1);
+    wr(24'h003C41, 8'd12); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
     // ---- 3b. a ring segment never ends ----
     //  The ARM keeps a ring filled and the voice plays out of it until the
     //  game stops it. A ring that behaved like a linear span would release

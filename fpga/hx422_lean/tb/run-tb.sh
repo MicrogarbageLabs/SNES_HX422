@@ -84,13 +84,22 @@ want_mutant() {
   return 0
 }
 
+#  Identical-file test. NOT cmp: that ships in diffutils, which is not
+#  installed in this MSYS2, so `cmp -s` returned "command not found" --
+#  non-zero, i.e. "the files differ" -- and every mutant was reported as
+#  having applied whether it had or not. Silently disabling the one check
+#  that catches a mutant which never applied, which is the failure this
+#  whole three-way check exists to prevent. md5sum is present; reading from
+#  stdin keeps the filename out of the digest.
+same_file() { [ "$(md5sum < "$1")" = "$(md5sum < "$2")" ]; }
+
 rm -rf "$T"; mkdir -p "$T"
 bad=0
 mutant() {
   mod=$1; what=$2; edit=$3
   want_mutant "$what" || return 0
   sed "$edit" "../hx_$mod.v" > "$T/hx_$mod.v"
-  if cmp -s "../hx_$mod.v" "$T/hx_$mod.v"; then
+  if same_file "../hx_$mod.v" "$T/hx_$mod.v"; then
     echo "MUTANT DID NOT APPLY: $what"; bad=1; return
   fi
   others=$(srcs_for "$mod" | tr ' ' '\n' | grep -v "hx_$mod.v" | tr '\n' ' ')
@@ -107,7 +116,7 @@ mutant() {
 mutant_dac() {
   what=$1; edit=$2
   sed "$edit" ../hx_dac.v > "$T/hx_dac.v"
-  if cmp -s ../hx_dac.v "$T/hx_dac.v"; then
+  if same_file ../hx_dac.v "$T/hx_dac.v"; then
     echo "MUTANT DID NOT APPLY: $what"; bad=1; return
   fi
   if ! iverilog -g2012 -o "$T/sim" hx_dac_tb.v "$T/hx_dac.v" 2>"$T/log"; then
@@ -128,7 +137,7 @@ mutant_audio() {
   want_mutant "$what" || return 0
   base=$(basename "$file")
   sed "$edit" "$file" > "$T/$base"
-  if cmp -s "$file" "$T/$base"; then
+  if same_file "$file" "$T/$base"; then
     echo "MUTANT DID NOT APPLY: $what"; bad=1; return
   fi
   others=$(echo $AUD_SRC | tr ' ' '
@@ -188,13 +197,13 @@ mutant_audio ../hx_psram_arb.v "a withdrawn request wedges the port for ever"   
 mutant_audio ../hx_psram_arb.v "the arbiter always prefers the same client"   "s/prefer <= ~owner;/prefer <= 1'b0;/"
 mutant_audio ../hx_audio.v "the filler reads past the underrun guard"   "s/  wire        f_src_left = f_ring ? (~f_guarded | f_gahead)/  wire        f_src_left = f_ring ? (1'b1)/"
 mutant_audio ../hx_audio.v "the guard is a comparison, not a distance"   "s/wire        f_gahead = (f_gdist != 24'd0) \& ~f_gdist\[23\];/wire        f_gahead = (f_guard > f_off);/"
-mutant_audio ../hx_audio.v "the read position ignores the segment base"   "s/always @(posedge clk) r_rdpos <= fp_ram\[r_chsel\] - fd_ram\[r_chsel\];/always @(posedge clk) r_rdpos <= 24'd0;/"
+mutant_audio ../hx_audio.v "the read position ignores the segment base"   "s/r_rdpos     <= f_pos - f_del;/r_rdpos     <= f_pos;/"
 mutant_audio ../hx_audio.v "a resident loop plays once and stops"   "s/                 if (f_loop) begin/                 if (1'b0) begin/"
-mutant_audio ../hx_audio.v "a chain stops at its first segment"   "s/                 if (f_more) begin/                 if (1'b0) begin/"
+mutant_audio ../hx_audio.v "a chain stops at its first segment"   "s/end else if (f_more) begin/end else if (1'b0) begin/"
 mutant_audio ../hx_audio.v "the seam does not move the segment base"   "s/                   fd_ram\[fch\] <= f_pos + 24'd1;/                   fd_ram[fch] <= fd_ram[fch];/"
 mutant_audio ../hx_audio.v "a ring reads straight through instead of wrapping"   "s/wire \[23:0\] f_rdoff = f_ring ? (f_off \& f_ringmask) : f_off;/wire [23:0] f_rdoff = f_off;/"
 mutant_audio ../hx_audio.v "the end point is the fill position, not the segment end"   "s/        f_endcand  <= f_pos - f_off + f_len_q;/        f_endcand  <= f_pos;/"
-mutant_audio ../hx_audio.v "every segment reads as segment zero"   "s/f_cur_src  <= fs_src\[{fch, f_seg}\];/f_cur_src  <= fs_src[{fch, 2'd0}];/"
+mutant_audio ../hx_audio.v "every segment reads as segment zero"   "s/fs_q       <= fs_ram\[{fch, f_seg}\];/fs_q       <= fs_ram[{fch, 2'd0}];/"
 mutant_audio ../hx_audio.v "the voice cap never refuses anything"   "s/(play_count >= r_maxvoices)/(1'b0)/"
 mutant_audio ../hx_audio.v "a retrigger at the cap is refused as a new voice"   "s/trig_on \& ~f_play\[trig_ch\] \&/trig_on \&/"
 mutant_audio ../hx_audio.v "refused starts are not counted"   "s/      drops <= drops + 16'd1;/      drops <= drops;/"

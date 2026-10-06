@@ -151,9 +151,22 @@ module hx_audio #(
   //
   //  The flag bit is MORE, not LAST, so that zero means "one segment" and
   //  every voice written the T8 way keeps working untouched.
-  reg [23:0] fs_src [0:N*4-1];
-  reg [23:0] fs_len [0:N*4-1];
-  //  bit0 ring, bit1 more, bit2 loop.
+  //  ONE RAM, not three. All three fields are written together in a single
+  //  cycle at {ch, seg} and read together in a single cycle at {ch, seg},
+  //  so they were separate arrays only by habit -- and that habit cost
+  //  3 M9K to hold 3,200 bits, because a RAM that does not fill a block
+  //  still occupies a whole one. fs_flg was the worst offender in the
+  //  design: 192 bits sitting in a 9,216-bit block. Merged, 64 x 51 bits
+  //  fits in one block and frees two.
+  //
+  //      fs_ram[{ch,seg}] = { flg[2:0], len[23:0], src[23:0] }
+  //
+  //  One write address and one read address, which is what keeps this a
+  //  true dual-port M9K. Adding a third address port would push all of it
+  //  into logic -- the mistake that cost the core its fit when the scratch
+  //  RAM did it during bring-up.
+  //
+  //  Flags are bit0 ring, bit1 more, bit2 loop.
   //
   //  Two ways to repeat, because they serve different things. A RING is
   //  filled by the ARM and wraps by MASK, so its length must be a power of
@@ -162,7 +175,9 @@ module hx_audio #(
   //  resident in PSRAM with nobody filling it, so it needs no guard and can
   //  wrap by comparison at any length. Requiring a musical loop body to be
   //  65,536 samples long to satisfy a mask would be absurd.
-  reg  [2:0] fs_flg [0:N*4-1];
+  localparam integer FS_W = 51;                      // 3 flag + 24 len + 24 src
+  reg [FS_W-1:0] fs_ram [0:N*4-1];
+  reg [FS_W-1:0] fs_q;                               // its registered output
   reg  [1:0] fg_ram [0:N-1];                         // current segment per channel
   //  The queue position at which a voice ran out of source. The release
   //  needs a fixed end point: the catch-up pins f_pos to the drain on every
@@ -265,9 +280,8 @@ module hx_audio #(
       f_lead[i] = 3'd0;  st_flags[i] = 2'd0;
     end
     for (i = 0; i < 4; i = i + 1) fg_guard[i] = 24'd0;
-    for (j = 0; j < N*4; j = j + 1) begin
-      fs_src[j] = 24'd0; fs_len[j] = 24'd0; fs_flg[j] = 3'd0;
-    end
+    for (j = 0; j < N*4; j = j + 1) fs_ram[j] = {FS_W{1'b0}};
+    fs_q = {FS_W{1'b0}};
   end
 
   // ---- the queues ----
@@ -473,9 +487,8 @@ module hx_audio #(
                 trig_hit <= ~din[1];
                 trig_ch  <= r_chsel;
                 trig_on  <= din[0];
-                fs_flg[{r_chsel, r_segsel}] <= {s_flags[6], s_flags[5], s_flags[4]};
-                fs_src[{r_chsel, r_segsel}] <= f_src;
-                fs_len[{r_chsel, r_segsel}] <= f_len;
+                fs_ram[{r_chsel, r_segsel}] <=
+                    {{s_flags[6], s_flags[5], s_flags[4]}, f_len, f_src};
                 st_flags[r_chsel] <= s_flags[1:0];
                 if (!din[0]) begin
                   cfg_field_r <= 3'd2;
@@ -606,8 +619,16 @@ module hx_audio #(
   //  distinction is invisible; with a chain, f_off returns to zero at a seam
   //  while f_pos carries on, because the mixer is still draining samples
   //  queued before the seam and knows nothing about it. See docs/mixer.md.
-  reg [23:0] f_pos, f_off, f_drain, f_cur_src, f_cur_len;
-  reg  [2:0] f_cur_flg;                     // bit0 ring, bit1 more, bit2 loop
+  reg [23:0] f_pos, f_off, f_drain;
+
+  //  The segment RAM's registered output, sliced back into the three fields
+  //  it holds. These were three separate output registers before the merge;
+  //  a slice of a register is still a register, so every consumer sees the
+  //  same thing one cycle after the address, and psram_addr below stays
+  //  combinational off a registered value exactly as it was.
+  wire [23:0] f_cur_src = fs_q[23:0];
+  wire [23:0] f_cur_len = fs_q[47:24];
+  wire  [2:0] f_cur_flg = fs_q[50:48];    // bit0 ring, bit1 more, bit2 loop
   reg [23:0] f_end;                         // queue position where the source ran out
   //  Where this segment WILL run out, worked out a state early. The filler
   //  writes queue slot f_pos for source offset f_off, so (f_pos - f_off) is
@@ -729,9 +750,7 @@ module hx_audio #(
           r_rdpos     <= f_pos - f_del;
           rdpos_valid <= 1'b1;
         end
-        f_cur_src  <= fs_src[{fch, f_seg}];
-        f_cur_len  <= fs_len[{fch, f_seg}];
-        f_cur_flg  <= fs_flg[{fch, f_seg}];
+        fs_q       <= fs_ram[{fch, f_seg}];
         fst <= F_CHK;
       end
 
