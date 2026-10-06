@@ -1,7 +1,8 @@
 # T9 rework: streams through BRAM, with the drain off the game loop
 
-Status: **scoped and measured, nothing built.** This replaces the streaming half of T9. The core's
-segment chains, rings, resident loops and the mixer are verified on the cart and are not touched.
+Status: **scoped and measured; step 1 of 8 built.** This replaces the streaming half of T9. The
+core's segment chains, rings, resident loops and the mixer are verified on the cart and are not
+touched.
 
 Every figure here is measured on the cart, read out of the current build (`build/fpga/lean`, 1 Oct,
 8,733 LE, 44/56 M9K), or taken from the firmware sources with a file and line.
@@ -146,9 +147,11 @@ Three implementation notes:
   special case.
 
 This is also what makes the streaming bulk command **load-bearing rather than optional**. Draining
-10 ms of two lanes is 1,764 bytes: byte-at-a-time that is 2.0 ms per tick, 20% of the CPU sitting
-in an interrupt, which is not acceptable. As a single DMA burst it is 0.35 ms of transfer that the
-CPU does not participate in. The bulk command is simply the natural format for that burst.
+10 ms of three lanes at full rate is 2,646 bytes: byte-at-a-time that is 3.0 ms per tick, **30% of
+the CPU sitting in an interrupt**, which is not acceptable. As a single DMA burst it is 0.53 ms the
+CPU does not participate in. The bulk command is simply the natural format for that burst, and the
+third lane makes it less optional rather than more. (Voice acting at 22.05 kHz would halve its
+share; 44.1 kHz on all three is the worst case and the one to size for.)
 
 ### The one new contention to manage
 
@@ -190,8 +193,8 @@ Four things settle:
 3. **447 KB/s cross-checks the earlier split independently.** 2.24 us/byte of read against a
    6.6 us/byte total is 34% read, against 62% write measured separately. Two measurements agreeing
    is reason to trust both.
-4. **The stream BRAM is 1024 samples a lane, 4 M9K** — on the 10 ms tick, with margin for skipped
-   ticks, rather than on `LMAX`.
+4. **The stream BRAM is 1024 samples a lane** — sized on the 10 ms tick with margin for skipped
+   ticks, rather than on `LMAX`. Three lanes of that is 6 M9K.
 
 ### The gap was self-inflicted, which is worth knowing
 
@@ -211,6 +214,19 @@ point, because with the drain on SysTick the buffer does not size against the ga
 If the margin ever does need trimming, the lever is `chunk_bytes` at `main.c:746`, currently 4096
 and documented in-tree as "a number to measure from rather than a considered choice". It bounds how
 much one service call can move, and therefore how long it can block.
+
+### A side effect worth collecting
+
+Measuring the collider's frame budget ([engine-budget.md](engine-budget.md)) showed that the audio
+fill window, not the engines, is the largest single claimant on frame time: 929 us at 14 voices
+against the collider's 235. Moving the two stream lanes into BRAM removes 1,468 samples a frame
+from that window — **232 us of frame time back to the game**, on top of the 17% throughput shortfall
+this rework exists to fix. That was not among the reasons for doing it, and it is a bigger prize
+than the whole collider costs.
+
+Further: 15.2 clocks a sample against a 7-clock PSRAM floor is ~8 clocks of filler FSM per sample.
+Closing that would recover up to ~400 us more. Out of scope here, but it is the cheapest frame time
+in the design and it is in a block already built and verified.
 
 ## What this deletes
 
@@ -232,8 +248,14 @@ uninitialised. The ARM reads the filler's read position back over SPI and needs 
 
 ### The buffer
 
-One BRAM, **2048 samples x 16 bits = 4 M9K**, as two 1024-sample lanes selected by the top address
-bit.
+One BRAM, **3072 samples x 16 bits = 6 M9K**, as **three** 1024-sample lanes.
+
+Three rather than two, decided 5 Oct. Two lanes force an either/or: stereo music takes both, so a
+scene can have stereo music *or* mono music plus triggered voice acting, never both. A third lane
+lifts that, and the price is legible -- a lane is 1,024 samples of 16 bits = 16,384 bits, and at 16
+bits wide an M9K holds 512 words, so **2 M9K a lane** whatever the depth arithmetic suggests. The
+alternative was discovering mid-RPG that a scene wanted stereo music under dialogue and having to
+re-fit the core for it.
 
 Two ports and no more: **ARM writes, filler reads.** That is a true dual-port M9K. A third port
 would push all four blocks into logic, which is how the scratch RAM cost the core its fit earlier
@@ -285,6 +307,28 @@ A corollary worth having: **any line shorter than the head length needs no strea
 is an ordinary resident one-shot, on the path the cart has already verified. That is a natural
 threshold rather than two code paths arguing over short lines.
 
+### What the three lanes are for
+
+| lane | typical use |
+|---|---|
+| 0 | music, left (or mono music) |
+| 1 | music, right |
+| 2 | triggered voice acting, from a concatenated file with a primed head per position |
+
+A streamed voice spends two of its four chain segments: **segment 0 is the head in PSRAM** with
+`more`, **segment 1 is the lane in BRAM** with `ring`. A streamed intro-to-loop needs no third
+segment, because the ARM makes the handover by seeking to the loop point and carrying on writing
+into the same ring -- the core only ever sees a ring. A *resident* intro-to-loop is the same shape
+with both segments in PSRAM, the body carrying `loop` so it may be any length.
+
+One latency property, since it is not obvious from the diagram: the head lives in PSRAM, so
+fetching it is release-gated like any other PSRAM read. A voice triggered mid-scene cannot pull its
+head until the next yield window, which puts **up to one frame between trigger and audible**. The
+head is only ~48 us of window (301 samples x 15.2 clocks) against the ~982 us a gameplay frame has
+(see [engine-budget.md](engine-budget.md)), so this is latency and not bandwidth. It also cannot be
+designed away by pre-staging the head into BRAM: the head exists precisely to cover the ARM's cold
+start, so if the ARM had to write it first there would be no head.
+
 ## ARM firmware
 
 `hx422_stream.c` keeps its structure; the seams change:
@@ -318,33 +362,54 @@ Per-RAM, from the current fit report:
 | `hx_sys` `ram` | 1 | 8,192 | full |
 | mixer `cfg_ram` | 1 | 4,096 | half |
 | mixer `st_ram` | 1 | 2,048 | a quarter |
-| `fs_len` | 1 | 1,536 | a sixth |
-| `fs_src` | 1 | 1,472 | a sixth |
+| `fs_ram` (merged, was 3 RAMs) | 2 | 3,200 | see below |
 | mixer `pos_ram` | 1 | 384 | a twenty-fourth |
-| `fs_flg` | 1 | **192** | a forty-eighth |
-| | **44** | | |
+| | **43** | | |
 
 Two things fall out:
 
-1. **The three `fs_*` RAMs occupy 3 whole M9K to hold 3,200 bits.** A RAM that does not fill a
-   block still takes one, and `fs_flg` is the worst offender in the design at 192 bits in a
-   9,216-bit block. Merged into one 64 x 51-bit RAM they fit in one. **Recovers 2 M9K**, no
-   functional change.
-2. **`q_ram`'s 18 blocks are 18 because of the streams.** It holds 2x1024 + 14x512 = 9,216 samples
-   (147,456 bits exactly) — channels 0 and 1 carry double-depth queues *for the stream lanes*. Once
-   a stream is buffered in its own BRAM that depth is redundant; back at 512 the array is 8,192
-   samples = 131,072 bits = 16 M9K. **Recovers another 2.**
+1. **The three `fs_*` RAMs occupied 3 whole M9K to hold 3,200 bits**, because a RAM that does not
+   fill a block still takes one — `fs_flg` was the worst offender in the design at 192 bits in a
+   9,216-bit block. Merged into one array (**done**, 5 Oct), they take **2**, so this recovered
+   **1 M9K, not the 2 first claimed here.**
 
-So:
+   The reason the first estimate was wrong is worth recording, because it applies to every future
+   packing decision on this part: **an M9K is at most 36 bits wide.** Its legal shapes are
+   8192x1 through 256x36, so a word wider than 36 bits needs more than one block however few words
+   there are. The merged entry is `flg(3) + len(24) + src(24)` = 51 bits, so it takes
+   `ceil(51/36)` = 2 blocks and total-bits arithmetic (3,264 against 9,216) never came into it.
+   Splitting the fields differently does not help — `src` alone is 24 and `len+flg` is 27, one
+   block each, still 2 — so 2 is the floor for this structure unless the field widths shrink,
+   which would be a functional change.
+2. **`q_ram`'s 18 blocks are 18 because of the streams.** It holds 2x1024 + 14x512 = 9,216 samples
+   (147,456 bits exactly) — channels 0 and 1 carry double-depth queues *for the stream lanes*; back
+   at 512 the array is 8,192 samples = 131,072 bits = 16 M9K. **Recovers another 2.**
+
+   But **not unconditionally**, and the first draft of this section was wrong to call it free. Queue
+   depth is set by the *refill interval*, not by where the data comes from: 512 samples is 11.6 ms
+   at 44.1 kHz, shorter than a 16.6 ms frame, so a once-per-frame yield window starves a full-rate
+   voice. That is exactly why ch0/ch1 are 1024 (23.2 ms) today. The shrink is only safe **because**
+   a BRAM-sourced filler needs no yield window and can top up continuously. If that part of the
+   design were dropped, this 2 would go back and the rework would be net +3.
+
+Unlike `fs_ram`, the queue shrink is bound by depth rather than width: `q_ram` is 16 bits wide, so
+an M9K holds 512 words of it, and 9,216 words is exactly 18 blocks against 8,192 words' 16.
+
+So, with the merge measured rather than estimated:
 
     44  current
-    -2  merge the three fs_* RAMs
+    -1  merge the three fs_* RAMs          (DONE, measured: 43/56, +0.174 ns)
     -2  ch0/ch1 queues back to 512, now that streams buffer elsewhere
-    +4  stream BRAM
+    +6  stream BRAM, three lanes
     ---
-    44  net zero
+    47  net +3
 
-The feature costs no block RAM.
+**Not net zero** — that claim rested on the merge recovering 2, which the 36-bit width limit rules
+out, and on a two-lane buffer. 47 of 56 leaves 9 blocks free.
+
+Worth keeping in view: `hx_engine`'s `stage` RAM is 16 M9K on its own, so if the remaining 9 ever
+bind, that is where to look rather than at the audio block. The third lane is 2 of the 9, and it
+buys stereo music under dialogue -- a thing the RPG would otherwise have to be written around.
 
 If T12/T14/T15 later need room, the lever is not the audio block at all: **`hx_engine`'s `stage`
 RAM is 16 M9K, 29% of the device in one object.** Worth a look before anything else is cut.
@@ -368,8 +433,15 @@ above.
 
 ## Order
 
-1. Merge the three `fs_*` RAMs — recovers 2 M9K before any is spent, and is independent of
-   everything else here.
+1. ~~Merge the three `fs_*` RAMs~~ — **DONE, 5 Oct.** Recovered **1** M9K, not 2 (43/56), timing
+   +0.174 ns, all 57 negative controls catching. The suite needed three repairs to get there, and
+   one of them mattered beyond this step: `run-tb.sh` checked that each mutant actually changed the
+   file with `cmp -s`, but `cmp` is not installed in this MSYS2, so it returned "command not found"
+   — non-zero, read as "the files differ" — and every mutant was reported as applied whether it was
+   or not. Now `md5sum`. Behind that were two stale controls that had never applied, one of which
+   then proved *vacuous* when re-pointed: every `rdpos` test used a single-segment voice, where the
+   segment base is zero and the subtraction under test cannot be wrong. That needed a new test with
+   a seam in it, which is the first real coverage the read position has had.
 2. Stream BRAM + `STREAM_ADDR`/`STREAM_DATA`/`STREAM_BURST`/`STREAM_RDPOS`, with bench tests.
    `STREAM_BURST` is in from the start now, not deferred: it is the format the DMA drain needs.
 3. Filler: BRAM source flag, write-pointer limit, no-yield path. A control for each.

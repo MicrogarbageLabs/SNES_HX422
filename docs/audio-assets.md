@@ -48,15 +48,36 @@ A different frequency per lane is deliberate. On the cart a mis-split block then
 than merely odd, and a lane aliased onto the other gives the same pitch in both ears instead of two
 — both failures become audible rather than subtle.
 
+The other two T9 signals, for the single-lane bisect and the resident intro-to-loop test:
+
+    mkaudio -o t9mono.raw -tone 440 -secs 30 -r 44100
+    mkaudio -o t9loop.raw -tone 441 -split 44100,630 -secs 3 -r 44100
+
+`-split` writes one frequency for the first N samples and another after, so `hx_music_loop`'s
+intro-to-body handover can be judged by ear: 441 Hz for a second, then 630 Hz looping every two.
+With a single tone a skipped intro sounds exactly like a played one, which is the fault the test
+exists to catch, so two frequencies are the whole point.
+
+**441 and 630 are not arbitrary.** Both divide 44,100 — 100 and 70 samples a cycle — and both
+halves are whole cycle counts, so the phase restarts at zero at every join and the *file* is
+seam-clean. Without that, a click in the asset is indistinguishable from one the core introduced
+and the test proves nothing either way. `mkaudio` warns when a length is not a whole number of
+cycles, because that click would otherwise get blamed on hardware.
+
+The body is 88,200 samples, deliberately not a power of two: a resident loop wraps by comparison
+and may be any length, unlike a streamed ring, which wraps by mask.
+
+These land in `build/sd/hx422/`, which is not in git — regenerate rather than hunt for them.
+
 **Still to decide:** whether the index is one file loaded at boot, or a small header on each asset.
 One index is a single read and lets the game look assets up by ID; per-asset headers are easier to
 regenerate when one sound changes. Given how much the SD latency work cost, the single index looks
 better.
 
-## The two stream lanes are budgeted at 44.1 kHz each
+## The stream lanes are budgeted at 44.1 kHz each
 
 Whatever is actually played on them. Guaranteeing the worst case is the point: a game that can rely
-on two full-rate lanes can put anything on them without first working out whether the bandwidth is
+on full-rate lanes can put anything on them without first working out whether the bandwidth is
 there. The queue depth on channels 0 and 1 — 1024 samples against 512 elsewhere — was sized for
 exactly this.
 
@@ -64,8 +85,22 @@ exactly this.
 
 That is the figure the SD path has to sustain, and it is **lower** than the 265 KB/s quoted earlier
 in bring-up, because that came from the older plan where stream A was stereo at 44.1 kHz *and*
-stream B stereo at 22.05. With mono per channel and only channels 0–1 as lanes, the worst case is
-smaller.
+stream B stereo at 22.05. With mono per channel the worst case is smaller.
+
+**Three lanes as of 5 Oct, not two** ([t9-rework.md](t9-rework.md)). Two force an either/or: stereo
+music takes both, so a scene can have stereo music *or* mono music plus triggered voice acting,
+never both. The third lane exists so the RPG does not have to be written around that:
+
+| lane | typical use |
+|---|---|
+| 0 | music, left (or mono music) |
+| 1 | music, right |
+| 2 | triggered voice acting, from one concatenated file with a primed head per position |
+
+The SD figure above is unchanged, because it is the *music* budget and voice acting is not
+continuous — a line plays and stops. A third lane at full rate alongside stereo music would be
+264.6 KB/s, which only matters for the few seconds a line is actually streaming, and the ARM SRAM
+ring absorbs it.
 
 **MEASURED ON THE CART, 2026-10-02: the SRAM bounce path tops out at about 90 KB/s.** One lane at
 44.1 kHz needs 88.2, so a single lane is marginal and audibly glitches; two need 176.4, so they are
