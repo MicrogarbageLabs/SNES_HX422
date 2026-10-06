@@ -389,6 +389,22 @@ int main(void) {
      *  the quiet period can be compared against the noisy one.  */
     u16 win_min = 0xFFFF;
     u16 ur_base = 0;
+    /*  WINMIN has a flaw worth naming: it samples hx_yield_us from the main
+     *  loop, once per iteration. If the readout block makes an iteration
+     *  span three frames, it sees one frame in three and can miss the short
+     *  ones entirely -- so WINMIN = 355 means "every frame I looked at had
+     *  at least 355 us", not "every frame had".
+     *
+     *  YDUTY cannot miss frames. The core's yield_us at $3C58 is cumulative
+     *  microseconds of yield as the CORE saw it, so its delta over a known
+     *  elapsed time is the true fraction of PSRAM the filler was offered,
+     *  whatever the main loop was doing. Shown in tenths of a percent: a
+     *  355 us window every 16,639 us frame is 2.1%, so ~21. If YDUTY holds
+     *  at ~21 while underruns climb, the windows are genuinely there and
+     *  the filler is failing to use them; if YDUTY sags, frames are losing
+     *  their window and WINMIN was simply not looking when it happened.  */
+    u32 y_base = 0, y_t0 = 0;
+    u16 yduty = 0;
     u32 resident;
     u32 g0_prev = 0, g1_prev = 0, burst_t0 = 0;
     u16 burst_done = 0;
@@ -444,6 +460,7 @@ int main(void) {
      *  epoch's own, so pressing SELECT starts a clean comparison.  */
     tm_print(20, 13, "WINMIN");
     tm_print(20, 14, "URDELT");
+    tm_print(20, 15, "YDUTY%");
     /*  Where "no sound" actually breaks. Each of these fails differently:
      *    PLAYING 0      the voices never started -- look at the guard
      *    RENDERS 0      the DAC never ticked the mixer, so nothing is mixed
@@ -589,6 +606,8 @@ int main(void) {
             quiet ^= 1;
             win_min = 0xFFFF;
             ur_base = HX_MIX_UNDERRUNS;
+            y_base  = (u32)HX_MIX_YIELD_US;
+            y_t0    = hx_ticks();
         }
 
         if (pressed & PAD_START) {
@@ -627,6 +646,19 @@ int main(void) {
             if (w < win_min) win_min = w;
         }
 
+        if ((frame_count & 31) == 0) {
+            /*  One subtraction and one divide, every 32 frames. The core's
+             *  counter is 16-bit and wraps every 65.5 ms of accumulated
+             *  yield, which at a 2% duty is every ~3.3 s -- so this is
+             *  recomputed often enough to never see a wrap.  */
+            u32 now = hx_ticks();
+            u32 dy  = (u32)HX_MIX_YIELD_US - y_base;
+            u32 dt  = now - y_t0;
+            if (dt) yduty = (u16)((dy * 1000UL) / dt);
+            y_base = (u32)HX_MIX_YIELD_US;
+            y_t0   = now;
+        }
+
         frame_count++;
 
         /*  Quiet mode must not blind the instrument: freezing the whole
@@ -637,6 +669,7 @@ int main(void) {
         if (quiet && (frame_count & 31) == 0) {
             blanked_dec5(27, 13, win_min == 0xFFFF ? 0 : win_min);
             blanked_dec5(27, 14, HX_MIX_UNDERRUNS - ur_base);
+            blanked_dec5(27, 15, yduty);
         }
 
         if (!quiet && (frame_count & 31) == 0) {
@@ -702,16 +735,29 @@ int main(void) {
              *  figure is the floor the loop never beats, and comparing it
              *  against the streaming figure is what separates "the loop is
              *  slow" from "streaming makes it slow".  */
-            blanked_dec6(9,  24, perf24(6));
-            blanked_dec6(9,  25, perf24(9));
-            blanked_dec6(9,  26, perf24(12));
-            blanked_dec6(23, 26, perf24(15));
-            blanked_dec6(23, 24, perf24(18));
-            blanked_dec6(23, 25, perf24(21));
-            blanked_dec6(9,  27, perf24(24));
-            blanked_dec6(23, 27, perf24(27));
+            /*  Staggered to every 256 frames, not 32. Each blanked_dec6 does
+             *  two u32 divisions, which on 816-tcc is a long-long helper
+             *  call -- sixteen of them, and they are much the most expensive
+             *  thing in this block. The values behind them only change when
+             *  the ARM republishes, every 16 of ITS passes, so 32 frames was
+             *  always far more often than they could move.
+             *
+             *  It is also the experiment: if the noise follows this block to
+             *  every 256 frames (4.3 s) instead of every 32 (533 ms), the
+             *  cause is the readout's sheer cost and not anything structural.  */
+            if ((frame_count & 255) == 0) {
+                blanked_dec6(9,  24, perf24(6));
+                blanked_dec6(9,  25, perf24(9));
+                blanked_dec6(9,  26, perf24(12));
+                blanked_dec6(23, 26, perf24(15));
+                blanked_dec6(23, 24, perf24(18));
+                blanked_dec6(23, 25, perf24(21));
+                blanked_dec6(9,  27, perf24(24));
+                blanked_dec6(23, 27, perf24(27));
+            }
             blanked_dec5(27, 13, win_min == 0xFFFF ? 0 : win_min);
             blanked_dec5(27, 14, HX_MIX_UNDERRUNS - ur_base);
+            blanked_dec5(27, 15, yduty);
             blanked_hex16(13, 18, HX_MIX_PLAYING);
             blanked_hex16(13, 19, HX_MIX_RENDERS);
             blanked_hex16(13, 20, HX_MIX_OUT_L);
