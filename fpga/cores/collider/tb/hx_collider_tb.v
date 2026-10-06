@@ -48,6 +48,15 @@ reg         waiting = 1'b0;
 reg  [23:0] req_addr;
 integer     lat;
 
+//  +lat=N pins the access latency instead of randomising it, which the
+//  budget sweep needs: a cycle count is only comparable between runs if
+//  the memory answers in the same time every time. Absent, the random
+//  1..12 stands, because the co-sim wants the engine's handshake tested
+//  against a memory that answers unpredictably. hx_eng_psram.v uses
+//  CYCLE_LEN = 7, so 7 is the real figure for a release-gated engine.
+integer fixed_lat;
+initial if (!$value$plusargs("lat=%d", fixed_lat)) fixed_lat = 0;
+
 always @(posedge clk) begin
   rd_ack <= 1'b0;
   if (!waiting) begin
@@ -58,7 +67,7 @@ always @(posedge clk) begin
       end
       waiting  <= 1'b1;
       req_addr <= rd_addr;
-      lat      <= 1 + ($urandom % 12);
+      lat      <= (fixed_lat != 0) ? fixed_lat : (1 + ($urandom % 12));
     end
   end else begin
     if (!rd_req || rd_addr != req_addr) begin
@@ -80,13 +89,16 @@ always @(posedge clk) if (res_we) res[res_addr] <= res_data;
 
 // ---- run one case ------------------------------------------------------------
 integer cs, k, cycles, ngold, bad;
-string  fp, fg, fq;
+string  fp, fg, fq, pfx;
 
 initial begin
   if (!$value$plusargs("case=%d", cs)) cs = 0;
-  fp = $sformatf("vec/case%02d_psram.hex", cs);
-  fg = $sformatf("vec/case%02d_gold.hex", cs);
-  fq = $sformatf("vec/case%02d_params.hex", cs);
+  //  +pfx= selects a different vector set (the budget sweep writes "bud"),
+  //  so the two share this bench instead of forking it.
+  if (!$value$plusargs("pfx=%s", pfx)) pfx = "case";
+  fp = $sformatf("vec/%0s%02d_psram.hex", pfx, cs);
+  fg = $sformatf("vec/%0s%02d_gold.hex", pfx, cs);
+  fq = $sformatf("vec/%0s%02d_params.hex", pfx, cs);
   $readmemh(fp, mem);
   $readmemh(fg, gold);
   $readmemh(fq, params);
