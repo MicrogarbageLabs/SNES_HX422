@@ -369,6 +369,26 @@ int main(void) {
      *  property of the console, not a fault in the core, which is exactly
      *  what this button is for establishing.  */
     u16 quiet = 0;
+    /*  Underruns DO occur during the noise, so it is real starvation and not
+     *  the analogue coupling I argued for. But the mechanism is not obvious:
+     *  isr.asm holds the yield window open across its whole body (line 107
+     *  to 375) once a frame, which is where the filler gets its PSRAM, and
+     *  that is independent of what the main loop is doing. text.asm uses
+     *  php/plp and so cannot mask the ISR either.
+     *
+     *  So measure the window rather than argue about it. hx_yield_us is what
+     *  the ISR publishes: microseconds of yield that frame, which is exactly
+     *  the filler's PSRAM budget. A 44.1 kHz voice needs about 116 us of it
+     *  (734 samples a frame at 15.2 clocks each), so:
+     *
+     *    WINMIN stays >150     the window is fine and the fault is elsewhere
+     *    WINMIN collapses      the readout IS shortening the window, and
+     *                          then the question is how
+     *
+     *  Both reset on every SELECT press, so each epoch measures itself and
+     *  the quiet period can be compared against the noisy one.  */
+    u16 win_min = 0xFFFF;
+    u16 ur_base = 0;
     u32 resident;
     u32 g0_prev = 0, g1_prev = 0, burst_t0 = 0;
     u16 burst_done = 0;
@@ -419,6 +439,11 @@ int main(void) {
     tm_print(1, 13, "  SECONDS");
     tm_print(1, 14, "  UNDERRUNS");
     tm_print(1, 15, "  ARM STATUS");
+    /*  WINMIN: the smallest refill window seen since the last SELECT, in
+     *  microseconds. URDELT: underruns since the last SELECT. Both are the
+     *  epoch's own, so pressing SELECT starts a clean comparison.  */
+    tm_print(20, 13, "WINMIN");
+    tm_print(20, 14, "URDELT");
     /*  Where "no sound" actually breaks. Each of these fails differently:
      *    PLAYING 0      the voices never started -- look at the guard
      *    RENDERS 0      the DAC never ticked the mixer, so nothing is mixed
@@ -560,7 +585,11 @@ int main(void) {
             hx_stream_stop(1);
             streaming = 0;
         }
-        if (pressed & PAD_SELECT) quiet ^= 1;
+        if (pressed & PAD_SELECT) {
+            quiet ^= 1;
+            win_min = 0xFFFF;
+            ur_base = HX_MIX_UNDERRUNS;
+        }
 
         if (pressed & PAD_START) {
             hx_audio_reset();
@@ -591,7 +620,25 @@ int main(void) {
             }
         }
 
+        {   /*  Every frame, and cheap: two loads and a compare. Sampling
+             *  this inside the 32-frame readout would miss the frames that
+             *  matter, which are the ones the readout is running on.  */
+            u16 w = hx_yield_us;
+            if (w < win_min) win_min = w;
+        }
+
         frame_count++;
+
+        /*  Quiet mode must not blind the instrument: freezing the whole
+             block left no way to see whether underruns were still climbing,
+             which made the test unable to answer its own question. Two
+             blanked_* calls instead of twenty-eight is ~7% of the work and
+             still shows both numbers.  */
+        if (quiet && (frame_count & 31) == 0) {
+            blanked_dec5(27, 13, win_min == 0xFFFF ? 0 : win_min);
+            blanked_dec5(27, 14, HX_MIX_UNDERRUNS - ur_base);
+        }
+
         if (!quiet && (frame_count & 31) == 0) {
             blanked_hex16(10, 4, a_bad);
             blanked_print(16, 4, a_bad ? "FAIL" : "OK  ");
@@ -663,6 +710,8 @@ int main(void) {
             blanked_dec6(23, 25, perf24(21));
             blanked_dec6(9,  27, perf24(24));
             blanked_dec6(23, 27, perf24(27));
+            blanked_dec5(27, 13, win_min == 0xFFFF ? 0 : win_min);
+            blanked_dec5(27, 14, HX_MIX_UNDERRUNS - ur_base);
             blanked_hex16(13, 18, HX_MIX_PLAYING);
             blanked_hex16(13, 19, HX_MIX_RENDERS);
             blanked_hex16(13, 20, HX_MIX_OUT_L);
