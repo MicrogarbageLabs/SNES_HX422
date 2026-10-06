@@ -114,6 +114,7 @@ int main(int argc, char **argv) {
     const char *out_path = NULL, *in_path = NULL;
     long rate = 44100, block = 4096, secs = 0, loop_sample = -1;
     double tone_l = 0, tone_r = 0;
+    long split_at = 0; double split_hz = 0;
     int i, chans = 1;
     long frames = 0, in_rate = 0;
     short *left = NULL, *right = NULL;
@@ -125,6 +126,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-b") && i + 1 < argc)   block = atol(argv[++i]);
         else if (!strcmp(argv[i], "-secs") && i + 1 < argc) secs = atol(argv[++i]);
         else if (!strcmp(argv[i], "-loop") && i + 1 < argc) loop_sample = atol(argv[++i]);
+        else if (!strcmp(argv[i], "-split") && i + 1 < argc) {
+            char *c = strchr(argv[++i], ',');
+            split_at = atol(argv[i]);
+            split_hz = c ? atof(c + 1) : 0;
+        }
         else if (!strcmp(argv[i], "-tone") && i + 1 < argc) {
             char *c = strchr(argv[++i], ',');
             tone_l = atof(argv[i]);
@@ -136,7 +142,10 @@ int main(int argc, char **argv) {
     if (!out_path || (!in_path && tone_l == 0)) {
         fprintf(stderr,
           "usage: mkaudio -o out.raw [-r rate] [-b block] [-loop sample] in.wav\n"
-          "       mkaudio -o out.raw -tone L[,R] -secs N [-r rate] [-b block]\n");
+          "       mkaudio -o out.raw -tone L[,R] -secs N [-r rate] [-b block]\n"
+          "       mkaudio -o out.raw -tone A -split N,B -secs S [-r rate]\n"
+          "         mono: frequency A for the first N samples, then B --\n"
+          "         an intro and a loop body that differ BY EAR\n");
         return 1;
     }
     if (block & 1) { fprintf(stderr, "mkaudio: block must be even\n"); return 1; }
@@ -163,6 +172,41 @@ int main(int argc, char **argv) {
         if (!left) return 1;
         for (k = 0; k < n; k++)
             left[k] = (short)(12000.0 * sin(2.0 * 3.14159265358979 * tone_l * (double)k / (double)rate));
+
+        /*  -split: one frequency for the first N samples, another after.
+         *
+         *  For testing hx_music_loop's intro-to-body handover, where the
+         *  two halves have to be distinguishable BY EAR -- otherwise the
+         *  test cannot tell a played intro from a skipped one, which is
+         *  exactly the bug it exists to catch.
+         *
+         *  The phase restarts at the split rather than carrying through, so
+         *  each half begins at zero. That matters more than it looks: the
+         *  ASSET must be seam-clean, or a click in the file is
+         *  indistinguishable from one the core introduced and the test
+         *  proves nothing either way. For that, each half must also be a
+         *  whole number of cycles -- use frequencies that divide the rate
+         *  (441 and 630 both divide 44,100, at 100 and 70 samples a cycle)
+         *  and lengths that are whole multiples of those. The warnings
+         *  below fire when they are not, because that click would otherwise
+         *  be blamed on hardware.  */
+        if (split_hz > 0 && split_at > 0 && split_at < n) {
+            const double spc_a = (double)rate / tone_l;
+            const double spc_b = (double)rate / split_hz;
+            if (fmod((double)split_at, spc_a) > 1e-9)
+                fprintf(stderr, "mkaudio: WARNING intro of %ld samples is not a whole "
+                                "number of %.4f-sample cycles; the join will click\n",
+                        split_at, spc_a);
+            if (fmod((double)(n - split_at), spc_b) > 1e-9)
+                fprintf(stderr, "mkaudio: WARNING body of %ld samples is not a whole "
+                                "number of %.4f-sample cycles; the loop will click\n",
+                        n - split_at, spc_b);
+            for (k = split_at; k < n; k++)
+                left[k] = (short)(12000.0 * sin(2.0 * 3.14159265358979 * split_hz
+                                                * (double)(k - split_at) / (double)rate));
+            printf("mkaudio: split at %ld: %.1f Hz intro, %.1f Hz body of %ld samples\n",
+                   split_at, tone_l, split_hz, n - split_at);
+        }
         if (tone_r > 0) {
             right = malloc((size_t)n * 2);
             if (!right) return 1;

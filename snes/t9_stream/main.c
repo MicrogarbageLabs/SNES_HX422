@@ -121,10 +121,35 @@
  *      noisy here  -> the fault is the core playing a 44.1 kHz loop, and
  *                     note T8 only ever proved 22 kHz one-shots
  *
- *  It also exercises hx_music_loop, which has never run on hardware.
- *  65,536 samples is 1.49 s, and a loop body may be any length because it
- *  wraps by comparison rather than by mask.  */
-#define RESIDENT_SAMPLES  65536UL
+ *  It also exercises hx_music_loop's intro-to-body seam, which has never
+ *  run on hardware -- see LOOP_PATH below for what each failure sounds
+ *  like.  */
+/*  441 Hz for one second, then 630 Hz for two, from t9loop.raw.
+ *
+ *  Two frequencies on purpose. hx_music_loop's intro-to-body handover has
+ *  only ever been simulated: the cart test used to pass intro_len 0, so
+ *  only the no-intro path has ever played on hardware. With a single tone
+ *  it could not have done better, because a skipped intro would sound
+ *  exactly like a played one -- which is the bug the test exists to catch.
+ *
+ *  What each failure sounds like:
+ *      low 1 s, then high repeating every 2 s   correct
+ *      high straight away, no low               the intro was skipped
+ *      low, high, low, high                     looping back into the intro
+ *      silence after 3 s                        the body is not looping
+ *      a click at either join                   the seam is wrong
+ *
+ *  Both halves are whole numbers of cycles (441 and 630 both divide
+ *  44,100, at 100 and 70 samples each), so the FILE is seam-clean and any
+ *  click heard belongs to the core rather than the asset.
+ *
+ *  The body is 88,200 samples, deliberately not a power of two: a resident
+ *  loop wraps by comparison and may be any length, unlike a streamed ring,
+ *  which wraps by mask.  */
+#define LOOP_PATH         "t9loop.raw"
+#define INTRO_SAMPLES     44100UL
+#define BODY_SAMPLES      88200UL
+#define RESIDENT_SAMPLES  (INTRO_SAMPLES + BODY_SAMPLES)
 
 /*  Where the bounce path spends its time, published by the ARM. Ticks are
  *  10 ms. The write half is timed directly; the read half is TOTAL minus
@@ -392,7 +417,7 @@ int main(void) {
     tm_print(1, 21, "GUARD CH0");
     tm_print(1, 22, "RDPOS CH0");
     tm_print(1, 16, "A 2 LANES  Y 1 MONO");
-    tm_print(1, 17, "L RESIDENT NO ARM  B STOP");
+    tm_print(1, 17, "L INTRO+LOOP NO ARM  B STOP");
     tm_print(1, 23, "LOAD ST");
     tm_print(18, 19, "TICK TOT");
     tm_print(18, 20, "TICK WR");
@@ -467,11 +492,11 @@ int main(void) {
 
         /*  L: resident loop, no ARM anywhere in the path.  */
         if ((pressed & PAD_L) && !streaming) {
-            u16 st = hx_load(MONO_PATH, resident, RESIDENT_SAMPLES * 2);
+            u16 st = hx_load(LOOP_PATH, resident, RESIDENT_SAMPLES * 2);
             if (st == 0 || st == 0x20) {
-                hx_music_loop(0, 0UL, 0UL,
-                              resident, RESIDENT_SAMPLES, SND_RATE,
-                              0xFF, 0xFF, 0xFF);
+                hx_music_loop(0, resident,                      INTRO_SAMPLES,
+                                 resident + INTRO_SAMPLES * 2UL, BODY_SAMPLES,
+                              SND_RATE, 0xFF, 0xFF, 0xFF);
                 resident_on = 1;
             }
             load_st = st;
