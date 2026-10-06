@@ -46,6 +46,7 @@
 #define PAD_A      0x0080
 #define PAD_X      0x0040
 #define PAD_L      0x0020
+#define PAD_SELECT 0x2000
 
 #define REG_INIDISP (*(volatile u8 *)0x002100)
 #define REG_JOY1    (*(volatile u16 *)0x004218)
@@ -355,6 +356,19 @@ int main(void) {
     u32 t_start = 0, pos0_prev = 0, pos1_prev = 0;
     u16 kbs = 0, secs = 0, worst = 0xFFFF, prime = 0;
     u16 burst_kbs = 0, lanes = 2, resident_on = 0, load_st = 0xFF;
+    /*  SELECT freezes the readouts. Every blanked_* call force-blanks the
+     *  screen to write VRAM outside vblank, and the whole block fires every
+     *  32 frames -- 533 ms, which is close enough to "every second" to be
+     *  worth ruling in or out as the source of a periodic noise. Freeze it
+     *  and listen: if the noise stops, it is the readout; if it carries on,
+     *  the readout is innocent and the period points elsewhere.
+     *
+     *  Force blank is a PPU register and cannot reach the audio path by any
+     *  logical route, so a noise that does track it is analogue -- the
+     *  PPU's current draw changing abruptly on a shared rail. That is a
+     *  property of the console, not a fault in the core, which is exactly
+     *  what this button is for establishing.  */
+    u16 quiet = 0;
     u32 resident;
     u32 g0_prev = 0, g1_prev = 0, burst_t0 = 0;
     u16 burst_done = 0;
@@ -416,7 +430,7 @@ int main(void) {
     tm_print(1, 20, "MIX OUT L");
     tm_print(1, 21, "GUARD CH0");
     tm_print(1, 22, "RDPOS CH0");
-    tm_print(1, 16, "A 2 LANES  Y 1 MONO");
+    tm_print(1, 16, "A 2 LANES Y 1 MONO SEL=HUSH");
     tm_print(1, 17, "L INTRO+LOOP NO ARM  B STOP");
     tm_print(1, 23, "LOAD ST");
     tm_print(18, 19, "TICK TOT");
@@ -546,6 +560,8 @@ int main(void) {
             hx_stream_stop(1);
             streaming = 0;
         }
+        if (pressed & PAD_SELECT) quiet ^= 1;
+
         if (pressed & PAD_START) {
             hx_audio_reset();
             hx_mix_headroom(2);
@@ -576,7 +592,7 @@ int main(void) {
         }
 
         frame_count++;
-        if ((frame_count & 31) == 0) {
+        if (!quiet && (frame_count & 31) == 0) {
             blanked_hex16(10, 4, a_bad);
             blanked_print(16, 4, a_bad ? "FAIL" : "OK  ");
             blanked_hex16(10, 5, j_bad);
