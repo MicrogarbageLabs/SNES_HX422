@@ -264,3 +264,23 @@ Both instruments were biased away from it, which is worth remembering next time:
 
 `hx_lag_frames` already existed and counts precisely the frames at fault. Reading it first would
 have found this immediately; it is now on the T9 readout as `LAGF`.
+
+### What the window costs per voice, and when it runs out
+
+A fill is 15.2 clocks at 96 MHz, so a voice costs its sample rate times that:
+
+| voices | samples a frame | window needed |
+|---|---|---|
+| one at 22.05 kHz | 367 | 58 us |
+| one at 44.1 kHz | 734 | 116 us |
+| two at 44.1 kHz | 1,468 | 232 us |
+| **three at 44.1 kHz** | **2,202** | **349 us** |
+
+Against a natural window of ~310-355 us, two full-rate voices fit and **three do not** -- resident
+music plus two streamed lanes starves regardless of which channels they use. Raising `hx_audio_us`
+buys headroom at the cost of frame time, and lowering a rate to 22.05 kHz halves that voice's
+share.
+
+The T9 rework removes the question for streams rather than budgeting around it: a lane served from
+block RAM needs no yield window at all, so the handler's window only ever has to carry resident
+voices and one-shots.

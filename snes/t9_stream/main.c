@@ -505,7 +505,7 @@ int main(void) {
     tm_print(1, 21, "GUARD CH0");
     tm_print(1, 22, "RDPOS CH0");
     tm_print(1, 16, "A 2 LANES Y 1 MONO SEL=HUSH");
-    tm_print(1, 17, "L INTRO+LOOP NO ARM  B STOP");
+    tm_print(1, 17, "L INTRO+LOOP  B STOP FIRST");
     tm_print(1, 23, "LOAD ST");
     tm_print(18, 19, "TICK TOT");
     tm_print(18, 20, "TICK WR");
@@ -590,7 +590,20 @@ int main(void) {
          *  interleaved lanes are not, the fault is in the interleave or in
          *  running two at once; if this flutters too, it is the ring, the
          *  guard or the refill path. Either answer halves the search.  */
-        if ((pressed & PAD_Y) && !streaming) {
+        /*  Guarded on resident_on as well as streaming, because every mode
+         *  here plays on channel 0: Y and A would otherwise commit new
+         *  segments over the resident loop's chain while it was running,
+         *  and the underruns that followed were the collision rather than
+         *  anything about bandwidth. B stops whichever is live first.
+         *
+         *  The budget underneath is worth knowing even so. Resident (734
+         *  samples a frame) plus two 44.1 kHz lanes (1,468) is 2,202
+         *  samples, which at 15.2 clocks each is 349 us -- more than the
+         *  ~310 us window, so three full-rate voices would starve even on
+         *  separate channels. Each mode alone fits: L and Y are 116 us, A
+         *  is 232. The T9 rework removes the question by serving stream
+         *  lanes from BRAM, which needs no window at all.  */
+        if ((pressed & PAD_Y) && !streaming && !resident_on) {
             hx_music(0, 0, MONO_PATH, 0UL, LANE_BYTES, 0,
                      ring0, RING_LOG2, 0, 0, 1, 0);
             streaming  = 1;
@@ -604,7 +617,7 @@ int main(void) {
         }
 
         /*  L: resident loop, no ARM anywhere in the path.  */
-        if ((pressed & PAD_L) && !streaming) {
+        if ((pressed & PAD_L) && !streaming && !resident_on) {
             u16 st = hx_load(LOOP_PATH, resident, RESIDENT_SAMPLES * 2);
             if (st == 0 || st == 0x20) {
                 hx_music_loop(0, resident,                      INTRO_SAMPLES,
@@ -621,7 +634,7 @@ int main(void) {
             s_bad = check_staging();
         }
 
-        if ((pressed & PAD_A) && !streaming) {
+        if ((pressed & PAD_A) && !streaming && !resident_on) {
             /*  No heads. A head has to hold THIS lane's samples contiguously,
              *  and in a block-interleaved file the first 22 KB is alternating
              *  left and right -- so loading it raw gives each voice the other
