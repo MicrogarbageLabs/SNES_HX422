@@ -403,8 +403,37 @@ int main(void) {
      *  at ~21 while underruns climb, the windows are genuinely there and
      *  the filler is failing to use them; if YDUTY sags, frames are losing
      *  their window and WINMIN was simply not looking when it happened.  */
-    u32 y_base = 0, y_t0 = 0;
+    /*  y_base is u16 ON PURPOSE. HX_MIX_YIELD_US is a 16-bit counter, so
+     *  the delta has to be taken in 16 bits and allowed to wrap: widening
+     *  to u32 first makes the subtraction underflow at every wrap, which
+     *  read out as YDUTY 7964 -- 796% duty -- every ~3.1 s. That is the
+     *  same trap the underrun guard documents: when both values wrap, a
+     *  difference is a distance, not a comparison.  */
+    u16 y_base = 0;
+    u32 y_t0 = 0;
     u16 yduty = 0;
+
+    /*  YDUTY sits at 20-21 (the healthy 355 us a frame) WHILE the stutter
+     *  happens, so the refill windows are being offered and the filler is
+     *  not using them. These two say why, and hx422.h is explicit that this
+     *  is what they are for: REQS "counts the times it actually asked PSRAM
+     *  for a sample, which separates 'never asked' from 'asked and got
+     *  nothing'".
+     *
+     *    REQD climbing, ACCD flat   it asked and was refused -- the arbiter,
+     *                               or an abort it never re-issued
+     *    both flat                  it never asked: f_hungry false, so it
+     *                               believes the queue is full or the span
+     *                               is finished
+     *    both at ~23,500            it is keeping up on average, and the
+     *                               starvation is bursty rather than a
+     *                               shortfall
+     *
+     *  One epoch is 32 frames, so a 44.1 kHz voice should ask about
+     *  734 x 32 = 23,488 times. Both counters are 16-bit and wrap every
+     *  2.8 epochs, so these deltas are 16-bit too.  */
+    u16 req_base = 0, acc_base = 0;
+    u16 reqd = 0, accd = 0;
     u32 resident;
     u32 g0_prev = 0, g1_prev = 0, burst_t0 = 0;
     u16 burst_done = 0;
@@ -461,6 +490,8 @@ int main(void) {
     tm_print(20, 13, "WINMIN");
     tm_print(20, 14, "URDELT");
     tm_print(20, 15, "YDUTY%");
+    tm_print(20, 11, "REQD");
+    tm_print(20, 12, "ACCD");
     /*  Where "no sound" actually breaks. Each of these fails differently:
      *    PLAYING 0      the voices never started -- look at the guard
      *    RENDERS 0      the DAC never ticked the mixer, so nothing is mixed
@@ -606,8 +637,10 @@ int main(void) {
             quiet ^= 1;
             win_min = 0xFFFF;
             ur_base = HX_MIX_UNDERRUNS;
-            y_base  = (u32)HX_MIX_YIELD_US;
-            y_t0    = hx_ticks();
+            y_base   = HX_MIX_YIELD_US;
+            y_t0     = hx_ticks();
+            req_base = HX_MIX_REQS;
+            acc_base = HX_MIX_ACCESSES;
         }
 
         if (pressed & PAD_START) {
@@ -651,12 +684,17 @@ int main(void) {
              *  counter is 16-bit and wraps every 65.5 ms of accumulated
              *  yield, which at a 2% duty is every ~3.3 s -- so this is
              *  recomputed often enough to never see a wrap.  */
-            u32 now = hx_ticks();
-            u32 dy  = (u32)HX_MIX_YIELD_US - y_base;
-            u32 dt  = now - y_t0;
-            if (dt) yduty = (u16)((dy * 1000UL) / dt);
-            y_base = (u32)HX_MIX_YIELD_US;
-            y_t0   = now;
+            u32 now   = hx_ticks();
+            u16 y_now  = HX_MIX_YIELD_US;
+            u16 dy     = y_now - y_base;        /* 16-bit, wraps correctly */
+            u32 dt     = now - y_t0;
+            if (dt) yduty = (u16)(((u32)dy * 1000UL) / dt);
+            reqd = HX_MIX_REQS     - req_base;  /* 16-bit, likewise */
+            accd = HX_MIX_ACCESSES - acc_base;
+            y_base   = y_now;
+            y_t0     = now;
+            req_base = HX_MIX_REQS;
+            acc_base = HX_MIX_ACCESSES;
         }
 
         frame_count++;
@@ -670,6 +708,8 @@ int main(void) {
             blanked_dec5(27, 13, win_min == 0xFFFF ? 0 : win_min);
             blanked_dec5(27, 14, HX_MIX_UNDERRUNS - ur_base);
             blanked_dec5(27, 15, yduty);
+            blanked_dec5(26, 11, reqd);
+            blanked_dec5(26, 12, accd);
         }
 
         if (!quiet && (frame_count & 31) == 0) {
@@ -758,6 +798,8 @@ int main(void) {
             blanked_dec5(27, 13, win_min == 0xFFFF ? 0 : win_min);
             blanked_dec5(27, 14, HX_MIX_UNDERRUNS - ur_base);
             blanked_dec5(27, 15, yduty);
+            blanked_dec5(26, 11, reqd);
+            blanked_dec5(26, 12, accd);
             blanked_hex16(13, 18, HX_MIX_PLAYING);
             blanked_hex16(13, 19, HX_MIX_RENDERS);
             blanked_hex16(13, 20, HX_MIX_OUT_L);
