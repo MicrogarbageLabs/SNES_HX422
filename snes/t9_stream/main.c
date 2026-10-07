@@ -539,6 +539,18 @@ int main(void) {
      *  LANERD at 16777215 means MISO was never driven -- spi_rx_byte clocks
      *  0xFF out as its dummy, so that is what an undriven line reads back,
      *  and it underflows the subtraction to stall the lane for ever.  */
+    /*  Why the filler is not fetching, which is the one thing LANERD and
+     *  LANEWR cannot say. Both already existed in the core and the header;
+     *  nothing new had to be synthesised to read them.
+     *
+     *    QUEUE   d_pos - d_drain, the samples the filler has queued ahead
+     *            of the mixer. Full means the filler is right not to fetch
+     *            and the MIXER is what stopped; empty means it is starved.
+     *    FSTATE  the filler's state machine. Parked in IDLE is a yield
+     *            window that never opens; parked in REQ is a fetch whose
+     *            ack never arrives.  */
+    tm_print(18, 18, "QUEUE");
+    tm_print(18, 22, "FSTATE");
     tm_print(18, 21, "LANERD");
     tm_print(18, 23, "LANEWR");
 
@@ -881,6 +893,11 @@ int main(void) {
             {   u16 spin = 0;
                 while (!(HX_MIX_RDVALID & 1) && ++spin < 2000) { }
                 blanked_hex16(13, 22, HX_MIX_RDPOS_L | (HX_MIX_RDPOS_M << 8));
+                /*  Inside the same CHSEL = 0 scope: these are reported for
+                 *  the selected channel, so reading them anywhere else
+                 *  would report whichever channel was last named.  */
+                blanked_dec5(25, 18, (u16)(HX_MIX_POS - HX_MIX_DRAIN));
+                blanked_hex16(25, 22, (u16)HX_MIX_FSTATE);
             }
             /*  Stage 2's own counters, which say which END is broken.  */
             blanked_dec5(27, 19, (u16)perf24(30));
