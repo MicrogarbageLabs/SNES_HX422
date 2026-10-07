@@ -1,0 +1,15 @@
+# Standalone resource and timing probe of the stream lanes on the real part
+# (EP4CE15F17C8). The number this exists to confirm is 6 M9K: three lanes of
+# 1,024 samples at 16 bits, and an M9K at 16 bits wide holds 512 words, so a
+# lane is 2 blocks whatever the total-bits arithmetic suggests.
+# All pins virtual except the clock, constrained to the lean core's 96 MHz.
+set_global_assignment -name FAMILY "Cyclone IV E"
+set_global_assignment -name DEVICE EP4CE15F17C8
+set_global_assignment -name TOP_LEVEL_ENTITY hx_stream_top
+set_global_assignment -name VERILOG_FILE hx_stream_top.v
+set_global_assignment -name VERILOG_FILE hx_stream_cmd.v
+set_global_assignment -name VERILOG_FILE hx_stream_buf.v
+set_global_assignment -name SDC_FILE hx_stream.sdc
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_instance_assignment -name VIRTUAL_PIN ON -to *
+set_instance_assignment -name VIRTUAL_PIN OFF -to clk

@@ -16,7 +16,8 @@ cd "$(cd "$(dirname "$0")" && pwd)"
 
 srcs_for() {
   case $1 in
-    eng_psram) echo "../hx_engine.v ../hx_eng_psram.v" ;;
+    eng_psram)  echo "../hx_engine.v ../hx_eng_psram.v" ;;
+    stream_cmd) echo "../hx_stream_cmd.v ../hx_stream_buf.v" ;;
     audio)     echo "../hx_audio.v ../hx_psram_arb.v ../hx_eng_psram.v ../../cores/mixer/hx_mixer_bram.v ../../cores/mixer/hx_produce.v ../../cores/mixer/hx_cubic.v ../../cores/mixer/hx_lerp.v ../../cores/mixer/hx_scale.v ../../cores/mixer/hx_finalize.v" ;;
     *)         echo "../hx_$1.v" ;;
   esac
@@ -39,6 +40,15 @@ if [ "$SKIP_DIRECTED" -eq 0 ]; then
     iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
     vvp -n "hx_${m}_sim" | grep -E "^(PASS|FAIL)"
     vvp -n "hx_${m}_sim" | grep -q "^PASS" || { echo "TB FAIL: hx_$m"; exit 1; }
+  done
+
+  # the stream lanes (T9 step 2). Seconds, so they go before the slow ones:
+  # a break here is cheaper to find than after a minute of audio bench.
+  for m in stream_buf stream_cmd; do
+    iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
+    vvp -n "hx_${m}_sim" > "hx_${m}.out"
+    grep -E "^STREAM (BUF|CMD) TB" "hx_${m}.out"
+    grep -q " TB PASS" "hx_${m}.out" || { echo "TB FAIL: hx_$m"; sed -n 1,20p "hx_${m}.out"; exit 1; }
   done
 
   # the DAC stage: quiet until audio is enabled, then a fade rather than a step

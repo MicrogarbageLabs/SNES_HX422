@@ -1,6 +1,6 @@
 # T9 rework: streams through BRAM, with the drain off the game loop
 
-Status: **scoped and measured; step 1 of 8 built.** This replaces the streaming half of T9. The
+Status: **scoped and measured; steps 1 and 2 of 8 built.** This replaces the streaming half of T9. The
 core's segment chains, rings, resident loops and the mixer are verified on the cart and are not
 touched.
 
@@ -147,11 +147,12 @@ Three implementation notes:
   special case.
 
 This is also what makes the streaming bulk command **load-bearing rather than optional**. Draining
-10 ms of three lanes at full rate is 2,646 bytes: byte-at-a-time that is 3.0 ms per tick, **30% of
-the CPU sitting in an interrupt**, which is not acceptable. As a single DMA burst it is 0.53 ms the
-CPU does not participate in. The bulk command is simply the natural format for that burst, and the
-third lane makes it less optional rather than more. (Voice acting at 22.05 kHz would halve its
-share; 44.1 kHz on all three is the worst case and the one to size for.)
+10 ms of four lanes at full rate is 3,528 bytes: byte-at-a-time that is 4.0 ms per tick, **40% of
+the CPU sitting in an interrupt**, which is not acceptable. As a single DMA burst it is 0.71 ms the
+CPU does not participate in. The bulk command is simply the natural format for that burst, and
+every lane added makes it less optional rather than more. (Four lanes at full rate at once is the
+worst case and the one to size for; voice acting at 22.05 kHz halves its share, and in practice
+only the two music lanes stream continuously.)
 
 ### The one new contention to manage
 
@@ -194,7 +195,8 @@ Four things settle:
    6.6 us/byte total is 34% read, against 62% write measured separately. Two measurements agreeing
    is reason to trust both.
 4. **The stream BRAM is 1024 samples a lane** — sized on the 10 ms tick with margin for skipped
-   ticks, rather than on `LMAX`. Three lanes of that is 6 M9K.
+   ticks, rather than on `LMAX`. Four lanes of that is 8 M9K -- see the buffer section for why
+   four and not three.
 
 ### The gap was self-inflicted, which is worth knowing
 
@@ -248,14 +250,33 @@ uninitialised. The ARM reads the filler's read position back over SPI and needs 
 
 ### The buffer
 
-One BRAM, **3072 samples x 16 bits = 6 M9K**, as **three** 1024-sample lanes.
+One BRAM, **4096 samples x 16 bits = 8 M9K** (built and fitted, 6 Oct), as **four** 1024-sample
+lanes.
 
-Three rather than two, decided 5 Oct. Two lanes force an either/or: stereo music takes both, so a
-scene can have stereo music *or* mono music plus triggered voice acting, never both. A third lane
-lifts that, and the price is legible -- a lane is 1,024 samples of 16 bits = 16,384 bits, and at 16
-bits wide an M9K holds 512 words, so **2 M9K a lane** whatever the depth arithmetic suggests. The
-alternative was discovering mid-RPG that a scene wanted stereo music under dialogue and having to
-re-fit the core for it.
+Two lanes force an either/or: stereo music takes both, so a scene can have stereo music *or* mono
+music plus triggered voice acting, never both. Three was the decision that fixed; four is what the
+fitter charged for anyway.
+
+**Three lanes cost 8 M9K, not the 6 the bit total implies, and the fourth lane was already paid
+for.** 3,072 words of 16 bits is 49,152 bits, which looks like six 9,216-bit blocks -- but the
+address is 12 bits and **the fitter allocates the power of two the address width implies**, so
+3,072 words occupy the same eight blocks as 4,096. Declining the fourth lane would have meant
+buying a lane and not having it.
+
+So the lane budget is: **0 and 1 for stereo music, 2 and 3 for independent voice or effect
+streams.**
+
+### Predicting M9K cost needs two rules, not one
+
+This is the second time an M9K estimate has come in wrong, and the two failures are different:
+
+| rule | what it cost | where |
+|---|---|---|
+| an M9K is at most **36 bits wide**, so a wider word takes more blocks however shallow | the `fs_*` merge recovered 1 M9K, not the 2 claimed | step 1 |
+| the fitter allocates the **power-of-two depth** the address width implies, not the depth declared | three lanes cost 8 M9K, not 6 | step 2 |
+
+Reasoning from total bits alone gets both wrong. A fit is cheap; run
+`fpga/hx422_lean/synth/run-synth.ps1` before quoting a number.
 
 Two ports and no more: **ARM writes, filler reads.** That is a true dual-port M9K. A third port
 would push all four blocks into logic, which is how the scratch RAM cost the core its fit earlier
@@ -307,13 +328,14 @@ A corollary worth having: **any line shorter than the head length needs no strea
 is an ordinary resident one-shot, on the path the cart has already verified. That is a natural
 threshold rather than two code paths arguing over short lines.
 
-### What the three lanes are for
+### What the four lanes are for
 
 | lane | typical use |
 |---|---|
 | 0 | music, left (or mono music) |
 | 1 | music, right |
 | 2 | triggered voice acting, from a concatenated file with a primed head per position |
+| 3 | a second voice or effect stream -- two characters talking over music, or a long ambience |
 
 A streamed voice spends two of its four chain segments: **segment 0 is the head in PSRAM** with
 `more`, **segment 1 is the lane in BRAM** with `ring`. A streamed intro-to-loop needs no third
@@ -400,16 +422,18 @@ So, with the merge measured rather than estimated:
     44  current
     -1  merge the three fs_* RAMs          (DONE, measured: 43/56, +0.174 ns)
     -2  ch0/ch1 queues back to 512, now that streams buffer elsewhere
-    +6  stream BRAM, three lanes
+    +8  stream BRAM, four lanes             (DONE, fitted: 8 M9K, +4.985 ns)
     ---
-    47  net +3
+    49  net +5
 
 **Not net zero** — that claim rested on the merge recovering 2, which the 36-bit width limit rules
-out, and on a two-lane buffer. 47 of 56 leaves 9 blocks free.
+out, and on a two-lane buffer costing 4, which the power-of-two depth rules out. 49 of 56 leaves
+**7 blocks free**, and T12, T14 and T15 are all still to come.
 
-Worth keeping in view: `hx_engine`'s `stage` RAM is 16 M9K on its own, so if the remaining 9 ever
-bind, that is where to look rather than at the audio block. The third lane is 2 of the 9, and it
-buys stereo music under dialogue -- a thing the RPG would otherwise have to be written around.
+So the plan's projection of 43 M9K for the finished core is stale: the core is at 43 *before* the
+stream buffer. `hx_engine`'s `stage` RAM is 16 M9K on its own, 29% of the device in one object, and
+that is where to look first if the remaining 7 bind -- not at the audio block, and not at the
+fourth lane, which is free.
 
 If T12/T14/T15 later need room, the lever is not the audio block at all: **`hx_engine`'s `stage`
 RAM is 16 M9K, 29% of the device in one object.** Worth a look before anything else is cut.
@@ -442,8 +466,14 @@ above.
    then proved *vacuous* when re-pointed: every `rdpos` test used a single-segment voice, where the
    segment base is zero and the subtraction under test cannot be wrong. That needed a new test with
    a seam in it, which is the first real coverage the read position has had.
-2. Stream BRAM + `STREAM_ADDR`/`STREAM_DATA`/`STREAM_BURST`/`STREAM_RDPOS`, with bench tests.
-   `STREAM_BURST` is in from the start now, not deferred: it is the format the DMA drain needs.
+2. ~~Stream BRAM + `STREAM_ADDR`/`STREAM_DATA`/`STREAM_BURST`/`STREAM_RDPOS`~~ — **DONE, 6 Oct.**
+   `hx_stream_buf.v` and `hx_stream_cmd.v`: four lanes, 8 M9K, +4.985 ns, 243 LE. The command
+   decode sits *beside* `mcu_cmd`'s `casex` rather than inside it, so every stock command the
+   firmware depends on carries no risk, and the read path muxes in `main.v`. Two benches check
+   properties rather than round-trips: that `wr_pos` moves on the sample and not the byte, that a
+   burst resumes without a fresh address (the drain is split across ticks), that both write forms
+   agree about where a byte lands, and that a write opcode does not claim MISO. `STREAM_RDPOS`
+   returns zero until step 3 gives the filler a read position to report.
 3. Filler: BRAM source flag, write-pointer limit, no-yield path. A control for each.
 4. Firmware, game-loop side: SD into the SRAM ring, with the old PSRAM write removed.
 5. Firmware, ISR side: `SysTick_Hook()`, the DMA drain on DMA2 Stream 3, the completion handler,

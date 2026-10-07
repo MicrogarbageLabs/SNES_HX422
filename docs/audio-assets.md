@@ -87,20 +87,22 @@ That is the figure the SD path has to sustain, and it is **lower** than the 265 
 in bring-up, because that came from the older plan where stream A was stereo at 44.1 kHz *and*
 stream B stereo at 22.05. With mono per channel the worst case is smaller.
 
-**Three lanes as of 5 Oct, not two** ([t9-rework.md](t9-rework.md)). Two force an either/or: stereo
+**Four lanes as of 6 Oct, not two** ([t9-rework.md](t9-rework.md)). Two force an either/or: stereo
 music takes both, so a scene can have stereo music *or* mono music plus triggered voice acting,
-never both. The third lane exists so the RPG does not have to be written around that:
+never both. Three was decided to lift that; four is what the fitter charged for anyway, because a
+12-bit address allocates 4,096 words whether three lanes or four are declared:
 
 | lane | typical use |
 |---|---|
 | 0 | music, left (or mono music) |
 | 1 | music, right |
 | 2 | triggered voice acting, from one concatenated file with a primed head per position |
+| 3 | a second voice or effect stream |
 
 The SD figure above is unchanged, because it is the *music* budget and voice acting is not
-continuous — a line plays and stops. A third lane at full rate alongside stereo music would be
-264.6 KB/s, which only matters for the few seconds a line is actually streaming, and the ARM SRAM
-ring absorbs it.
+continuous — a line plays and stops. Two more lanes at full rate alongside stereo music would be
+352.8 KB/s, which only matters for the seconds a line is actually streaming, and the ARM SRAM ring
+absorbs it. Sustained four-lane streaming is not a case the card has to carry.
 
 **MEASURED ON THE CART, 2026-10-02: the SRAM bounce path tops out at about 90 KB/s.** One lane at
 44.1 kHz needs 88.2, so a single lane is marginal and audibly glitches; two need 176.4, so they are
