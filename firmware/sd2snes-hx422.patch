@@ -23,37 +23,6 @@ diff --git a/src/fpga.h b/src/fpga.h
  #define FPGA_GSU ((const uint8_t*)"/sd2snes/fpga_gsu." FPGA_CONF_EXT)
  #define FPGA_SA1 ((const uint8_t*)"/sd2snes/fpga_sa1." FPGA_CONF_EXT)
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
-diff --git a/src/fpga_spi.h b/src/fpga_spi.h
---- a/src/fpga_spi.h
-+++ b/src/fpga_spi.h
-@@ -31,10 +31,23 @@
- #include "spi.h"
- #include "config.h"
- 
--#define FPGA_SELECT() do {FPGA_TX_SYNC(); CLEAR_BIT(FPGA_SSREG, FPGA_SSBIT);} while (0)
--#define FPGA_SELECT_ASYNC() do {CLEAR_BIT(FPGA_SSREG, FPGA_SSBIT);} while (0)
--#define FPGA_DESELECT() do {FPGA_TX_SYNC(); SET_BIT(FPGA_SSREG, FPGA_SSBIT);} while (0)
--#define FPGA_DESELECT_ASYNC() do {SET_BIT(FPGA_SSREG, FPGA_SSBIT);} while (0)
-+/*  SPI1 has two masters since T9: the main loop, and the SysTick drain that
-+ *  feeds the audio stream lanes. This counter is how they stay apart --
-+ *  raised around every FPGA transaction here, and SysTick_Hook returns
-+ *  rather than interleave with one.
-+ *
-+ *  Counted rather than a flag, because these nest: a few call sites select,
-+ *  call a helper that selects and deselects, and deselect again.
-+ *
-+ *  Checking it in the ISR is not a race. SysTick PREEMPTS the main loop, so
-+ *  a count seen clear cannot be taken until the ISR returns -- the hazard
-+ *  only runs the other way, and the other way cannot happen.  */
-+extern volatile uint8_t hx_spi_lock;
-+
-+#define FPGA_SELECT() do {FPGA_TX_SYNC(); hx_spi_lock++; CLEAR_BIT(FPGA_SSREG, FPGA_SSBIT);} while (0)
-+#define FPGA_SELECT_ASYNC() do {hx_spi_lock++; CLEAR_BIT(FPGA_SSREG, FPGA_SSBIT);} while (0)
-+#define FPGA_DESELECT() do {FPGA_TX_SYNC(); SET_BIT(FPGA_SSREG, FPGA_SSBIT); hx_spi_lock--;} while (0)
-+#define FPGA_DESELECT_ASYNC() do {SET_BIT(FPGA_SSREG, FPGA_SSBIT); hx_spi_lock--;} while (0)
- 
- #define FPGA_TX_SYNC()     spi_tx_sync()
- #define FPGA_TX_BYTE(x)    spi_tx_byte(x)
 diff --git a/src/main.c b/src/main.c
 --- a/src/main.c
 +++ b/src/main.c
@@ -66,7 +35,7 @@ diff --git a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +56,990 @@ extern volatile tick_t ticks;
+@@ -54,6 +56,1010 @@ extern volatile tick_t ticks;
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -319,9 +288,32 @@ diff --git a/src/main.c b/src/main.c
 + *  heap. Two lanes is what that affords and therefore what exists: the MCU
 + *  write path is a lane's only writer, so a lane with no ring behind it
 + *  could not be fed at all.  */
-+/*  Defined here because fpga_spi.h only declares it; every FPGA
-+ *  transaction in the firmware raises it, and SysTick_Hook reads it.  */
-+volatile uint8_t hx_spi_lock = 0;
++/*  Is the main loop in the middle of an FPGA transaction?
++ *
++ *  Read from the chip select line itself, through the GPIO output register.
++ *  CS low means a transaction is in progress; CS high means the bus is
++ *  idle. SET_BIT/CLEAR_BIT write BSRR, so ODR is where the live state is.
++ *
++ *  This was a COUNTER raised by the FPGA_SELECT macros, and that was wrong.
++ *  It assumed select and deselect pair up, and save_sram() in stock
++ *  memory.c breaks that two different ways: it opens with a bare
++ *  FPGA_DESELECT() -- a "make sure CS is high" idiom, not the end of a
++ *  transaction -- which underflowed the unsigned count to 255 and wedged
++ *  the drain permanently, and it has a SELECT with an error return before
++ *  its DESELECT, which would have stuck the count high instead. The
++ *  symptom was RDPOS pinned at 0 on the cart with everything else looking
++ *  reasonable.
++ *
++ *  The line cannot leak. There is no bookkeeping to get wrong, no stock
++ *  code to patch to maintain an invariant it never promised, and nothing
++ *  to go stale -- it is the hardware's own answer to the question.
++ *
++ *  Checking it here is exact, not a race: SysTick PREEMPTS the main loop,
++ *  so a bus seen idle cannot become busy until this returns. And CS high
++ *  between two of the main loop's own transactions is safe to use, because
++ *  the stream commands touch only the stream address and lane, which
++ *  nothing else in the firmware addresses.  */
++#define HX_SPI_BUSY()  (((FPGA_SSREG->ODR >> FPGA_SSBIT) & 1u) == 0u)
 +
 +static uint8_t   hx_ring[HX422_LANES][HX422_RING_BYTES];
 +static Hx422Lane hx_lane[HX422_LANES];
@@ -486,15 +478,12 @@ diff --git a/src/main.c b/src/main.c
 + *  justify that yet. The burst format is already the right shape for DMA
 + *  when it does.
 + *
-+ *  SPI1 has two masters now, and hx_spi_lock is what keeps them apart: the
-+ *  macros in fpga_spi.h raise it around every FPGA transaction, and this
-+ *  returns rather than interleave with one. There is no race in checking it
-+ *  -- SysTick PREEMPTS the main loop, so a lock seen clear cannot be taken
-+ *  until this returns.  */
++ *  SPI1 has two masters now, and the chip select line is what keeps them
++ *  apart -- see HX_SPI_BUSY above for why the line and not a counter.  */
 +void SysTick_Hook(void) {
 +  uint8_t ln;
 +
-+  if (hx_spi_lock) return;                /* the main loop owns SPI1 */
++  if (HX_SPI_BUSY()) return;              /* the main loop owns SPI1 */
 +
 +  for (ln = 0; ln < HX422_LANES; ln++) {
 +    Hx422Lane *l = &hx_lane[ln];
@@ -1057,7 +1046,7 @@ diff --git a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -127,6 +1113,7 @@ int main(void) {
+@@ -127,6 +1133,7 @@ int main(void) {
    cic_init(0);
  
    fpga_init();
@@ -1065,7 +1054,7 @@ diff --git a/src/main.c b/src/main.c
    firstboot = 1;
    while(1) {
      snes_boot_configured = 0;
-@@ -481,12 +1468,21 @@ int main(void) {
+@@ -481,12 +1488,21 @@ int main(void) {
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
