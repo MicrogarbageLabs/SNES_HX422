@@ -88,13 +88,11 @@ module hx_audio #(
   //  One read address out, one sample back, and each lane's write position
   //  so the filler can see how far the ARM has got. No arbitration: the
   //  lanes are block RAM with the filler on its own port.
-  output      [1:0] str_lane,
+  output            str_lane,
   output      [9:0] str_off,
   input      [15:0] str_data,
   input      [23:0] str_wrpos0,
   input      [23:0] str_wrpos1,
-  input      [23:0] str_wrpos2,
-  input      [23:0] str_wrpos3,
 
   // ---- the console has been reset, or has no clock ----
   //  Audio is the one engine that keeps running with nobody driving it, so
@@ -719,10 +717,7 @@ module hx_audio #(
   wire        f_gahead = (f_gdist != 24'd0) & ~f_gdist[23];
   wire        f_guarded = (fch < 4) & guard_en[fch[1:0]];
 
-  wire [23:0] f_wrpos = (f_cur_src[1:0] == 2'd0) ? str_wrpos0
-                      : (f_cur_src[1:0] == 2'd1) ? str_wrpos1
-                      : (f_cur_src[1:0] == 2'd2) ? str_wrpos2
-                      :                            str_wrpos3;
+  wire [23:0] f_wrpos = f_cur_src[0] ? str_wrpos1 : str_wrpos0;
 
   //  The same distance test the guard uses, and for the same reason: both
   //  counters wrap at 24 bits, so a plain "<" reads backwards the moment
@@ -756,7 +751,7 @@ module hx_audio #(
   //  The lane is the segment's src, and the offset is the same f_rdoff the
   //  PSRAM path uses -- a lane is a ring of 1,024 samples, so the ring mask
   //  does the wrapping and this is just its low bits.
-  assign str_lane = f_cur_src[1:0];
+  assign str_lane = f_cur_src[0];
   assign str_off  = f_rdoff[9:0];
 
   //  A block RAM read answers in a cycle, so it needs a handshake rather

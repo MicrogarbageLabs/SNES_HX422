@@ -50,13 +50,13 @@ module hx_audio_tb;
   //  The filler reads these; the bench writes them through the same byte
   //  interface hx_stream_cmd drives, so a lane is filled here exactly the
   //  way the ARM will fill it.
-  wire  [1:0] STR_LANE;
+  wire        STR_LANE;
   wire  [9:0] STR_OFF;
   wire [15:0] STR_DATA;
-  wire [23:0] STR_WR0, STR_WR1, STR_WR2, STR_WR3;
+  wire [23:0] STR_WR0, STR_WR1;
 
   reg         sb_set = 1'b0;
-  reg  [12:0] sb_addr = 13'd0;
+  reg  [11:0] sb_addr = 12'd0;
   reg         sb_wr = 1'b0;
   reg  [7:0]  sb_data = 8'd0;
 
@@ -64,7 +64,7 @@ module hx_audio_tb;
     .clk(clk), .rst(1'b0),
     .mcu_set_addr(sb_set), .mcu_addr(sb_addr), .mcu_wr(sb_wr), .mcu_data(sb_data),
     .f_lane(STR_LANE), .f_off(STR_OFF), .f_data(STR_DATA),
-    .wr_pos0(STR_WR0), .wr_pos1(STR_WR1), .wr_pos2(STR_WR2), .wr_pos3(STR_WR3)
+    .wr_pos0(STR_WR0), .wr_pos1(STR_WR1)
   );
 
   hx_audio #(.N(16), .CHW(4)) dut (
@@ -74,13 +74,12 @@ module hx_audio_tb;
     .psram_wdata(FILL_WDATA), .psram_rdata(FILL_RDATA), .psram_ack(FILL_ACK),
     .str_lane(STR_LANE), .str_off(STR_OFF), .str_data(STR_DATA),
     .str_wrpos0(STR_WR0), .str_wrpos1(STR_WR1),
-    .str_wrpos2(STR_WR2), .str_wrpos3(STR_WR3),
     .sample_req(sample_req), .mix_en(MIX_EN), .mix_l(MIX_L), .mix_r(MIX_R)
   );
 
   //  Fill a lane the way the ARM does: set the byte address once, then
   //  nothing but data.
-  task lane_write(input [1:0] ln, input [9:0] off, input [15:0] v);
+  task lane_write(input ln, input [9:0] off, input [15:0] v);
     begin
       @(posedge clk); sb_set <= 1'b1; sb_addr <= {ln, off, 1'b0};
       @(posedge clk); sb_set <= 1'b0;
@@ -92,7 +91,7 @@ module hx_audio_tb;
   endtask
 
   //  A run of samples into one lane, one address for the whole burst.
-  task lane_fill(input [1:0] ln, input [9:0] off, input integer n,
+  task lane_fill(input ln, input [9:0] off, input integer n,
                  input [15:0] first);
     integer j;
     begin
@@ -620,7 +619,7 @@ module hx_audio_tb;
     //
     //  A descending ramp, because BASE_A ascends: if the filler were still
     //  reading PSRAM, or reading the wrong lane, the numbers would rise.
-    for (k = 0; k < 64; k = k + 1) lane_write(2'd0, k[9:0], -(k[15:0] + 16'd1));
+    for (k = 0; k < 64; k = k + 1) lane_write(1'b0, k[9:0], -(k[15:0] + 16'd1));
 
     wr(24'h003C3F, 8'h00);                     // stop whatever was playing
     a_fill = fill_reqs;
@@ -660,13 +659,19 @@ module hx_audio_tb;
     //  512-sample ring inside the lane separates them: it must wrap at
     //  512 and read sample 0 again, where the low-bits version would run
     //  on to 512 and read whatever is there.
-    for (k = 0; k < 8; k = k + 1) lane_write(2'd2, k[9:0], 16'h0200 + k[15:0]);
-    for (k = 0; k < 8; k = k + 1) lane_write(2'd2, 10'd512 + k[9:0], 16'h0900 + k[15:0]);
+    //  On LANE 0, not lane 1. With two lanes, section 3g below needs one
+    //  that has never been written -- the unwritten-lane case is the one an
+    //  unarmed guard used to get wrong -- so the sub-lane ring cannot have
+    //  lane 1 without destroying that premise. Lane 0 already holds 3f's
+    //  samples and 3f has finished with it, so rewriting its offsets is
+    //  free.
+    for (k = 0; k < 8; k = k + 1) lane_write(1'b0, k[9:0], 16'h0200 + k[15:0]);
+    for (k = 0; k < 8; k = k + 1) lane_write(1'b0, 10'd512 + k[9:0], 16'h0900 + k[15:0]);
     //  Fill the rest so the write pointer is well past the wrap.
-    for (k = 8; k < 520; k = k + 1) lane_write(2'd2, k[9:0], 16'h0700);
+    for (k = 8; k < 520; k = k + 1) lane_write(1'b0, k[9:0], 16'h0700);
 
     wr(24'h003C41, 8'd11);
-    wr(24'h003C30, 8'd2); wr(24'h003C31, 8'h00); wr(24'h003C32, 8'h00);  // lane 2
+    wr(24'h003C30, 8'd0); wr(24'h003C31, 8'h00); wr(24'h003C32, 8'h00);  // lane 0
     wr(24'h003C33, 8'h00); wr(24'h003C34, 8'h02); wr(24'h003C35, 8'h00);  // 512
     wr(24'h003C36, 8'h00); wr(24'h003C37, 8'h00);
     wr(24'h003C38, 8'h00); wr(24'h003C39, 8'h00); wr(24'h003C3A, 8'h01);
@@ -716,7 +721,7 @@ module hx_audio_tb;
     //  rather than running on past the pointer into whatever the lane
     //  holds -- which is the case an unarmed guard used to get wrong by
     //  reading as "no limit".
-    for (k = 0; k < 4; k = k + 1) lane_write(2'd1, k[9:0], 16'h0100 + k[15:0]);
+    for (k = 0; k < 4; k = k + 1) lane_write(1'b1, k[9:0], 16'h0100 + k[15:0]);
     repeat (20) run_frame(gl, gr);
     rd(24'h003C46, v); rd(24'h003C47, v2);
     check("it then fetched exactly the four written", {v2, v} - a0, 4);
@@ -738,10 +743,13 @@ module hx_audio_tb;
     //  BASE_A ascends and the lane descends, so a sample from the wrong
     //  side of the seam is a different sign and not merely a different
     //  number.
-    for (k = 0; k < 64; k = k + 1) lane_write(2'd3, k[9:0], -(k[15:0] + 16'd100));
+    //  Lane 1, deliberately not lane 0: a filler that hard-wired the lane
+    //  to zero would pass every test that only ever used lane 0, which is
+    //  exactly the vacuous control this suite has been caught by twice.
+    for (k = 0; k < 64; k = k + 1) lane_write(1'b1, k[9:0], -(k[15:0] + 16'd100));
 
     wr(24'h003C41, 8'h1A);                     // channel 10, segment 1
-    wr(24'h003C30, 8'd3); wr(24'h003C31, 8'h00); wr(24'h003C32, 8'h00);  // lane 3
+    wr(24'h003C30, 8'd1); wr(24'h003C31, 8'h00); wr(24'h003C32, 8'h00);  // lane 1
     wr(24'h003C33, 8'h00); wr(24'h003C34, 8'h04); wr(24'h003C35, 8'h00);  // 1024
     wr(24'h003C3E, 8'h90);                     // BRAM | RING, no MORE
     wr(24'h003C3F, 8'h02);                     // commit only

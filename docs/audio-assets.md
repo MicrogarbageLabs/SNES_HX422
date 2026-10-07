@@ -87,22 +87,21 @@ That is the figure the SD path has to sustain, and it is **lower** than the 265 
 in bring-up, because that came from the older plan where stream A was stereo at 44.1 kHz *and*
 stream B stereo at 22.05. With mono per channel the worst case is smaller.
 
-**Four lanes as of 6 Oct, not two** ([t9-rework.md](t9-rework.md)). Two force an either/or: stereo
-music takes both, so a scene can have stereo music *or* mono music plus triggered voice acting,
-never both. Three was decided to lift that; four is what the fitter charged for anyway, because a
-12-bit address allocates 4,096 words whether three lanes or four are declared:
+**Two lanes** ([t9-rework.md](t9-rework.md)), and what limits that is ARM SRAM rather than block
+RAM. A lane absorbs the ARM's service jitter; the 12 KB ring behind it absorbs SD latency, and only
+two of those fit in the 40.2 KB of ARM SRAM free. Since the MCU write path is a lane's only
+writer, a lane with no ring behind it cannot be fed at all.
 
 | lane | typical use |
 |---|---|
-| 0 | music, left (or mono music) |
-| 1 | music, right |
-| 2 | triggered voice acting, from one concatenated file with a primed head per position |
-| 3 | a second voice or effect stream |
+| 0 | music, left — or mono music, freeing lane 1 |
+| 1 | music, right — or triggered voice acting, one concatenated file with a primed head per position |
 
-The SD figure above is unchanged, because it is the *music* budget and voice acting is not
-continuous — a line plays and stops. Two more lanes at full rate alongside stereo music would be
-352.8 KB/s, which only matters for the seconds a line is actually streaming, and the ARM SRAM ring
-absorbs it. Sustained four-lane streaming is not a case the card has to carry.
+So a scene has stereo music **or** mono music plus voice acting, which is the trade two lanes
+buys.
+
+The SD figure above is therefore the whole budget: two lanes at 44.1 kHz, 176.4 KB/s, whatever is
+actually played on them.
 
 **MEASURED ON THE CART, 2026-10-02: the SRAM bounce path tops out at about 90 KB/s.** One lane at
 44.1 kHz needs 88.2, so a single lane is marginal and audibly glitches; two need 176.4, so they are

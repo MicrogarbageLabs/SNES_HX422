@@ -1,7 +1,8 @@
 # Standalone resource and timing probe of the stream lanes on the real part
-# (EP4CE15F17C8). The number this exists to confirm is 6 M9K: three lanes of
-# 1,024 samples at 16 bits, and an M9K at 16 bits wide holds 512 words, so a
-# lane is 2 blocks whatever the total-bits arithmetic suggests.
+# (EP4CE15F17C8). The number this exists to confirm is 4 M9K: two lanes of
+# 1,024 samples at 16 bits is 2,048 words, and 2,048 is a power of two, so
+# nothing rounds up. Three or four lanes both cost 8, because the fitter
+# allocates the power-of-two depth the address width implies.
 # All pins virtual except the clock, constrained to the lean core's 96 MHz.
 set_global_assignment -name FAMILY "Cyclone IV E"
 set_global_assignment -name DEVICE EP4CE15F17C8

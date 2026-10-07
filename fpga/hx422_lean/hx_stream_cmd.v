@@ -8,13 +8,11 @@
 //  depends on, and a separate module keeps this work out of it entirely.
 //  The read path is muxed in main.v, so mcu_cmd is untouched.
 //
-//    $d4  STREAM_ADDR   set the byte address: lo, then hi (0..6143)
+//    $d4  STREAM_ADDR   set the byte address: lo, then hi (0..4095)
 //    $d5  STREAM_DATA   one byte at the address, then auto-increment
 //    $d6  STREAM_BURST  every byte from the third on, same auto-increment
 //    $d8  STREAM_RDPOS  lane 0's read position, three bytes
 //    $d9                lane 1
-//    $da                lane 2
-//    $db                lane 3
 //
 //  Why a burst form exists at all: a plain per-byte write is select, cmd,
 //  data, dummy, deselect, so a payload byte costs three SPI bytes. The
@@ -46,7 +44,7 @@ module hx_stream_cmd (
 
   // ---- to hx_stream_buf --------------------------------------------
   output reg        set_addr,
-  output reg [12:0] addr,
+  output reg [11:0] addr,
   output reg        wr,
   output reg [7:0]  wdata,
 
@@ -56,8 +54,6 @@ module hx_stream_cmd (
   //  the lanes yet.
   input      [23:0] rdpos0,
   input      [23:0] rdpos1,
-  input      [23:0] rdpos2,
-  input      [23:0] rdpos3,
 
   // ---- back to SPI, muxed over mcu_cmd in main.v --------------------
   output     [7:0]  dout,
@@ -70,13 +66,9 @@ module hx_stream_cmd (
   assign dout    = dout_r;
   //  Only claim MISO for the three read opcodes, so every other command
   //  on the bus still answers from mcu_cmd exactly as before.
-  assign dout_en = (cmd_data == 8'hd8) | (cmd_data == 8'hd9)
-                 | (cmd_data == 8'hda) | (cmd_data == 8'hdb);
+  assign dout_en = (cmd_data == 8'hd8) | (cmd_data == 8'hd9);
 
-  wire [23:0] rdsel = (cmd_data == 8'hd8) ? rdpos0
-                    : (cmd_data == 8'hd9) ? rdpos1
-                    : (cmd_data == 8'hda) ? rdpos2
-                    :                       rdpos3;
+  wire [23:0] rdsel = (cmd_data == 8'hd8) ? rdpos0 : rdpos1;
 
   always @(posedge clk) begin
     //  One-cycle strobes, cleared at the top the way mcu_cmd.v does it so
@@ -85,7 +77,7 @@ module hx_stream_cmd (
     wr       <= 1'b0;
 
     if (rst) begin
-      addr    <= 13'd0;
+      addr    <= 12'd0;
       addr_lo <= 8'd0;
     end else if (param_ready) begin
       case (cmd_data)
@@ -95,9 +87,9 @@ module hx_stream_cmd (
             32'h2: addr_lo <= param_data;
             32'h3: begin
               //  Both halves land together, so the buffer never sees a
-              //  half-updated address. 13 bits: {lane[1:0], sample[9:0],
-              //  byte} -- anything above 6,143 is not an address.
-              addr     <= {param_data[4:0], addr_lo};
+              //  half-updated address. 12 bits: {lane, sample[9:0], byte}
+              //  -- anything above 4,095 is not an address.
+              addr     <= {param_data[3:0], addr_lo};
               set_addr <= 1'b1;
             end
             default: ;

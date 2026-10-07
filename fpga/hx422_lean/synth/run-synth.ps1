@@ -3,13 +3,16 @@
 
     .\fpga\hx422_lean\synth\run-synth.ps1
 
-  The number this exists to confirm is 6 M9K. Three lanes of 1,024 samples
-  at 16 bits is 49,152 bits, which looks like it should fit in 6 blocks of
-  9,216 -- and does, but for a reason worth checking rather than assuming:
-  an M9K at 16 bits wide holds 512 words, so a 1,024-sample lane is 2
-  blocks whatever the bit total says. Getting that wrong by reasoning from
-  total bits is exactly what made the fs_* merge recover 1 M9K instead of
-  the 2 first claimed.
+  The number this exists to confirm is 4 M9K. Two lanes of 1,024 samples
+  at 16 bits is 2,048 words, and 2,048 is a power of two, so nothing rounds
+  up -- where three lanes cost 8 blocks rather than the 6 the bit total
+  suggests, because the fitter allocates the power-of-two depth the address
+  width implies.
+
+  Two independent rules, and this project has now been caught by each: a
+  block is at most 36 bits WIDE (which made the fs_* merge recover 1 M9K
+  instead of 2) and its DEPTH rounds to a power of two (which made three
+  lanes cost 8 instead of 6). Reasoning from total bits gets both wrong.
 
   Compiles in build\synth\stream and prints the resource and timing summary.
 #>

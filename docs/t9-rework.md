@@ -62,6 +62,17 @@ mis-size this thing, so they are worth stating plainly:
 | ARM SRAM ring | ARM SRAM | SD read latency and its outliers | 12 KB/lane = **139 ms** |
 | stream BRAM | FPGA | **the drain interval, nothing else** | 1024 samples = **23.2 ms** |
 
+**Two streamed lanes, and that number is set by ARM SRAM, not by block RAM.**
+`stm32f401.ld:16` gives 65,424 bytes; the map puts `.data` at 1,032, `.ahbram` at 8,992 and
+`.bss` at 14,256, so **40.2 KB is free** and the heap and stack share it. Two 12 KB rings take
+24 KB and leave ~16 KB, which is comfortable. Four would need 48 KB, which does not exist --
+an earlier draft of this document said 12 KB a lane while the lane count was rising, and the
+two were never multiplied together.
+
+Since the MCU write path is a lane's only writer, a lane with no ring behind it cannot be fed
+at all: it would be unused address space rather than latent capability. So the lane count
+follows the ring count, and both are two.
+
 `stm32f401.ld:16` gives 64 KB of SRAM; the map file puts the end of `.bss` at `0x20005F18` against
 a stack top of `0x20010000`, so ~40 KB is free below the stack. 12 KB a lane is 139 ms at full
 rate, past the SD spec's 100 ms worst-case read, and leaves ~16 KB for stack and growth.
@@ -195,8 +206,8 @@ Four things settle:
    6.6 us/byte total is 34% read, against 62% write measured separately. Two measurements agreeing
    is reason to trust both.
 4. **The stream BRAM is 1024 samples a lane** — sized on the 10 ms tick with margin for skipped
-   ticks, rather than on `LMAX`. Four lanes of that is 8 M9K -- see the buffer section for why
-   four and not three.
+   ticks, rather than on `LMAX`. Two lanes of that is 4 M9K -- see the buffer section for why
+   two and not four.
 
 ### The gap was self-inflicted, which is worth knowing
 
@@ -250,21 +261,19 @@ uninitialised. The ARM reads the filler's read position back over SPI and needs 
 
 ### The buffer
 
-One BRAM, **4096 samples x 16 bits = 8 M9K** (built and fitted, 6 Oct), as **four** 1024-sample
-lanes.
+One BRAM, **2048 samples x 16 bits = 4 M9K**, as **two** 1024-sample lanes. Lane 0 and lane 1
+carry stereo music, or mono music on one and triggered voice acting on the other.
 
-Two lanes force an either/or: stereo music takes both, so a scene can have stereo music *or* mono
-music plus triggered voice acting, never both. Three was the decision that fixed; four is what the
-fitter charged for anyway.
+Two is the cheap case because **2,048 words is a power of two**. Three or four lanes both cost
+**8** M9K, not the 6 the bit total implies for three: the address is 12 bits and the fitter
+allocates the power-of-two depth the address width implies, so 3,072 words occupy the same eight
+blocks as 4,096.
 
-**Three lanes cost 8 M9K, not the 6 the bit total implies, and the fourth lane was already paid
-for.** 3,072 words of 16 bits is 49,152 bits, which looks like six 9,216-bit blocks -- but the
-address is 12 bits and **the fitter allocates the power of two the address width implies**, so
-3,072 words occupy the same eight blocks as 4,096. Declining the fourth lane would have meant
-buying a lane and not having it.
-
-So the lane budget is: **0 and 1 for stereo music, 2 and 3 for independent voice or effect
-streams.**
+Four lanes were briefly taken on exactly that reasoning -- if three cost eight, the fourth is
+free. It is free in block RAM and **not free in ARM SRAM**, which is what actually limits the
+lane count: two 12 KB rings fit in the 40.2 KB available and four do not. Trimming back to two
+banked 4 M9K for the engines still to be built, which is worth more than two lanes nothing can
+feed.
 
 ### Predicting M9K cost needs two rules, not one
 
@@ -328,14 +337,21 @@ A corollary worth having: **any line shorter than the head length needs no strea
 is an ordinary resident one-shot, on the path the cart has already verified. That is a natural
 threshold rather than two code paths arguing over short lines.
 
-### What the four lanes are for
+### What the two lanes are for
 
 | lane | typical use |
 |---|---|
-| 0 | music, left (or mono music) |
-| 1 | music, right |
-| 2 | triggered voice acting, from a concatenated file with a primed head per position |
-| 3 | a second voice or effect stream -- two characters talking over music, or a long ambience |
+| 0 | music, left — or mono music, freeing lane 1 |
+| 1 | music, right — or triggered voice acting from a concatenated file, with a primed head per position |
+
+So it is stereo music, **or** mono music plus voice acting, not both. That is the trade two lanes
+buys, and it is bounded by ARM SRAM rather than block RAM: a third ring would need 12 KB that is
+not there.
+
+A lane can also be used as a ring **smaller** than the lane, which the bench verifies at 512
+samples inside a 1,024-sample lane. Two 512-sample rings in one lane would give three streams at
+the cost of halving that lane's jitter budget from 23.2 ms to 11.6 -- against a 10 ms drain tick
+that is 1.16x and too thin to rely on, but it exists if a scene ever needs it.
 
 A streamed voice spends two of its four chain segments: **segment 0 is the head in PSRAM** with
 `more`, **segment 1 is the lane in BRAM** with `ring`. A streamed intro-to-loop needs no third
@@ -422,18 +438,16 @@ So, with the merge measured rather than estimated:
     44  current
     -1  merge the three fs_* RAMs          (DONE, measured: 43/56, +0.174 ns)
     -2  ch0/ch1 queues back to 512, now that streams buffer elsewhere
-    +8  stream BRAM, four lanes             (DONE, fitted: 8 M9K, +4.985 ns)
+    +4  stream BRAM, two lanes              (DONE, fitted)
     ---
-    49  net +5
+    45  net +1
 
 **Not net zero** — that claim rested on the merge recovering 2, which the 36-bit width limit rules
-out, and on a two-lane buffer costing 4, which the power-of-two depth rules out. 49 of 56 leaves
-**7 blocks free**, and T12, T14 and T15 are all still to come.
+out. 45 of 56 leaves **11 blocks free**, and T12, T14 and T15 are all still to come.
 
-So the plan's projection of 43 M9K for the finished core is stale: the core is at 43 *before* the
-stream buffer. `hx_engine`'s `stage` RAM is 16 M9K on its own, 29% of the device in one object, and
-that is where to look first if the remaining 7 bind -- not at the audio block, and not at the
-fourth lane, which is free.
+The plan's projection of 43 M9K for the finished core is stale either way: the core is at 43
+*before* the stream buffer. `hx_engine`'s `stage` RAM is 16 M9K on its own, 29% of the device in
+one object, and that is where to look first if the remaining 11 bind.
 
 If T12/T14/T15 later need room, the lever is not the audio block at all: **`hx_engine`'s `stage`
 RAM is 16 M9K, 29% of the device in one object.** Worth a look before anything else is cut.

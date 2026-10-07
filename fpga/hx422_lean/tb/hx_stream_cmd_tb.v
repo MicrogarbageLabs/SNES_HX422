@@ -30,16 +30,16 @@ module hx_stream_cmd_tb;
   reg         cmd_ready = 1'b0, param_ready = 1'b0;
   reg  [7:0]  cmd_data = 8'd0, param_data = 8'd0;
   reg  [31:0] byte_cnt = 32'd0;
-  reg  [23:0] rdpos0 = 24'd0, rdpos1 = 24'd0, rdpos2 = 24'd0, rdpos3 = 24'd0;
+  reg  [23:0] rdpos0 = 24'd0, rdpos1 = 24'd0;
 
   wire        set_addr, wr, dout_en;
-  wire [12:0] addr;
+  wire [11:0] addr;
   wire [7:0]  wdata, dout;
 
-  reg  [1:0]  f_lane = 2'd0;
+  reg         f_lane = 1'b0;
   reg  [9:0]  f_off = 10'd0;
   wire [15:0] f_data;
-  wire [23:0] wr_pos0, wr_pos1, wr_pos2, wr_pos3;
+  wire [23:0] wr_pos0, wr_pos1;
 
   integer errors = 0;
 
@@ -48,7 +48,7 @@ module hx_stream_cmd_tb;
     .cmd_ready(cmd_ready), .param_ready(param_ready),
     .cmd_data(cmd_data), .param_data(param_data), .spi_byte_cnt(byte_cnt),
     .set_addr(set_addr), .addr(addr), .wr(wr), .wdata(wdata),
-    .rdpos0(rdpos0), .rdpos1(rdpos1), .rdpos2(rdpos2), .rdpos3(rdpos3),
+    .rdpos0(rdpos0), .rdpos1(rdpos1),
     .dout(dout), .dout_en(dout_en)
   );
 
@@ -56,7 +56,7 @@ module hx_stream_cmd_tb;
     .clk(clk), .rst(rst),
     .mcu_set_addr(set_addr), .mcu_addr(addr), .mcu_wr(wr), .mcu_data(wdata),
     .f_lane(f_lane), .f_off(f_off), .f_data(f_data),
-    .wr_pos0(wr_pos0), .wr_pos1(wr_pos1), .wr_pos2(wr_pos2), .wr_pos3(wr_pos3)
+    .wr_pos0(wr_pos0), .wr_pos1(wr_pos1)
   );
 
   task check(input [255:0] name, input integer got, input integer want);
@@ -104,7 +104,7 @@ module hx_stream_cmd_tb;
     end
   endtask
 
-  task rsample(input [1:0] ln, input [9:0] off);
+  task rsample(input ln, input [9:0] off);
     begin
       @(posedge clk); f_lane <= ln; f_off <= off;
       @(posedge clk);
@@ -113,11 +113,11 @@ module hx_stream_cmd_tb;
   endtask
 
   //  STREAM_ADDR, as the firmware will send it.
-  task set_stream_addr(input [12:0] a);
+  task set_stream_addr(input [11:0] a);
     begin
       spi_start(8'hd4);
       spi_param(a[7:0]);
-      spi_param({3'd0, a[12:8]});
+      spi_param({4'd0, a[11:8]});
     end
   endtask
 
@@ -129,17 +129,17 @@ module hx_stream_cmd_tb;
     @(posedge clk);
 
     // ---- 1. STREAM_DATA, the cheap per-byte form ---------------------
-    set_stream_addr(13'd0);
+    set_stream_addr(12'd0);
     spi_start(8'hd5); spi_param(8'h34);           // low byte
     spi_start(8'hd5); spi_param(8'h12);           // high byte
-    rsample(2'd0, 10'd0);
+    rsample(1'b0, 10'd0);
     check("STREAM_DATA writes a sample", f_data, 16'h1234);
     check("and moved the write pointer by one sample", wr_pos0, 1);
 
     // ---- 2. STREAM_BURST: one address, then only data -----------------
     //  Each sample is its own value so a stuck address shows as the wrong
     //  number rather than as a plausible one.
-    set_stream_addr(13'd0);
+    set_stream_addr(12'd0);
     spi_start(8'hd6);
     for (k = 0; k < 8; k = k + 1) begin
       spi_param((k[7:0] + 8'd1));                 // low byte  = k+1
@@ -147,9 +147,9 @@ module hx_stream_cmd_tb;
     end
     check("an 8-sample burst moved the pointer by 8", wr_pos0 - 1, 8);
 
-    rsample(2'd0, 10'd0);
+    rsample(1'b0, 10'd0);
     check("burst sample 0", f_data, 16'h8001);
-    rsample(2'd0, 10'd7);
+    rsample(1'b0, 10'd7);
     check("burst sample 7", f_data, 16'h8708);
 
     // ---- 3. a burst resumes where the last one stopped ---------------
@@ -157,7 +157,7 @@ module hx_stream_cmd_tb;
     //  fresh address: the hardware pointer is the whole mechanism.
     spi_start(8'hd6);
     spi_param(8'hEE); spi_param(8'hFF);           // should land at sample 8
-    rsample(2'd0, 10'd8);
+    rsample(1'b0, 10'd8);
     check("a second burst continued at sample 8", f_data, 16'hFFEE);
     check("and the pointer is now at 9", wr_pos0 - 1, 9);
 
@@ -165,36 +165,25 @@ module hx_stream_cmd_tb;
     //  Same target by two routes. If the cheap path and the DMA path
     //  disagreed about where a byte goes, a stream would be fine in
     //  bring-up and broken in the game, or the reverse.
-    set_stream_addr(13'd2048);                    // lane 1, sample 0
+    set_stream_addr(12'd2048);                    // lane 1, sample 0
     spi_start(8'hd5); spi_param(8'hAA);
     spi_start(8'hd5); spi_param(8'h55);
-    rsample(2'd1, 10'd0);
+    rsample(1'b1, 10'd0);
     check("STREAM_DATA into lane 1", f_data, 16'h55AA);
 
-    set_stream_addr(13'd2050);                    // lane 1, sample 1
+    set_stream_addr(12'd2050);                    // lane 1, sample 1
     spi_start(8'hd6);
     spi_param(8'hAA); spi_param(8'h55);
-    rsample(2'd1, 10'd1);
+    rsample(1'b1, 10'd1);
     check("STREAM_BURST writes the same value", f_data, 16'h55AA);
     check("lane 1 counted both samples", wr_pos1, 2);
     check("lane 0 untouched by lane 1 writes", wr_pos0 - 1, 9);
-
-    //  Lane 3 reached by command, not just by the buffer's own bench: the
-    //  address decode has to carry the top lane too.
-    set_stream_addr(13'd6144);                    // lane 3, sample 0
-    spi_start(8'hd6);
-    spi_param(8'h0D); spi_param(8'hF0);
-    rsample(2'd3, 10'd0);
-    check("STREAM_BURST reaches lane 3", f_data, 16'hF00D);
-    check("lane 3 counted its sample", wr_pos3, 1);
 
     // ---- 5. the read position comes back on the right opcode ---------
     //  A distinct byte in a distinct position per lane, so a wrong lane
     //  and a wrong byte are different failures rather than both reading 0.
     rdpos0 = 24'h0000AA;
-    rdpos1 = 24'h00BB00;
-    rdpos2 = 24'hCC0000;
-    rdpos3 = 24'h0000DD;
+    rdpos1 = 24'hBB0000;
 
     spi_start(8'hd8);
     check("rdpos lane 0, byte 0", dout, 8'hAA);
@@ -206,16 +195,9 @@ module hx_stream_cmd_tb;
 
     spi_start(8'hd9);
     spi_param(8'h00);
-    check("rdpos lane 1, byte 1", dout, 8'hBB);
-
-    spi_start(8'hda);
     spi_param(8'h00);
-    spi_param(8'h00);
-    check("rdpos lane 2, byte 2", dout, 8'hCC);
-
-    spi_start(8'hdb);
-    check("rdpos lane 3, byte 0", dout, 8'hDD);
-    check("the lane 3 opcode claims MISO", dout_en, 1);
+    check("rdpos lane 1, byte 2", dout, 8'hBB);
+    check("the lane 1 opcode claims MISO", dout_en, 1);
 
     // ---- 6. a write opcode must NOT claim MISO -----------------------
     //  Otherwise every other command on the bus answers from the wrong

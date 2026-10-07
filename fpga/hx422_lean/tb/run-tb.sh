@@ -230,7 +230,7 @@ mutant_audio ../hx_audio.v "the lane is read at the wrong offset"   "s/assign st
 #  The lane number comes from the segment's src. Hard-wiring it to lane 0
 #  passes anything that only ever uses lane 0, which is why section 3h
 #  puts its body in lane 3.
-mutant_audio ../hx_audio.v "every lane segment reads lane zero"   "s/assign str_lane = f_cur_src\[1:0\];/assign str_lane = 2'd0;/"
+mutant_audio ../hx_audio.v "every lane segment reads lane zero"   "s/assign str_lane = f_cur_src\[0\];/assign str_lane = 1'b0;/"
 
 #  The write-pointer limit, replacing the guard. Without it the filler runs
 #  past what the ARM has written -- the fault the old unarmed guard had,
