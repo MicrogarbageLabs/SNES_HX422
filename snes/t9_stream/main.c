@@ -549,8 +549,23 @@ int main(void) {
      *    FSTATE  the filler's state machine. Parked in IDLE is a yield
      *            window that never opens; parked in REQ is a fetch whose
      *            ack never arrives.  */
-    tm_print(18, 18, "QUEUE");
-    tm_print(18, 22, "FSTATE");
+    /*  POS and DRAIN RAW, not their difference.
+     *
+     *  The difference climbing without bound is impossible for a real queue
+     *  -- f_room is capped by f_depth or the filler stops -- so the
+     *  subtraction was hiding which pointer is misbehaving. These are
+     *  16-bit windows onto 24-bit counters, and f_pos - f_drain underflows
+     *  to a huge number the moment the drain pointer is AHEAD, which
+     *  hx_audio.v:910 says happens whenever a channel's drain is still
+     *  reading the previous sound's position. Reading them apart is the
+     *  only way to see that rather than guess at the sign.
+     *
+     *  FSTATE is {fch, 0, hungry, done, yield}, so its top nibble names the
+     *  channel these two belong to -- they snapshot the last PLAYING
+     *  channel the filler visited, not the selected one. 0x11 last run was
+     *  channel 1, yield open, not hungry.  */
+    tm_print(18, 18, "POS");
+    tm_print(18, 22, "DRN");
     tm_print(18, 21, "LANERD");
     tm_print(18, 23, "LANEWR");
 
@@ -893,11 +908,13 @@ int main(void) {
             {   u16 spin = 0;
                 while (!(HX_MIX_RDVALID & 1) && ++spin < 2000) { }
                 blanked_hex16(13, 22, HX_MIX_RDPOS_L | (HX_MIX_RDPOS_M << 8));
-                /*  Inside the same CHSEL = 0 scope: these are reported for
-                 *  the selected channel, so reading them anywhere else
-                 *  would report whichever channel was last named.  */
-                blanked_dec5(25, 18, (u16)(HX_MIX_POS - HX_MIX_DRAIN));
-                blanked_hex16(25, 22, (u16)HX_MIX_FSTATE);
+                /*  NOT per selected channel, despite sitting here: these
+                 *  snapshot whichever playing channel the filler last
+                 *  visited (hx_audio.v:934). FSTATE's top nibble says which,
+                 *  so read all three together or none of them.  */
+                blanked_dec5(23, 18, (u16)HX_MIX_POS);
+                blanked_dec5(23, 22, (u16)HX_MIX_DRAIN);
+                blanked_hex16(28, 22, (u16)HX_MIX_FSTATE);
             }
             /*  Stage 2's own counters, which say which END is broken.  */
             blanked_dec5(27, 19, (u16)perf24(30));
