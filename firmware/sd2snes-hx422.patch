@@ -35,7 +35,7 @@ diff --git a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +56,1030 @@ extern volatile tick_t ticks;
+@@ -54,6 +56,1053 @@ extern volatile tick_t ticks;
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -344,6 +344,23 @@ diff --git a/src/main.c b/src/main.c
 +static uint32_t  hx_hook_runs;
 +static uint32_t  hx_drained;
 +
++/*  The two numbers either side of the stall.
++ *
++ *  The symptom is one lane's worth of audio and then silence, which is
++ *  exactly what room == 0 for ever produces. room is
++ *  LANE_SAMPLES - (lane_wr - lane_rd), so it reaches zero two ways and
++ *  they need telling apart:
++ *
++ *    lane_rd stuck at 0        the lane reads full and never empties
++ *    lane_rd absurdly large    the subtraction underflowed, which is what
++ *                              0xFFFFFF would do -- the value the ARM
++ *                              would read if MISO were never driven, since
++ *                              spi_rx_byte clocks 0xFF out as its dummy
++ *
++ *  Publishing what was actually read settles it without another guess.  */
++static uint32_t  hx_dbg_rdpos;
++static uint32_t  hx_dbg_lanewr;
++
 +/*  The stream opcodes hx_stream_cmd.v decodes, beside mcu_cmd's own.  */
 +#define HX_CMD_STREAM_ADDR   0xd4
 +#define HX_CMD_STREAM_BURST  0xd6
@@ -508,7 +525,11 @@ diff --git a/src/main.c b/src/main.c
 +
 +    if (!l->active) continue;
 +
-+    n = hx422_lane_burst(l, hx_stream_rdpos(ln));
++    {
++      uint32_t rp = hx_stream_rdpos(ln);
++      if (ln == 0) { hx_dbg_rdpos = rp; hx_dbg_lanewr = l->lane_wr; }
++      n = hx422_lane_burst(l, rp);
++    }
 +    if (n == 0) continue;
 +
 +    /*  No address sent: the FPGA pointer auto-increments, so a burst split
@@ -975,6 +996,8 @@ diff --git a/src/main.c b/src/main.c
 +    hx_wr24(hx_cold_max,   HX_PERF_BASE + 27);
 +    hx_wr24(hx_hook_runs,          HX_PERF_BASE + 30);
 +    hx_wr24(hx_drained >> 10,      HX_PERF_BASE + 33);
++    hx_wr24(hx_dbg_rdpos,          HX_PERF_BASE + 36);
++    hx_wr24(hx_dbg_lanewr,         HX_PERF_BASE + 39);
 +  }
 +
 +  seq = snescmd_readbyte(HX_CMD_BLOCK + 0);
@@ -1066,7 +1089,7 @@ diff --git a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -127,6 +1153,7 @@ int main(void) {
+@@ -127,6 +1176,7 @@ int main(void) {
    cic_init(0);
  
    fpga_init();
@@ -1074,7 +1097,7 @@ diff --git a/src/main.c b/src/main.c
    firstboot = 1;
    while(1) {
      snes_boot_configured = 0;
-@@ -481,12 +1508,21 @@ int main(void) {
+@@ -481,12 +1531,21 @@ int main(void) {
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

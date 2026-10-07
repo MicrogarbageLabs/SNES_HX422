@@ -531,7 +531,16 @@ int main(void) {
      *  spent on whether stage 2 is alive.  */
     tm_print(18, 19, "HOOK");
     tm_print(18, 20, "DRAIN KB");
-    tm_print(18, 21, "KB MOVED");
+    /*  Either side of the subtraction that decides whether stage 2 has
+     *  anywhere to put a burst: room is 1024 - (LANEWR - LANERD). This row
+     *  used to repeat KB MOVED, which is the same HX_PERF[4]/[5] that KB OFF
+     *  CARD shows at column 1 of this very row.
+     *
+     *  LANERD at 16777215 means MISO was never driven -- spi_rx_byte clocks
+     *  0xFF out as its dummy, so that is what an undriven line reads back,
+     *  and it underflows the subtraction to stall the lane for ever.  */
+    tm_print(18, 21, "LANERD");
+    tm_print(18, 23, "LANEWR");
 
     /*  How long the ARM goes between servicing the stream path, which is
      *  what sizes the stream BRAM in the rework (docs/t9-rework.md).
@@ -821,7 +830,8 @@ int main(void) {
             blanked_hex16(15, 15, hx_music_done() ? hx_music_status : 0xFFFF);
 
             blanked_hex16(13, 23, load_st);
-            blanked_hex16(27, 21, (u16)((u32)HX_PERF[4] | ((u32)HX_PERF[5] << 8)));
+            blanked_dec6(25, 21, perf24(36));
+            blanked_dec6(25, 23, perf24(39));
 
             /*  Deliberately not inside the `streaming` gate: the idle
              *  figure is the floor the loop never beats, and comparing it
@@ -873,8 +883,8 @@ int main(void) {
                 blanked_hex16(13, 22, HX_MIX_RDPOS_L | (HX_MIX_RDPOS_M << 8));
             }
             /*  Stage 2's own counters, which say which END is broken.  */
-            blanked_dec5(26, 19, (u16)perf24(30));
-            blanked_dec5(26, 20, (u16)perf24(33));
+            blanked_dec5(27, 19, (u16)perf24(30));
+            blanked_dec5(27, 20, (u16)perf24(33));
         }
     }
     return 0;
