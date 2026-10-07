@@ -933,7 +933,17 @@ module hx_audio #(
         if (f_play[fch]) begin             // snapshot a playing channel's view
           d_pos   <= f_pos[15:0];
           d_drain <= f_drain[15:0];
-          d_state <= {fch, 1'b0, f_hungry, f_done[fch], yield};
+          //  Bit 3 was a hardwired spare. pend_start is the one bit that
+          //  separates the two remaining stories, and f_room is why: it is
+          //  pend_start ? f_pos : (f_pos - f_drain), so a pend_start that
+          //  never clears makes f_room the raw fill position, which climbs
+          //  past f_depth and reads as a permanently full queue. That stops
+          //  the filler for good and is what the comment above f_room
+          //  predicts in words -- "a voice would then play once and never
+          //  again". Clear, and f_room really is the difference, so a full
+          //  lane with POS == DRN cannot both be true and the fault is on
+          //  the ARM's side of the seam instead.
+          d_state <= {fch, pend_start[fch], f_hungry, f_done[fch], yield};
         end
         if (f_hungry & yield & ~f_abort) requests <= requests + 16'd1;
         fst <= (f_hungry & yield & ~f_abort) ? F_REQ : F_NEXT;

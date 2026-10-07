@@ -529,6 +529,11 @@ int main(void) {
     /*  These two used to be the PSRAM bounce path's tick split. That path
      *  is gone, so TICK WR would read a flat zero; the space is better
      *  spent on whether stage 2 is alive.  */
+    /*  FSTATE = {fch[3:0], pend_start, hungry, done, yield}. Bit 3 was a
+     *  spare and now carries pend_start, which is the bit that says whether
+     *  f_room is the queue difference at all: while it is set, f_room is the
+     *  raw fill position and climbs past f_depth, so the filler reads a full
+     *  queue for ever. 0x09 would be it stuck set; 0x01 clear.  */
     tm_print(18, 19, "FSTATE");
     tm_print(18, 20, "DRAIN KB");
     /*  Either side of the subtraction that decides whether stage 2 has
