@@ -66,7 +66,7 @@ diff --git a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +56,956 @@ extern volatile tick_t ticks;
+@@ -54,6 +56,990 @@ extern volatile tick_t ticks;
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -326,6 +326,16 @@ diff --git a/src/main.c b/src/main.c
 +static uint8_t   hx_ring[HX422_LANES][HX422_RING_BYTES];
 +static Hx422Lane hx_lane[HX422_LANES];
 +
++/*  Which lane a mixer channel is fed from, 0xFF for none.
++ *
++ *  Needed because the arbiter hands offload() a SLOT and read_samples() a
++ *  CHANNEL, and nothing says those are the same number -- the 65816 picks
++ *  the channel and the slot independently. Indexing hx_lane[] by whichever
++ *  arrived would have the two halves of the accounting disagree the moment
++ *  a game put slot 0 on channel 5, and the symptom would be a ring that
++ *  reads permanently full or permanently empty.  */
++static uint8_t   hx_chan_lane[16];
++
 +/*  The stream opcodes hx_stream_cmd.v decodes, beside mcu_cmd's own.  */
 +#define HX_CMD_STREAM_ADDR   0xd4
 +#define HX_CMD_STREAM_BURST  0xd6
@@ -435,9 +445,12 @@ diff --git a/src/main.c b/src/main.c
 + *  ring full; whether the FPGA has taken the bytes on from there is stage
 + *  2's business and the lane's write pointer handles it.  */
 +static uint32_t hx_stream_read_samples(void *ctx, int chan) {
++  uint8_t ln;
 +  (void)ctx;
-+  if (chan < 0 || chan >= HX422_LANES) return 0;
-+  return hx_lane[chan].rd / 2u;
++  if (chan < 0 || chan >= 16) return 0;
++  ln = hx_chan_lane[chan];
++  if (ln >= HX422_LANES) return 0;
++  return hx_lane[ln].rd / 2u;
 +}
 +
 +/*  THERE IS NO GUARD ANY MORE, and this is the whole prize of the rework.
@@ -831,8 +844,9 @@ diff --git a/src/main.c b/src/main.c
 +         *  stream would make the ring read as full or the lane as already
 +         *  written, and uninitialised state of exactly that shape has cost
 +         *  this project four debugging sessions.  */
-+        if (slot < HX422_LANES) {
++        if (slot < HX422_LANES && chan < 16) {
 +          hx422_lane_open(&hx_lane[slot], (uint8_t)slot, hx_ring[slot]);
++          hx_chan_lane[chan] = (uint8_t)slot;
 +          hx_stream_set_addr(hx422_lane_addr(&hx_lane[slot]));
 +        }
 +
@@ -845,8 +859,18 @@ diff --git a/src/main.c b/src/main.c
 +        stride = snescmd_readbyte(HX_S_STRIDE)
 +               | (snescmd_readbyte(HX_S_STRIDE + 1) << 8);
 +
-+        rc = hx422_stream_start(&hx_arb, slot, chan, rbase,
-+                                1u << snescmd_readbyte(HX_S_RLOG2),
++        /*  rbase and RLOG2 are the ROM's idea of a PSRAM ring and both are
++         *  now ignored: the ring is 12 KB of ARM SRAM, owned by
++         *  hx422_lanes, and the 65816 has no business knowing where it is
++         *  or how big. Read and then discarded rather than removed from
++         *  the command block, so an older ROM still starts a stream.
++         *
++         *  6,144 samples is not a power of two, which the arbiter now
++         *  accepts -- that constraint belonged to the core masking a PSRAM
++         *  ring, and it went away with the hardware that imposed it.  */
++        (void)rbase;
++        rc = hx422_stream_start(&hx_arb, slot, chan, 0,
++                                HX422_RING_BYTES / 2u,
 +                                doff, dlen, loop, span, stride,
 +                                snescmd_readbyte(HX_S_FLAGS) & 1,
 +                                snescmd_readbyte(HX_S_PRIO));
@@ -891,6 +915,7 @@ diff --git a/src/main.c b/src/main.c
 +         a burst in flight would be writing into a lane nothing is reading
 +         and the ARM's idea of the lane would be wrong for ever after.  */
 +      for (ln = 0; ln < HX422_LANES; ln++) hx422_lane_close(&hx_lane[ln]);
++      for (ln = 0; ln < 16; ln++) hx_chan_lane[ln] = 0xFF;
 +      hx_stream_closeall(); hx_strm_seq = 0;
 +    }
 +    hx_seq_valid = 0;
@@ -898,6 +923,15 @@ diff --git a/src/main.c b/src/main.c
 +  }
 +
 +  if (!hx_strm_inited) {
++    /*  0xFF is "no lane", and it has to be set before the first
++     *  read_samples can run. Zero would mean lane 0, so a channel that had
++     *  never been given a lane would report lane 0's drain position and the
++     *  arbiter would size a refill from it. Uninitialised state of exactly
++     *  this shape has cost this project four debugging sessions.  */
++    {
++      uint8_t ln;
++      for (ln = 0; ln < 16; ln++) hx_chan_lane[ln] = 0xFF;
++    }
 +    /*  4 KB a service call. The bounce path real rate is unmeasured and
 +     *  in-game stereo music needs about 265 KB/s, so this is a number to
 +     *  measure from rather than a considered choice.  */
@@ -1023,7 +1057,7 @@ diff --git a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -127,6 +1079,7 @@ int main(void) {
+@@ -127,6 +1113,7 @@ int main(void) {
    cic_init(0);
  
    fpga_init();
@@ -1031,7 +1065,7 @@ diff --git a/src/main.c b/src/main.c
    firstboot = 1;
    while(1) {
      snes_boot_configured = 0;
-@@ -481,12 +1434,21 @@ int main(void) {
+@@ -481,12 +1468,21 @@ int main(void) {
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

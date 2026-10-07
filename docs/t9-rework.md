@@ -1,6 +1,6 @@
 # T9 rework: streams through BRAM, with the drain off the game loop
 
-Status: **scoped and measured; steps 1-5 of 8 built, none yet run on the cart.** This replaces the streaming half of T9. The
+Status: **scoped and measured; steps 1-5 and 7 built and ready to run on the cart.** This replaces the streaming half of T9. The
 core's segment chains, rings, resident loops and the mixer are verified on the cart and are not
 touched.
 
@@ -512,10 +512,18 @@ above.
    happens to use. Checking it in the ISR is not a race, because SysTick *preempts* the main loop —
    a count seen clear cannot be taken until the ISR returns.
 6. Delete the guard, the relay, the mailbox and the pump.
-7. T9 ROM: re-point at the new API. **This is the gate to testing anything above**: the ROM still
-   sets up a PSRAM ring through `hx_music`, so steps 3-5 cannot be exercised on the cart until a
-   voice can be pointed at a lane instead. Keep BURST — it is the only honest throughput figure we
-   have.
+7. ~~T9 ROM: re-point at the new API~~ — **DONE, 7 Oct**, and it was the gate to testing any of
+   the above. `hx_stream_lane()` and `hx_stream_lane_head()` point a voice at a lane instead of a
+   PSRAM ring; modes A and Y use them, and the PSRAM ring allocations are gone with the path that
+   needed them.
+   Two things fell out rather than being designed. The **deferred start is gone**: it existed only
+   because a voice begun on an empty PSRAM ring deadlocked — the guard held the filler off and the
+   filler could not reach the four queued samples a start waits for — and a lane reads as empty, so
+   the voice starts itself once the ARM has written something. And the **throughput measurement had
+   to be re-pointed**: it read the `$2BA0` mailbox, which the rework deletes, so every figure on the
+   screen would have read a flat zero with nothing to say why. It now reads the KB the ARM has
+   actually pulled off the card, which is the more honest number anyway — what arrived, rather than
+   what the ARM claimed it had written.
    Keep the loop meter too, and re-measure: the gap should collapse, and that is the check that the
    decoupling actually worked rather than merely compiled.
 8. Only once streaming works end to end: ch0/ch1 queues back to 512, recovering the other 2 M9K.

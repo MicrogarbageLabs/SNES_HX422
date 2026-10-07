@@ -69,8 +69,14 @@
  */
 #define ARENA_BASE  0x200000UL
 #define ARENA_SIZE  0x100000UL
-#define RING_LOG2   16
-#define RING_SAMPLES (1UL << RING_LOG2)
+/*  No PSRAM rings any more. The stream ring is 12 KB of ARM SRAM, owned by
+ *  the firmware, and the lane it feeds is 1,024 samples of FPGA block RAM.
+ *  The 65816 sees neither -- it points a voice at a LANE and the two stages
+ *  behind that are the ARM's business (docs/t9-rework.md).
+ *
+ *  Kept only as the burst target below: a round number of bytes to wait for
+ *  before calling the burst measurement done.  */
+#define BURST_TARGET_KB  128u
 #define HEAD_SAMPLES 11025UL           /* a quarter second at 44,100 Hz */
 #define SND_RATE     44100
 #define TARGET_KBS   176               /* two 44.1 kHz mono lanes, in KB/s */
@@ -92,7 +98,7 @@
  *  280 KB/s I claimed as 60% headroom was a startup transient while the
  *  queues filled. Worth stating plainly: that measurement could not have
  *  shown a throughput problem even if there were one.  */
-#define FILL_TARGET  (RING_SAMPLES * 2UL)   /* bytes per lane to fill */
+
 
 /*  Block-interleaved: a block of left, a block of right, repeating. Each
  *  lane reads only its own blocks, so the two sides are one span and one
@@ -332,9 +338,20 @@ static u16 check_staging(void) {
 
 /*  What the ARM has published for a channel: samples WRITTEN. Its rate is
  *  the SD path's rate, which is the thing worth measuring.  */
-static u32 guard_of(u16 ch) {
-    volatile u8 *r = HX_RELAY(ch);
-    return (u32)r[0] | ((u32)r[1] << 8) | ((u32)r[2] << 16);
+/*  Bytes the ARM has actually moved off the card, in KB, as it publishes
+ *  them at $2BC4.
+ *
+ *  This replaces reading the $2BA0 relay mailbox, which the rework deleted:
+ *  the lane's write pointer lives in the FPGA now and nothing is relayed
+ *  through snescmd BRAM at all. Reading the old mailbox would have reported
+ *  a flat zero and made every throughput figure on this screen read zero
+ *  with no indication why -- which is exactly the kind of silently-dead
+ *  instrument that cost three cart runs on the lag-frame bug.
+ *
+ *  It is also the more honest number: it counts what came off the card,
+ *  rather than what the ARM claimed it had written.  */
+static u32 kb_moved(void) {
+    return (u32)HX_PERF[4] | ((u32)HX_PERF[5] << 8);
 }
 
 /*  A channel's filler position. Selecting a channel invalidates the
@@ -352,9 +369,8 @@ int main(void) {
     u16 pressed, raw, raw_prev = 0;
     u16 a_bad = 0, j_bad = 0, s_bad = 0;
     u16 streaming = 0;
-    u32 ring0, ring1;
-    u32 t_start = 0, pos0_prev = 0, pos1_prev = 0;
-    u16 kbs = 0, secs = 0, worst = 0xFFFF, prime = 0;
+    u32 t_start = 0;
+    u16 kbs = 0, secs = 0, worst = 0xFFFF;
     u16 burst_kbs = 0, lanes = 2, resident_on = 0, load_st = 0xFF;
     /*  SELECT freezes the readouts. Every blanked_* call force-blanks the
      *  screen to write VRAM outside vblank, and the whole block fires every
@@ -435,7 +451,10 @@ int main(void) {
     u16 req_base = 0, acc_base = 0;
     u16 reqd = 0, accd = 0;
     u32 resident;
-    u32 g0_prev = 0, g1_prev = 0, burst_t0 = 0;
+    /*  kb_prev is the KB-off-card figure at the last one-second mark. One
+     *  counter now, not two: the ARM publishes what it moved in total, so
+     *  there is nothing to add up per lane.  */
+    u32 kb_prev = 0, burst_t0 = 0;
     u16 burst_done = 0;
     hx_arena arena;
 
@@ -502,7 +521,7 @@ int main(void) {
     tm_print(1, 18, "PLAYING");
     tm_print(1, 19, "RENDERS");
     tm_print(1, 20, "MIX OUT L");
-    tm_print(1, 21, "GUARD CH0");
+    tm_print(1, 21, "KB OFF CARD");
     tm_print(1, 22, "RDPOS CH0");
     tm_print(1, 16, "A 2 LANES Y 1 MONO SEL=HUSH");
     tm_print(1, 17, "L INTRO+LOOP  B STOP FIRST");
@@ -574,8 +593,6 @@ int main(void) {
     hx_audio_us = 300;
 
     hx_arena_init(&arena, ARENA_BASE, ARENA_SIZE);
-    ring0    = hx_arena_alloc(&arena, RING_SAMPLES * 2);
-    ring1    = hx_arena_alloc(&arena, RING_SAMPLES * 2);
     resident = hx_arena_alloc(&arena, RESIDENT_SAMPLES * 2);
 
     tm_screen_on();
@@ -605,14 +622,20 @@ int main(void) {
          *  lanes from BRAM, which needs no window at all.  */
         if ((pressed & PAD_Y) && !streaming && !resident_on) {
             hx_music(0, 0, MONO_PATH, 0UL, LANE_BYTES, 0,
-                     ring0, RING_LOG2, 0, 0, 1, 0);
+                     0UL, 0, 0, 0, 1, 0);
+            /*  Straight to the lane, with no prime. An unwritten lane plays
+             *  silence and the voice starts of its own accord once the ARM
+             *  has put something there -- where the old PSRAM ring
+             *  deadlocked if started empty, because the guard would not let
+             *  the filler fetch and the filler could not satisfy the
+             *  four-sample start. That whole hazard went with the guard.  */
+            hx_stream_lane(0, 0, SND_RATE, 0xFF, 0xFF, 0xFF);
             streaming  = 1;
             lanes      = 1;
-            prime      = 40;
             t_start    = hx_ticks();
             burst_t0   = t_start;
             burst_done = 0; burst_kbs = 0;
-            g0_prev = 0; g1_prev = 0;
+            kb_prev = 0;
             secs = 0; kbs = 0; worst = 0xFFFF;
         }
 
@@ -648,17 +671,17 @@ int main(void) {
              *  nothing. A shipping game that wants instant music bakes a
              *  separate mono head per lane, which mkaudio can emit.  */
             hx_music(0, 0, MUSIC_PATH, 0UL, LANE_BYTES, 0,
-                     ring0, RING_LOG2, BLOCK_BYTES, BLOCK_BYTES * 2, 1, 0);
+                     0UL, 0, BLOCK_BYTES, BLOCK_BYTES * 2, 1, 0);
             hx_music(1, 1, MUSIC_PATH, BLOCK_BYTES, LANE_BYTES, 0,
-                     ring1, RING_LOG2, BLOCK_BYTES, BLOCK_BYTES * 2, 1, 0);
+                     0UL, 0, BLOCK_BYTES, BLOCK_BYTES * 2, 1, 0);
+            hx_stream_lane(0, 0, SND_RATE, 0xFF, 0xFF, 0x00);
+            hx_stream_lane(1, 1, SND_RATE, 0xFF, 0x00, 0xFF);
             lanes = 2;
             streaming  = 1;
-            prime      = 40;             /* frames to let the rings fill */
             t_start    = hx_ticks();
             burst_t0   = t_start;
             burst_done = 0; burst_kbs = 0;
-            pos0_prev = 0; pos1_prev = 0;
-            g0_prev = 0; g1_prev = 0;
+            kb_prev = 0;
             secs = 0; kbs = 0; worst = 0xFFFF;
         }
         if ((pressed & PAD_B) && resident_on) {
@@ -697,19 +720,11 @@ int main(void) {
          *  it the other way round deadlocks: a voice started on an empty
          *  ring waits for four queued samples, and the guard -- still zero
          *  until the ARM publishes -- will not let the filler fetch any.  */
-        if (streaming && prime) {
-            if (--prime == 0) {
-                if (lanes == 1) {
-                    hx_stream_ring_only(0, ring0, RING_SAMPLES, SND_RATE,
-                                        0xFF, 0xFF, 0xFF);
-                } else {
-                    hx_stream_ring_only(0, ring0, RING_SAMPLES, SND_RATE,
-                                        0xFF, 0xFF, 0x00);
-                    hx_stream_ring_only(1, ring1, RING_SAMPLES, SND_RATE,
-                                        0xFF, 0x00, 0xFF);
-                }
-            }
-        }
+        /*  The deferred start is gone. It existed because a voice begun on
+         *  an empty PSRAM ring deadlocked -- the guard held the filler off
+         *  and the filler could not reach the four queued samples the start
+         *  waits for. A lane has no guard, reads as empty until written,
+         *  and the voice starts itself.  */
 
         {   /*  Every frame, and cheap: two loads and a compare. Sampling
              *  this inside the 32-frame readout would miss the frames that
@@ -761,29 +776,25 @@ int main(void) {
             blanked_print(16, 6, s_bad ? "FAIL" : "OK  ");
 
             if (streaming) {
-                u32 g0 = guard_of(0);
-                u32 g1 = (lanes == 2) ? guard_of(1) : 0;
+                u32 kb  = kb_moved();
                 u32 now = hx_ticks();
 
                 /*  BURST: both rings from empty, flat out. The only window
                  *  in which the SD path is the limit rather than the
                  *  playback rate, so the only one that shows headroom.  */
-                if (!burst_done && (g0 + g1) * 2UL >= FILL_TARGET) {
+                if (!burst_done && kb >= BURST_TARGET_KB) {
                     u32 us = now - burst_t0;
                     if (us == 0) us = 1;
-                    /*  KB/s without overflowing 32 bits: bytes/1024 first,
-                     *  then scale by a million microseconds.  */
-                    burst_kbs  = (u16)((((g0 + g1) * 2UL) >> 10) * 1000000UL / us);
+                    burst_kbs  = (u16)(kb * 1000000UL / us);
                     burst_done = 1;
                 }
 
                 /*  SUSTAINED: from the GUARD, which counts what the ARM has
                  *  written -- the SD path's own rate, not the mixer's.  */
                 if (now - t_start >= 1000000UL) {
-                    u32 d = ((g0 - g0_prev) + (g1 - g1_prev)) * 2UL;
-                    kbs = (u16)(d >> 10);
+                    kbs = (u16)(kb - kb_prev);
                     if (secs > 2 && kbs < worst) worst = kbs;
-                    g0_prev = g0; g1_prev = g1;
+                    kb_prev = kb;
                     t_start = now;
                     secs++;
                 }
@@ -844,15 +855,13 @@ int main(void) {
             blanked_hex16(13, 18, HX_MIX_PLAYING);
             blanked_hex16(13, 19, HX_MIX_RENDERS);
             blanked_hex16(13, 20, HX_MIX_OUT_L);
-            {   /*  What the ARM has published for channel 0, straight out of
-                 *  the mailbox, so a stalled relay is visible as a figure
-                 *  that never moves.  */
-                volatile u8 *r = HX_RELAY(0);
-                blanked_hex16(13, 21, (u16)((u32)r[0] | ((u32)r[1] << 8)));
-                /*  From the mailbox, which the pump fills, rather than by
-                 *  polling the core -- a display must never stall audio.  */
-                blanked_hex16(13, 22, (u16)((u32)r[4] | ((u32)r[5] << 8)));
-            }
+            /*  KB off the card, and the filler's own position in the lane.
+             *  Both are live numbers from the two ends of the path: if KB
+             *  climbs and RDPOS does not, the ARM is feeding a lane nothing
+             *  is reading; if RDPOS climbs and KB does not, the filler is
+             *  running on stale lane contents.  */
+            blanked_dec5(13, 21, (u16)kb_moved());
+            blanked_hex16(13, 22, HX_MIX_RDPOS_L | (HX_MIX_RDPOS_M << 8));
         }
     }
     return 0;

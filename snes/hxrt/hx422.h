@@ -366,6 +366,29 @@ void hx_stream_guard(u16 ch, u32 written);
 void hx_stream_ring_only(u16 ch, u32 ring, u32 ring_samples, u16 rate_hz,
                          u16 vol, u16 pan_l, u16 pan_r);
 
+/*  ---- a voice fed from an FPGA stream lane (T9 rework) ----
+ *
+ *  What replaces hx_stream_setup for anything streamed off the card. The
+ *  ARM fills the lane over SPI from its own SRAM ring, and the filler is
+ *  bounded by the lane's write pointer in hardware -- so there is no guard
+ *  to arm, nothing to publish, and no hx_stream_pump to call once a frame.
+ *
+ *  `lane` is 0 or 1. Two lanes, because each needs a 12 KB ring in ARM
+ *  SRAM behind it and only two of those fit; a lane with no ring cannot be
+ *  fed, since the MCU write path is its only writer.
+ *
+ *  An empty lane plays silence, so starting before the ARM has filled
+ *  anything is safe -- which it was not with the old ring.  */
+void hx_stream_lane(u16 ch, u16 lane, u16 rate_hz,
+                    u16 vol, u16 pan_l, u16 pan_r);
+
+/*  The same, with a primed head in PSRAM played first. Use this for
+ *  anything that has to be audible the instant it is triggered: the head
+ *  covers the ARM's cold start, measured at 11.8 ms, which is about 1 KB at
+ *  44.1 kHz -- or 601 bytes if the file handle is already open.  */
+void hx_stream_lane_head(u16 ch, u32 head, u32 head_len, u16 lane,
+                         u16 rate_hz, u16 vol, u16 pan_l, u16 pan_r);
+
 /* ---- the stream command block, $2B50 (T9) ----
  *  Posted, not called: the 65816 fills the block, bumps the sequence and
  *  carries on. Starting a stream needs no bus release, because nothing has
@@ -402,7 +425,13 @@ void hx_stream_ring_only(u16 ch, u32 ring, u32 ring_samples, u16 rate_hz,
  *  the head in PSRAM and set the voice up with hx_stream_setup; this tells
  *  the ARM to keep the ring behind it full.
  *
- *  ring_samples must be a power of two. span and stride describe interleave:
+ *  ring_base and ring_log2 are IGNORED since the T9 rework: the ring is
+ *  12 KB of ARM SRAM, owned by the firmware, and the 65816 has no business
+ *  knowing where it is. They stay in the signature so an older ROM still
+ *  links and starts a stream. Point the voice at a lane with
+ *  hx_stream_lane instead of at a ring with hx_stream_setup.
+ *
+ *  span and stride describe interleave:
  *  pass span 0 for a contiguous mono file, or span = block and
  *  stride = 2*block for one side of a block-interleaved stereo pair, with
  *  data_off pointing at that side's first block.

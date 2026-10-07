@@ -281,6 +281,85 @@ void hx_music_loop(u16 ch, u32 intro, u32 intro_len,
  *
  *  ring_samples must be a power of two, and the guard only applies to
  *  channels 0-3.  */
+/*  A voice fed from an FPGA stream LANE, which is where a streamed voice
+ *  lives after the T9 rework. No PSRAM and no guard: the ARM writes the
+ *  lane over SPI and the filler is bounded by the lane's own write pointer,
+ *  counted in hardware. Nothing is relayed through here at all, which is
+ *  what the $2BA0 mailbox and hx_stream_pump used to do.
+ *
+ *  `lane` goes in SRC, because a lane has no address -- it IS the address.
+ *  The length is the lane's 1,024 samples, which is also the ring mask, and
+ *  RING is set because a lane wraps.
+ *
+ *  Starting one on an EMPTY lane is safe, unlike the old ring: an unwritten
+ *  lane reads as empty rather than as willing, so it plays silence until
+ *  the ARM has put something there. The old unarmed guard read as "no
+ *  limit" and would have played whatever the RAM held.  */
+void hx_stream_lane(u16 ch, u16 lane, u16 rate_hz,
+                    u16 vol, u16 pan_l, u16 pan_r) {
+    u16 step = step_for(rate_hz);
+
+    A_CHSEL = (u8)ch;                    /* segment 0 */
+    A_SRC_L = (u8)lane;
+    A_SRC_M = 0;
+    A_SRC_H = 0;
+    A_LEN_L = 0x00;                      /* 1,024 samples: the whole lane */
+    A_LEN_M = 0x04;
+    A_LEN_H = 0;
+    A_STEP0 = 0;
+    A_STEP1 = 0;
+    A_STEP2 = (u8)step;
+    A_STEP3 = (u8)(step >> 8);
+    A_STEPI = 0;
+    A_VOL   = (u8)vol;
+    A_PANL  = (u8)pan_l;
+    A_PANR  = (u8)pan_r;
+    A_FLAGS = 0x90;                      /* BRAM | RING */
+    A_TRIG  = 1;
+}
+
+/*  A primed head in PSRAM handing over to a lane: the shape a streamed
+ *  voice really wants, because the head covers the ARM's cold start -- a
+ *  file open, a seek and a first read, measured at 11.8 ms, which is about
+ *  1 KB of head at 44.1 kHz.
+ *
+ *  Segment 1 is committed first because the trigger that commits segment 0
+ *  also starts playback. The source is chosen PER SEGMENT, so the filler
+ *  crosses from PSRAM into block RAM on the chain logic it already has and
+ *  there is no seam to get wrong.  */
+void hx_stream_lane_head(u16 ch, u32 head, u32 head_len, u16 lane,
+                         u16 rate_hz, u16 vol, u16 pan_l, u16 pan_r) {
+    u16 step = step_for(rate_hz);
+
+    A_CHSEL = (u8)(ch | 0x10);           /* segment 1: the lane */
+    A_SRC_L = (u8)lane;
+    A_SRC_M = 0;
+    A_SRC_H = 0;
+    A_LEN_L = 0x00;
+    A_LEN_M = 0x04;                      /* 1,024 */
+    A_LEN_H = 0;
+    A_FLAGS = 0x90;                      /* BRAM | RING, and no MORE */
+    A_TRIG  = 0x02;                      /* commit only, do not start */
+
+    A_CHSEL = (u8)ch;                    /* segment 0: the head */
+    A_SRC_L = (u8)head;
+    A_SRC_M = (u8)(head >> 8);
+    A_SRC_H = (u8)(head >> 16);
+    A_LEN_L = (u8)head_len;
+    A_LEN_M = (u8)(head_len >> 8);
+    A_LEN_H = (u8)(head_len >> 16);
+    A_STEP0 = 0;
+    A_STEP1 = 0;
+    A_STEP2 = (u8)step;
+    A_STEP3 = (u8)(step >> 8);
+    A_STEPI = 0;
+    A_VOL   = (u8)vol;
+    A_PANL  = (u8)pan_l;
+    A_PANR  = (u8)pan_r;
+    A_FLAGS = 0x20;                      /* MORE: the lane follows */
+    A_TRIG  = 1;
+}
+
 void hx_stream_ring_only(u16 ch, u32 ring, u32 ring_samples, u16 rate_hz,
                          u16 vol, u16 pan_l, u16 pan_r) {
     u16 step = step_for(rate_hz);
