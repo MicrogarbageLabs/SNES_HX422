@@ -81,10 +81,41 @@ int main(void) {
 
     /* ---- 1. the constraints the core imposes are refused up front ---- */
     hx422_stream_arb_init(&a, &plat, 1024);
-    ck("a non-power-of-two ring is refused",
-       hx422_stream_start(&a, 0, 0, 0x1000, 1000, 0, FILE_BYTES, 0, 0, 0, 1, 0), -2);
+    ck("a zero-length ring is refused",
+       hx422_stream_start(&a, 0, 0, 0x1000, 0, 0, FILE_BYTES, 0, 0, 0, 1, 0), -2);
     ck("a ring smaller than two chunks is refused",
        hx422_stream_start(&a, 0, 0, 0x1000, 256, 0, FILE_BYTES, 0, 0, 0, 1, 0), -3);
+
+    /*  And a ring that is NOT a power of two is now accepted, which is the
+     *  point of relaxing it -- 6,144 samples is the 12 KB lane ring, and
+     *  rounding it down to 4,096 to satisfy a mask would have cost 46 ms of
+     *  latency cover. Checking the acceptance and not just the absence of
+     *  the old rejection: a constraint can be removed and the arithmetic
+     *  behind it still be wrong.  */
+    ck("a non-power-of-two ring is now accepted",
+       hx422_stream_start(&a, 0, 0, 0x1000, 6144, 0, FILE_BYTES, 0, 0, 0, 1, 0), 0);
+    {
+        /*  It fills to its TARGET, which is the ring less a chunk of slack,
+         *  not to the brim -- so the last sample written is 5,631 and not
+         *  6,143. Asserting the brim was my mistake and it caught itself.  */
+        while (hx422_stream_service(&a)) { }
+        ck("a non-power-of-two ring fills in order", ring_sample(0x1000, 5631), 5631);
+        ck("and stops at its target", hx422_stream_fill(&a, 0), 6144 - 512);
+
+        /*  Now force the wrap, which is the case a mask would have got
+         *  right by accident and a modulo has to get right on purpose:
+         *  let the reader consume 2,000 samples and refill. The write
+         *  position passes 6,144 and must land back at the ring's base
+         *  with the NEXT file samples, not re-read the old ones.  */
+        m.read_samples[0] = 2000;
+        while (hx422_stream_service(&a)) { }
+        ck("and wraps to the base with the samples that follow",
+           ring_sample(0x1000, 0), 6144);
+        ck("continuing in order past the wrap",
+           ring_sample(0x1000, 100), 6244);
+    }
+    hx422_stream_arb_init(&a, &plat, 1024);
+    memset(&m, 0, sizeof m);
     ck("a loop point past the data is refused",
        hx422_stream_start(&a, 0, 0, 0x1000, 4096, 0, 2048, 4096, 0, 0, 1, 0), -5);
     ck("an interleave that cannot advance is refused",

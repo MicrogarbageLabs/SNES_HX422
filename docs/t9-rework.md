@@ -1,6 +1,6 @@
 # T9 rework: streams through BRAM, with the drain off the game loop
 
-Status: **scoped and measured; steps 1 and 2 of 8 built.** This replaces the streaming half of T9. The
+Status: **scoped and measured; steps 1-5 of 8 built, none yet run on the cart.** This replaces the streaming half of T9. The
 core's segment chains, rings, resident loops and the mixer are verified on the cart and are not
 touched.
 
@@ -488,12 +488,34 @@ above.
    burst resumes without a fresh address (the drain is split across ticks), that both write forms
    agree about where a byte lands, and that a write opcode does not claim MISO. `STREAM_RDPOS`
    returns zero until step 3 gives the filler a read position to report.
-3. Filler: BRAM source flag, write-pointer limit, no-yield path. A control for each.
-4. Firmware, game-loop side: SD into the SRAM ring, with the old PSRAM write removed.
-5. Firmware, ISR side: `SysTick_Hook()`, the DMA drain on DMA2 Stream 3, the completion handler,
-   the SPI1 guard flag and the wedged-burst watchdog.
+3. ~~Filler: BRAM source flag, write-pointer limit~~ — **DONE, 6-7 Oct.** Four-bit segment flags,
+   the lane as the segment's `src`, and the hardware write pointer in place of the guard. Five
+   controls, 90 bench checks. Integrated into `main.v` and the core closes at **+0.159 ns, 46/56
+   M9K** — after a first attempt failed at −0.494 because `f_wrpos` muxed on a slice of the segment
+   RAM's *output*, which is the fourth time this core has hit that shape and the fourth time a
+   registered copy one state earlier fixed it (`f_lane_q`, beside `f_flg_q` and `f_len_q`).
+   **The no-yield path is NOT done** and is deliberately separate: `F_IDLE` still gates on `yield`,
+   so a lane voice works but still waits for a window. It buys voice-count headroom, not
+   correctness, and it is the change most likely to perturb the existing controls.
+4. ~~Firmware, game-loop side~~ — **DONE.** `f_read` lands straight in the ring; the bounce through
+   `hx_buf` is gone with the PSRAM write that needed it. The arbiter is reused unchanged except for
+   one relaxation: its ring no longer has to be a power of two, because that requirement belonged
+   to the *core* masking a PSRAM ring. Keeping it would have cost 46 ms of latency cover (12 KB and
+   139 ms, rounded down to 8 KB and 93 ms) for nothing.
+5. ~~Firmware, ISR side~~ — **DONE, and simpler than planned.** `SysTick_Hook()` drains with one
+   `STREAM_BURST` per lane and **no DMA**: 10 ms of two lanes is 1,764 bytes, which at 42 MHz is
+   ~336 us, 3.4% of the tick. DMA would take that to about nothing but adds a completion interrupt,
+   a wedged-transfer watchdog and a second user of DMA2, and 3.4% does not justify them yet. The
+   burst is already the right shape for DMA when it does.
+   The SPI1 guard is real and necessary: `hx_spi_lock` is raised by the `FPGA_SELECT` macros in
+   `fpga_spi.h`, so it covers every transaction in the firmware rather than the few the game loop
+   happens to use. Checking it in the ISR is not a race, because SysTick *preempts* the main loop —
+   a count seen clear cannot be taken until the ISR returns.
 6. Delete the guard, the relay, the mailbox and the pump.
-7. T9 ROM: re-point at the new API. Keep BURST — it is the only honest throughput figure we have.
+7. T9 ROM: re-point at the new API. **This is the gate to testing anything above**: the ROM still
+   sets up a PSRAM ring through `hx_music`, so steps 3-5 cannot be exercised on the cart until a
+   voice can be pointed at a lane instead. Keep BURST — it is the only honest throughput figure we
+   have.
    Keep the loop meter too, and re-measure: the gap should collapse, and that is the check that the
    decoupling actually worked rather than merely compiled.
 8. Only once streaming works end to end: ch0/ch1 queues back to 512, recovering the other 2 M9K.

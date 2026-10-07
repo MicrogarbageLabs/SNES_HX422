@@ -6,7 +6,7 @@ diff --git a/src/Makefile b/src/Makefile
  
  # List C source files here. (C dependencies are automatically generated.)
 -SRC  = main.c ff.c ccsbcs.c
-+SRC  = main.c ff.c ccsbcs.c hx422_stream.c
++SRC  = main.c ff.c ccsbcs.c hx422_stream.c hx422_lanes.c
  SRC += printf.c fileops.c fpga.c fpga_spi.c snes.c smc.c
  SRC += memory.c filetypes.c faulthandler.c sort.c crc32.c cic.c
  SRC += cli.c ymodem.c rle.c msu1.c crc16.c sysinfo.c
@@ -23,18 +23,50 @@ diff --git a/src/fpga.h b/src/fpga.h
  #define FPGA_GSU ((const uint8_t*)"/sd2snes/fpga_gsu." FPGA_CONF_EXT)
  #define FPGA_SA1 ((const uint8_t*)"/sd2snes/fpga_sa1." FPGA_CONF_EXT)
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
+diff --git a/src/fpga_spi.h b/src/fpga_spi.h
+--- a/src/fpga_spi.h
++++ b/src/fpga_spi.h
+@@ -31,10 +31,23 @@
+ #include "spi.h"
+ #include "config.h"
+ 
+-#define FPGA_SELECT() do {FPGA_TX_SYNC(); CLEAR_BIT(FPGA_SSREG, FPGA_SSBIT);} while (0)
+-#define FPGA_SELECT_ASYNC() do {CLEAR_BIT(FPGA_SSREG, FPGA_SSBIT);} while (0)
+-#define FPGA_DESELECT() do {FPGA_TX_SYNC(); SET_BIT(FPGA_SSREG, FPGA_SSBIT);} while (0)
+-#define FPGA_DESELECT_ASYNC() do {SET_BIT(FPGA_SSREG, FPGA_SSBIT);} while (0)
++/*  SPI1 has two masters since T9: the main loop, and the SysTick drain that
++ *  feeds the audio stream lanes. This counter is how they stay apart --
++ *  raised around every FPGA transaction here, and SysTick_Hook returns
++ *  rather than interleave with one.
++ *
++ *  Counted rather than a flag, because these nest: a few call sites select,
++ *  call a helper that selects and deselects, and deselect again.
++ *
++ *  Checking it in the ISR is not a race. SysTick PREEMPTS the main loop, so
++ *  a count seen clear cannot be taken until the ISR returns -- the hazard
++ *  only runs the other way, and the other way cannot happen.  */
++extern volatile uint8_t hx_spi_lock;
++
++#define FPGA_SELECT() do {FPGA_TX_SYNC(); hx_spi_lock++; CLEAR_BIT(FPGA_SSREG, FPGA_SSBIT);} while (0)
++#define FPGA_SELECT_ASYNC() do {hx_spi_lock++; CLEAR_BIT(FPGA_SSREG, FPGA_SSBIT);} while (0)
++#define FPGA_DESELECT() do {FPGA_TX_SYNC(); SET_BIT(FPGA_SSREG, FPGA_SSBIT); hx_spi_lock--;} while (0)
++#define FPGA_DESELECT_ASYNC() do {SET_BIT(FPGA_SSREG, FPGA_SSBIT); hx_spi_lock--;} while (0)
+ 
+ #define FPGA_TX_SYNC()     spi_tx_sync()
+ #define FPGA_TX_BYTE(x)    spi_tx_byte(x)
 diff --git a/src/main.c b/src/main.c
 --- a/src/main.c
 +++ b/src/main.c
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,8 @@
  #include "fpga_spi.h"
  #include "filetypes.h"
  #include "memory.h"
 +#include "hx422_stream.h"
++#include "hx422_lanes.h"
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +55,813 @@ extern volatile tick_t ticks;
+@@ -54,6 +56,956 @@ extern volatile tick_t ticks;
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -273,43 +305,112 @@ diff --git a/src/main.c b/src/main.c
 +  hx_lp_armed = 1;
 +}
 +
++/*  ---- the two-stage path to a stream lane (T9 steps 4 and 5) ----
++ *
++ *  SD  -> ARM SRAM ring -> stream lane -> filler
++ *         12 KB, 139 ms    1024 samples, 23.2 ms
++ *
++ *  Stage 1 runs in the game loop and stage 2 in SysTick, and they must be
++ *  separate: both in one loop pass is what the first draft did, and a stall
++ *  in stage 1 then paused stage 2, so the ring's 139 ms bought nothing
++ *  because nothing was draining it. docs/t9-rework.md has the reasoning.
++ *
++ *  24 KB of the 40.2 KB of ARM SRAM free, leaving ~16 KB for stack and
++ *  heap. Two lanes is what that affords and therefore what exists: the MCU
++ *  write path is a lane's only writer, so a lane with no ring behind it
++ *  could not be fed at all.  */
++/*  Defined here because fpga_spi.h only declares it; every FPGA
++ *  transaction in the firmware raises it, and SysTick_Hook reads it.  */
++volatile uint8_t hx_spi_lock = 0;
++
++static uint8_t   hx_ring[HX422_LANES][HX422_RING_BYTES];
++static Hx422Lane hx_lane[HX422_LANES];
++
++/*  The stream opcodes hx_stream_cmd.v decodes, beside mcu_cmd's own.  */
++#define HX_CMD_STREAM_ADDR   0xd4
++#define HX_CMD_STREAM_BURST  0xd6
++#define HX_CMD_STREAM_RDPOS  0xd8      /* +lane */
++
++/*  How far the FILLER has consumed a lane, read straight from the FPGA.
++ *  Nothing relays this -- it is the counter in the filler's own clock
++ *  domain, which is what let the $2BA0 mailbox and its three cart bugs go
++ *  away. Three bytes, little end first.  */
++static uint32_t hx_stream_rdpos(uint8_t lane) {
++  uint32_t v;
++  FPGA_SELECT();
++  FPGA_TX_BYTE(HX_CMD_STREAM_RDPOS + lane);
++  v  = (uint32_t)FPGA_RX_BYTE();
++  v |= (uint32_t)FPGA_RX_BYTE() << 8;
++  v |= (uint32_t)FPGA_RX_BYTE() << 16;
++  FPGA_DESELECT();
++  return v;
++}
++
++/*  Point the lane's write cursor. Only needed when a lane is opened: the
++ *  FPGA address auto-increments, so a burst split across ticks resumes
++ *  where the last one stopped without being told again.  */
++static void hx_stream_set_addr(uint16_t byte_addr) {
++  FPGA_SELECT();
++  FPGA_TX_BYTE(HX_CMD_STREAM_ADDR);
++  FPGA_TX_BYTE((uint8_t)(byte_addr & 0xff));
++  FPGA_TX_BYTE((uint8_t)(byte_addr >> 8));
++  FPGA_DESELECT();
++}
++
 +static Hx422StreamArb hx_arb;
 +static FIL      hx_sfil[HX422_STREAM_MAX];
 +static uint8_t  hx_sfil_open[HX422_STREAM_MAX];
 +static uint8_t  hx_strm_seq;
 +static int      hx_strm_inited;
 +
-+/*  Seam 1: move bytes from the card into a PSRAM ring, through SRAM.  */
++/*  Stage 1: the card into the ARM SRAM ring.
++ *
++ *  `dst` was the PSRAM ring address and is now ignored -- hx422_lanes owns
++ *  the ring's geometry. PSRAM is out of the audio path entirely, which is
++ *  the point: a PSRAM byte cost an arbitration round trip and the bounce
++ *  path measured 150 KB/s against the 176.4 two full-rate lanes need.
++ *
++ *  f_read lands STRAIGHT in the ring, with no bounce through hx_buf. That
++ *  copy existed only because the destination was PSRAM and had to be
++ *  written a byte at a time over SPI.
++ *
++ *  The arbiter's accounting assumes the whole run lands, and it may: it
++ *  clamps to the room read_samples reports and to the ring's end, both of
++ *  which are this ring's own numbers, so `bytes` always fits contiguously.  */
 +static int hx_stream_offload(void *ctx, int slot, uint32_t dst,
 +                             uint32_t src, uint32_t bytes) {
 +  FIL *fp;
-+  UINT n, br;
++  UINT br;
 +  uint32_t done = 0;
++  Hx422Lane *l;
 +  (void)ctx;
++  (void)dst;
 +
-+  if (slot < 0 || slot >= HX422_STREAM_MAX || !hx_sfil_open[slot]) return 1;
++  if (slot < 0 || slot >= HX422_LANES || !hx_sfil_open[slot]) return 1;
 +  fp = &hx_sfil[slot];
++  l  = &hx_lane[slot];
++  if (!l->active) return 1;
 +
 +  {
 +    tick_t t0 = getticks();
 +
 +    if (f_lseek(fp, src) != FR_OK) return 1;
-+    while (done < bytes) {
-+      tick_t tw;
++    {
++      uint32_t run = hx422_lane_run_in(l);
 +      uint32_t rc0;
-+      n = (bytes - done > sizeof(hx_buf)) ? sizeof(hx_buf) : (UINT)(bytes - done);
++      if (run > bytes) run = bytes;
++      if (run == 0) return 1;                 /* no room; retry next pass */
++
 +      rc0 = DWT->CYCCNT;
-+      if (f_read(fp, hx_buf, n, &br) != FR_OK) return 1;
++      if (f_read(fp, hx422_lane_wptr(l), (UINT)run, &br) != FR_OK) return 1;
 +      {
 +        uint32_t rus = (DWT->CYCCNT - rc0) / HX_CYC_PER_US;
 +        if (rus > hx_rd_max) hx_rd_max = rus;
 +      }
-+      if (br == 0) break;
-+      tw = getticks();
-+      sram_writeblock(hx_buf, dst + done, br);
-+      hx_t_write += getticks() - tw;
-+      done += br;
-+      if (br < n) break;
++      if (br) {
++        hx422_lane_wrote(l, br);
++        done = br;
++      }
 +    }
 +
 +    hx_t_total     += getticks() - t0;
@@ -329,24 +430,79 @@ diff --git a/src/main.c b/src/main.c
 +  return (done == 0) ? 1 : 0;
 +}
 +
-+/*  Seam 2: how far the core has read, as the 65816 last published it.  */
++/*  What the arbiter calls "how far the core has read" is now how far STAGE
++ *  TWO has drained the SRAM ring. The arbiter's job shrank to keeping that
++ *  ring full; whether the FPGA has taken the bytes on from there is stage
++ *  2's business and the lane's write pointer handles it.  */
 +static uint32_t hx_stream_read_samples(void *ctx, int chan) {
 +  (void)ctx;
-+  return hx_rd24(HX_RELAY(chan) + 4);
++  if (chan < 0 || chan >= HX422_LANES) return 0;
++  return hx_lane[chan].rd / 2u;
 +}
 +
-+/*  Seam 3: publish how far we have written, for the 65816 to hand on. The
-+ *  sequence goes odd first and even after, so a 65816 read landing mid-write
-+ *  can tell it caught one and come back next frame. A torn 24-bit value that
-+ *  read HIGH would let the core take samples still in flight from the card.
-+ */
++/*  THERE IS NO GUARD ANY MORE, and this is the whole prize of the rework.
++ *
++ *  The lane's write pointer is a by-product of writing it, counted in the
++ *  FPGA, so nothing has to be published and nothing can go wrong on the way.
++ *  What this used to do -- a torn-read sequence protocol over a mailbox in
++ *  snescmd BRAM, relayed by the 65816 once a frame -- produced three
++ *  separate cart bugs: a value that read high let the core take samples
++ *  still in flight, an uninitialised mailbox made fill underflow so the
++ *  arbiter thought the ring was permanently full, and a stale readout sized
++ *  a refill for a stream that had stopped.
++ *
++ *  Kept as a no-op rather than removed from the struct so the arbiter and
++ *  its host tests stay as they are; the field goes when the mailbox does.  */
 +static void hx_stream_publish(void *ctx, int chan, uint32_t written) {
-+  uint16_t base = HX_RELAY(chan);
-+  uint8_t sq = snescmd_readbyte(base + 3);
-+  (void)ctx;
-+  snescmd_writebyte(sq | 1, base + 3);
-+  hx_wr24(written, base);
-+  snescmd_writebyte((sq | 1) + 1, base + 3);
++  (void)ctx; (void)chan; (void)written;
++}
++
++/*  Stage 2: the SRAM ring into the lane, from SysTick.
++ *
++ *  This runs in the ISR and not the game loop because that is the entire
++ *  point. A lane holds 23.2 ms; the game loop's service interval measured
++ *  18.4 ms on the cart and is a property of whatever the game happens to be
++ *  doing, so draining from there leaves no margin and no guarantee. SysTick
++ *  is 10 ms and hardware.
++ *
++ *  Done with ONE burst per lane rather than DMA. The sums: 10 ms of two
++ *  lanes at 44.1 kHz is 1,764 bytes, and STREAM_BURST sends one CS plus
++ *  payload, so at 42 MHz that is ~336 us -- 3.4% of the tick. DMA would
++ *  take it to about nothing but adds a completion interrupt, its own
++ *  wedged-transfer watchdog and a second user of DMA2, and 3.4% does not
++ *  justify that yet. The burst format is already the right shape for DMA
++ *  when it does.
++ *
++ *  SPI1 has two masters now, and hx_spi_lock is what keeps them apart: the
++ *  macros in fpga_spi.h raise it around every FPGA transaction, and this
++ *  returns rather than interleave with one. There is no race in checking it
++ *  -- SysTick PREEMPTS the main loop, so a lock seen clear cannot be taken
++ *  until this returns.  */
++void SysTick_Hook(void) {
++  uint8_t ln;
++
++  if (hx_spi_lock) return;                /* the main loop owns SPI1 */
++
++  for (ln = 0; ln < HX422_LANES; ln++) {
++    Hx422Lane *l = &hx_lane[ln];
++    uint32_t n;
++
++    if (!l->active) continue;
++
++    n = hx422_lane_burst(l, hx_stream_rdpos(ln));
++    if (n == 0) continue;
++
++    /*  No address sent: the FPGA pointer auto-increments, so a burst split
++     *  across ticks continues where the last one stopped. The address was
++     *  set once when the lane opened.  */
++    FPGA_SELECT();
++    FPGA_TX_BYTE(HX_CMD_STREAM_BURST);
++    spi_tx_block(hx422_lane_rptr(l), n);
++    FPGA_TX_SYNC();
++    FPGA_DESELECT();
++
++    hx422_lane_drained(l, n);
++  }
 +}
 +
 +static const Hx422StreamPlat hx_stream_plat = {
@@ -669,6 +825,17 @@ diff --git a/src/main.c b/src/main.c
 +        hx_t_total = 0; hx_t_write = 0; hx_bytes_moved = 0;
 +        hx_loop_reset();
 +
++        /*  A lane per slot, and the write cursor pointed at its base once.
++         *  Opening resets all three counters together, which matters more
++         *  than it looks: an ARM-side counter left over from a previous
++         *  stream would make the ring read as full or the lane as already
++         *  written, and uninitialised state of exactly that shape has cost
++         *  this project four debugging sessions.  */
++        if (slot < HX422_LANES) {
++          hx422_lane_open(&hx_lane[slot], (uint8_t)slot, hx_ring[slot]);
++          hx_stream_set_addr(hx422_lane_addr(&hx_lane[slot]));
++        }
++
 +        rbase  = hx_rd24(HX_S_RBASE);
 +        doff   = hx_rd24(HX_S_DOFF);
 +        dlen   = hx_rd24(HX_S_DLEN);
@@ -717,7 +884,15 @@ diff --git a/src/main.c b/src/main.c
 +     * game left open, and forget the sequence — the next game starts its
 +     * own, and a reconfigured FPGA hands it a zeroed block */
 +    if (hx_fil_open[0] | hx_fil_open[1]) hx_close_all();
-+    if (hx_strm_inited) { hx_stream_closeall(); hx_strm_seq = 0; }
++    if (hx_strm_inited) {
++      uint8_t ln;
++      /*  Stop stage 2 before the core is reconfigured under it: a
++         reconfigured FPGA has zeroed lanes and a zeroed write pointer, so
++         a burst in flight would be writing into a lane nothing is reading
++         and the ARM's idea of the lane would be wrong for ever after.  */
++      for (ln = 0; ln < HX422_LANES; ln++) hx422_lane_close(&hx_lane[ln]);
++      hx_stream_closeall(); hx_strm_seq = 0;
++    }
 +    hx_seq_valid = 0;
 +    return;
 +  }
@@ -848,7 +1023,7 @@ diff --git a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -127,6 +935,7 @@ int main(void) {
+@@ -127,6 +1079,7 @@ int main(void) {
    cic_init(0);
  
    fpga_init();
@@ -856,7 +1031,7 @@ diff --git a/src/main.c b/src/main.c
    firstboot = 1;
    while(1) {
      snes_boot_configured = 0;
-@@ -481,12 +1290,21 @@ int main(void) {
+@@ -481,12 +1434,21 @@ int main(void) {
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

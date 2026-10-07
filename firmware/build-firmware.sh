@@ -54,10 +54,13 @@ echo "=== apply sd2snes-hx422.patch ==="
     git -c core.autocrlf=false apply -v "$(cygpath -m "$here/sd2snes-hx422.patch")" )
 
 echo "=== our own firmware sources into the build tree ==="
-# The stream arbiter is OURS, not a patch against stock, so it is versioned in
-# firmware/audio/ and copied in. Keeping it out of the patch means it can be
-# host-tested (tools/hx422_stream_test.c) without a firmware tree at all.
-cp "$here/audio/hx422_stream.c" "$here/audio/hx422_stream.h" "$out/src/"
+# The stream arbiter and the lane bookkeeping are OURS, not patches against
+# stock, so they are versioned in firmware/audio/ and copied in. Keeping them
+# out of the patch is what lets them be host-tested with no firmware tree at
+# all -- tools/hx422_stream_test.c and tools/hx422_lanes_test.c -- and the
+# failures in both are off-by-ones at a wrap, which cost a cart session each
+# to find on hardware and a second to find on a PC.
+cp "$here/audio/hx422_stream.c" "$here/audio/hx422_stream.h" "$here/audio/hx422_lanes.c" "$here/audio/hx422_lanes.h" "$out/src/"
 
 echo "=== host helpers (bin2c for cfgware, genhdr for the firmware header) ==="
 gcc -O2 -o "$out/utils/bin2c" "$out/utils/bin2c.c"

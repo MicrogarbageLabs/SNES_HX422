@@ -52,10 +52,25 @@ int hx422_stream_start(Hx422StreamArb *a, int slot, int chan,
     Hx422Stream *st;
 
     if (slot < 0 || slot >= HX422_STREAM_MAX) return -1;
-    /*  A power of two is not a style preference: the core wraps the ring with
+    /*  NO LONGER a power of two, and the reason it was one is worth keeping.
+     *  The requirement belonged to the CORE, which wrapped a PSRAM ring by
+     *  mask so it could count absolute samples through it. After the T9
+     *  rework the ring is in ARM SRAM and wraps in software, so the
+     *  constraint went away with the hardware that imposed it -- and
+     *  keeping it would have cost real latency cover: 12 KB a lane is
+     *  139 ms, and rounding down to the nearest power of two is 8 KB and
+     *  93 ms, for nothing.
+     *
+     *  The mask became a modulo below. What remains is the one constraint
+     *  that was always about the arbiter rather than the core: a ring has
+     *  to hold at least two chunks, or a refill can never get ahead of
+     *  playback.
+     *
+     *  (kept, for the record:) a power of two was not a style preference:
+     *  the core wrapped the ring with
      *  a MASK, so any other size reads back at the wrong offsets, silently.  */
-    if (ring_samples == 0 || (ring_samples & (ring_samples - 1))) return -2;
-    if (ring_samples < 2 * (a->chunk_bytes / SBYTES))             return -3;
+    if (ring_samples == 0)                            return -2;
+    if (ring_samples < 2 * (a->chunk_bytes / SBYTES)) return -3;
     if (data_bytes < SBYTES)                                      return -4;
     if (loop_bytes >= data_bytes)                                 return -5;
     /*  An interleave that does not advance would read the same span for ever. */
@@ -139,7 +154,11 @@ int hx422_stream_service(Hx422StreamArb *a) {
      *  same ring, so the core never sees a seam at all.  */
     if (st->file_pos >= st->data_bytes) st->file_pos = st->loop_bytes;
 
-    wpos_samples = st->written & (st->ring_samples - 1);   /* mask: power of two */
+    /*  Modulo, not a mask: the ring no longer has to be a power of two.
+     *  This keeps the clamp below honest about where the ring's end is, so
+     *  a run never straddles it and offload always lands the whole of what
+     *  it was given -- which the accounting after it assumes.  */
+    wpos_samples = st->written % st->ring_samples;
 
     run = umin(a->chunk_bytes, room);
     run = umin(run, (st->ring_samples - wpos_samples) * SBYTES);  /* to the ring's end */
