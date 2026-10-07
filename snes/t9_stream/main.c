@@ -529,7 +529,7 @@ int main(void) {
     /*  These two used to be the PSRAM bounce path's tick split. That path
      *  is gone, so TICK WR would read a flat zero; the space is better
      *  spent on whether stage 2 is alive.  */
-    tm_print(18, 19, "HOOK");
+    tm_print(18, 19, "FSTATE");
     tm_print(18, 20, "DRAIN KB");
     /*  Either side of the subtraction that decides whether stage 2 has
      *  anywhere to put a burst: room is 1024 - (LANEWR - LANERD). This row
@@ -914,10 +914,9 @@ int main(void) {
                  *  so read all three together or none of them.  */
                 blanked_dec5(23, 18, (u16)HX_MIX_POS);
                 blanked_dec5(23, 22, (u16)HX_MIX_DRAIN);
-                blanked_hex16(28, 22, (u16)HX_MIX_FSTATE);
             }
             /*  Stage 2's own counters, which say which END is broken.  */
-            blanked_dec5(27, 19, (u16)perf24(30));
+            blanked_hex16(27, 19, (u16)HX_MIX_FSTATE);
             blanked_dec5(27, 20, (u16)perf24(33));
         }
     }
