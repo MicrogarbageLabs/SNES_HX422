@@ -55,6 +55,16 @@ module hx_stream_cmd (
   input      [23:0] rdpos0,
   input      [23:0] rdpos1,
 
+  // ---- each lane's write position, from hx_stream_buf ---------------
+  //  What the FPGA has actually COMMITTED, as against what the ARM
+  //  believes it sent. Four cart runs were spent inferring this number
+  //  from f_hungry and the queue pointers and it is the only value in the
+  //  path that was never measured, so it is worth a read opcode of its
+  //  own: a gap between this and the ARM's lane_wr means writes are not
+  //  landing, and no gap means the filler's own comparison is at fault.
+  input      [23:0] wrpos0,
+  input      [23:0] wrpos1,
+
   // ---- back to SPI, muxed over mcu_cmd in main.v --------------------
   output     [7:0]  dout,
   output            dout_en
@@ -66,9 +76,13 @@ module hx_stream_cmd (
   assign dout    = dout_r;
   //  Only claim MISO for the three read opcodes, so every other command
   //  on the bus still answers from mcu_cmd exactly as before.
-  assign dout_en = (cmd_data == 8'hd8) | (cmd_data == 8'hd9);
+  assign dout_en = (cmd_data == 8'hd8) | (cmd_data == 8'hd9)
+                 | (cmd_data == 8'hda) | (cmd_data == 8'hdb);
 
-  wire [23:0] rdsel = (cmd_data == 8'hd8) ? rdpos0 : rdpos1;
+  wire [23:0] rdsel = (cmd_data == 8'hd8) ? rdpos0
+                    : (cmd_data == 8'hd9) ? rdpos1
+                    : (cmd_data == 8'hda) ? wrpos0
+                                          : wrpos1;
 
   always @(posedge clk) begin
     //  One-cycle strobes, cleared at the top the way mcu_cmd.v does it so

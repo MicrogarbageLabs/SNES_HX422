@@ -648,6 +648,8 @@ hx_stream_cmd stream_cmd (
   .wdata(STR_WDATA),
   .rdpos0(STR_RD0),
   .rdpos1(STR_RD1),
+  .wrpos0(STR_WR0),
+  .wrpos1(STR_WR1),
   .dout(STR_DOUT),
   .dout_en(STR_DOUT_EN)
 );

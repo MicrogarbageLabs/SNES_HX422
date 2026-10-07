@@ -35,7 +35,7 @@ diff --git a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +56,1066 @@ extern volatile tick_t ticks;
+@@ -54,6 +56,1088 @@ extern volatile tick_t ticks;
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -360,8 +360,10 @@ diff --git a/src/main.c b/src/main.c
 + *  Publishing what was actually read settles it without another guess.  */
 +static uint32_t  hx_dbg_rdpos;
 +static uint32_t  hx_dbg_lanewr;
++static uint32_t  hx_dbg_fpgawr;
 +
 +/*  The stream opcodes hx_stream_cmd.v decodes, beside mcu_cmd's own.  */
++#define HX_CMD_STREAM_WRPOS  0xda
 +#define HX_CMD_STREAM_ADDR   0xd4
 +#define HX_CMD_STREAM_BURST  0xd6
 +#define HX_CMD_STREAM_RDPOS  0xd8      /* +lane */
@@ -374,6 +376,21 @@ diff --git a/src/main.c b/src/main.c
 +  uint32_t v;
 +  FPGA_SELECT();
 +  FPGA_TX_BYTE(HX_CMD_STREAM_RDPOS + lane);
++  v  = (uint32_t)FPGA_RX_BYTE();
++  v |= (uint32_t)FPGA_RX_BYTE() << 8;
++  v |= (uint32_t)FPGA_RX_BYTE() << 16;
++  FPGA_DESELECT();
++  return v;
++}
++
++/*  What the FPGA has actually committed to a lane, as against the lane_wr
++ *  the ARM believes it sent. Identical shape to hx_stream_rdpos, one opcode
++ *  along -- $da and $db rather than $d8 and $d9.  */
++static uint32_t hx_stream_wrpos(uint8_t lane) {
++
++  uint32_t v;
++  FPGA_SELECT();
++  FPGA_TX_BYTE(HX_CMD_STREAM_WRPOS + lane);
 +  v  = (uint32_t)FPGA_RX_BYTE();
 +  v |= (uint32_t)FPGA_RX_BYTE() << 8;
 +  v |= (uint32_t)FPGA_RX_BYTE() << 16;
@@ -536,7 +553,11 @@ diff --git a/src/main.c b/src/main.c
 +
 +    {
 +      uint32_t rp = hx_stream_rdpos(ln);
-+      if (ln == 0) { hx_dbg_rdpos = rp; hx_dbg_lanewr = l->lane_wr; }
++      if (ln == 0) {
++        hx_dbg_rdpos  = rp;
++        hx_dbg_lanewr = l->lane_wr;
++        hx_dbg_fpgawr = hx_stream_wrpos(ln);
++      }
 +      n = hx422_lane_burst(l, rp);
 +    }
 +    if (n == 0) continue;
@@ -1011,6 +1032,7 @@ diff --git a/src/main.c b/src/main.c
 +    hx_wr24(hx_drained >> 10,      HX_PERF_BASE + 33);
 +    hx_wr24(hx_dbg_rdpos,          HX_PERF_BASE + 36);
 +    hx_wr24(hx_dbg_lanewr,         HX_PERF_BASE + 39);
++    hx_wr24(hx_dbg_fpgawr,         HX_PERF_BASE + 42);
 +  }
 +
 +  seq = snescmd_readbyte(HX_CMD_BLOCK + 0);
@@ -1102,7 +1124,7 @@ diff --git a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -127,6 +1189,7 @@ int main(void) {
+@@ -127,6 +1211,7 @@ int main(void) {
    cic_init(0);
  
    fpga_init();
@@ -1110,7 +1132,7 @@ diff --git a/src/main.c b/src/main.c
    firstboot = 1;
    while(1) {
      snes_boot_configured = 0;
-@@ -481,12 +1544,21 @@ int main(void) {
+@@ -481,12 +1566,21 @@ int main(void) {
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

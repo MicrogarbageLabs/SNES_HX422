@@ -31,6 +31,7 @@ module hx_stream_cmd_tb;
   reg  [7:0]  cmd_data = 8'd0, param_data = 8'd0;
   reg  [31:0] byte_cnt = 32'd0;
   reg  [23:0] rdpos0 = 24'd0, rdpos1 = 24'd0;
+  reg  [23:0] wrpos0 = 24'd0, wrpos1 = 24'd0;
 
   wire        set_addr, wr, dout_en;
   wire [11:0] addr;
@@ -49,6 +50,7 @@ module hx_stream_cmd_tb;
     .cmd_data(cmd_data), .param_data(param_data), .spi_byte_cnt(byte_cnt),
     .set_addr(set_addr), .addr(addr), .wr(wr), .wdata(wdata),
     .rdpos0(rdpos0), .rdpos1(rdpos1),
+    .wrpos0(wrpos0), .wrpos1(wrpos1),
     .dout(dout), .dout_en(dout_en)
   );
 
@@ -198,6 +200,34 @@ module hx_stream_cmd_tb;
     spi_param(8'h00);
     check("rdpos lane 1, byte 2", dout, 8'hBB);
     check("the lane 1 opcode claims MISO", dout_en, 1);
+
+    // ---- 5b. and so does the WRITE position, on its own opcodes ------
+    //  All three bytes distinct and non-zero, unlike the rdpos case above
+    //  where lane 0 is AA,00,00 and a byte-order fault would read as a
+    //  pass. This is the number the cart is about to be trusted to report,
+    //  so it gets the test it deserves rather than the one beside it.
+    wrpos0 = 24'h3C2A19;
+    wrpos1 = 24'h7E5D4B;
+
+    spi_start(8'hda);
+    check("wrpos lane 0, low",  dout, 8'h19);
+    check("the wrpos opcode claims MISO", dout_en, 1);
+    spi_param(8'h00);
+    check("wrpos lane 0, mid",  dout, 8'h2A);
+    spi_param(8'h00);
+    check("wrpos lane 0, high", dout, 8'h3C);
+
+    spi_start(8'hdb);
+    check("wrpos lane 1, low",  dout, 8'h4B);
+    spi_param(8'h00);
+    check("wrpos lane 1, mid",  dout, 8'h5D);
+    spi_param(8'h00);
+    check("wrpos lane 1, high", dout, 8'h7E);
+
+    //  and the read opcodes must still answer their own lanes, not be
+    //  shadowed by the two new ones sharing the mux
+    spi_start(8'hd8);
+    check("rdpos still answers after wrpos exists", dout, 8'hAA);
 
     // ---- 6. a write opcode must NOT claim MISO -----------------------
     //  Otherwise every other command on the bus answers from the wrong

@@ -565,7 +565,16 @@ int main(void) {
      *  channel the filler visited, not the selected one. 0x11 last run was
      *  channel 1, yield open, not hungry.  */
     tm_print(18, 18, "POS");
-    tm_print(18, 22, "DRN");
+    /*  The comparison this whole hunt turns on, finally side by side:
+     *  LANEWR is what the ARM believes it sent, FPGAWR is what the FPGA
+     *  actually committed to the lane. A gap means writes are not landing;
+     *  no gap means the filler's own f_wahead comparison is at fault, and
+     *  those two need completely different fixes.
+     *
+     *  DRN gave up this row because POS == DRN is settled -- the queue is
+     *  empty and the filler is starved, which is why f_hungry reads clear
+     *  in FSTATE with a yield window that is plainly opening.  */
+    tm_print(18, 22, "FPGAWR");
     tm_print(18, 21, "LANERD");
     tm_print(18, 23, "LANEWR");
 
@@ -913,7 +922,7 @@ int main(void) {
                  *  visited (hx_audio.v:934). FSTATE's top nibble says which,
                  *  so read all three together or none of them.  */
                 blanked_dec5(23, 18, (u16)HX_MIX_POS);
-                blanked_dec5(23, 22, (u16)HX_MIX_DRAIN);
+                blanked_dec6(25, 22, perf24(42));
             }
             /*  Stage 2's own counters, which say which END is broken.  */
             blanked_hex16(27, 19, (u16)HX_MIX_FSTATE);
