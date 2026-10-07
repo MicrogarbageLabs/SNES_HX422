@@ -35,7 +35,7 @@ diff --git a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +56,1010 @@ extern volatile tick_t ticks;
+@@ -54,6 +56,1030 @@ extern volatile tick_t ticks;
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -328,6 +328,22 @@ diff --git a/src/main.c b/src/main.c
 + *  reads permanently full or permanently empty.  */
 +static uint8_t   hx_chan_lane[16];
 +
++/*  Stage 2's vital signs, because RDPOS at zero on the cart does not say
++ *  WHICH end is broken: a lane that is never written and a filler that
++ *  never reads one look identical from the 65816.
++ *
++ *    hx_hook_runs  SysTick_Hook calls that got past the chip-select check
++ *    hx_drained    bytes stage 2 has actually put into a lane
++ *
++ *  Between them and KB-off-card they separate every case: no hook runs
++ *  means the hook is not called or CS reads busy for ever; hook runs with
++ *  nothing drained means the burst computes zero, so the ring is empty or
++ *  the lane reads full; both climbing with RDPOS still zero means the
++ *  filler is not reading the lane at all, which would be the voice setup
++ *  and not the firmware.  */
++static uint32_t  hx_hook_runs;
++static uint32_t  hx_drained;
++
 +/*  The stream opcodes hx_stream_cmd.v decodes, beside mcu_cmd's own.  */
 +#define HX_CMD_STREAM_ADDR   0xd4
 +#define HX_CMD_STREAM_BURST  0xd6
@@ -484,6 +500,7 @@ diff --git a/src/main.c b/src/main.c
 +  uint8_t ln;
 +
 +  if (HX_SPI_BUSY()) return;              /* the main loop owns SPI1 */
++  hx_hook_runs++;
 +
 +  for (ln = 0; ln < HX422_LANES; ln++) {
 +    Hx422Lane *l = &hx_lane[ln];
@@ -504,6 +521,7 @@ diff --git a/src/main.c b/src/main.c
 +    FPGA_DESELECT();
 +
 +    hx422_lane_drained(l, n);
++    hx_drained += n;
 +  }
 +}
 +
@@ -955,6 +973,8 @@ diff --git a/src/main.c b/src/main.c
 +    hx_wr24(hx_lp_over23,  HX_PERF_BASE + 21);
 +    hx_wr24(hx_open_max,   HX_PERF_BASE + 24);
 +    hx_wr24(hx_cold_max,   HX_PERF_BASE + 27);
++    hx_wr24(hx_hook_runs,          HX_PERF_BASE + 30);
++    hx_wr24(hx_drained >> 10,      HX_PERF_BASE + 33);
 +  }
 +
 +  seq = snescmd_readbyte(HX_CMD_BLOCK + 0);
@@ -1046,7 +1066,7 @@ diff --git a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -127,6 +1133,7 @@ int main(void) {
+@@ -127,6 +1153,7 @@ int main(void) {
    cic_init(0);
  
    fpga_init();
@@ -1054,7 +1074,7 @@ diff --git a/src/main.c b/src/main.c
    firstboot = 1;
    while(1) {
      snes_boot_configured = 0;
-@@ -481,12 +1488,21 @@ int main(void) {
+@@ -481,12 +1508,21 @@ int main(void) {
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

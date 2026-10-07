@@ -526,8 +526,11 @@ int main(void) {
     tm_print(1, 16, "A 2 LANES Y 1 MONO SEL=HUSH");
     tm_print(1, 17, "L INTRO+LOOP  B STOP FIRST");
     tm_print(1, 23, "LOAD ST");
-    tm_print(18, 19, "TICK TOT");
-    tm_print(18, 20, "TICK WR");
+    /*  These two used to be the PSRAM bounce path's tick split. That path
+     *  is gone, so TICK WR would read a flat zero; the space is better
+     *  spent on whether stage 2 is alive.  */
+    tm_print(18, 19, "HOOK");
+    tm_print(18, 20, "DRAIN KB");
     tm_print(18, 21, "KB MOVED");
 
     /*  How long the ARM goes between servicing the stream path, which is
@@ -818,8 +821,6 @@ int main(void) {
             blanked_hex16(15, 15, hx_music_done() ? hx_music_status : 0xFFFF);
 
             blanked_hex16(13, 23, load_st);
-            blanked_hex16(27, 19, (u16)((u32)HX_PERF[0] | ((u32)HX_PERF[1] << 8)));
-            blanked_hex16(27, 20, (u16)((u32)HX_PERF[2] | ((u32)HX_PERF[3] << 8)));
             blanked_hex16(27, 21, (u16)((u32)HX_PERF[4] | ((u32)HX_PERF[5] << 8)));
 
             /*  Deliberately not inside the `streaming` gate: the idle
@@ -861,7 +862,19 @@ int main(void) {
              *  is reading; if RDPOS climbs and KB does not, the filler is
              *  running on stale lane contents.  */
             blanked_dec5(13, 21, (u16)kb_moved());
-            blanked_hex16(13, 22, HX_MIX_RDPOS_L | (HX_MIX_RDPOS_M << 8));
+            /*  Select the channel first. $3C60 reports whichever channel
+             *  $3C41 last named, and in two-lane mode that is channel 1 --
+             *  so this read was not showing channel 0 at all. Selecting
+             *  also invalidates the readout until the filler next passes,
+             *  which is why the valid bit is polled.  */
+            HX_MIX_CHSEL = 0;
+            {   u16 spin = 0;
+                while (!(HX_MIX_RDVALID & 1) && ++spin < 2000) { }
+                blanked_hex16(13, 22, HX_MIX_RDPOS_L | (HX_MIX_RDPOS_M << 8));
+            }
+            /*  Stage 2's own counters, which say which END is broken.  */
+            blanked_dec5(26, 19, (u16)perf24(30));
+            blanked_dec5(26, 20, (u16)perf24(33));
         }
     }
     return 0;
