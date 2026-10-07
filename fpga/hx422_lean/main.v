@@ -171,7 +171,19 @@ end
 // ---- SPI + MCU command interface -------------------------------------------
 wire [7:0]  spi_cmd_data;
 wire [7:0]  spi_param_data;
-wire [7:0]  spi_input_data;
+//  What the ARM reads back over SPI. mcu_cmd answers everything except the
+//  stream read-position opcodes, which hx_stream_cmd claims by raising
+//  dout_en -- so mcu_cmd stays untouched and every stock command still
+//  answers exactly as before.
+//
+//  Declared here rather than beside the stream block below, because
+//  Verilog-2001 has no forward references and that block is 400 lines
+//  further down. The instantiation stays with the rest of the stream
+//  wiring; only these four names have to come first.
+wire [7:0]  spi_input_data_mcu;
+wire  [7:0] STR_DOUT;
+wire        STR_DOUT_EN;
+wire [7:0]  spi_input_data = STR_DOUT_EN ? STR_DOUT : spi_input_data_mcu;
 wire [31:0] spi_byte_cnt;
 wire [2:0]  spi_bit_cnt;
 
@@ -215,7 +227,7 @@ mcu_cmd snes_mcu_cmd(
   .mcu_data_out(MCU_DOUT),
   .spi_byte_cnt(spi_byte_cnt),
   .spi_bit_cnt(spi_bit_cnt),
-  .spi_data_out(spi_input_data),
+  .spi_data_out(spi_input_data_mcu),
   .addr_out(MCU_ADDR),
   .SD_DMA_EN(SD_DMA_EN),
   .SD_DMA_STATUS(SD_DMA_STATUS),
@@ -604,6 +616,56 @@ wire       FILL_REQ, FILL_WE, FILL_ACK;
 wire [23:0] FILL_ADDR;
 wire [15:0] FILL_WDATA, FILL_RDATA;
 
+// ---- the stream lanes (T9) ---------------------------------------------------
+//  Two 1,024-sample lanes of 16-bit audio that the ARM fills over SPI and the
+//  queue filler reads. PSRAM is not involved: a PSRAM write costs an
+//  arbitration round trip per byte, and the bounce path measured 150 KB/s
+//  against the 176.4 two full-rate lanes need. A block RAM write has no
+//  handshake at all. See docs/t9-rework.md.
+wire        STR_LANE;
+wire  [9:0] STR_OFF;
+wire [15:0] STR_DATA;
+wire [23:0] STR_WR0, STR_WR1, STR_RD0, STR_RD1;
+
+wire        STR_SET, STR_WR;
+wire [11:0] STR_ADDR;
+wire  [7:0] STR_WDATA;
+
+//  Decodes $d4-$d6 and $d8-$d9 beside mcu_cmd's casex rather than inside it:
+//  that block carries every stock command the firmware depends on, and this
+//  keeps the stream work out of it entirely.
+hx_stream_cmd stream_cmd (
+  .clk(CLK2),
+  .rst(1'b0),
+  .cmd_ready(spi_cmd_ready),
+  .param_ready(spi_param_ready),
+  .cmd_data(spi_cmd_data),
+  .param_data(spi_param_data),
+  .spi_byte_cnt(spi_byte_cnt),
+  .set_addr(STR_SET),
+  .addr(STR_ADDR),
+  .wr(STR_WR),
+  .wdata(STR_WDATA),
+  .rdpos0(STR_RD0),
+  .rdpos1(STR_RD1),
+  .dout(STR_DOUT),
+  .dout_en(STR_DOUT_EN)
+);
+
+hx_stream_buf stream_buf (
+  .clk(CLK2),
+  .rst(1'b0),
+  .mcu_set_addr(STR_SET),
+  .mcu_addr(STR_ADDR),
+  .mcu_wr(STR_WR),
+  .mcu_data(STR_WDATA),
+  .f_lane(STR_LANE),
+  .f_off(STR_OFF),
+  .f_data(STR_DATA),
+  .wr_pos0(STR_WR0),
+  .wr_pos1(STR_WR1)
+);
+
 hx_audio #(.N(16), .CHW(4)) audio (
   .clk(CLK2),
   .addr_q(ADDR_q),
@@ -619,6 +681,13 @@ hx_audio #(.N(16), .CHW(4)) audio (
   .psram_wdata(FILL_WDATA),
   .psram_rdata(FILL_RDATA),
   .psram_ack(FILL_ACK),
+  .str_lane(STR_LANE),
+  .str_off(STR_OFF),
+  .str_data(STR_DATA),
+  .str_wrpos0(STR_WR0),
+  .str_wrpos1(STR_WR1),
+  .str_rdpos0(STR_RD0),
+  .str_rdpos1(STR_RD1),
   .sample_req(SAMPLE_REQ),
   .mix_en(MIX_EN),
   .mix_l(MIX_L),

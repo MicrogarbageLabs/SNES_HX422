@@ -93,6 +93,13 @@ module hx_audio #(
   input      [15:0] str_data,
   input      [23:0] str_wrpos0,
   input      [23:0] str_wrpos1,
+  //  How far the filler has consumed each lane, in samples, absolute and
+  //  ever-increasing -- the mirror of wr_pos, and what the ARM subtracts
+  //  from its own write count to see how much room is free. Per LANE and
+  //  not per channel, because the ARM fills lanes and knows nothing about
+  //  which channel is playing one.
+  output reg [23:0] str_rdpos0,
+  output reg [23:0] str_rdpos1,
 
   // ---- the console has been reset, or has no clock ----
   //  Audio is the one engine that keeps running with nobody driving it, so
@@ -691,6 +698,14 @@ module hx_audio #(
   //  LANE NUMBER in its low two bits instead of an address -- there is no
   //  address to carry, because the lane is the address.
   wire       f_bram = f_flg_q[3];
+  //  A registered copy of the lane, taken in F_SYNC beside f_flg_q. NOT
+  //  f_cur_src[0] directly: that is a slice of the segment RAM's output, and
+  //  using it to select f_wrpos put the RAM read into f_src_left, then
+  //  f_hungry, then the next-state decision -- which missed 96 MHz by
+  //  0.494 ns. The same shape that has failed here three times before, and
+  //  the same remedy each time: a register one state earlier, so the
+  //  comparison starts from a plain flop. f_len_q exists for exactly this.
+  reg        f_lane_q = 1'b0;
   reg [13:0] f_base, f_mask;
   reg  [5:0] f_burst;
   reg        f_abort;                       // a trigger landed on this channel
@@ -717,7 +732,7 @@ module hx_audio #(
   wire        f_gahead = (f_gdist != 24'd0) & ~f_gdist[23];
   wire        f_guarded = (fch < 4) & guard_en[fch[1:0]];
 
-  wire [23:0] f_wrpos = f_cur_src[0] ? str_wrpos1 : str_wrpos0;
+  wire [23:0] f_wrpos = f_lane_q ? str_wrpos1 : str_wrpos0;
 
   //  The same distance test the guard uses, and for the same reason: both
   //  counters wrap at 24 bits, so a plain "<" reads backwards the moment
@@ -751,7 +766,7 @@ module hx_audio #(
   //  The lane is the segment's src, and the offset is the same f_rdoff the
   //  PSRAM path uses -- a lane is a ring of 1,024 samples, so the ring mask
   //  does the wrapping and this is just its low bits.
-  assign str_lane = f_cur_src[0];
+  assign str_lane = f_lane_q;
   assign str_off  = f_rdoff[9:0];
 
   //  A block RAM read answers in a cycle, so it needs a handshake rather
@@ -761,6 +776,14 @@ module hx_audio #(
   //  three cycles a sample is 32M samples a second at 96 MHz against the
   //  176,400 four full-rate lanes need, so the headroom is 180x and the
   //  simpler handshake is worth more than the cycle.
+  //  Defined from the start, not left to a reset: an output reg that comes
+  //  up X has already cost this project four debugging sessions, the most
+  //  recent being wr_pos in hx_stream_buf two commits ago.
+  initial begin
+    str_rdpos0 = 24'd0;
+    str_rdpos1 = 24'd0;
+  end
+
   reg bram_wait = 1'b0;
   always @(posedge clk)
     bram_wait <= (fst == F_REQ) & f_bram & ~bram_wait;
@@ -837,6 +860,7 @@ module hx_audio #(
         f_endcand  <= f_pos - f_off + f_len_q;
         f_ringmask <= f_len_q - 24'd1;
         f_flg_q   <= f_cur_flg;
+        f_lane_q  <= f_cur_src[0];
         //  Only once the mixer is known to be inside THIS span. Between a
         //  start being issued and the mixer priming, the drain pointer still
         //  reads the previous sound's position -- past the end -- and this
@@ -920,6 +944,14 @@ module hx_audio #(
                fp_ram[fch] <= f_pos + 24'd1;
                f_pos       <= f_pos + 24'd1;
                f_off       <= f_off + 24'd1;
+               //  Published where the sample actually lands, so it can
+               //  never claim to have consumed something it has not. The
+               //  ARM reads this over SPI; nothing relays it, which is the
+               //  whole reason the old mailbox is going away.
+               if (f_bram) begin
+                 if (f_lane_q) str_rdpos1 <= f_off + 24'd1;
+                 else          str_rdpos0 <= f_off + 24'd1;
+               end
                accesses    <= accesses + 16'd1;
                f_burst     <= f_burst - 6'd1;
                if (f_lead[fch] != 3'd7) f_lead[fch] <= f_lead[fch] + 3'd1;
