@@ -84,6 +84,18 @@ module hx_audio #(
   // ---- the 65816 has parked: PSRAM is free (hx_sys $3C02) ----
   input             yield,
 
+  //  ---- the stream lanes (hx_stream_buf) ----
+  //  One read address out, one sample back, and each lane's write position
+  //  so the filler can see how far the ARM has got. No arbitration: the
+  //  lanes are block RAM with the filler on its own port.
+  output      [1:0] str_lane,
+  output      [9:0] str_off,
+  input      [15:0] str_data,
+  input      [23:0] str_wrpos0,
+  input      [23:0] str_wrpos1,
+  input      [23:0] str_wrpos2,
+  input      [23:0] str_wrpos3,
+
   // ---- the console has been reset, or has no clock ----
   //  Audio is the one engine that keeps running with nobody driving it, so
   //  it is the one that has to be silenced here. Without this a voice from
@@ -166,7 +178,13 @@ module hx_audio #(
   //  into logic -- the mistake that cost the core its fit when the scratch
   //  RAM did it during bring-up.
   //
-  //  Flags are bit0 ring, bit1 more, bit2 loop.
+  //  Flags are bit0 ring, bit1 more, bit2 loop, bit3 source-is-stream-BRAM.
+  //
+  //  Bit 3 is what makes the head/body seam free. A streamed voice is
+  //  segment 0 in PSRAM (the primed head, covering the ARM's cold start)
+  //  and segment 1 in a stream lane, and because the source is chosen PER
+  //  SEGMENT the filler crosses that seam on the same chain logic it
+  //  already uses. Nothing special happens at the join.
   //
   //  Two ways to repeat, because they serve different things. A RING is
   //  filled by the ARM and wraps by MASK, so its length must be a power of
@@ -175,7 +193,7 @@ module hx_audio #(
   //  resident in PSRAM with nobody filling it, so it needs no guard and can
   //  wrap by comparison at any length. Requiring a musical loop body to be
   //  65,536 samples long to satisfy a mask would be absurd.
-  localparam integer FS_W = 51;                      // 3 flag + 24 len + 24 src
+  localparam integer FS_W = 52;                      // 4 flag + 24 len + 24 src
   reg [FS_W-1:0] fs_ram [0:N*4-1];
   reg [FS_W-1:0] fs_q;                               // its registered output
   reg  [1:0] fg_ram [0:N-1];                         // current segment per channel
@@ -488,7 +506,8 @@ module hx_audio #(
                 trig_ch  <= r_chsel;
                 trig_on  <= din[0];
                 fs_ram[{r_chsel, r_segsel}] <=
-                    {{s_flags[6], s_flags[5], s_flags[4]}, f_len, f_src};
+                    {{s_flags[7], s_flags[6], s_flags[5], s_flags[4]},
+                     f_len, f_src};
                 st_flags[r_chsel] <= s_flags[1:0];
                 if (!din[0]) begin
                   cfg_field_r <= 3'd2;
@@ -628,7 +647,7 @@ module hx_audio #(
   //  combinational off a registered value exactly as it was.
   wire [23:0] f_cur_src = fs_q[23:0];
   wire [23:0] f_cur_len = fs_q[47:24];
-  wire  [2:0] f_cur_flg = fs_q[50:48];    // bit0 ring, bit1 more, bit2 loop
+  wire  [3:0] f_cur_flg = fs_q[51:48];    // ring, more, loop, bram
   reg [23:0] f_end;                         // queue position where the source ran out
   //  Where this segment WILL run out, worked out a state early. The filler
   //  writes queue slot f_pos for source offset f_off, so (f_pos - f_off) is
@@ -666,10 +685,14 @@ module hx_audio #(
   reg [23:0] f_guard;                       // this channel's guard, held for the visit
   reg [23:0] f_del;                         // fd_ram[fch], held for this visit
   reg  [1:0] f_seg;                         // this channel's segment, registered
-  reg  [2:0] f_flg_q;
+  reg  [3:0] f_flg_q;
   wire       f_ring = f_flg_q[0];
   wire       f_more = f_flg_q[1];
   wire       f_loop = f_flg_q[2];
+  //  A stream lane rather than PSRAM. For such a segment `src` carries the
+  //  LANE NUMBER in its low two bits instead of an address -- there is no
+  //  address to carry, because the lane is the address.
+  wire       f_bram = f_flg_q[3];
   reg [13:0] f_base, f_mask;
   reg  [5:0] f_burst;
   reg        f_abort;                       // a trigger landed on this channel
@@ -695,18 +718,62 @@ module hx_audio #(
   wire [23:0] f_gdist  = f_guard - f_off;
   wire        f_gahead = (f_gdist != 24'd0) & ~f_gdist[23];
   wire        f_guarded = (fch < 4) & guard_en[fch[1:0]];
-  wire        f_src_left = f_ring ? (~f_guarded | f_gahead)
+
+  wire [23:0] f_wrpos = (f_cur_src[1:0] == 2'd0) ? str_wrpos0
+                      : (f_cur_src[1:0] == 2'd1) ? str_wrpos1
+                      : (f_cur_src[1:0] == 2'd2) ? str_wrpos2
+                      :                            str_wrpos3;
+
+  //  The same distance test the guard uses, and for the same reason: both
+  //  counters wrap at 24 bits, so a plain "<" reads backwards the moment
+  //  the writer wraps and the reader has not. What changed is where the
+  //  number comes from -- the hardware write pointer in its own clock
+  //  domain, rather than a value the ARM published through the 65816.
+  //  There is nothing left to tear, lag, or come up uninitialised.
+  wire [23:0] f_wdist  = f_wrpos - f_off;
+  wire        f_wahead = (f_wdist != 24'd0) & ~f_wdist[23];
+
+  //  A BRAM lane is bounded by the hardware write pointer, always -- there
+  //  is no unguarded case for it, because the pointer exists whether or not
+  //  anyone armed anything. That is the whole gain over the guard: a lane
+  //  with nothing written reads as empty rather than as willing.
+  wire        f_src_left = f_bram ? f_wahead
+                         : f_ring ? (~f_guarded | f_gahead)
                          : f_loop ? 1'b1
                                   : (f_off < f_len_q);
   wire        f_hungry = f_play[fch] & f_src_left & (f_room < f_depth);
 
-  assign psram_req   = (fst == F_REQ) & yield;
+  //  A BRAM segment never asks PSRAM for anything, so the arbiter never
+  //  sees it and the 65816 is never held up by it.
+  assign psram_req   = (fst == F_REQ) & yield & ~f_bram;
   assign psram_we    = 1'b0;
   //  A ring reads at its offset modulo the ring size; a linear segment
   //  reads straight through. f_off counts absolute samples either way.
   wire [23:0] f_rdoff = f_ring ? (f_off & f_ringmask) : f_off;
   assign psram_addr  = f_cur_src + {f_rdoff[22:0], 1'b0};
   assign psram_wdata = 16'd0;
+
+  //  The lane is the segment's src, and the offset is the same f_rdoff the
+  //  PSRAM path uses -- a lane is a ring of 1,024 samples, so the ring mask
+  //  does the wrapping and this is just its low bits.
+  assign str_lane = f_cur_src[1:0];
+  assign str_off  = f_rdoff[9:0];
+
+  //  A block RAM read answers in a cycle, so it needs a handshake rather
+  //  than an arbiter. One wait state: the address is presented in the first
+  //  cycle of F_REQ and hx_stream_buf registers its output, so the sample
+  //  is valid in the second. Deliberately not optimised to one cycle --
+  //  three cycles a sample is 32M samples a second at 96 MHz against the
+  //  176,400 four full-rate lanes need, so the headroom is 180x and the
+  //  simpler handshake is worth more than the cycle.
+  reg bram_wait = 1'b0;
+  always @(posedge clk)
+    bram_wait <= (fst == F_REQ) & f_bram & ~bram_wait;
+
+  //  One pair of names for both sources, so the fetch state below does not
+  //  have to know which one it is reading.
+  wire        fetch_ack  = f_bram ? bram_wait  : psram_ack;
+  wire [15:0] fetch_data = f_bram ? str_data   : psram_rdata;
 
   always @(posedge clk) begin
     case (fst)
@@ -853,8 +920,8 @@ module hx_audio #(
         fst <= (f_hungry & yield & ~f_abort) ? F_REQ : F_NEXT;
       end
 
-      F_REQ: if (psram_ack) begin
-               q_ram[f_base + (f_pos[13:0] & f_mask)] <= psram_rdata;
+      F_REQ: if (fetch_ack) begin
+               q_ram[f_base + (f_pos[13:0] & f_mask)] <= fetch_data;
                fp_ram[fch] <= f_pos + 24'd1;
                f_pos       <= f_pos + 24'd1;
                f_off       <= f_off + 24'd1;
@@ -890,7 +957,7 @@ module hx_audio #(
                  end
                end
                fst         <= F_WR;
-             end else if (~yield) begin
+             end else if (~yield & ~f_bram) begin
                fst <= F_NEXT;            // the window closed mid-access
              end
 

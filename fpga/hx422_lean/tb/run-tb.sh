@@ -18,7 +18,7 @@ srcs_for() {
   case $1 in
     eng_psram)  echo "../hx_engine.v ../hx_eng_psram.v" ;;
     stream_cmd) echo "../hx_stream_cmd.v ../hx_stream_buf.v" ;;
-    audio)     echo "../hx_audio.v ../hx_psram_arb.v ../hx_eng_psram.v ../../cores/mixer/hx_mixer_bram.v ../../cores/mixer/hx_produce.v ../../cores/mixer/hx_cubic.v ../../cores/mixer/hx_lerp.v ../../cores/mixer/hx_scale.v ../../cores/mixer/hx_finalize.v" ;;
+    audio)     echo "../hx_audio.v ../hx_stream_buf.v ../hx_psram_arb.v ../hx_eng_psram.v ../../cores/mixer/hx_mixer_bram.v ../../cores/mixer/hx_produce.v ../../cores/mixer/hx_cubic.v ../../cores/mixer/hx_lerp.v ../../cores/mixer/hx_scale.v ../../cores/mixer/hx_finalize.v" ;;
     *)         echo "../hx_$1.v" ;;
   esac
 }
@@ -141,7 +141,7 @@ mutant_dac() {
 
 # The audio bench spans several files, so its mutants name the file to edit.
 # Same three checks: the edit must change it, it must build, it must fail.
-AUD_SRC="../hx_audio.v ../hx_psram_arb.v ../hx_eng_psram.v ../../cores/mixer/hx_mixer_bram.v ../../cores/mixer/hx_produce.v ../../cores/mixer/hx_cubic.v ../../cores/mixer/hx_lerp.v ../../cores/mixer/hx_scale.v ../../cores/mixer/hx_finalize.v"
+AUD_SRC="../hx_audio.v ../hx_stream_buf.v ../hx_psram_arb.v ../hx_eng_psram.v ../../cores/mixer/hx_mixer_bram.v ../../cores/mixer/hx_produce.v ../../cores/mixer/hx_cubic.v ../../cores/mixer/hx_lerp.v ../../cores/mixer/hx_scale.v ../../cores/mixer/hx_finalize.v"
 mutant_audio() {
   file=$1; what=$2; edit=$3
   want_mutant "$what" || return 0
@@ -214,6 +214,51 @@ mutant_audio ../hx_audio.v "the seam does not move the segment base"   "s/      
 mutant_audio ../hx_audio.v "a ring reads straight through instead of wrapping"   "s/wire \[23:0\] f_rdoff = f_ring ? (f_off \& f_ringmask) : f_off;/wire [23:0] f_rdoff = f_off;/"
 mutant_audio ../hx_audio.v "the end point is the fill position, not the segment end"   "s/        f_endcand  <= f_pos - f_off + f_len_q;/        f_endcand  <= f_pos;/"
 mutant_audio ../hx_audio.v "every segment reads as segment zero"   "s/fs_q       <= fs_ram\[{fch, f_seg}\];/fs_q       <= fs_ram[{fch, 2'd0}];/"
+#  ---- the stream lanes in the filler (T9 step 3) ----
+#  One per change, and each one targets a DIFFERENT mistake rather than
+#  three ways of spelling the same one.
+
+#  The source select itself. Without it a streamed voice reads PSRAM at
+#  whatever its src happens to be -- which for a lane is 0, 1, 2 or 3, so
+#  it would read the very start of PSRAM and sound like something.
+mutant_audio ../hx_audio.v "a lane segment is read from PSRAM instead"   "s/wire \[15:0\] fetch_data = f_bram ? str_data   : psram_rdata;/wire [15:0] fetch_data = psram_rdata;/"
+
+#  The source is chosen PER SEGMENT, which is what makes the head-to-lane
+#  seam free. Per CHANNEL instead would read the head out of the lane.
+mutant_audio ../hx_audio.v "the lane is read at the wrong offset"   "s/assign str_off  = f_rdoff\[9:0\];/assign str_off  = f_off[9:0];/"
+
+#  The lane number comes from the segment's src. Hard-wiring it to lane 0
+#  passes anything that only ever uses lane 0, which is why section 3h
+#  puts its body in lane 3.
+mutant_audio ../hx_audio.v "every lane segment reads lane zero"   "s/assign str_lane = f_cur_src\[1:0\];/assign str_lane = 2'd0;/"
+
+#  The write-pointer limit, replacing the guard. Without it the filler runs
+#  past what the ARM has written -- the fault the old unarmed guard had,
+#  where no limit read as no limit rather than as empty.
+mutant_audio ../hx_audio.v "a lane has no write-pointer limit"   "s/  wire        f_src_left = f_bram ? f_wahead/  wire        f_src_left = f_bram ? 1'b1/"
+
+#  NOT A CONTROL, deliberately. The lane limit must be a DISTANCE and not a
+#  comparison -- both counters wrap at 24 bits, so a plain < reads backwards
+#  the moment the writer wraps and the reader has not. It is the same
+#  mistake the guard documents one register along, and the same one I made
+#  in YDUTY on the ROM side.
+#
+#  But it is not reachable from here. The guard's equivalent wrap test works
+#  because the guard is software-set ($3C5A-5C) and can simply be written
+#  near 2^23. A lane's write pointer is hardware: getting f_off there means
+#  8.4 million fetches. Shipping it anyway would add a seventh control that
+#  passes without testing anything, and this suite has already been caught
+#  by two of those.
+#
+#  Left here as the reason the code is written the way it is. If a way to
+#  preset the pointer ever exists, this is the mutation to use:
+#    s/f_wahead = (f_wdist != 24'd0) & ~f_wdist[23];/f_wahead = (f_wrpos > f_off);/
+
+#  A BRAM fetch must not raise a PSRAM request: the arbiter would serve it,
+#  the 65816 would be held up for it, and the whole point of the rework is
+#  that a streamed voice costs PSRAM nothing.
+mutant_audio ../hx_audio.v "a lane fetch still asks PSRAM"   "s/assign psram_req   = (fst == F_REQ) \& yield \& ~f_bram;/assign psram_req   = (fst == F_REQ) \& yield;/"
+
 mutant_audio ../hx_audio.v "the voice cap never refuses anything"   "s/(play_count >= r_maxvoices)/(1'b0)/"
 mutant_audio ../hx_audio.v "a retrigger at the cap is refused as a new voice"   "s/trig_on \& ~f_play\[trig_ch\] \&/trig_on \&/"
 mutant_audio ../hx_audio.v "refused starts are not counted"   "s/      drops <= drops + 16'd1;/      drops <= drops;/"

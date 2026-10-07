@@ -39,13 +39,73 @@ module hx_audio_tb;
   wire       MIX_EN;
   wire signed [15:0] MIX_L, MIX_R;
 
+  //  PSRAM requests raised by the FILLER, counted at the wire. The point
+  //  of the rework is that a streamed voice costs PSRAM nothing, and
+  //  HX_MIX_REQS cannot show that: it counts hungry visits whatever the
+  //  source. Only the request line itself can.
+  integer fill_reqs = 0;
+  always @(posedge clk) if (FILL_REQ) fill_reqs = fill_reqs + 1;
+
+  // ---- the stream lanes, the real module ----
+  //  The filler reads these; the bench writes them through the same byte
+  //  interface hx_stream_cmd drives, so a lane is filled here exactly the
+  //  way the ARM will fill it.
+  wire  [1:0] STR_LANE;
+  wire  [9:0] STR_OFF;
+  wire [15:0] STR_DATA;
+  wire [23:0] STR_WR0, STR_WR1, STR_WR2, STR_WR3;
+
+  reg         sb_set = 1'b0;
+  reg  [12:0] sb_addr = 13'd0;
+  reg         sb_wr = 1'b0;
+  reg  [7:0]  sb_data = 8'd0;
+
+  hx_stream_buf lanes (
+    .clk(clk), .rst(1'b0),
+    .mcu_set_addr(sb_set), .mcu_addr(sb_addr), .mcu_wr(sb_wr), .mcu_data(sb_data),
+    .f_lane(STR_LANE), .f_off(STR_OFF), .f_data(STR_DATA),
+    .wr_pos0(STR_WR0), .wr_pos1(STR_WR1), .wr_pos2(STR_WR2), .wr_pos3(STR_WR3)
+  );
+
   hx_audio #(.N(16), .CHW(4)) dut (
     .clk(clk), .addr_q(addr_q), .wr_end(wr_end), .din(din),
     .areg_hit(areg_hit), .dout(aud_dout), .yield(yield), .snes_dead(snes_dead),
     .psram_req(FILL_REQ), .psram_we(FILL_WE), .psram_addr(FILL_ADDR),
     .psram_wdata(FILL_WDATA), .psram_rdata(FILL_RDATA), .psram_ack(FILL_ACK),
+    .str_lane(STR_LANE), .str_off(STR_OFF), .str_data(STR_DATA),
+    .str_wrpos0(STR_WR0), .str_wrpos1(STR_WR1),
+    .str_wrpos2(STR_WR2), .str_wrpos3(STR_WR3),
     .sample_req(sample_req), .mix_en(MIX_EN), .mix_l(MIX_L), .mix_r(MIX_R)
   );
+
+  //  Fill a lane the way the ARM does: set the byte address once, then
+  //  nothing but data.
+  task lane_write(input [1:0] ln, input [9:0] off, input [15:0] v);
+    begin
+      @(posedge clk); sb_set <= 1'b1; sb_addr <= {ln, off, 1'b0};
+      @(posedge clk); sb_set <= 1'b0;
+      @(posedge clk); sb_wr <= 1'b1; sb_data <= v[7:0];
+      @(posedge clk); sb_data <= v[15:8];
+      @(posedge clk); sb_wr <= 1'b0;
+      @(posedge clk);
+    end
+  endtask
+
+  //  A run of samples into one lane, one address for the whole burst.
+  task lane_fill(input [1:0] ln, input [9:0] off, input integer n,
+                 input [15:0] first);
+    integer j;
+    begin
+      @(posedge clk); sb_set <= 1'b1; sb_addr <= {ln, off, 1'b0};
+      @(posedge clk); sb_set <= 1'b0;
+      for (j = 0; j < n; j = j + 1) begin
+        @(posedge clk); sb_wr <= 1'b1; sb_data <= (first + j[15:0]) & 16'h00FF;
+        @(posedge clk); sb_data <= ((first + j[15:0]) >> 8) & 16'h00FF;
+      end
+      @(posedge clk); sb_wr <= 1'b0;
+      @(posedge clk);
+    end
+  endtask
 
   // ---- the copy engine's port, driven by hand to exercise the arbiter ----
   reg         e_req = 0;
@@ -174,6 +234,7 @@ module hx_audio_tb;
   reg signed [15:0] gl, gr;
   reg [7:0] v, v2;
   reg [15:0] expect_s;
+  integer a_fill;
 
   // Start a voice and run frames until it is audible. The start is deferred
   // in hardware until the queue has samples, so how many frames that takes is
@@ -546,6 +607,175 @@ module hx_audio_tb;
     repeat (200) run_frame(gl, gr);
     check("a wrapped guard reads as behind, not as plenty", gl, 0);
     wr(24'h003C41, 8'd2); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
+    // ---- 3f. a voice plays out of a stream lane -----------------------
+    //  The T9 rework: a streamed voice reads block RAM the ARM fills over
+    //  SPI, with PSRAM out of the path entirely. Flags are BRAM|RING and
+    //  the segment's src carries the LANE rather than an address, because
+    //  a lane has no address -- it is the address.
+    //
+    //  The length is 1,024 so f_ringmask is 1,023, which is what makes the
+    //  offset wrap inside the lane.
+    //
+    //  A descending ramp, because BASE_A ascends: if the filler were still
+    //  reading PSRAM, or reading the wrong lane, the numbers would rise.
+    for (k = 0; k < 64; k = k + 1) lane_write(2'd0, k[9:0], -(k[15:0] + 16'd1));
+
+    wr(24'h003C3F, 8'h00);                     // stop whatever was playing
+    a_fill = fill_reqs;
+    setup_ch(4'd8, 24'd0, 24'd1024, 8'hFF, 8'hFF);   // src = lane 0
+    wr(24'h003C3E, 8'h90);                     // BRAM | RING
+    start_sync;
+
+    bad = 0;
+    if (gl !== -16'sd1) begin
+      $display("FAIL lane first frame: got %0d want -1", gl);
+      bad = bad + 1;
+    end
+    for (k = 1; k < 64; k = k + 1) begin
+      run_frame(gl, gr);
+      expect_s = -(k[15:0] + 16'd1);
+      if (gl !== $signed(expect_s)) begin
+        if (bad < 5) $display("FAIL lane frame %0d: got %0d want %0d",
+                              k, gl, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    check("a voice plays the samples written into a stream lane", bad, 0);
+
+    //  And it did it without ever asking PSRAM. Counted at the request
+    //  line, because HX_MIX_REQS counts hungry visits for either source
+    //  and so cannot tell a lane fetch from a PSRAM one.
+    //
+    //  Measured from BEFORE the voice started: the 64 frames above are the
+    //  window in which a wrongly-gated request would appear, so sampling
+    //  after them would miss exactly the thing being tested.
+    check("a lane voice raises no PSRAM request at all", fill_reqs - a_fill, 0);
+
+    //  ---- a lane may be used as a ring SMALLER than the lane ----
+    //  The offset is f_rdoff, the ring-masked offset, not simply the low
+    //  ten bits of f_off -- and for a full 1,024-sample lane those are the
+    //  same number, so nothing above would notice the difference. A
+    //  512-sample ring inside the lane separates them: it must wrap at
+    //  512 and read sample 0 again, where the low-bits version would run
+    //  on to 512 and read whatever is there.
+    for (k = 0; k < 8; k = k + 1) lane_write(2'd2, k[9:0], 16'h0200 + k[15:0]);
+    for (k = 0; k < 8; k = k + 1) lane_write(2'd2, 10'd512 + k[9:0], 16'h0900 + k[15:0]);
+    //  Fill the rest so the write pointer is well past the wrap.
+    for (k = 8; k < 520; k = k + 1) lane_write(2'd2, k[9:0], 16'h0700);
+
+    wr(24'h003C41, 8'd11);
+    wr(24'h003C30, 8'd2); wr(24'h003C31, 8'h00); wr(24'h003C32, 8'h00);  // lane 2
+    wr(24'h003C33, 8'h00); wr(24'h003C34, 8'h02); wr(24'h003C35, 8'h00);  // 512
+    wr(24'h003C36, 8'h00); wr(24'h003C37, 8'h00);
+    wr(24'h003C38, 8'h00); wr(24'h003C39, 8'h00); wr(24'h003C3A, 8'h01);
+    wr(24'h003C3B, 8'hFF); wr(24'h003C3C, 8'hFF); wr(24'h003C3D, 8'hFF);
+    wr(24'h003C3E, 8'h90);                     // BRAM | RING, 512 long
+    start_sync;
+    //  512 samples in, the ring wraps and sample 0 comes round again.
+    repeat (511) run_frame(gl, gr);
+    run_frame(gl, gr);
+    check("a sub-lane ring wraps at its own length", gl, 16'h0200);
+    wr(24'h003C41, 8'd11); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
+    wr(24'h003C41, 8'd8); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
+    // ---- 3g. the hardware write pointer bounds the lane ---------------
+    //  What replaces the underrun guard. The old one was a number the ARM
+    //  published through the 65816, which could tear, lag, or come up
+    //  holding whatever was in snescmd BRAM -- three separate cart bugs.
+    //  The lane's write pointer is a by-product of writing, in the
+    //  filler's own clock domain, so there is nothing to publish.
+    //
+    //  Crucially an UNWRITTEN lane must read as empty. The guard's
+    //  equivalent case read as *willing*, because an unarmed guard meant
+    //  "no limit" -- and a voice started on an empty ring would then play
+    //  whatever the RAM happened to hold.
+    //  Measured with the ACCESS counter, not the read position. rdpos is
+    //  f_pos - f_del, and the catch-up pins f_pos to the drain whenever a
+    //  channel starves -- which is precisely the condition under test, so
+    //  rdpos runs ahead of what was actually fetched and says nothing
+    //  about it. Accesses count fetches that really happened.
+    //
+    //  And no start_sync here: this voice is MEANT to be silent, so
+    //  waiting for it to become audible would fail by design.
+    setup_ch(4'd9, 24'd1, 24'd1024, 8'hFF, 8'hFF);   // src = lane 1, nothing in it
+    wr(24'h003C3E, 8'h90);
+    wr(24'h003C3F, 8'h01);                     // trigger, and expect silence
+    rd(24'h003C46, v); rd(24'h003C47, v2);
+    a0 = {v2, v};
+    repeat (20) run_frame(gl, gr);
+    check("an unwritten lane plays silence, not stale RAM", gl, 0);
+    rd(24'h003C46, v); rd(24'h003C47, v2);
+    check("and the filler fetched nothing from it", {v2, v} - a0, 0);
+
+    //  Four samples in. It must fetch exactly those four and then stop,
+    //  rather than running on past the pointer into whatever the lane
+    //  holds -- which is the case an unarmed guard used to get wrong by
+    //  reading as "no limit".
+    for (k = 0; k < 4; k = k + 1) lane_write(2'd1, k[9:0], 16'h0100 + k[15:0]);
+    repeat (20) run_frame(gl, gr);
+    rd(24'h003C46, v); rd(24'h003C47, v2);
+    check("it then fetched exactly the four written", {v2, v} - a0, 4);
+
+    repeat (20) run_frame(gl, gr);
+    rd(24'h003C46, v); rd(24'h003C47, v2);
+    check("and stopped at the write pointer", {v2, v} - a0, 4);
+
+    wr(24'h003C41, 8'd9); wr(24'h003C3F, 8'h00);
+    repeat (4) run_frame(gl, gr);
+
+    // ---- 3h. a PSRAM head hands over to a stream lane -----------------
+    //  The shape every streamed voice actually has: segment 0 is the
+    //  primed head in PSRAM, covering the ARM's cold start, and segment 1
+    //  is the lane. The source is chosen PER SEGMENT, so this crosses on
+    //  the same chain logic a resident chain uses and needs no special
+    //  case -- which is the claim being tested.
+    //
+    //  BASE_A ascends and the lane descends, so a sample from the wrong
+    //  side of the seam is a different sign and not merely a different
+    //  number.
+    for (k = 0; k < 64; k = k + 1) lane_write(2'd3, k[9:0], -(k[15:0] + 16'd100));
+
+    wr(24'h003C41, 8'h1A);                     // channel 10, segment 1
+    wr(24'h003C30, 8'd3); wr(24'h003C31, 8'h00); wr(24'h003C32, 8'h00);  // lane 3
+    wr(24'h003C33, 8'h00); wr(24'h003C34, 8'h04); wr(24'h003C35, 8'h00);  // 1024
+    wr(24'h003C3E, 8'h90);                     // BRAM | RING, no MORE
+    wr(24'h003C3F, 8'h02);                     // commit only
+
+    setup_ch(4'd10, BASE_A, 24'd8, 8'hFF, 8'hFF);    // an 8-sample head
+    wr(24'h003C3E, 8'h20);                     // MORE: the lane follows
+    start_sync;
+
+    bad = 0;
+    if (gl !== 16'sd1) begin
+      $display("FAIL head first frame: got %0d want 1", gl);
+      bad = bad + 1;
+    end
+    for (k = 1; k < 8; k = k + 1) begin        // the rest of the head
+      run_frame(gl, gr);
+      expect_s = k[15:0] + 16'd1;
+      if (gl !== $signed(expect_s)) begin
+        if (bad < 5) $display("FAIL head frame %0d: got %0d want %0d",
+                              k, gl, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    for (k = 0; k < 32; k = k + 1) begin       // across the seam, into the lane
+      run_frame(gl, gr);
+      expect_s = -(k[15:0] + 16'd100);
+      if (gl !== $signed(expect_s)) begin
+        if (bad < 5) $display("FAIL body frame %0d: got %0d want %0d",
+                              k, gl, $signed(expect_s));
+        bad = bad + 1;
+      end
+    end
+    check("a PSRAM head hands over to a stream lane with no seam", bad, 0);
+
+    wr(24'h003C41, 8'd10); wr(24'h003C3F, 8'h00);
     repeat (4) run_frame(gl, gr);
 
     // ---- 4. the queue wraps: 512 samples deep, played well past that ----

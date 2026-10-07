@@ -96,6 +96,22 @@ module hx_stream_buf #(
   initial begin
     for (i = 0; i < WORDS; i = i + 1) ram[i] = 16'd0;
     f_q = 16'd0;
+    //  The write positions MUST be initialised here and not left to rst.
+    //  They are assigned only inside the clocked if (rst) / else, so with
+    //  rst tied low they come up X and X + 1 stays X for ever -- the
+    //  filler then reads f_wahead as X, never gets hungry, and a lane
+    //  plays silence with nothing to show why. Found with a probe after
+    //  the lane tests failed while the PSRAM head beside them passed.
+    //
+    //  This is the fourth time uninitialised state has cost this project a
+    //  debugging session: the $2BA0 relay mailbox, .hx_isr_vars escaping
+    //  crt0's .bss clear, and the staged leak across demos. A module
+    //  should not depend on its instantiator remembering to pulse reset,
+    //  so every register here now starts defined.
+    wr_pos0 = 24'd0;
+    wr_pos1 = 24'd0;
+    wr_pos2 = 24'd0;
+    wr_pos3 = 24'd0;
   end
 
   always @(posedge clk) begin
