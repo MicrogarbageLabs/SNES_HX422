@@ -1,6 +1,36 @@
 # T9 rework: streams through BRAM, with the drain off the game loop
 
-Status: **scoped and measured; steps 1-5 and 7 built and ready to run on the cart.** This replaces the streaming half of T9. The
+Status: **steps 1-5 and 7 built; streaming confirmed working on the cart for one
+lane-fill, then stalling. Three cart-only bugs found and fixed so far, below.**
+
+### What the cart found that the bench could not
+
+1. **The SPI guard was the bug, not the path.** `hx_spi_lock` counted
+   `FPGA_SELECT`s, and stock `save_sram()` breaks that invariant two ways: a bare
+   leading `FPGA_DESELECT()` underflowed the unsigned count to 255, and a `SELECT`
+   with an error return before its `DESELECT` would have stuck it high. Replaced by
+   reading the chip select line through `ODR`, which cannot leak and needs no stock
+   code patched.
+
+2. **The RDPOS readout never selected a channel.** `$3C60` reports whichever channel
+   `$3C41` last named, so in two-lane mode it was showing channel 1. The instrument,
+   not the fault -- the second time this project has been misled that way.
+
+3. **The lane write address must be re-sent before every burst.** The FPGA cursor
+   auto-increments but wraps at the end of the *whole buffer*, not at a lane end
+   (`hx_stream_buf.v:146`). So lane 0's second burst landed at byte 2048 -- lane 1's
+   base -- and counted against `wr_pos1`. Lane 0's write pointer then never moved,
+   the filler saw itself level with it, and the voice went quiet after exactly one
+   lane. `LANERD 1024 / LANEWR 2048` named it outright.
+
+   `hx422_lane_addr()` already computed the correctly wrapped address and a host
+   test already asserted it ("after which it wraps to the lane's base"). The gap was
+   that `main.c` never called it per burst -- which no unit test of the helper can
+   catch, and worth remembering as the shape of the next one.
+
+   A later hardening option: wrap `wa` within the lane in the RTL, so a lane can
+   never be written by its neighbour's overrun and the address never needs sending.
+   Deferred because it costs a resynthesis and the firmware fix is complete alone. This replaces the streaming half of T9. The
 core's segment chains, rings, resident loops and the mixer are verified on the cart and are not
 touched.
 

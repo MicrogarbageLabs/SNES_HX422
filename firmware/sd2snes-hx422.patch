@@ -35,7 +35,7 @@ diff --git a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +56,1053 @@ extern volatile tick_t ticks;
+@@ -54,6 +56,1066 @@ extern volatile tick_t ticks;
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -381,9 +381,18 @@ diff --git a/src/main.c b/src/main.c
 +  return v;
 +}
 +
-+/*  Point the lane's write cursor. Only needed when a lane is opened: the
-+ *  FPGA address auto-increments, so a burst split across ticks resumes
-+ *  where the last one stopped without being told again.  */
++/*  Point the lane's write cursor, before every burst.
++ *
++ *  The address does auto-increment, but it wraps at the end of the WHOLE
++ *  buffer rather than at the end of a lane -- hx_stream_buf.v returns wa to
++ *  zero at LANES * LANE_BYTES - 1, and nowhere else. So when lane 0 fills
++ *  its last sample the cursor sits at byte 2048, which is lane 1's base,
++ *  and the next burst for lane 0 lands in lane 1 and counts against
++ *  wr_pos1. Lane 0's write pointer then never moves again, the filler sees
++ *  itself level with it, and the voice goes quiet after exactly one lane --
++ *  which is the stall this fixes.
++ *
++ *  Re-sending it costs three bytes against a burst of hundreds.  */
 +static void hx_stream_set_addr(uint16_t byte_addr) {
 +  FPGA_SELECT();
 +  FPGA_TX_BYTE(HX_CMD_STREAM_ADDR);
@@ -532,9 +541,13 @@ diff --git a/src/main.c b/src/main.c
 +    }
 +    if (n == 0) continue;
 +
-+    /*  No address sent: the FPGA pointer auto-increments, so a burst split
-+     *  across ticks continues where the last one stopped. The address was
-+     *  set once when the lane opened.  */
++    /*  Every burst, not just the first: see hx_stream_set_addr. The clamp
++     *  in hx422_lane_burst stops a burst AT the lane end, which is what
++     *  keeps one lane's data out of the next -- but the cursor is then
++     *  parked on the next lane's base, so the burst after it has to be told
++     *  where to go.  */
++    hx_stream_set_addr(hx422_lane_addr(l));
++
 +    FPGA_SELECT();
 +    FPGA_TX_BYTE(HX_CMD_STREAM_BURST);
 +    spi_tx_block(hx422_lane_rptr(l), n);
@@ -1089,7 +1102,7 @@ diff --git a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -127,6 +1176,7 @@ int main(void) {
+@@ -127,6 +1189,7 @@ int main(void) {
    cic_init(0);
  
    fpga_init();
@@ -1097,7 +1110,7 @@ diff --git a/src/main.c b/src/main.c
    firstboot = 1;
    while(1) {
      snes_boot_configured = 0;
-@@ -481,12 +1531,21 @@ int main(void) {
+@@ -481,12 +1544,21 @@ int main(void) {
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
