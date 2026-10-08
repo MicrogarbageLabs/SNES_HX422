@@ -115,6 +115,12 @@
 /*  A single mono lane, for bisecting. Two tones block-interleaved across
  *  two lanes has four things that can be wrong at once; one contiguous
  *  mono file at half the bandwidth has almost none.  */
+/*  250 ms of primed head: the window the ARM has to open the file and get
+ *  the first bytes into the lane, with the margin a card we have not
+ *  measured might need. See hx_stream_lane_head in hx422.h.  */
+#define HEAD_SAMPLES 11025UL
+#define HEAD_BYTES   (HEAD_SAMPLES * 2UL)
+
 #define MONO_PATH    "t9mono.raw"
 
 /*  A resident loop, for deciding whether the ARM is involved at all.
@@ -450,7 +456,7 @@ int main(void) {
      *  2.8 epochs, so these deltas are 16-bit too.  */
     u16 req_base = 0, acc_base = 0;
     u16 reqd = 0, accd = 0;
-    u32 resident;
+    u32 resident, head0;
     /*  kb_prev is the KB-off-card figure at the last one-second mark. One
      *  counter now, not two: the ARM publishes what it moved in total, so
      *  there is nothing to add up per lane.  */
@@ -658,6 +664,7 @@ int main(void) {
 
     hx_arena_init(&arena, ARENA_BASE, ARENA_SIZE);
     resident = hx_arena_alloc(&arena, RESIDENT_SAMPLES * 2);
+    head0    = hx_arena_alloc(&arena, HEAD_BYTES);
 
     tm_screen_on();
 
@@ -685,15 +692,20 @@ int main(void) {
          *  is 232. The T9 rework removes the question by serving stream
          *  lanes from BRAM, which needs no window at all.  */
         if ((pressed & PAD_Y) && !streaming && !resident_on) {
-            hx_music(0, 0, MONO_PATH, 0UL, LANE_BYTES, 0,
+            /*  Prime the head first, then stream the body from where the
+             *  head ENDS -- passing 0 here would play the first 250 ms
+             *  twice, once from PSRAM and again off the card.  */
+            u16 hst = hx_load(MONO_PATH, head0, HEAD_BYTES);
+            if (hst != 0 && hst != 0x20) { load_st = hst; goto y_done; }
+            hx_music(0, 0, MONO_PATH, HEAD_BYTES, LANE_BYTES - HEAD_BYTES, 0,
                      0UL, 0, 0, 0, 1, 0);
-            /*  Straight to the lane, with no prime. An unwritten lane plays
-             *  silence and the voice starts of its own accord once the ARM
-             *  has put something there -- where the old PSRAM ring
-             *  deadlocked if started empty, because the guard would not let
-             *  the filler fetch and the filler could not satisfy the
-             *  four-sample start. That whole hazard went with the guard.  */
-            hx_stream_lane(0, 0, SND_RATE, 0xFF, 0xFF, 0xFF);
+            /*  Head then lane, as a chain: segment 0 is the 250 ms in
+             *  PSRAM and segment 1 is the lane, so the voice is audible on
+             *  the trigger and the ARM has the head's whole duration to
+             *  open the file and fill. Mode A still starts headless, which
+             *  is the comparison -- the two differ only in this.  */
+            hx_stream_lane_head(0, head0, HEAD_SAMPLES, 0,
+                                SND_RATE, 0xFF, 0xFF, 0xFF);
             streaming  = 1;
             lanes      = 1;
             t_start    = hx_ticks();
@@ -701,6 +713,7 @@ int main(void) {
             burst_done = 0; burst_kbs = 0;
             kb_prev = 0;
             secs = 0; kbs = 0; worst = 0xFFFF;
+        y_done: ;
         }
 
         /*  L: resident loop, no ARM anywhere in the path.  */

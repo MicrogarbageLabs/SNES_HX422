@@ -383,9 +383,31 @@ void hx_stream_lane(u16 ch, u16 lane, u16 rate_hz,
                     u16 vol, u16 pan_l, u16 pan_r);
 
 /*  The same, with a primed head in PSRAM played first. Use this for
- *  anything that has to be audible the instant it is triggered: the head
- *  covers the ARM's cold start, measured at 11.8 ms, which is about 1 KB at
- *  44.1 kHz -- or 601 bytes if the file handle is already open.  */
+ *  anything that has to be audible the instant it is triggered.
+ *
+ *  SIZE IT AT 250 ms -- 11,025 samples, 22,050 bytes at 44.1 kHz.
+ *
+ *  Not the 11.8 ms the cold start measured. That figure came off one
+ *  nearly-new card, read-only and unfragmented, which is close to the BEST
+ *  case rather than a bound: a card that pauses for internal housekeeping
+ *  can take over 100 ms, and nothing in the design gets to find out which
+ *  card it is running on. The head is the only buffer covering that window,
+ *  because the ARM ring starts a stream EMPTY -- its 204 ms protects the
+ *  sustained case and does nothing for the first note.
+ *
+ *  It is also the cheap buffer of the three. 22 KB per cue of 16 MB PSRAM,
+ *  against 22 M9K per lane if the FPGA side were asked for the same 250 ms,
+ *  which cannot be had at all: two lanes would want 44 of the 56 M9K and
+ *  the core already uses 46. The FPGA lane only ever has to cover the
+ *  SERVICE interval, now about 0.3 ms, so its 23 ms is already 75x over.
+ *
+ *  What scales is the number of cues, not the size of one: 22 KB each means
+ *  100 voice lines is 2.2 MB. Music can take a shorter head -- a few ms of
+ *  silence at a track change is inaudible -- so spend the 250 ms on the
+ *  cues that have to be instant.
+ *
+ *  head_len is in SAMPLES. The streamed body must start where the head
+ *  ends, or the head's audio plays twice.  */
 void hx_stream_lane_head(u16 ch, u32 head, u32 head_len, u16 lane,
                          u16 rate_hz, u16 vol, u16 pan_l, u16 pan_r);
 
