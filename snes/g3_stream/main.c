@@ -29,12 +29,10 @@
  *            compare it with the ring byte for byte through the window.
  *            Tells whether the skipping is wrong data in the ring. Use it
  *            within ~20 s of a restart (the frame index wraps at 2^20).
- *            Row 9: VFY (bytes checked / 256), BAD (wrong bytes), AT (the
- *            first wrong frame). Rows 14 and 19: SHIFT -- at four points
- *            across the ring (chunks 0, 8, 16, 24), how many bytes the
- *            ring's data sits from where its index says, found by sliding
- *            32 ring bytes along the file +/-512 bytes, with how many of the
- *            32 matched (20 hex = all). Press A to play again.
+ *            Rows 9, 14 and 19: see verify_ring(). It also checks
+ *            itself: chunk 0 compared twice, and the bytes at the first
+ *            mismatch printed.
+ *            Press A to play again.
  *    L       hold: freeze the readouts (rule the display out)
  *
  *  Diagnostic rows (added after the first cart run: skipping and a
@@ -123,6 +121,8 @@
 
 static volatile u8 *blk;
 u16 last_status, bus_len, buf_min, traffic, traffic_n;
+u16 first_k_set;
+u32 first_ring, first_frame;
 
 static void blanked_print(u16 x, u16 y, const char *t) {
     REG_INIDISP = 0x8F; tm_print(x, y, t); REG_INIDISP = 0x0F;
@@ -286,66 +286,77 @@ static void traffic_test(void) {
     traffic = 1; traffic_n = 0;
 }
 
-static u8 rbuf[32], fbuf[1056];
-
-/* where does stream frame f's data actually sit in the file? */
-static void shift_at(u32 f, u16 x, u16 y) {
-    u32 g = file_frame(f), base, ring_a;
-    u16 k, d, m, best = 0, best_d = 0;
-    base = data_off + g * 4UL - 512UL;
-    load2_to(base, CHECK_BASE, 1056UL);
-    for (k = 0; k < 1056; k++) fbuf[k] = win_byte(CHECK_BASE + k);
+/* Check the ring against the file, and check the check. A single pass came
+ * back with a small BAD but a SHIFT search that matched nothing, which
+ * cannot both describe the same ring -- so this prints what it compares:
+ *   row 9   VFY / BAD / AT     bytes checked, wrong, the first wrong frame
+ *   row 14  R xxxxxxxx F xxxxxxxx   the ring's and the file's 4 bytes there
+ *   row 19  MAP xxxx xxxx      one bit per 2 KB chunk with any wrong byte
+ *                              (chunk 0 = bit 0 of the right-hand word)
+ *           AGAIN xxxx         chunk 0 compared a second time: a different
+ *                              count means the window reads are not stable */
+static u16 chunk_bad(u32 f) {
+    u32 g, n, k, ring_a;
+    u16 bad = 0;
+    g = file_frame(f);
+    n = 512UL;
+    if (g + n > SONG_FRAMES) n = SONG_FRAMES - g;
+    load2_to(data_off + g * 4UL, CHECK_BASE, n * 4UL);
+    if (n < 512UL) load2_to(data_off + LOOP_FRAMES * 4UL, CHECK_BASE + n * 4UL, (512UL - n) * 4UL);
     ring_a = RING_BASE + ((f & 16383UL) * 4UL);
-    for (k = 0; k < 32; k++) rbuf[k] = win_byte(ring_a + k);
-    for (d = 0; d <= 1024; d++) {
-        m = 0;
-        for (k = 0; k < 32; k++) if (rbuf[k] == fbuf[d + k]) m++;
-        if (m > best) { best = m; best_d = d; }
+    for (k = 0; k < 2048UL; k++) {
+        if (win_byte(ring_a + k) != win_byte(CHECK_BASE + k)) {
+            if (!first_k_set) {
+                first_k_set = 1;
+                first_ring = ring_a + (k & ~3UL);
+                first_frame = f + (k >> 2);
+            }
+            bad++;
+        }
     }
-    blanked_hex16(x, y, (u16)(best_d - 512));   /* signed: FFFC = -4 bytes */
-    blanked_hex8(x + 5, y, best);
+    return bad;
 }
 
 static void verify_ring(void) {
-    u32 w, f, g, n, first_bad, checked, bad, k, ring_a;
-    u16 c;
+    u32 w, f, checked, bad, map_lo, map_hi;
+    u16 c, i, cb, again, b;
     keyoff(0x0003);
     lane_cmd(OP_SPAUSE, 10000UL);         /* no refills while we look */
     for (c = 0; c < 4; c++) hx_wait_vblank();
     w = rd24(&LN_WR0);
     traffic = 0;
-    blanked_print(1, 9, "VFY      BAD      AT        ");
-    checked = 0; bad = 0; first_bad = 0xFFFFFUL;
-    for (f = w - 16384UL; f != w; f += 512UL) {
-        g = file_frame(f);
-        n = 512UL;
-        if (g + n > SONG_FRAMES) n = SONG_FRAMES - g;
-        load2_to(data_off + g * 4UL, CHECK_BASE, n * 4UL);
-        if (n < 512UL) load2_to(data_off + LOOP_FRAMES * 4UL, CHECK_BASE + n * 4UL, (512UL - n) * 4UL);
-        ring_a = RING_BASE + ((f & 16383UL) * 4UL);
-        for (k = 0; k < 2048UL; k++) {
-            if (win_byte(ring_a + k) != win_byte(CHECK_BASE + k)) {
-                if (!bad) first_bad = f + (k >> 2);
-                bad++;
-            }
-        }
+    blanked_print(1, 9,  "VFY      BAD      AT        ");
+    blanked_print(1, 14, "                               ");
+    blanked_print(1, 19, "                               ");
+    checked = 0; bad = 0; map_lo = 0; map_hi = 0; first_k_set = 0; first_frame = 0xFFFFFUL;
+    for (i = 0; i < 32; i++) {
+        f = w - 16384UL + (u32)i * 512UL;
+        cb = chunk_bad(f);
+        if (cb) { if (i < 16) map_lo |= 1UL << i; else map_hi |= 1UL << (i - 16); }
+        bad += cb;
         checked += 2048UL;
         blanked_hex16(5, 9, (u16)(checked >> 8));
-        /* the pause is at most 10 s and a check takes longer: renew it, or
-         * refills resume and overwrite the ring under the compare (the first
-         * cart run's 99% "bad" was very likely that) */
-        if ((checked & 0x3FFFUL) == 0) lane_cmd(OP_SPAUSE, 10000UL);
+        if ((i & 7) == 7) lane_cmd(OP_SPAUSE, 10000UL);   /* keep refills off */
     }
+    first_k_set = 1;                      /* the second look must not move AT */
+    again = chunk_bad(w - 16384UL);
     blanked_hex16(14, 9, (u16)(bad > 0xFFFFUL ? 0xFFFFUL : bad));
-    blanked_hex8(22, 9, (u16)(first_bad >> 16));
-    blanked_hex16(24, 9, (u16)first_bad);
-    /* the offset at four points: constant, growing, or nothing matches */
-    blanked_print(1, 14, "SHIFT                          ");
-    blanked_print(1, 19, "                               ");
-    shift_at(w - 16384UL,           7, 14);
-    shift_at(w - 16384UL + 4096UL, 17, 14);
-    shift_at(w - 16384UL + 8192UL,  7, 19);
-    shift_at(w - 16384UL + 12288UL, 17, 19);
+    blanked_hex8(22, 9, (u16)(first_frame >> 16));
+    blanked_hex16(24, 9, (u16)first_frame);
+    if (bad) {
+        blanked_print(1, 14, "R");
+        blanked_print(14, 14, "F");
+        load2_to(data_off + file_frame(first_frame) * 4UL, CHECK_BASE, 4UL);
+        for (b = 0; b < 4; b++) {
+            blanked_hex8(3 + b * 2, 14, win_byte(first_ring + b));
+            blanked_hex8(16 + b * 2, 14, win_byte(CHECK_BASE + b));
+        }
+    }
+    blanked_print(1, 19, "MAP");
+    blanked_hex16(5, 19, (u16)map_hi);
+    blanked_hex16(10, 19, (u16)map_lo);
+    blanked_print(16, 19, "AGAIN");
+    blanked_hex16(22, 19, again);
 }
 
 int main(void) {
