@@ -267,6 +267,13 @@ module hx_audio #(
 
   // bring-up: what the filler is thinking (read at $3C50-$3C5F)
   reg [15:0] requests = 0;                 // times it asked PSRAM for a sample
+  //  Every time the F_DEC clamp has to pull a lane's read head back to the
+  //  write pointer, it DISCARDS whatever the mixer had queued past that
+  //  point. That is a dropped fragment of audio, which is what a pop
+  //  sounds like -- so the pops are countable rather than a matter of
+  //  opinion, and a figure that stays still means the popping is something
+  //  else entirely.
+  reg [15:0] clamps = 0;
   reg [15:0] d_pos = 0, d_drain = 0;       // the last playing channel's two pointers
   reg  [7:0] d_state = 0;                  // {channel, state}
   reg [15:0] yield_us = 0;                 // microseconds the CORE saw yield high
@@ -554,6 +561,8 @@ module hx_audio #(
         4'h4: dout = d_drain[7:0];     4'h5: dout = d_drain[15:8];
         4'h6: dout = d_state;          4'h7: dout = {3'd0, r_maxvoices};
         4'h8: dout = yield_us[7:0];    4'h9: dout = yield_us[15:8];
+        //  $3C5A/$3C5B, which the retired underrun guard used to own.
+        4'hA: dout = clamps[7:0];      4'hB: dout = clamps[15:8];
         4'hE: dout = drops[7:0];       4'hF: dout = drops[15:8];
         default: ;
       endcase
@@ -909,6 +918,10 @@ module hx_audio #(
             f_off       <= f_wrpos;        // back to the newest written sample
             f_del       <= f_pos - f_wrpos;
             fd_ram[fch] <= f_pos - f_wrpos;
+            //  Only when it actually moves the head. f_off already equal to
+            //  the write pointer is the ordinary "nothing new" state and
+            //  discards nothing, so counting that would bury the signal.
+            if (f_off != f_wrpos) clamps <= clamps + 16'd1;
           end
           if (f_lane_q) str_rdpos1 <= f_wahead ? f_off : f_wrpos;
           else          str_rdpos0 <= f_wahead ? f_off : f_wrpos;

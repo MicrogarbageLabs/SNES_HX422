@@ -68,6 +68,7 @@ module hx_audio_tb;
   reg  [7:0]  sb_data = 8'd0;
 
   hx_stream_buf lanes (
+    .mcu_rst_wr(1'b0), .mcu_rst_lane(1'b0),
     .clk(clk), .rst(1'b0),
     .mcu_set_addr(sb_set), .mcu_addr(sb_addr), .mcu_wr(sb_wr), .mcu_data(sb_data),
     .f_lane(STR_LANE), .f_off(STR_OFF), .f_data(STR_DATA),

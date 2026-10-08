@@ -626,6 +626,7 @@ wire        STR_LANE;
 wire  [9:0] STR_OFF;
 wire [15:0] STR_DATA;
 wire [23:0] STR_WR0, STR_WR1, STR_RD0, STR_RD1;
+wire        STR_RSTWR, STR_RSTLANE;
 
 wire        STR_SET, STR_WR;
 wire [11:0] STR_ADDR;
@@ -646,6 +647,8 @@ hx_stream_cmd stream_cmd (
   .addr(STR_ADDR),
   .wr(STR_WR),
   .wdata(STR_WDATA),
+  .rst_wr(STR_RSTWR),
+  .rst_lane(STR_RSTLANE),
   .rdpos0(STR_RD0),
   .rdpos1(STR_RD1),
   .wrpos0(STR_WR0),
@@ -664,6 +667,8 @@ hx_stream_buf stream_buf (
   .f_lane(STR_LANE),
   .f_off(STR_OFF),
   .f_data(STR_DATA),
+  .mcu_rst_wr(STR_RSTWR),
+  .mcu_rst_lane(STR_RSTLANE),
   .wr_pos0(STR_WR0),
   .wr_pos1(STR_WR1)
 );

@@ -32,6 +32,18 @@ module hx_stream_cmd_tb;
   reg  [31:0] byte_cnt = 32'd0;
   reg  [23:0] rdpos0 = 24'd0, rdpos1 = 24'd0;
   reg  [23:0] wrpos0 = 24'd0, wrpos1 = 24'd0;
+  wire        rst_wr, rst_lane;
+  //  Latched, not sampled. rst_wr is a one-cycle strobe assigned
+  //  non-blocking, so it has not landed when spi_param returns and is gone
+  //  again by the next edge -- checking it directly fails whichever side of
+  //  the edge you look. Counting it the way the audio bench counts
+  //  FILL_REQ is race-free and is the third time this bench has needed it.
+  integer rstwr_hits = 0;
+  reg     rstwr_lane = 1'bx;
+  always @(posedge clk) if (rst_wr) begin
+    rstwr_hits = rstwr_hits + 1;
+    rstwr_lane = rst_lane;
+  end
 
   wire        set_addr, wr, dout_en;
   wire [11:0] addr;
@@ -49,6 +61,7 @@ module hx_stream_cmd_tb;
     .cmd_ready(cmd_ready), .param_ready(param_ready),
     .cmd_data(cmd_data), .param_data(param_data), .spi_byte_cnt(byte_cnt),
     .set_addr(set_addr), .addr(addr), .wr(wr), .wdata(wdata),
+    .rst_wr(rst_wr), .rst_lane(rst_lane),
     .rdpos0(rdpos0), .rdpos1(rdpos1),
     .wrpos0(wrpos0), .wrpos1(wrpos1),
     .dout(dout), .dout_en(dout_en)
@@ -228,6 +241,32 @@ module hx_stream_cmd_tb;
     //  shadowed by the two new ones sharing the mux
     spi_start(8'hd8);
     check("rdpos still answers after wrpos exists", dout, 8'hAA);
+
+    // ---- 5c. the write-pointer reset, and which lane it names --------
+    //  The command that makes a reopened lane share an origin with the
+    //  ARM's lane_wr and the filler's f_off. A reset that fires for the
+    //  wrong lane is worse than one that does not fire at all: it would
+    //  silence the OTHER stream, so the lane bit is checked both ways.
+    rstwr_hits = 0;
+    spi_start(8'hdc);
+    @(posedge clk);
+    check("rstwr does not fire on the opcode alone", rstwr_hits, 0);
+    spi_param(8'h00);
+    @(posedge clk); @(posedge clk);
+    check("rstwr fires once on its parameter", rstwr_hits, 1);
+    check("and names lane 0",                  rstwr_lane, 0);
+
+    spi_start(8'hdc);
+    spi_param(8'h01);
+    @(posedge clk); @(posedge clk);
+    check("rstwr fires once more for lane 1",  rstwr_hits, 2);
+    check("and names lane 1",                  rstwr_lane, 1);
+
+    //  A pulse, not a level: a level would keep the pointer pinned at zero
+    //  while the ARM was filling the lane. One hit per parameter, checked
+    //  above, is exactly that -- several hits would mean a stuck strobe.
+    repeat (4) @(posedge clk);
+    check("rstwr stays a pulse",               rstwr_hits, 2);
 
     // ---- 6. a write opcode must NOT claim MISO -----------------------
     //  Otherwise every other command on the bus answers from the wrong

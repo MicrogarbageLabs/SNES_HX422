@@ -69,6 +69,14 @@ module hx_stream_buf #(
   //  Absolute and monotonic, like the old guard: the filler takes the
   //  difference against its own position, and a difference is a distance
   //  rather than a comparison, so a wrap costs nothing.
+  //  Zero one lane's write pointer. Needed because the ARM's lane_wr and
+  //  the filler's f_off both restart at zero when a lane is reopened and a
+  //  voice is retriggered, while this counter does not -- and all three are
+  //  compared against each other. Without it the second play of a stream
+  //  computed in_lane from two different origins, read a permanently full
+  //  lane and never wrote again.
+  input             mcu_rst_wr,
+  input             mcu_rst_lane,
   output reg [23:0] wr_pos0,
   output reg [23:0] wr_pos1
 );
@@ -133,7 +141,12 @@ module hx_stream_buf #(
       //  ARM spends a whole SPI transaction on one or the other, so the
       //  two never coincide in practice -- but "cannot happen" is worth
       //  writing as code when the alternative is a silent precedence.
-      if (mcu_set_addr) begin
+      //  Ahead of the address and the write, because a reset and a burst
+      //  for the same lane in one transaction would otherwise race.
+      if (mcu_rst_wr) begin
+        if (mcu_rst_lane) wr_pos1 <= 24'd0;
+        else              wr_pos0 <= 24'd0;
+      end else if (mcu_set_addr) begin
         wa <= mcu_addr;
       end else if (mcu_wr) begin
         if (!wa_odd) lo <= mcu_data;                // hold for the pair

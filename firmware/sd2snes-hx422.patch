@@ -35,7 +35,7 @@ diff --git a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +56,1182 @@ extern volatile tick_t ticks;
+@@ -54,6 +56,1192 @@ extern volatile tick_t ticks;
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -403,6 +403,7 @@ diff --git a/src/main.c b/src/main.c
 +}
 +
 +/*  The stream opcodes hx_stream_cmd.v decodes, beside mcu_cmd's own.  */
++#define HX_CMD_STREAM_RSTWR  0xdc
 +#define HX_CMD_STREAM_WRPOS  0xda
 +#define HX_CMD_STREAM_ADDR   0xd4
 +#define HX_CMD_STREAM_BURST  0xd6
@@ -450,6 +451,23 @@ diff --git a/src/main.c b/src/main.c
 + *  which is the stall this fixes.
 + *
 + *  Re-sending it costs three bytes against a burst of hundreds.  */
++/*  Zero a lane's write pointer in the FPGA.
++ *
++ *  Seeding lane_wr from the FPGA instead was the wrong direction and did not
++ *  work: retriggering a voice resets f_off, so the FPGA's READ position
++ *  drops back to zero on its first fetch while a seeded lane_wr carries on
++ *  from where the last stream ended. in_lane then reads enormous and the
++ *  lane looks permanently full -- the same silence, for the opposite
++ *  reason. All three counters have to start together, and this is the only
++ *  one the ARM could not already reset.  */
++static void hx_stream_rst_wr(uint8_t lane) {
++  FPGA_SELECT();
++  FPGA_TX_BYTE(HX_CMD_STREAM_RSTWR);
++  FPGA_TX_BYTE(lane);
++  FPGA_TX_SYNC();
++  FPGA_DESELECT();
++}
++
 +static void hx_stream_set_addr(uint16_t byte_addr) {
 +  FPGA_SELECT();
 +  FPGA_TX_BYTE(HX_CMD_STREAM_ADDR);
@@ -972,21 +990,13 @@ diff --git a/src/main.c b/src/main.c
 +        if (slot < HX422_LANES && chan < 16) {
 +          hx422_lane_open(&hx_lane[slot], (uint8_t)slot, hx_ring[slot]);
 +
-+          /*  Seed lane_wr from the FPGA instead of leaving it at zero.
-+           *
-+           *  The ARM's counters restart at zero on every open; the FPGA's
-+           *  str_wrpos and str_rdpos are 24-bit counters that only clear on
-+           *  a reset the cart never issues. So a SECOND start computed
-+           *  in_lane = 0 - rdpos, underflowed, read a permanently full lane
-+           *  and never wrote again -- the first play worked and every
-+           *  restart after it was silent, which is what pressing B and
-+           *  replaying showed.
-+           *
-+           *  Seeding makes the two share an origin without resetting
-+           *  anything in the core, and the write address follows from
-+           *  lane_wr, so the cursor also lands where the FPGA's
-+           *  auto-increment actually left off.  */
-+          hx_lane[slot].lane_wr = hx_stream_wrpos((uint8_t)slot);
++          /*  Zero the FPGA's write pointer so all three counters -- the
++           *  ARM's lane_wr, the filler's f_off and the hardware's wr_pos --
++           *  start from the same place. lane_wr and f_off reset themselves,
++           *  on open and on trigger; this was the one that did not, and
++           *  comparing counters with different origins is what made every
++           *  replay after the first silent.  */
++          hx_stream_rst_wr((uint8_t)slot);
 +          hx_chan_lane[chan] = (uint8_t)slot;
 +          hx_stream_set_addr(hx422_lane_addr(&hx_lane[slot]));
 +        }
@@ -1218,7 +1228,7 @@ diff --git a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -127,6 +1305,7 @@ int main(void) {
+@@ -127,6 +1315,7 @@ int main(void) {
    cic_init(0);
  
    fpga_init();
@@ -1226,7 +1236,7 @@ diff --git a/src/main.c b/src/main.c
    firstboot = 1;
    while(1) {
      snes_boot_configured = 0;
-@@ -481,12 +1660,21 @@ int main(void) {
+@@ -481,12 +1670,21 @@ int main(void) {
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

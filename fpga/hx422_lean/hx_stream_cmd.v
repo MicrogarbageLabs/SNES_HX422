@@ -43,6 +43,8 @@ module hx_stream_cmd (
   input      [31:0] spi_byte_cnt,
 
   // ---- to hx_stream_buf --------------------------------------------
+  output reg        rst_wr,
+  output reg        rst_lane,
   output reg        set_addr,
   output reg [11:0] addr,
   output reg        wr,
@@ -89,6 +91,7 @@ module hx_stream_cmd (
     //  a write is a pulse and not a level.
     set_addr <= 1'b0;
     wr       <= 1'b0;
+    rst_wr   <= 1'b0;
 
     if (rst) begin
       addr    <= 12'd0;
@@ -108,6 +111,18 @@ module hx_stream_cmd (
             end
             default: ;
           endcase
+
+        8'hdc:                                   // STREAM_RSTWR
+          //  One parameter, the lane. Zeroes that lane's write pointer so a
+          //  reopened lane starts from the same origin as the ARM's lane_wr
+          //  and the filler's f_off, both of which restart at zero
+          //  themselves. The read position needs no command: it follows
+          //  f_off, which the trigger resets, and the F_DEC clamp publishes
+          //  it on the filler's next visit.
+          if (spi_byte_cnt == 32'h2) begin
+            rst_lane <= param_data[0];
+            rst_wr   <= 1'b1;
+          end
 
         8'hd5:                                   // STREAM_DATA
           if (spi_byte_cnt == 32'h2) begin
