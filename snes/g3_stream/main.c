@@ -16,6 +16,18 @@
  *    B       the card stalls 1 s: longer than the ring. UND climbs, the
  *            music stops, then resumes WHERE IT STOPPED (it held its place)
  *    START   stop
+ *    SELECT  cycle the second bus's access length 5 -> 6 -> 7 -> 8 -> 5.
+ *            G0 measured writes-then-reads; a refill makes SD writes and
+ *            mixer reads ALTERNATE, which G0 never did. If the noise goes
+ *            at a longer length, the bus needs turnaround time.
+ *    L       hold: freeze the readouts (rule the display out)
+ *
+ *  Diagnostic rows (added after the first cart run: skipping and a
+ *  periodic noise with no underruns):
+ *    BUS LEN       the access length in use
+ *    SD FIFO       $3C87: bit 7 = the SD FIFO overflowed (bytes lost)
+ *    BUF MIN       the lowest BUFFERED seen since the last restart: how
+ *                  close the ring came to empty
  *
  *  Readouts, the two ends of the lane side by side:
  *    MIX WR / RD   the mixer's write and read index ($3CA0 / $3CA3)
@@ -70,6 +82,10 @@
 #define K_B      0x8000
 #define K_Y      0x4000
 #define K_START  0x1000
+#define K_SELECT 0x2000
+#define K_L      0x0020
+#define SD_FIFO  (*(volatile u8 *)0x003C87)
+#define SD_CLR   (*(volatile u8 *)0x003C80)
 
 #define W16    (1UL << 24)
 #define STEREO (1UL << 25)
@@ -85,7 +101,7 @@
 #define STEP_44K    61656UL
 
 static volatile u8 *blk;
-u16 last_status;
+u16 last_status, bus_len, buf_min;
 
 static void blanked_print(u16 x, u16 y, const char *t) {
     REG_INIDISP = 0x8F; tm_print(x, y, t); REG_INIDISP = 0x0F;
@@ -168,7 +184,10 @@ static void voices(u32 head_frames) {
     vw(1, 5, (RING_BASE + 2) | (RING_LOG << 24));
 }
 
+static void restart_stats(void) { buf_min = 0xFFFF; SD_CLR = 0; }
+
 static void cold_start(void) {
+    restart_stats();
     keyoff(0x0003);
     lane_cmd(OP_SCLOSE, 0);
     voices(HEAD_FRAMES);
@@ -178,6 +197,7 @@ static void cold_start(void) {
 }
 
 static void prepared_start(void) {
+    restart_stats();
     keyoff(0x0003);
     lane_cmd(OP_SCLOSE, 0);
     voices(0);
@@ -220,10 +240,14 @@ int main(void) {
     tm_print(1, 18, "ARM FLAGS");
     tm_print(1, 20, "LAST OP");
     tm_print(1, 21, "PASS OVR");
+    tm_print(1, 23, "BUS LEN");
+    tm_print(1, 24, "SD FIFO");
+    tm_print(1, 25, "BUF MIN");
     tm_screen_on();
 
     hx_apu_init();
-    SR2_LEN = 5;
+    bus_len = 5;
+    SR2_LEN = (u8)bus_len;
 
     s = load_head();
     blanked_print(13, 4, s == 0 ? "OK" : "NO");
@@ -243,11 +267,19 @@ int main(void) {
         if (nw & K_X) last_status = lane_cmd(OP_SPAUSE, 300UL);
         if (nw & K_B) last_status = lane_cmd(OP_SPAUSE, 1000UL);
         if (nw & K_START) { keyoff(0x0003); last_status = lane_cmd(OP_SCLOSE, 0); }
+        if (nw & K_SELECT) {
+            bus_len = (bus_len >= 8) ? 5 : bus_len + 1;
+            SR2_LEN = (u8)bus_len;
+            restart_stats();
+        }
+
+        /* the low-water mark, every frame, not just when the display runs */
+        wr = rd24(&LN_WR0);
+        rd = rd24(&LN_RD0);
+        if (((wr - rd) & 0xFFFFFUL) < buf_min && rd != 0) buf_min = (u16)((wr - rd) & 0xFFFFFUL);
 
         frame++;
-        if ((frame & 7) == 0) {
-            wr = rd24(&LN_WR0);
-            rd = rd24(&LN_RD0);
+        if ((frame & 7) == 0 && !(hx_pad_held[0] & K_L)) {
             blanked_hex8(13, 10, (u16)(wr >> 16)); blanked_hex16(15, 10, (u16)wr);
             blanked_hex8(13, 11, (u16)(rd >> 16)); blanked_hex16(15, 11, (u16)rd);
             blanked_hex8(13, 12, LN_UND);
@@ -259,6 +291,9 @@ int main(void) {
             blanked_hex8(13, 20, last_status);
             blanked_hex16(13, 21, (u16)MX_PASSLEN_LO | ((u16)MX_PASSLEN_HI << 8));
             blanked_hex8(18, 21, MX_OVERRUNS);
+            blanked_hex8(13, 23, bus_len);
+            blanked_hex8(13, 24, SD_FIFO);
+            blanked_hex16(13, 25, buf_min);
         }
     }
     return 0;
