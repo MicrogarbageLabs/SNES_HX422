@@ -14,8 +14,12 @@
  *    WHOLE FILE        g1data.bin, 512 KB, to second-bus 0: status, then
  *                      the core's own counters (bytes written, last address)
  *    TIME US / KB S    how long the 512 KB took, and the rate it gives
- *    PSRAM DURING      passes of the PSRAM check that ran during the load,
- *                      and the misses (must be 0)
+ *    PSRAM DURING      64-byte slices of the PSRAM check that ran during
+ *                      the load (must be non-zero), and the misses (must
+ *                      be 0). Slices, not whole 16 KB passes: the first
+ *                      cart run finished the 512 KB load before one pass
+ *                      completed, so a pass count read 0 and failed a load
+ *                      that was fine.
  *    VERIFY DENSE      pages 0 and 63 byte by byte through the window
  *    VERIFY SPARSE     15 offsets in each of the 64 pages
  *    UNALIGNED         3,001 bytes from file offset 1000 to $23456: crosses
@@ -55,7 +59,7 @@
 #define CHECK_LEN     16384                         /* PSRAM pattern, bank $D0 */
 
 u16 fails;
-u16 chk_pos, chk_passes, chk_miss;
+u16 chk_pos, chk_passes, chk_miss, chk_steps;
 
 /* Assigned in main: 816-tcc drops the bank byte from a static pointer
  * initialiser, which would aim these at bank $00. */
@@ -127,6 +131,7 @@ static void psram_check_step(void) {
         chk_pos++;
     }
     if (chk_pos >= CHECK_LEN) { chk_pos = 0; chk_passes++; }
+    chk_steps++;
 }
 
 static void put_path(const char *s) {
@@ -210,6 +215,7 @@ int main(void) {
     /* ---- 2. the whole file, 512 KB, to second-bus 0 ---- */
     passes0 = chk_passes;
     chk_miss = 0;
+    chk_steps = 0;
     s = load2("g1data.bin", 0UL, 0UL, 524288UL, &dt);
     step(5, s == 0, s);
     e = (sd_bytes() == 524288UL) ? 0 : 1;
@@ -219,8 +225,8 @@ int main(void) {
     rate = 0;                             /* KB/s = 512,000,000 / dt, by subtraction */
     if (dt) { left = 512000000UL; while (left >= dt) { left -= dt; rate++; } }
     print_dec(13, 8, rate);
-    blanked_hex16(13, 9, chk_passes - passes0);
-    step(9, chk_miss == 0 && chk_passes != passes0, chk_miss);
+    blanked_hex16(13, 9, chk_steps);
+    step(9, chk_miss == 0 && chk_steps != 0, chk_miss);
 
     /* ---- 3. what landed, through the window ---- */
     e = 0;

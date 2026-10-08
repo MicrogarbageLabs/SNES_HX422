@@ -551,7 +551,7 @@ The firmware build needs `git submodule update --init` once in this worktree, an
 | WHOLE FILE | `LOAD2` of all 512 KB to second-bus 0: the status byte |
 | SD BYTES | the core's own count must be exactly 524,288, with the last address `$7FFFF`. Shown in units of 256 (`0800`) |
 | TIME US / KB S | how long the 512 KB took, and the rate. **Bring this number back**: two 44.1 kHz stereo streams need 353 KB/s |
-| PSRAM DURING | passes of a PSRAM pattern check the CPU ran *while* the card was read (hex, must be non-zero), and the misses (must be 0) |
+| PSRAM DURING | 64-byte slices of a PSRAM pattern check the CPU ran *while* the card was read (hex, must be non-zero), and the misses (must be 0). The first cart run counted whole 16 KB passes, and the load finished before one did, so it failed on a correct load |
 | VERIFY DENSE / SPARSE | pages 0 and 63 byte by byte, and 15 offsets in all 64 pages, against the file |
 | UNALIGNED | 3,001 bytes from file offset 1000 (mid-sector) to `$23456`, crossing into window page `$12`. The number counts wrong bytes; `8000` status, `4000` count, `2000` last address |
 | GUARDS | 64 bytes of `$EE` either side must survive |
