@@ -25,11 +25,15 @@
 //  passes three entries; an overflow is counted anyway.
 //
 //  $3F:6000-7FFF  an 8 KB SNES window (and its A22 mirror, $BF), page
-//                 register $3C73, SRAM2 address = {page[5:0], A[12:0]}. It is
-//                 wired straight to the pins, as the GSU core serves save RAM,
-//                 but ONLY while no client is using or waiting for the bus.
-//                 With the mixer playing, a window access may collide; G4
-//                 replaces this with a latched SNES client.
+//                 register $3C73, SRAM2 address = {page[5:0], A[12:0]}.
+//                 WRITES are latched as the CPU's write ends and queued in the
+//                 same FIFO as the SD and SPI bytes, so they never touch the
+//                 pins directly and cannot collide with anything. (Rev 0.22-
+//                 0.24 drove them straight to the pins, gated on the bus being
+//                 idle; on the cart they stopped landing even on a fresh FPGA
+//                 with nothing running.) READS are still wired straight to the
+//                 pins while no access is in flight; a latched read client is
+//                 G4's.
 //
 //  Registers, $3C70-$3C7F:
 //    +0  W: command, bit 0 = start the self-test
@@ -54,6 +58,9 @@
 //    +4..6  R the address of the last byte written
 //    +7     R bit 7 the FIFO has overflowed (sticky, cleared with +0),
 //           bits 2:0 the deepest it has been
+//    +8     R live: bit 0 an access in flight, bits 3:1 FIFO depth, bit 4 the
+//           mixer requesting, bit 5 the self-test running
+//    +9..A  R SNES window writes queued (cleared with +0)
 //
 //  One access of length L, in clocks from the address going out:
 //    write  data driven all L; WE low for clocks 1..L-2
@@ -130,8 +137,14 @@ module hx_sram2 #(
   reg        f_ovf = 1'b0;
   reg        sd_we_q = 1'b1, sd_act_q = 1'b0;
   wire       sd_byte = sd_active & sd_we_n & ~sd_we_q;   // strobe just rose
-  wire       sd_push = sd_byte | mw_we;
-  wire [26:0] push_word = sd_byte ? {sd_addr, sd_data} : {mw_addr, mw_data};
+  // a window write, latched as the CPU's write ends; it waits a clock if an
+  // SD or SPI byte is being queued in the same one (they are ~27 clocks apart)
+  reg        sw_pend = 1'b0;
+  reg [26:0] sw_word = 27'd0;
+  wire       sw_push = sw_pend & ~(sd_byte | mw_we);
+  wire       sd_push = sd_byte | mw_we | sw_push;
+  wire [26:0] push_word = sd_byte ? {sd_addr, sd_data}
+                        : mw_we   ? {mw_addr, mw_data} : sw_word;
 
   // ---- the self-test, a client like any other ------------------------------
   localparam S_IDLE = 2'd0, S_WRITE = 2'd1, S_READ = 2'd2;
@@ -179,6 +192,7 @@ module hx_sram2 #(
 
   // ---- SD instruments ------------------------------------------------------
   reg [23:0] sd_bytes = 24'd0;
+  reg [15:0] win_writes = 16'd0;
   reg  [7:0] sd_blocks = 8'd0;
   reg [18:0] sd_last = 19'd0;
   wire clr_sd = reg_wr & sd_page & (addr_q[3:0] == 4'h0);
@@ -187,6 +201,11 @@ module hx_sram2 #(
     sd_we_q  <= sd_we_n;
     sd_act_q <= sd_active;
     mx_ack   <= 1'b0;
+
+    if (wr_end & win_hit) begin
+      sw_pend <= 1'b1;
+      sw_word <= {r_page, addr_q[12:0], din};
+    end else if (sw_push) sw_pend <= 1'b0;
     bi_ack   <= 1'b0;
 
     // SD FIFO in and out, and the counters that watch it
@@ -205,7 +224,9 @@ module hx_sram2 #(
       sd_blocks <= 8'd0;
       f_ovf     <= 1'b0;
       f_max     <= 3'd0;
+      win_writes <= 16'd0;
     end else begin
+      if (wr_end & win_hit) win_writes <= win_writes + 16'd1;
       if (sd_push) begin
         sd_bytes <= sd_bytes + 24'd1;
         sd_last  <= push_word[26:8];
@@ -304,23 +325,16 @@ module hx_sram2 #(
   end
 
   // ---- the pins -----------------------------------------------------------
-  // The access machine when it runs. Otherwise, and only when nothing is
-  // waiting for the bus, the SNES window, wired as the GSU core wires its
-  // save RAM: the address follows the bus, WE follows the CPU's write strobe
-  // inside the CPU clock's high phase, and the SNES drives the data only for
-  // a write to the window. OE is off whenever the FPGA drives the data.
-  // owned_d keeps the window off for one more clock after the bus frees, so
-  // its address and WE never change on the same edge as the machine's.
-  wire owned   = x_busy | (f_cnt != 3'd0) | mx_req | busy;
-  reg  owned_d = 1'b0;
-  always @(posedge clk) owned_d <= owned;
-  wire snes_wr = win_hit & ~snes_write_n & ~owned & ~owned_d;
-
+  // The access machine when it runs -- every write, the window's included,
+  // goes through it. Otherwise the pins show the window's address with OE
+  // on, so a window READ sees the chip directly. WE is only ever the
+  // machine's registered strobe.
   assign ram_addr  = x_busy ? x_addr : {r_page, addr_q[12:0]};
-  assign ram_dout  = x_busy ? x_data : din;
-  assign ram_drive = x_busy ? x_we   : snes_wr;
-  assign ram_we_n  = x_busy ? we_n_r : ~(snes_wr & snes_cpu_clk);
+  assign ram_dout  = x_data;
+  assign ram_drive = x_busy & x_we;
+  assign ram_we_n  = x_busy ? we_n_r : 1'b1;
   assign ram_oe_n  = ram_drive;
+  wire unused_ok = snes_write_n | snes_cpu_clk;
 
   // ---- register reads ---------------------------------------------------
   always @* begin
@@ -334,6 +348,9 @@ module hx_sram2 #(
         4'h5: dout = sd_last[15:8];
         4'h6: dout = {5'd0, sd_last[18:16]};
         4'h7: dout = {f_ovf, 4'd0, f_max};
+        4'h8: dout = {2'd0, busy, mx_req, f_cnt, x_busy};
+        4'h9: dout = win_writes[7:0];
+        4'hA: dout = win_writes[15:8];
         default: dout = 8'h00;
       endcase
     end else

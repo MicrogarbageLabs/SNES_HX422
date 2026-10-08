@@ -114,7 +114,8 @@ module hx_sram2_tb;
       snes_write_n = 0;                  // /WR falls after the address is out
       repeat (8) @(negedge clk);
       snes_write_n = 1;
-      repeat (2) @(negedge clk);
+      @(negedge clk); wr_end = 1;        // the core's SNES_WR_end, as /WR rises
+      @(negedge clk); wr_end = 0;
       snes_cpu_clk = 0;
       repeat (3) @(negedge clk);
     end
@@ -217,6 +218,7 @@ module hx_sram2_tb;
       wr(24'h003C73, i[7:0]);
       snes_write(24'h3F6123, 8'h40 + i[7:0]);
     end
+    repeat (30) @(negedge clk);                        // a CPU's next access is >= ~27 clocks away
     for (i = 0; i < 64; i = i + 9)
       check("window write lands at {page, offset}", mem.mem[{i[5:0], 13'h0123}], 8'h40 + i[7:0]);
     wr(24'h003C73, 8'd27);
@@ -241,8 +243,12 @@ module hx_sram2_tb;
     snes_write(24'h3F6FFF, 8'hEE);                    // offset $FFF: written, not yet read
     rd(24'h003C70, b);
     while (b[0]) begin repeat (64) @(negedge clk); rd(24'h003C70, b); end
-    check("a window write mid-run leaves the run clean", b, 8'h04);
-    check("a window write mid-run never reaches the chip", mem.mem[13'h0FFF], hash(19'h0FFF));
+    // window writes are queued like any other write now, so this one lands
+    // mid-run, and the read pass must find exactly it
+    check("a window write mid-run lands", mem.mem[13'h0FFF], 8'hEE);
+    check("the read pass reports the byte the CPU changed", b, 8'h06);
+    rd(24'h003C76, x); rd(24'h003C75, hi); rd(24'h003C74, lo);
+    check("...at the address the CPU wrote", {x, hi, lo}, 24'h000FFF);
 
     // ---- 8. G1: an SD DMA block lands at the MCU address, byte-exact ----
     mem.violations = 0;

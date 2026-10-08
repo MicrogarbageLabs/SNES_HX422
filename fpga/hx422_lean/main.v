@@ -101,12 +101,13 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd24;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd25;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
                                             // 0.23 stream voices: head -> guarded ring, two lanes, SPI $C4/$C8 (G3)
                                             // 0.24 SPI $CC burst writes to Bus 2: streams no longer use SD DMA
+                                            // 0.25 SNES window writes go through the write FIFO, not the pins
 
 wire CLK2;
 wire DCM_RST = 1'b0;

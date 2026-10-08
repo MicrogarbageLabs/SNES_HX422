@@ -23,6 +23,10 @@
  *    WR    lane 0's write index in the FPGA ($3CA0): 00000 when fresh
  *    FL    lane 0's flags in the ARM's mirror ($2B7C): 01 = the ARM still
  *          has the lane open
+ *  Row 20 (core 0.25+): OWN, the second bus's live state ($3C88: bit 0 an
+ *  access in flight, bits 3:1 FIFO depth, bit 4 the mixer requesting, bit
+ *  5 the self-test) read at start and at the end, and WW, the window writes
+ *  the core queued during T5 (must be 0400).
  *
  *  Each row: BAD (wrong bytes), AT (the first wrong address), G/E (the byte
  *  read there and the byte expected), P (bytes the FPGA counted into its
@@ -130,6 +134,8 @@ int main(void) {
     tm_hex16(21, 18, (u16)(*(volatile u8 *)0x003CA0) | ((u16)(*(volatile u8 *)0x003CA1) << 8));
     tm_print(26, 18, "FL");
     tm_hex8(29, 18, blk[0x7C]);
+    tm_print(1, 20, "OWN");
+    tm_hex8(5, 20, *(volatile u8 *)0x003C88);
     tm_screen_on();
     SR2_LEN = 5;
 
@@ -171,8 +177,11 @@ int main(void) {
     for (i = 0; i < 1024; i++) wr_win(0x30000UL + i, pat(0x6B, i));
     check(0x30000UL, 1024, 0x6B);
     row(15, "T5");
-    blanked_print(1, 20, "PS");
-    blanked_hex8(4, 20, *(volatile u8 *)0x003C9F);
+    blanked_hex8(8, 20, *(volatile u8 *)0x003C88);
+    blanked_print(11, 20, "WW");
+    blanked_hex16(14, 20, (u16)(*(volatile u8 *)0x003C89) | ((u16)(*(volatile u8 *)0x003C8A) << 8));
+    blanked_print(20, 20, "PS");
+    blanked_hex8(23, 20, *(volatile u8 *)0x003C9F);
     blanked_print(1, 16, "DONE");
     for (;;) hx_wait_vblank();
     return 0;
