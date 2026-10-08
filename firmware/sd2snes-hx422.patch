@@ -35,7 +35,7 @@ diff --git a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +56,1095 @@ extern volatile tick_t ticks;
+@@ -54,6 +56,1124 @@ extern volatile tick_t ticks;
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -539,11 +539,29 @@ diff --git a/src/main.c b/src/main.c
 + *
 + *  SPI1 has two masters now, and the chip select line is what keeps them
 + *  apart -- see HX_SPI_BUSY above for why the line and not a counter.  */
-+void SysTick_Hook(void) {
++/*  Move what the ring holds into the lanes. Called from TWO places, and
++ *  that is the point.
++ *
++ *  SysTick alone managed about 35 services a second on the cart, measured,
++ *  not 1,000: the drain may only touch SPI1 when the chip select is high,
++ *  and the main loop holds it almost continuously polling snescmd. A lane
++ *  holds 1,024 samples -- 23 ms -- so a 28 ms service interval starves it
++ *  every time round, which is the chopped audio and the climbing
++ *  underruns. The interval has to be shorter than the buffer, and no
++ *  arithmetic in here was ever going to fix that.
++ *
++ *  So the main loop also drains, at the one point in its pass where it is
++ *  between its own transactions and the bus is already ours. That costs no
++ *  block RAM, which a deeper lane would, and it needs nothing from the
++ *  stock polling code.
++ *
++ *  Re-entrancy is safe without a flag: if SysTick fires while this is
++ *  running from the main loop, the hook finds the chip select LOW -- we are
++ *  mid-transaction -- and returns.  */
++static void hx_stream_drain(void) {
 +  uint8_t ln;
 +
-+  if (HX_SPI_BUSY()) return;              /* the main loop owns SPI1 */
-+  hx_hook_runs++;
++  hx_hook_runs++;                         /* services, from either caller */
 +
 +  for (ln = 0; ln < HX422_LANES; ln++) {
 +    Hx422Lane *l = &hx_lane[ln];
@@ -578,6 +596,11 @@ diff --git a/src/main.c b/src/main.c
 +    hx422_lane_drained(l, n);
 +    hx_drained += n;
 +  }
++}
++
++void SysTick_Hook(void) {
++  if (HX_SPI_BUSY()) return;              /* the main loop owns SPI1 */
++  hx_stream_drain();
 +}
 +
 +static const Hx422StreamPlat hx_stream_plat = {
@@ -1003,6 +1026,12 @@ diff --git a/src/main.c b/src/main.c
 +  hx422_stream_cmd();
 +  hx422_stream_service(&hx_arb);
 +
++  /*  Here because the bus is ours and idle at this point: stream_cmd and
++   *  stream_service have both finished their transactions. This is what
++   *  actually sets the service interval -- SysTick contributes the 35 a
++   *  second it can win, and the loop contributes the rest.  */
++  hx_stream_drain();
++
 +  /*  Publish the counters. NOT every pass: each snescmd_writebyte is two
 +     CS transactions, because snescmd_writebyte re-sends the address every
 +     time, and 21 bytes of readout cost about 25 us. That is a large
@@ -1131,7 +1160,7 @@ diff --git a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -127,6 +1218,7 @@ int main(void) {
+@@ -127,6 +1247,7 @@ int main(void) {
    cic_init(0);
  
    fpga_init();
@@ -1139,7 +1168,7 @@ diff --git a/src/main.c b/src/main.c
    firstboot = 1;
    while(1) {
      snes_boot_configured = 0;
-@@ -481,12 +1573,21 @@ int main(void) {
+@@ -481,12 +1602,21 @@ int main(void) {
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
