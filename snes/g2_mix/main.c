@@ -10,7 +10,9 @@
  *    X       noise burst: 8-bit, 8 kHz                     (voice 4)
  *    Y       stereo pair on/off: 44.1 kHz, 330 Hz LEFT,
  *            440 Hz RIGHT -- one note in each speaker      (voices 2+3)
- *    L / R   hold: a looping 440 Hz tone that bends down / up (voice 5)
+ *    L / R   hold: a looping 440 Hz tone that bends down / up, about an
+ *            octave a second (voice 5). BEND shows the step written and
+ *            the step the mixer holds, read back from its RAM.
  *    SELECT  ten plucks at once, at ten pitches            (voices 6-15)
  *    START   master volume 256 <-> 64: hear it ramp, not step
  *
@@ -167,6 +169,7 @@ int main(void) {
     tm_print(1, 15, "PASSES");
     tm_print(1, 16, "SD FIFO");
     tm_print(1, 17, "V0 POS");
+    tm_print(1, 18, "BEND");
     tm_screen_on();
 
     hx_apu_init();                      /* or the console mutes cart audio */
@@ -216,8 +219,9 @@ int main(void) {
         /* the bend: hold L or R. A step write is all a bend is. */
         if (held & (K_L | K_R)) {
             if (!tone_on) { tone_step = STEP_440; vw(5, 3, tone_step); keyon(0x0020); tone_on = 1; }
-            if ((held & K_R) && tone_step < 120000UL) tone_step += 200;
-            if ((held & K_L) && tone_step > 8000UL)   tone_step -= 200;
+            /* 1/64 a frame: ~1.6% x 60 = an octave a second, either way */
+            if ((held & K_R) && tone_step < 200000UL) tone_step += tone_step >> 6;
+            if ((held & K_L) && tone_step > 4000UL)   tone_step -= tone_step >> 6;
             vw(5, 3, tone_step);
         } else if (tone_on) {
             keyoff(0x0020);
@@ -238,6 +242,12 @@ int main(void) {
             blanked_hex8(12, 15, MX_PASSES);
             blanked_hex8(12, 16, SD_FIFO);
             blanked_hex16(12, 17, pos);
+            MX_VA = 0x53;                   /* voice 5, word 3: its step */
+            blanked_hex8(12, 18, (u16)(tone_step >> 16));
+            blanked_hex16(14, 18, (u16)tone_step);
+            blanked_hex8(20, 18, MX_D2);
+            blanked_hex8(22, 18, MX_D1);
+            blanked_hex8(24, 18, MX_D0);
         }
     }
     return 0;

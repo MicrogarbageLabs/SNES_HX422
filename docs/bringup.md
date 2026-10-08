@@ -673,3 +673,18 @@ The voice word layout is in `hx_mix.v` and `ref/mix_ref.c`.
 - OVERRUNS `00` and PEAK CLK under `0800` after SELECT;
 - PASSES moving;
 - the SD FIFO showing no overflow.
+
+**G2 on the cart 2026-10-08 (core rev 0.22, ROM build 1008 1553):**
+- every sound plays;
+- OVERRUNS `00`;
+- **PEAK CLK `03E1` = 993 clocks** with ten plucks and the rest, against the bench's 992 for its
+  busy scene.
+
+The bend was hard to hear. The first ROM moved the step by 200 a frame, about 5 semitones a
+second from 440 Hz. Build 1008 1608 bends by 1/64 a frame, about an octave a second either way,
+and adds a BEND row:
+- the step the ROM wrote (`XX XXXX`);
+- the step the mixer's RAM holds, read back (`XX XX XX`).
+
+If the two agree and move while L or R is held but the pitch doesn't, the fault is in the
+mixer. If they don't move, it's the ROM.
