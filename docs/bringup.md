@@ -558,3 +558,14 @@ The firmware build needs `git submodule update --init` once in this worktree, an
 | RANGE | a load past the end of the bus is refused with `$06` and writes nothing |
 | MISSING FILE | `$44`, FatFs "no file" |
 | PSRAM AFTER | the whole 16 KB pattern intact afterwards |
+
+**G1 PASSED ON THE CART 2026-10-08** (core rev 0.21, firmware `20261008145343`, `hx422_g1.sfc`
+build 1008 1514):
+- every row clean;
+- 512 KB landed byte-exact on the second bus while the CPU checked PSRAM from code running in
+  PSRAM, with no misses;
+- the unaligned page-crossing load hit exactly its 3,001 bytes, with the guards intact;
+- the range and missing-file errors were reported correctly.
+
+The first run failed only PSRAM DURING. That was an instrument too coarse for a load this fast
+(whole 16 KB check passes); counting 64-byte slices fixed it.
