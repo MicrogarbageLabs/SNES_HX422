@@ -569,7 +569,14 @@ int main(void) {
      *  channel these two belong to -- they snapshot the last PLAYING
      *  channel the filler visited, not the selected one. 0x11 last run was
      *  channel 1, yield open, not hungry.  */
-    tm_print(18, 18, "POS");
+    /*  RING is the fill of the 12 KB SRAM ring BETWEEN the two stages, and
+     *  it is what says which of them is the 128-vs-176 limit: near 8192
+     *  (the arbiter's target) means stage 1 has nowhere to put bytes and
+     *  the SPI burst is the bottleneck; near zero means stage 2 is starved
+     *  and the card is. HOOK is SysTick_Hook calls that got past the chip
+     *  select, so a figure well under 1,000 per second means the main loop
+     *  is holding the bus and the drain is being skipped.  */
+    tm_print(18, 18, "RING");
     /*  The comparison this whole hunt turns on, finally side by side:
      *  LANEWR is what the ARM believes it sent, FPGAWR is what the FPGA
      *  actually committed to the lane. A gap means writes are not landing;
@@ -579,7 +586,7 @@ int main(void) {
      *  DRN gave up this row because POS == DRN is settled -- the queue is
      *  empty and the filler is starved, which is why f_hungry reads clear
      *  in FSTATE with a yield window that is plainly opening.  */
-    tm_print(18, 22, "FPGAWR");
+    tm_print(18, 22, "HOOK");
     tm_print(18, 21, "LANERD");
     tm_print(18, 23, "LANEWR");
 
@@ -926,8 +933,8 @@ int main(void) {
                  *  snapshot whichever playing channel the filler last
                  *  visited (hx_audio.v:934). FSTATE's top nibble says which,
                  *  so read all three together or none of them.  */
-                blanked_dec5(23, 18, (u16)HX_MIX_POS);
-                blanked_dec6(25, 22, perf24(42));
+                blanked_dec6(23, 18, perf24(45));
+                blanked_dec6(25, 22, perf24(48));
             }
             /*  Stage 2's own counters, which say which END is broken.  */
             blanked_hex16(27, 19, (u16)HX_MIX_FSTATE);

@@ -35,7 +35,7 @@ diff --git a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +56,1088 @@ extern volatile tick_t ticks;
+@@ -54,6 +56,1095 @@ extern volatile tick_t ticks;
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -1033,6 +1033,13 @@ diff --git a/src/main.c b/src/main.c
 +    hx_wr24(hx_dbg_rdpos,          HX_PERF_BASE + 36);
 +    hx_wr24(hx_dbg_lanewr,         HX_PERF_BASE + 39);
 +    hx_wr24(hx_dbg_fpgawr,         HX_PERF_BASE + 42);
++    /*  Which stage is the 128-vs-176 limit, which the rates alone cannot
++     *  say. The SRAM ring sits between them, so its fill is the answer:
++     *  FULL means stage 1 has nowhere to put bytes and stage 2 is the
++     *  bottleneck; EMPTY means stage 2 is starved and the card is.  */
++    hx_wr24(hx_lane[0].active ? hx422_lane_fill(&hx_lane[0]) : 0,
++                                   HX_PERF_BASE + 45);
++    hx_wr24(hx_hook_runs,          HX_PERF_BASE + 48);
 +  }
 +
 +  seq = snescmd_readbyte(HX_CMD_BLOCK + 0);
@@ -1124,7 +1131,7 @@ diff --git a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -127,6 +1211,7 @@ int main(void) {
+@@ -127,6 +1218,7 @@ int main(void) {
    cic_init(0);
  
    fpga_init();
@@ -1132,7 +1139,7 @@ diff --git a/src/main.c b/src/main.c
    firstboot = 1;
    while(1) {
      snes_boot_configured = 0;
-@@ -481,12 +1566,21 @@ int main(void) {
+@@ -481,12 +1573,21 @@ int main(void) {
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
