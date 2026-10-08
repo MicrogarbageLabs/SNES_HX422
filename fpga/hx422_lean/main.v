@@ -101,10 +101,11 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd22;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd23;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
+                                            // 0.23 stream voices: head -> guarded ring, two lanes, SPI $C4/$C8 (G3)
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -207,6 +208,8 @@ wire [1:0]  SD_DMA_TGT;
 wire [10:0] SD_DMA_PARTIAL_START;
 wire [10:0] SD_DMA_PARTIAL_END;
 wire [9:0]  snescmd_addr_mcu;
+wire        STR_WR_WE, STR_WR_LANE;
+wire [19:0] STR_WR_VAL, STR_RD0, STR_RD1;
 wire [7:0]  snescmd_data_out_mcu;
 wire [7:0]  snescmd_data_in_mcu;
 
@@ -230,6 +233,11 @@ mcu_cmd snes_mcu_cmd(
   .SD_DMA_SRAM_DATA(SD_DMA_SRAM_DATA),
   .SD_DMA_SRAM_WE(SD_DMA_SRAM_WE),
   .SD_DMA_TGT(SD_DMA_TGT),
+  .str_wr_we(STR_WR_WE),
+  .str_wr_lane(STR_WR_LANE),
+  .str_wr_val(STR_WR_VAL),
+  .str_rd0(STR_RD0),
+  .str_rd1(STR_RD1),
   .SD_DMA_PARTIAL(SD_DMA_PARTIAL),
   .SD_DMA_PARTIAL_START(SD_DMA_PARTIAL_START),
   .SD_DMA_PARTIAL_END(SD_DMA_PARTIAL_END),
@@ -583,7 +591,12 @@ hx_mix mix (
   .mx_req(MX_REQ),
   .mx_addr(MX_ADDR),
   .mx_ack(MX_ACK),
-  .mx_rdata(MX_RDATA)
+  .mx_rdata(MX_RDATA),
+  .mcu_wr_we(STR_WR_WE),
+  .mcu_wr_lane(STR_WR_LANE),
+  .mcu_wr_val(STR_WR_VAL),
+  .rd0(STR_RD0),
+  .rd1(STR_RD1)
 );
 
 hx_dac dac (

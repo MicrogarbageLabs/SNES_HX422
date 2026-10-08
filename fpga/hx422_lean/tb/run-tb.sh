@@ -14,11 +14,19 @@ export PATH=/c/msys64/mingw64/bin:/c/msys64/usr/bin:$PATH
 export TMP=C:/mgtmp TEMP=C:/mgtmp TMPDIR=C:/mgtmp
 cd "$(cd "$(dirname "$0")" && pwd)"
 
+file_for() {
+  case $1 in
+    mcu) echo "mcu_cmd.v" ;;
+    *)   echo "hx_$1.v" ;;
+  esac
+}
+
 srcs_for() {
   case $1 in
     eng_psram) echo "../hx_engine.v ../hx_eng_psram.v" ;;
     sram2)     echo "../hx_sram2.v sram_model.v" ;;
     mix)       echo "../hx_mix.v ../hx_sram2.v sram_model.v" ;;
+    mcu)       echo "../mcu_cmd.v ../clk_test.v" ;;
     *)         echo "../hx_$1.v" ;;
   esac
 }
@@ -31,31 +39,36 @@ rm -f ../hx_mix_rom.hex.chk
 mkdir -p mix_s1 mix_s2
 ./mix_ref scene 1 mix_s1
 ./mix_ref scene 2 mix_s2
+mkdir -p mix_s3
+./mix_ref scene 3 mix_s3
 
-for m in sys engine eng_psram sram2 mix dac; do
+for m in sys engine eng_psram sram2 mix dac mcu; do
   iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
   vvp -n "hx_${m}_sim" | grep -E "^(PASS|FAIL)"
   vvp -n "hx_${m}_sim" | grep -q "^PASS" || { echo "TB FAIL: hx_$m"; exit 1; }
 done
 vvp -n hx_mix_sim +dir=mix_s1 +frames=200 | grep -E "^(PASS|FAIL)"
 vvp -n hx_mix_sim +dir=mix_s1 +frames=200 | grep -q "^PASS" || { echo "TB FAIL: hx_mix scene 1"; exit 1; }
+vvp -n hx_mix_sim +dir=mix_s3 +frames=420 | grep -E "^(PASS|FAIL)"
+vvp -n hx_mix_sim +dir=mix_s3 +frames=420 | grep -q "^PASS" || { echo "TB FAIL: hx_mix scene 3"; exit 1; }
 
 # mktemp -d gives an MSYS path the native tools cannot open, so keep the
 # mutants in the working directory instead.
 T=./mutants
 rm -rf "$T"; mkdir -p "$T"
 bad=0
+MARGS=""
 mutant() {
-  mod=$1; what=$2; edit=$3
-  sed "$edit" "../hx_$mod.v" > "$T/hx_$mod.v"
-  if cmp -s "../hx_$mod.v" "$T/hx_$mod.v"; then
+  mod=$1; what=$2; edit=$3; mf=$(file_for "$mod")
+  sed "$edit" "../$mf" > "$T/$mf"
+  if cmp -s "../$mf" "$T/$mf"; then
     echo "MUTANT DID NOT APPLY: $what"; bad=1; return
   fi
-  others=$(srcs_for "$mod" | tr ' ' '\n' | grep -v "hx_$mod.v" | tr '\n' ' ')
-  if ! iverilog -g2012 -o "$T/sim" "hx_${mod}_tb.v" "$T/hx_$mod.v" $others 2>"$T/log"; then
+  others=$(srcs_for "$mod" | tr ' ' '\n' | grep -v "/$mf" | tr '\n' ' ')
+  if ! iverilog -g2012 -o "$T/sim" "hx_${mod}_tb.v" "$T/$mf" $others 2>"$T/log"; then
     echo "MUTANT DID NOT BUILD: $what"; sed -n 1,3p "$T/log"; bad=1; return
   fi
-  if vvp -n "$T/sim" | grep -q "^PASS"; then
+  if vvp -n "$T/sim" $MARGS | grep -q "^PASS"; then
     echo "NEGATIVE CONTROL MISSED: $what"; bad=1
   else
     echo "negative control caught: $what"
@@ -113,6 +126,22 @@ mutant mix "mix not cleared between passes"             "s#if (st == S_IDLE \&\&
 mutant dac "the first quarter step is a half"            "s#2'd1:    quarter = d >>> 2;#2'd1:    quarter = d >>> 1;#"
 mutant dac "left and right swapped on the wire"          "s#smpshift <= lrck ? ip_l#smpshift <= lrck ? ip_r#"
 mutant dac "the DAC's clocks run before audio is enabled" "s#always @(posedge clk) if (mix_en) audio_live <= 1'b1;#always @(posedge clk) audio_live <= 1'b1;#"
+
+# G3: stream voices, against scene 3 (head -> ring, a stall, both publish paths)
+MARGS="+dir=mix_s3 +frames=420"
+mutant mix "an underrun still advances the index"       "s#if (!und) nf <= nf + 20'd1;#nf <= nf + 20'd1;#"
+mutant mix "the ring offset ignores the mask"            "s#(nf\[18:0\] \& rmask\[18:0\])#nf[18:0]#"
+mutant mix "the past-head bit is never set"              "s#if (ph | past_end) ph <= 1'b1;#ph <= 1'b0;#"
+mutant mix "a stream ends like a one-shot"               "s#wire        ended = ~stream \& ~loop \&#wire        ended = ~loop \&#"
+mutant mix "the guard reads lane 0 for every voice"      "s#(lane ? wr1 : wr0) - nf;#wr0 - nf;#"
+mutant mix "an SPI publish always lands on lane 0"       "s#if (mcu_wr_lane) wr1 <= mcu_wr_val; else wr0 <= mcu_wr_val;#wr0 <= mcu_wr_val;#"
+mutant mix "the read index is published to lane 0 only"  "s#if (lane) rd1 <= nf; else rd0 <= nf;#rd0 <= nf;#"
+mutant mix "lane 0 underruns are not counted"            "s#if (und0 != 8'hFF) und0 <= und0 + 8'd1;##"
+MARGS=""
+
+# G3: the ARM's side of the lanes, the SPI commands in mcu_cmd.v
+mutant mcu "a publish ignores which lane it named"       "s#str_wr_lane <= cmd_data\[0\];#str_wr_lane <= 1'b0;#"
+mutant mcu "the read-back tears: middle byte read live"  "s#MCU_DATA_IN_BUF <= STR_RD_BUF\[15:8\];#MCU_DATA_IN_BUF <= str_rd0[15:8];#"
 
 rm -rf "$T"
 [ "$bad" -eq 0 ] && echo "TB PASS: directed tests + negative controls" || { echo "TB FAIL"; exit 1; }

@@ -46,6 +46,15 @@ module mcu_cmd(
   input [7:0] SD_DMA_SRAM_DATA,
   input SD_DMA_SRAM_WE,
   output [1:0] SD_DMA_TGT,
+
+  // HX-422 stream lanes (G3): the ARM publishes a ring's write index with
+  // $C4|lane + 3 bytes (bits 19:16 first), and reads the mixer's read index
+  // back with $C8|lane, latched on the command byte so it cannot tear.
+  output reg str_wr_we = 1'b0,
+  output reg str_wr_lane = 1'b0,
+  output reg [19:0] str_wr_val = 20'd0,
+  input [19:0] str_rd0,
+  input [19:0] str_rd1,
   output SD_DMA_PARTIAL,
   output [10:0] SD_DMA_PARTIAL_START,
   output [10:0] SD_DMA_PARTIAL_END,
@@ -159,6 +168,7 @@ initial srtc_reset_buf = 0;
 reg [31:0] SNES_SYSCLK_FREQ_BUF;
 
 reg [7:0] MCU_DATA_OUT_BUF;
+reg [19:0] STR_RD_BUF = 20'd0;
 reg [7:0] MCU_DATA_IN_BUF;
 reg [2:0] mcu_nextaddr_buf;
 
@@ -208,6 +218,7 @@ end
 // command interpretation
 always @(posedge clk) begin
   snescmd_we_out <= 1'b0;
+  str_wr_we <= 1'b0;
   cheat_pgm_we_out <= 1'b0;
   dac_reset_out <= 1'b0;
   MSU_RESET_OUT_BUF <= 1'b0;
@@ -266,6 +277,19 @@ always @(posedge clk) begin
         endcase
       8'h9x:
         MCU_DATA_OUT_BUF <= param_data;
+      8'b1100_010x:                         // $C4/$C5: publish a lane's write index
+        case (spi_byte_cnt)
+          32'h2: begin
+            str_wr_lane <= cmd_data[0];
+            str_wr_val[19:16] <= param_data[3:0];
+          end
+          32'h3:
+            str_wr_val[15:8] <= param_data;
+          32'h4: begin
+            str_wr_val[7:0] <= param_data;
+            str_wr_we <= 1'b1;
+          end
+        endcase
       8'hd0:
         case (spi_byte_cnt)
           32'h2:
@@ -516,6 +540,17 @@ always @(posedge clk) begin
       endcase
     else if (cmd_data[7:0] == 8'hFF)
       MCU_DATA_IN_BUF <= param_data;
+    else if (cmd_data[7:1] == 7'b1100_100)  // $C8/$C9: a lane's read index
+      case (spi_byte_cnt)
+        32'h1: begin
+          STR_RD_BUF <= cmd_data[0] ? str_rd1 : str_rd0;
+          MCU_DATA_IN_BUF <= {4'd0, (cmd_data[0] ? str_rd1[19:16] : str_rd0[19:16])};
+        end
+        32'h2:
+          MCU_DATA_IN_BUF <= STR_RD_BUF[15:8];
+        32'h3:
+          MCU_DATA_IN_BUF <= STR_RD_BUF[7:0];
+      endcase
     else if (cmd_data[7:0] == 8'hD1)
       MCU_DATA_IN_BUF <= snescmd_data_in;
     else if (cmd_data[7:0] == 8'hF9)

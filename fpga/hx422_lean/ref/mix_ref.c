@@ -33,6 +33,18 @@
  *  Then: master steps by 1 toward its target; out = sat16((sat18(mix) *
  *  master) >> 8). Keyon/keyoff masks written during a pass apply to the next.
  *
+ *  STREAM voices (G3): W0 bit 27 stream, bit 28 lane (0/1); W0 base is the
+ *  resident HEAD and W1 its length in frames; W5 = ring base[18:0] |
+ *  log2(ring frames)[28:24]. Frame i comes from the head while i < head_len
+ *  and the head has not been left (W8 bit 16, "past head", set the first
+ *  time it is), else from ring_base + ((i & mask) << sh). The ring is
+ *  guarded by the lane's write index wr (20-bit, published by the ARM or the
+ *  65816): d = (wr - i) mod 2^20; d == 0 or d > ring frames is an UNDERRUN:
+ *  shift in 0, do NOT advance i (the voice holds its place), count it
+ *  (8-bit, saturating, per lane). Streams never end and never loop: the ARM
+ *  writes the loop into the ring. Each lane's read index rd is the stored i
+ *  of the last stream voice on that lane.
+ *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
 #include <stdio.h>
@@ -64,6 +76,8 @@ static void make_rom(void) {
 static uint8_t sram[SRAM_SIZE];
 static uint32_t cfg[NV][16];
 static uint16_t active, pend_on, pend_off;
+static uint32_t lane_wr[2], lane_rd[2], lane_wlat[2];
+static int lane_under[2];
 static int32_t master = 0, master_tgt = 256;
 
 static int64_t sat(int64_t v, int bits) {
@@ -80,6 +94,24 @@ static int16_t fetch(uint32_t *c, uint32_t nf) {
     return (int16_t)(sram[a] << 8);
 }
 
+/* a stream fetch: the head, else the guarded ring. Returns 0 on underrun. */
+static int fetch_stream(uint32_t *c, uint32_t *nf, int *ph, int16_t *smp) {
+    uint32_t head_len = c[1] & 0x7FFFF;
+    int w16 = (c[0] >> 24) & 1, st2 = (c[0] >> 25) & 1, lane = (c[0] >> 28) & 1;
+    if (!*ph && *nf < head_len) { *smp = fetch(c, *nf); return 1; }
+    *ph = 1;
+    uint32_t rlog = (c[5] >> 24) & 0x1F, ring = 1u << rlog;
+    uint32_t d = (lane_wr[lane] - *nf) & 0xFFFFF;
+    if (d == 0 || d > ring) {
+        if (lane_under[lane] < 255) lane_under[lane]++;
+        *smp = 0;
+        return 0;
+    }
+    uint32_t a = ((c[5] & 0x7FFFF) + ((*nf & (ring - 1)) << (w16 + st2))) & 0x7FFFF;
+    *smp = w16 ? (int16_t)(sram[a] | (sram[(a + 1) & 0x7FFFF] << 8)) : (int16_t)(sram[a] << 8);
+    return 1;
+}
+
 static void pass(int16_t *outl, int16_t *outr) {
     int64_t mixl = 0, mixr = 0;
     uint16_t on = pend_on, off = pend_off;
@@ -90,12 +122,13 @@ static void pass(int16_t *outl, int16_t *outr) {
         int n, keyon = (on >> v) & 1;
         if (!keyon && !((active >> v) & 1)) continue;
         uint32_t len = c[1] & 0x7FFFF, ls = c[2] & 0x7FFFF, step = c[3] & 0xFFFFF;
-        int loop = (c[0] >> 26) & 1;
+        int loop = (c[0] >> 26) & 1, stream = (c[0] >> 27) & 1;
         uint32_t frac = c[8] & 0xFFFF, nf = c[9] & 0xFFFFF;
+        int ph = (c[8] >> 16) & 1;
         int16_t p[4] = { (int16_t)c[10], (int16_t)(c[10] >> 16), (int16_t)c[11], (int16_t)(c[11] >> 16) };
         if (keyon) {
             active |= 1u << v;
-            frac = 0; nf = 0; memset(p, 0, sizeof p);
+            frac = 0; nf = 0; ph = 0; memset(p, 0, sizeof p);
             n = 3;
         } else {
             frac += step & 0xFFFF;
@@ -103,12 +136,18 @@ static void pass(int16_t *outl, int16_t *outr) {
             frac &= 0xFFFF;
         }
         for (int k = 0; k < n; k++) {
-            if (loop && nf >= len) nf = ls;
+            int16_t smp;
             p[0] = p[1]; p[1] = p[2]; p[2] = p[3];
+            if (stream) {
+                if (fetch_stream(c, &nf, &ph, &smp)) nf = (nf + 1) & 0xFFFFF;
+                p[3] = smp;
+                continue;
+            }
+            if (loop && nf >= len) nf = ls;
             p[3] = fetch(c, nf);
             nf = (nf + 1) & 0xFFFFF;
         }
-        if (!loop && nf >= len + 3) { active &= ~(1u << v); continue; }
+        if (!stream && !loop && nf >= len + 3) { active &= ~(1u << v); continue; }
         int t = frac >> 8;
         int64_t w0a = rom_w0[t], w1a = rom_w1[t];
         int64_t w0b = t ? rom_w0[256 - t] : 0, w1b = t ? rom_w1[256 - t] : 0;
@@ -117,8 +156,9 @@ static void pass(int16_t *outl, int16_t *outr) {
         int64_t gl = c[4] & 0x1FF, gr = (c[4] >> 16) & 0x1FF;
         mixl += (vv * gl) >> 8;
         mixr += (vv * gr) >> 8;
-        c[8] = frac;
+        c[8] = frac | ((uint32_t)ph << 16);
         c[9] = nf;
+        if (stream) lane_rd[(c[0] >> 28) & 1] = nf;
         c[10] = (uint16_t)p[0] | ((uint32_t)(uint16_t)p[1] << 16);
         c[11] = (uint16_t)p[2] | ((uint32_t)(uint16_t)p[3] << 16);
     }
@@ -135,8 +175,11 @@ static FILE *cmds;
 static int cur_frame;
 
 static void reg(int a, int d) {
-    fprintf(cmds, "%d %02X %02X\n", cur_frame, a, d & 0xFF);
+    fprintf(cmds, "%d W %02X %02X\n", cur_frame, a, d & 0xFF);
     switch (a) {                      /* the model's side of the same write */
+    case 0x10: case 0x18: lane_wlat[(a >> 3) & 1] = (lane_wlat[(a >> 3) & 1] & 0xFF00) | (d & 0xFF); break;
+    case 0x11: case 0x19: lane_wlat[(a >> 3) & 1] = (lane_wlat[(a >> 3) & 1] & 0x00FF) | ((d & 0xFF) << 8); break;
+    case 0x12: case 0x1A: lane_wr[(a >> 3) & 1] = (lane_wlat[(a >> 3) & 1] & 0xFFFF) | ((uint32_t)(d & 0xF) << 16); break;
     case 0xA: master_tgt = (master_tgt & 0x100) | (d & 0xFF); break;
     case 0xB: master_tgt = (master_tgt & 0xFF) | ((d & 1) << 8); break;
     default: break;
@@ -145,20 +188,20 @@ static void reg(int a, int d) {
 static int lat_on, lat_off;
 static void keyon(uint16_t m) {
     reg(0x5, m & 0xFF); lat_on = m & 0xFF;
-    fprintf(cmds, "%d %02X %02X\n", cur_frame, 0x6, (m >> 8) & 0xFF);
+    fprintf(cmds, "%d W %02X %02X\n", cur_frame, 0x6, (m >> 8) & 0xFF);
     pend_on |= m;
 }
 static void keyoff(uint16_t m) {
     reg(0x7, m & 0xFF); lat_off = m & 0xFF;
-    fprintf(cmds, "%d %02X %02X\n", cur_frame, 0x8, (m >> 8) & 0xFF);
+    fprintf(cmds, "%d W %02X %02X\n", cur_frame, 0x8, (m >> 8) & 0xFF);
     pend_off |= m;
 }
 static void cfgw(int v, int w, uint32_t val) {
-    fprintf(cmds, "%d %02X %02X\n", cur_frame, 0x0, (v << 4) | w);
-    fprintf(cmds, "%d %02X %02X\n", cur_frame, 0x1, val & 0xFF);
-    fprintf(cmds, "%d %02X %02X\n", cur_frame, 0x2, (val >> 8) & 0xFF);
-    fprintf(cmds, "%d %02X %02X\n", cur_frame, 0x3, (val >> 16) & 0xFF);
-    fprintf(cmds, "%d %02X %02X\n", cur_frame, 0x4, (val >> 24) & 0xFF);
+    fprintf(cmds, "%d W %02X %02X\n", cur_frame, 0x0, (v << 4) | w);
+    fprintf(cmds, "%d W %02X %02X\n", cur_frame, 0x1, val & 0xFF);
+    fprintf(cmds, "%d W %02X %02X\n", cur_frame, 0x2, (val >> 8) & 0xFF);
+    fprintf(cmds, "%d W %02X %02X\n", cur_frame, 0x3, (val >> 16) & 0xFF);
+    fprintf(cmds, "%d W %02X %02X\n", cur_frame, 0x4, (val >> 24) & 0xFF);
     cfg[v][w] = val;
 }
 static void voice(int v, uint32_t base, int w16, int st2, int loop, uint32_t len,
@@ -187,6 +230,19 @@ static void fill_audio(void) {
         sram[0x10000 + 4 * i] = (uint8_t)l; sram[0x10000 + 4 * i + 1] = (uint8_t)(l >> 8);
         sram[0x10000 + 4 * i + 2] = (uint8_t)r; sram[0x10000 + 4 * i + 3] = (uint8_t)(r >> 8);
     }
+    /* scene 3: lane 0's file at $16000, 800 stereo frames: a 220 Hz sine left,
+     * a sawtooth right. Its first 300 frames are also the resident head at
+     * $15000. Lane 1's file is the sine table at $00000. Rings: lane 0 at
+     * $14000 (512 frames), lane 1 at $1C000 (1024 frames). */
+    for (int i = 0; i < 800; i++) {
+        int16_t l = (int16_t)(sin(i * 2 * M_PI / 213.0) * 22000);
+        int16_t r = (int16_t)((i % 61) * 900 - 27000);
+        sram[0x16000 + 4 * i] = (uint8_t)l; sram[0x16000 + 4 * i + 1] = (uint8_t)(l >> 8);
+        sram[0x16000 + 4 * i + 2] = (uint8_t)r; sram[0x16000 + 4 * i + 3] = (uint8_t)(r >> 8);
+    }
+    memcpy(&sram[0x15000], &sram[0x16000], 300 * 4);
+    memset(&sram[0x14000], 0xA5, 512 * 4);           /* stale ring: must never be heard */
+    memset(&sram[0x1C000], 0x5A, 1024 * 2);
     /* the extremes, so saturation and the interpolator's overshoot get exercised */
     for (int i = 0; i < 64; i++) {
         int16_t s = (i & 1) ? 32767 : -32768;
@@ -194,8 +250,81 @@ static void fill_audio(void) {
     }
 }
 
+/* ---- scene 3's ARM: what the firmware's stream service does, frame by frame.
+ * It reads the lane's rd, and while a chunk fits it copies file frames into
+ * the ring at (wr & mask), wrapping at the file's end to its loop point,
+ * then publishes the new wr: lane 0 through the 65816's registers, lane 1
+ * through the MCU port, so both paths are covered. */
+struct lane_arm { int open, stalled; uint32_t file, frames, loop, fb, ring_base, rlog, wr, fpos, chunk; };
+static struct lane_arm arm[2];
+
+static void blkcopy(uint32_t src, uint32_t dst, uint32_t len) {
+    fprintf(cmds, "%d C %05X %05X %X\n", cur_frame, src, dst, len);
+    memmove(&sram[dst], &sram[src], len);
+}
+
+static void publish(int lane, uint32_t wr) {
+    if (lane == 0) {
+        reg(0x10, wr & 0xFF); reg(0x11, (wr >> 8) & 0xFF); reg(0x12, (wr >> 16) & 0xF);
+    } else {
+        fprintf(cmds, "%d M %X %05X\n", cur_frame, lane, wr & 0xFFFFF);
+        lane_wr[lane] = wr & 0xFFFFF;
+    }
+}
+
+static void arm_service(void) {
+    for (int ln = 0; ln < 2; ln++) {
+        struct lane_arm *a = &arm[ln];
+        if (!a->open || a->stalled) continue;
+        uint32_t ring = 1u << a->rlog;
+        for (;;) {
+            uint32_t used = (a->wr - lane_rd[ln]) & 0xFFFFF;
+            if (ring - used < a->chunk) break;
+            uint32_t left = a->chunk;
+            while (left) {
+                uint32_t slot = a->wr & (ring - 1);
+                uint32_t n = left;
+                if (n > ring - slot) n = ring - slot;          /* split at the ring's end */
+                if (n > a->frames - a->fpos) n = a->frames - a->fpos;   /* and at the file's */
+                blkcopy(a->file + a->fpos * a->fb, a->ring_base + slot * a->fb, n * a->fb);
+                a->wr = (a->wr + n) & 0xFFFFF;
+                a->fpos += n;
+                if (a->fpos == a->frames) a->fpos = a->loop;   /* the seam */
+                left -= n;
+            }
+            publish(ln, a->wr);
+        }
+    }
+}
+
 static void scene_writes(int scene, int f) {
     cur_frame = f;
+    if (scene == 3) {
+        if (f == 0) {
+            reg(0xA, 0x00); reg(0xB, 0x01);
+            /* lane 0: stereo pair, head 300 frames at $15000, ring $14000 (2^9) */
+            arm[0] = (struct lane_arm){ 1, 0, 0x16000, 800, 500, 4, 0x14000, 9, 300, 300, 128 };
+            arm[1] = (struct lane_arm){ 1, 0, 0x00000, 200, 50, 2, 0x1C000, 10, 0, 0, 256 };
+            publish(0, 300);                                /* the head is "written" */
+            publish(1, 0);
+            voice(0, 0x15000, 1, 1, 0, 300, 0, 0x30000, 150, 0);
+            cfgw(0, 0, 0x15000 | (1u << 24) | (1u << 25) | (1u << 27));
+            cfgw(0, 5, 0x14000 | (9u << 24));
+            voice(1, 0x15002, 1, 1, 0, 300, 0, 0x30000, 0, 150);
+            cfgw(1, 0, 0x15002 | (1u << 24) | (1u << 25) | (1u << 27));
+            cfgw(1, 5, 0x14002 | (9u << 24));
+            /* lane 1: mono, no head (a prepared stream), 0.75x */
+            voice(2, 0x00000, 1, 0, 0, 0, 0, 0x0C000, 110, 110);
+            cfgw(2, 0, 0x00000 | (1u << 24) | (1u << 27) | (1u << 28));
+            cfgw(2, 5, 0x1C000 | (10u << 24));
+            keyon(0x0003);
+        }
+        if (f == 6) keyon(0x0004);
+        if (f == 150) arm[0].stalled = 1;                  /* the card stalls ... */
+        if (f == 330) arm[0].stalled = 0;                  /* ... and comes back */
+        arm_service();
+        return;
+    }
     if (scene == 1) {                 /* one voice, step 1.0: output is the samples */
         if (f == 0) {
             reg(0xA, 0x00); reg(0xB, 0x01);                /* master target 256 */
@@ -263,6 +392,8 @@ int main(int argc, char **argv) {
         pass(&l, &r);
         fprintf(exp, "%d %04X %04X\n", f, (uint16_t)l, (uint16_t)r);
     }
+    fprintf(exp, "X %02X %02X %05X %05X %X\n", lane_under[0], lane_under[1], lane_rd[0], lane_rd[1],
+            (unsigned)((cfg[0][8] >> 16) & 1));
     fclose(cmds); fclose(exp);
     (void)lat_on; (void)lat_off;
     return 0;

@@ -8,6 +8,7 @@
     .\snes\build-rom.ps1 -Project g0_sram2     # lean-audio G0: the second bus
     .\snes\build-rom.ps1 -Project g1_sdload    # lean-audio G1: SD -> the second bus (+ g1data.bin)
     .\snes\build-rom.ps1 -Project g2_mix       # lean-audio G2: the mixer sound board (+ g2sfx.bin)
+    .\snes\build-rom.ps1 -Project g3_stream    # lean-audio G3: one stream end to end (+ g3song.bin)
 
   Produces build\sd\hx422\hx422_<project>.sfc (HiROM, map $31, carttype
   $E3), plus the known files the tests use: t2data.bin for t2_load;
@@ -25,7 +26,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "t5_copy", "t6_arbiter", "g0_sram2", "g1_sdload", "g2_mix")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "t5_copy", "t6_arbiter", "g0_sram2", "g1_sdload", "g2_mix", "g3_stream")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
 )
@@ -122,7 +123,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "t5_copy" = "hx422_t5"; "t6_arbiter" = "hx422_t6"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "t5_copy" = "hx422_t5"; "t6_arbiter" = "hx422_t6"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g3_stream" = "hx422_g3" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"
@@ -219,6 +220,55 @@ try {
         }
         [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "g2sfx.bin")), $d)
         Step "wrote g2sfx.bin ($n bytes)"
+    }
+
+    # ---- G3's song: 6 s of 44.1 kHz stereo, 16-bit. 2 s intro (a rising
+    # arpeggio on both sides), then a 4 s loop: melody RIGHT, bass LEFT. Every
+    # note fades in over 5 ms and out over 30 ms, so the loop seam (byte
+    # 352,800, the end of the intro) should be silent. Made in C# because a
+    # PowerShell loop over 265,000 frames takes minutes.
+    if ($Project -eq "g3_stream") {
+        if (-not ("HxG3Song" -as [type])) {
+            Add-Type -TypeDefinition @"
+public static class HxG3Song {
+    static void Note(double[] ch, int start, double dur, double f, double amp, int sr) {
+        int n = (int)(dur * sr);
+        for (int i = 0; i < n; i++) {
+            double t = (double)i / sr, env = 1.0;
+            if (t < 0.005) env = t / 0.005;
+            if (t > dur - 0.03) env = (dur - t) / 0.03;
+            ch[start + i] += amp * env * (System.Math.Sin(2 * System.Math.PI * f * t)
+                                        + 0.3 * System.Math.Sin(4 * System.Math.PI * f * t));
+        }
+    }
+    public static byte[] Make() {
+        int sr = 44100, intro = 2 * sr, loop = 4 * sr, n = intro + loop;
+        double[] L = new double[n], R = new double[n];
+        double[] arp = { 261.63, 329.63, 392.00, 523.25, 659.26, 783.99, 1046.50, 783.99 };
+        for (int k = 0; k < 8; k++) {
+            Note(L, k * sr / 4, 0.25, arp[k], 8000, sr);
+            Note(R, k * sr / 4, 0.25, arp[k], 8000, sr);
+        }
+        double[] mel = { 440.00, 523.25, 659.26, 880.00, 783.99, 659.26, 523.25, 587.33,
+                         698.46, 880.00, 1046.50, 880.00, 783.99, 659.26, 523.25, 493.88 };
+        double[] bass = { 110.00, 87.31, 130.81, 98.00 };
+        for (int k = 0; k < 16; k++) Note(R, intro + k * sr / 4, 0.25, mel[k], 9000, sr);
+        for (int k = 0; k < 4; k++)  Note(L, intro + k * sr, 1.0, bass[k], 11000, sr);
+        byte[] d = new byte[n * 4];
+        for (int i = 0; i < n; i++) {
+            int l = (int)System.Math.Round(System.Math.Max(-32768, System.Math.Min(32767, L[i])));
+            int r = (int)System.Math.Round(System.Math.Max(-32768, System.Math.Min(32767, R[i])));
+            d[4 * i] = (byte)l; d[4 * i + 1] = (byte)(l >> 8);
+            d[4 * i + 2] = (byte)r; d[4 * i + 3] = (byte)(r >> 8);
+        }
+        return d;
+    }
+}
+"@
+        }
+        $d = [HxG3Song]::Make()
+        [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "g3song.bin")), $d)
+        Step ("wrote g3song.bin ({0} bytes)" -f $d.Length)
     }
 
     # ---- check the header the firmware matches on ----

@@ -32,8 +32,18 @@
 //    +D/+E  R clocks the last pass took (of 2,048)
 //    +F     R passes completed (wraps): proof the mixer is running
 //
-//  Voice words: see mix_ref.c. W0 base | 16-bit<<24 | stereo<<25 | loop<<26,
-//  W1 length, W2 loop start, W3 step 4.16, W4 gains; W8-11 its state.
+//  Voice words: see mix_ref.c. W0 base | 16-bit<<24 | stereo<<25 | loop<<26
+//  | stream<<27 | lane<<28, W1 length (a stream's head length), W2 loop
+//  start, W3 step 4.16, W4 gains, W5 ring base | log2(ring frames)<<24
+//  (streams); W8-11 its state (W8 bit 16: past the head).
+//
+//  Stream lanes (G3), $3CA0-$3CAF, lane 0 at +0, lane 1 at +8:
+//    +0/+1  W the write index's low bytes, latched; +2 W bits 19:16, which
+//           publishes it. R +0..2 the write index.
+//    +3..5  R the read index (where the lane's voice has got to)
+//    +6     R underruns (saturating): fetches the guard refused
+//  The ARM publishes the same write index over SPI (mcu_wr_*), and reads
+//  the read index back (rd0/rd1).
 //
 //  Public domain (CC0). No warranty.
 // ============================================================
@@ -59,11 +69,20 @@ module hx_mix #(
   output reg        mx_req = 1'b0,
   output reg [18:0] mx_addr = 19'd0,
   input             mx_ack,
-  input       [7:0] mx_rdata
+  input       [7:0] mx_rdata,
+
+  // ---- stream lanes: the ARM's side (SPI) ----
+  input             mcu_wr_we,
+  input             mcu_wr_lane,
+  input      [19:0] mcu_wr_val,
+  output reg [19:0] rd0 = 20'd0,
+  output reg [19:0] rd1 = 20'd0
 );
 
-  assign reg_hit = ~addr_q[22] & (addr_q[15:4] == 12'h3C9);
-  wire   reg_wr  = wr_end & reg_hit;
+  assign reg_hit = ~addr_q[22] & ((addr_q[15:4] == 12'h3C9) | (addr_q[15:4] == 12'h3CA));
+  wire   pg_s    = addr_q[5];                      // $3CAx: the stream lanes
+  wire   reg_wr  = wr_end & reg_hit & ~pg_s;
+  wire   str_wr  = wr_end & reg_hit &  pg_s;
 
   // ---- voice RAM: port A the 65816, port B the sequencer -------------------
   reg [31:0] vram [0:255];
@@ -127,10 +146,33 @@ module hx_mix #(
     sat16 = (x > 28'sd32767) ? 16'sd32767 : (x < -28'sd32768) ? -16'sd32768 : x[15:0];
   endfunction
 
+  // ---- stream lanes ------------------------------------------------------
+  reg [19:0] wr0 = 20'd0, wr1 = 20'd0;
+  reg [15:0] wlat0 = 16'd0, wlat1 = 16'd0;
+  reg  [7:0] und0 = 8'd0, und1 = 8'd0;
+  always @(posedge clk) begin
+    if (str_wr) begin
+      case (addr_q[3:0])
+        4'h0: wlat0[7:0]  <= din;
+        4'h1: wlat0[15:8] <= din;
+        4'h2: wr0 <= {din[3:0], wlat0};
+        4'h8: wlat1[7:0]  <= din;
+        4'h9: wlat1[15:8] <= din;
+        4'hA: wr1 <= {din[3:0], wlat1};
+        default: ;
+      endcase
+    end
+    if (mcu_wr_we) begin
+      if (mcu_wr_lane) wr1 <= mcu_wr_val; else wr0 <= mcu_wr_val;
+    end
+  end
+
   // ---- the voice being worked on -------------------------------------------
   reg  [3:0] v;
-  reg [18:0] base, len, lstart;
-  reg        w16, st2, loop;
+  reg [18:0] base, len, lstart, rbase;
+  reg  [4:0] rlog;
+  reg        w16, st2, loop, stream, lane, ph, is_head;
+  reg        und = 1'b0;                 // set only by a refused fetch; X here skips an advance
   reg [19:0] step;
   reg  [8:0] gl, gr;
   reg [15:0] frac;
@@ -148,7 +190,12 @@ module hx_mix #(
   wire [1:0] sh = {1'b0, w16} + {1'b0, st2};
   wire [18:0] fetch_addr = base + (nf[18:0] << sh);
   wire        past_end = (nf >= {1'b0, len});
-  wire        ended = ~loop & (nf >= ({1'b0, len} + 20'd3));
+  wire        ended = ~stream & ~loop & (nf >= ({1'b0, len} + 20'd3));
+  // streams: the ring, and the guard
+  wire [19:0] rmask  = (20'd1 << rlog) - 20'd1;
+  wire [18:0] ring_addr = rbase + ((nf[18:0] & rmask[18:0]) << sh);
+  wire [19:0] gdist  = (lane ? wr1 : wr0) - nf;
+  wire        starve = (gdist == 20'd0) | (gdist > (20'd1 << rlog));
 
   localparam S_IDLE = 5'd0,  S_VCHK = 5'd1,  S_LD = 5'd2,   S_PH = 5'd3,
              S_FA = 5'd4,    S_FB = 5'd5,    S_FLO = 5'd6,  S_FHI = 5'd7,
@@ -164,8 +211,9 @@ module hx_mix #(
   function [3:0] ld_word(input [3:0] kk);
     case (kk)
       4'd0: ld_word = 4'd0;  4'd1: ld_word = 4'd1;  4'd2: ld_word = 4'd2;
-      4'd3: ld_word = 4'd3;  4'd4: ld_word = 4'd4;  4'd5: ld_word = 4'd8;
-      4'd6: ld_word = 4'd9;  4'd7: ld_word = 4'd10; default: ld_word = 4'd11;
+      4'd3: ld_word = 4'd3;  4'd4: ld_word = 4'd4;  4'd5: ld_word = 4'd5;
+      4'd6: ld_word = 4'd8;  4'd7: ld_word = 4'd9;  4'd8: ld_word = 4'd10;
+      default: ld_word = 4'd11;
     endcase
   endfunction
 
@@ -183,7 +231,7 @@ module hx_mix #(
       S_ST: begin
         we_b = 1'b1;
         case (k[1:0])
-          2'd0: begin ab = {v, 4'd8};  wd_b = {16'd0, frac}; end
+          2'd0: begin ab = {v, 4'd8};  wd_b = {15'd0, ph, frac}; end
           2'd1: begin ab = {v, 4'd9};  wd_b = {12'd0, nf}; end
           2'd2: begin ab = {v, 4'd10}; wd_b = {p1, p0}; end
           default: begin ab = {v, 4'd11}; wd_b = {p3, p2}; end
@@ -265,19 +313,21 @@ module hx_mix #(
         st  <= (on_l[v] | active[v]) ? S_LD : S_NEXT;
       end
 
-      // nine words, one a clock; each arrives the clock after it is asked for
+      // ten words, one a clock; each arrives the clock after it is asked for
       S_LD: begin
         k <= k + 4'd1;
         case (k)
-          4'd1: begin base <= qb[18:0]; w16 <= qb[24]; st2 <= qb[25]; loop <= qb[26]; end
+          4'd1: begin base <= qb[18:0]; w16 <= qb[24]; st2 <= qb[25]; loop <= qb[26];
+                      stream <= qb[27]; lane <= qb[28]; end
           4'd2: len    <= qb[18:0];
           4'd3: lstart <= qb[18:0];
           4'd4: step   <= qb[19:0];
           4'd5: begin gl <= qb[8:0]; gr <= qb[24:16]; end
-          4'd6: frac   <= qb[15:0];
-          4'd7: nf     <= qb[19:0];
-          4'd8: begin p0 <= qb[15:0]; p1 <= qb[31:16]; end
-          4'd9: begin p2 <= qb[15:0]; p3 <= qb[31:16]; st <= S_PH; end
+          4'd6: begin rbase <= qb[18:0]; rlog <= qb[28:24]; end
+          4'd7: begin frac <= qb[15:0]; ph <= qb[16]; end
+          4'd8: nf     <= qb[19:0];
+          4'd9: begin p0 <= qb[15:0]; p1 <= qb[31:16]; end
+          4'd10: begin p2 <= qb[15:0]; p3 <= qb[31:16]; st <= S_PH; end
           default: ;
         endcase
       end
@@ -285,7 +335,7 @@ module hx_mix #(
       S_PH: begin
         if (kon) begin
           active[v] <= 1'b1;
-          frac <= 16'd0; nf <= 20'd0;
+          frac <= 16'd0; nf <= 20'd0; ph <= 1'b0;
           p0 <= 16'sd0; p1 <= 16'sd0; p2 <= 16'sd0; p3 <= 16'sd0;
           n  <= 3'd3;
           st <= S_FA;
@@ -297,12 +347,27 @@ module hx_mix #(
       end
 
       S_FA: begin
-        if (loop & past_end) nf <= {1'b0, lstart};
+        if (stream) begin
+          is_head <= ~ph & ~past_end;
+          if (ph | past_end) ph <= 1'b1;
+        end else if (loop & past_end) nf <= {1'b0, lstart};
         st <= S_FB;
       end
 
       S_FB: begin
-        if (past_end) begin
+        if (stream & ~is_head) begin
+          if (starve) begin                 // the guard: silence, and hold the place
+            p0 <= p1; p1 <= p2; p2 <= p3; p3 <= 16'sd0;
+            und <= 1'b1;
+            if (lane) begin if (und1 != 8'hFF) und1 <= und1 + 8'd1; end
+            else      begin if (und0 != 8'hFF) und0 <= und0 + 8'd1; end
+            st <= S_FSH;
+          end else begin
+            mx_addr <= ring_addr;
+            mx_req  <= 1'b1;
+            st      <= S_FLO;
+          end
+        end else if (~stream & past_end) begin
           p0 <= p1; p1 <= p2; p2 <= p3; p3 <= 16'sd0;
           st <= S_FSH;
         end else begin
@@ -331,7 +396,8 @@ module hx_mix #(
       end
 
       S_FSH: begin                          // the sample is in; count it
-        nf <= nf + 20'd1;
+        if (!und) nf <= nf + 20'd1;
+        und <= 1'b0;
         n  <= n - 3'd1;
         st <= (n == 3'd1) ? S_END : S_FA;
       end
@@ -356,7 +422,10 @@ module hx_mix #(
       S_GR:  begin k <= 4'd0; st <= S_ST; end
       S_ST: begin
         k <= k + 4'd1;
-        if (k[1:0] == 2'd3) st <= S_NEXT;
+        if (k[1:0] == 2'd3) begin
+          st <= S_NEXT;
+          if (stream) begin if (lane) rd1 <= nf; else rd0 <= nf; end
+        end
       end
 
       S_NEXT: begin
@@ -386,6 +455,25 @@ module hx_mix #(
 
   // ---- register reads ---------------------------------------------------
   always @* begin
+    if (pg_s)
+    case (addr_q[3:0])
+      4'h0: dout = wr0[7:0];
+      4'h1: dout = wr0[15:8];
+      4'h2: dout = {4'd0, wr0[19:16]};
+      4'h3: dout = rd0[7:0];
+      4'h4: dout = rd0[15:8];
+      4'h5: dout = {4'd0, rd0[19:16]};
+      4'h6: dout = und0;
+      4'h8: dout = wr1[7:0];
+      4'h9: dout = wr1[15:8];
+      4'hA: dout = {4'd0, wr1[19:16]};
+      4'hB: dout = rd1[7:0];
+      4'hC: dout = rd1[15:8];
+      4'hD: dout = {4'd0, rd1[19:16]};
+      4'hE: dout = und1;
+      default: dout = 8'h00;
+    endcase
+    else
     case (addr_q[3:0])
       4'h0: dout = r_va;
       4'h1: dout = qa[7:0];

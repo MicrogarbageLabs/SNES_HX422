@@ -688,3 +688,88 @@ and adds a BEND row:
 
 If the two agree and move while L or R is held but the pitch doesn't, the fault is in the
 mixer. If they don't move, it's the ROM.
+
+## Running G3, one stream end to end (lean core rev 0.23, firmware `20261008163109`)
+
+G3 plays a song from the card: a resident head, then a ring the ARM keeps topped up through SD
+target 3, with the intro→loop seam crossed by the ARM. The mixer reads the head, then the ring,
+guarded by the lane's write index.
+
+**What changed:**
+
+- **Mixer (`hx_mix.v`), stream voices** (W0 bit 27, lane bit 28):
+  - Frame `i` comes from the head (W0 base, W1 length) until the head has been left. That's a
+    stored bit, because the 20-bit index wraps after ~24 s at 44.1 kHz.
+  - After that it comes from `ring_base + ((i & mask) << sh)` (W5).
+  - The guard is a distance, `(wr - i) mod 2^20`. When the ring is empty the voice shifts in
+    silence and **holds its place**, counting an underrun.
+  - Two lanes: `$3CA0` (lane 0) and `$3CA8` (lane 1).
+    - Write index `+0..2`: low bytes latched; writing `+2` publishes it.
+    - Read index `+3..5`.
+    - Underruns `+6`.
+- **SPI (`mcu_cmd.v`):**
+  - `$C4|lane` + 3 bytes publishes a write index.
+  - `$C8|lane` reads the read index back, latched on the command byte so it can't tear.
+- **Firmware, three ops that go by the sequence byte, with no release:**
+  - **10 SOPEN** (`+19` lane, path, `+4` file offset where the ring starts, `+8` ring base,
+    `+11` ring bytes, a power of two, `+20` frame bytes, `+24` loop offset or `$FFFFFFFF`).
+    It returns with the ring full.
+  - **11 SCLOSE.**
+  - **12 SPAUSE** (bring-up: hold a lane's refills for `+11` ms).
+  - **The stream service:** each pass of the in-game loop it refills a lane once 16 KB is free,
+    splits each read at the ring's end and the file's, seeks to the loop at end of file, and
+    publishes the new write index.
+  - **Read-index trust:** the ARM keeps its own unwrapped read position. It only accepts a
+    forward move no larger than it has written, and ignores the lane's stale value from before
+    the open until the mixer reports a new one.
+  - **Status mirror:** at `$2B70` (lane 0) and `$2B80` (lane 1): refills, write and read
+    index, flags (1 open, 2 at end of file, 4 paused), and the last FatFs error.
+- **Fit:** 4,331 LE, 1 multiplier, setup slack +1.843 ns. The mixer is 1,704 LE with streams.
+  - **Tried `OPTIMIZATION_MODE BALANCED`:** 4,182 LE, but setup slack fell to +0.178 ns, so
+    the stock `AGGRESSIVE PERFORMANCE` stays.
+  - **Why the growth:** most of the mixer's increase over G2 is the fitter retiming and
+    duplicating `mx_addr`, `mixl`, `mixr` and the taps to buy that 1.8 ns.
+
+**Bench:**
+- Scene 3 co-simulates the mixer against `mix_ref.c`, which also plays the ARM:
+  - lane 0 is a stereo pair at 3× with a 300-frame head and a 512-frame ring;
+  - lane 1 is a mono prepared stream;
+  - the ARM copies file frames into each ring as it frees, wraps at the loop point, and
+    publishes lane 0 through the 65816's registers and lane 1 through the MCU port;
+  - lane 0's card stalls for 180 frames.
+- Bit-exact: every frame, the final underrun counts, both read indices, and voice 0's
+  past-head bit.
+- `tb/hx_mcu_tb.v` drives the SPI commands at `mcu_cmd`'s byte interface and moves the read
+  index mid-read to prove it doesn't tear.
+- 8 stream + 2 SPI negative controls; all 55 caught.
+
+**Build:**
+
+    .\tools\build-fpga.ps1
+    $env:TMP=$env:TEMP='C:\mgtmp'; & C:\msys64\usr\bin\bash.exe firmware/build-firmware.sh
+    .\snes\build-rom.ps1 -Project g3_stream
+
+**Card:**
+- `firmware.stm` and `fpga_hx422.bi3` go in `/sd2snes/`. **This is a reflash.**
+- `hx422_g3.sfc` and `g3song.bin` (1,058,400 bytes) go in one folder.
+
+**What you should hear:**
+- **The intro:** a rising arpeggio for 2 s.
+- **The loop:** 4 s, melody in the **right** speaker and bass in the **left**, repeating with
+  no gap and no click at the seam.
+
+| Button | Does | Expect |
+|---|---|---|
+| A | restart from the head | the intro starts at once: the head covers the open and seek |
+| Y | prepared start | a moment's pause while the ring fills, then the intro from its first note |
+| X | the card stalls 300 ms | **no audible change**; MIX UND unchanged. The ring (371 ms) covers it |
+| B | the card stalls 1 s | ~0.6 s of silence after ~0.37 s; MIX UND climbs; then the music **resumes where it stopped**, not skipped ahead |
+| START | stop | silence; ARM FLAGS `00` |
+
+**Readouts:** MIX WR/RD/UND and BUFFERED (WR-RD frames, near `4000` when full) are the mixer's
+side; ARM REFILLS/WR/RD/FLAGS are the ARM's. In steady play:
+- **REFILLS** counts up;
+- **MIX WR = ARM WR**;
+- **ARM RD** tracks MIX RD within a refill;
+- **LAST OP** is `00`;
+- **OVR** stays `00`.

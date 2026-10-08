@@ -13,8 +13,8 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-08 14:53:41.201504400 -0400
-@@ -54,6 +54,478 @@
++++ b/src/main.c	2026-10-08 16:31:06.354265000 -0400
+@@ -54,6 +54,687 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -55,6 +55,9 @@ diff -ruN a/src/main.c b/src/main.c
 +#define HX_OP_CLOSE    7
 +#define HX_OP_HOLD     8   /* hold a release for <length> ms, max 10 s (bring-up) */
 +#define HX_OP_LOAD2    9   /* file -> the second bus (512 KB SRAM), no release */
++#define HX_OP_SOPEN   10   /* open a stream lane: file -> a ring on the second bus */
++#define HX_OP_SCLOSE  11   /* close a stream lane */
++#define HX_OP_SPAUSE  12   /* bring-up: hold a lane's refills for <length> ms */
 +
 +#define HX_B_OFF       (HX_CMD_BLOCK + 4)
 +#define HX_B_ADDR      (HX_CMD_BLOCK + 8)
@@ -79,6 +82,7 @@ diff -ruN a/src/main.c b/src/main.c
 +#define HX_ST_NOTOPEN  0x04
 +#define HX_ST_BADPATH  0x05
 +#define HX_ST_RANGE    0x06   /* LOAD2 would run past the end of the second bus */
++#define HX_ST_BADSTRM  0x07   /* a stream's ring, frame size or offsets don't fit */
 +#define HX_ST_SHORT    0x20   /* fewer bytes than asked: end of file, or disk full */
 +#define HX_ST_FAT      0x40   /* | FRESULT */
 +
@@ -271,6 +275,188 @@ diff -ruN a/src/main.c b/src/main.c
 +  return (done >= len) ? HX_ST_OK : HX_ST_SHORT;
 +}
 +
++/* ---- stream lanes (G3) ---------------------------------------------------
++ * A lane feeds a ring on the second bus that the mixer reads, guarded by the
++ * lane's WRITE index, which we publish over SPI ($C4|lane + 3 bytes). We read
++ * the mixer's READ index back ($C8|lane). Indices are frames, 20 bits.
++ *
++ * The read index we read can be stale (the previous stream's, before the
++ * game keys the voice on) and sits behind the ring's start while the voice
++ * plays its head. So we keep our own unwrapped read position and only take
++ * a move that goes forward by no more than we have written -- and we ignore
++ * the value the lane held when it was opened until the mixer reports a
++ * different one, because a stale index from a stream restarted moments ago
++ * can be small enough to pass that test and get unread music overwritten.
++ *
++ * SOPEN block: +19 lane, +32 path, +4..7 the file offset the ring starts at
++ * (the head's length in bytes), +8..10 ring base, +11..13 ring size in bytes
++ * (a power of two), +20 frame bytes (1, 2 or 4), +24..27 the loop's file
++ * offset ($FFFFFFFF: none). It returns once the ring is full.
++ *
++ * Status mirror for the test ROM, $2B70 (lane 0) and $2B80 (lane 1):
++ *   +0..3 refills   +4..7 write index   +8..11 read index (ours)
++ *   +12 flags: 1 open, 2 at end of file, 4 paused   +13 last FatFs error  */
++#define HX_LANES        2
++#define HX_LANE_STAT(l) (0x2b70 + 0x10 * (l))
++#define HX_REFILL_MAX   16384u          /* bytes per lane per service pass */
++#define HX_NO_LOOP      0xffffffffu
++
++struct hx_lane {
++  FIL fil;
++  uint8_t open, eof, err, rd_live;
++  uint32_t rd_stale;
++  uint32_t ring_base, ring_bytes, ring_frames, fb, loop, size;
++  uint32_t wr_u, rd_u, refills;
++  tick_t pause_until;
++};
++static struct hx_lane hx_lane[HX_LANES];
++
++static void hx_str_publish(int ln, uint32_t wr) {
++  FPGA_SELECT();
++  FPGA_TX_BYTE(0xc4 | ln);
++  FPGA_TX_BYTE((wr >> 16) & 0x0f);
++  FPGA_TX_BYTE((wr >> 8) & 0xff);
++  FPGA_TX_BYTE(wr & 0xff);
++  FPGA_DESELECT();
++}
++
++static uint32_t hx_str_rdpos(int ln) {
++  uint32_t v;
++  FPGA_SELECT();
++  FPGA_TX_BYTE(0xc8 | ln);
++  v  = (uint32_t)(FPGA_RX_BYTE() & 0x0f) << 16;
++  v |= (uint32_t)FPGA_RX_BYTE() << 8;
++  v |= FPGA_RX_BYTE();
++  FPGA_DESELECT();
++  return v;
++}
++
++static void hx_lane_mirror(int ln) {
++  struct hx_lane *L = &hx_lane[ln];
++  uint16_t a = HX_LANE_STAT(ln);
++  hx_wr32(L->refills, a);
++  hx_wr32(L->wr_u & 0xfffff, a + 4);
++  hx_wr32(L->rd_u & 0xfffff, a + 8);
++  snescmd_writebyte((L->open ? 1 : 0) | (L->eof ? 2 : 0)
++                    | (getticks() < L->pause_until ? 4 : 0), a + 12);
++  snescmd_writebyte(L->err, a + 13);
++}
++
++/* file -> the second bus at dst, exact length, as LOAD2 does it */
++static uint32_t hx_sram2_read(FIL *fp, uint32_t dst, uint32_t len, FRESULT *res) {
++  uint32_t done = 0;
++  UINT n, br;
++  FRESULT fr = FR_OK;
++  set_mcu_addr(dst);
++  while (done < len) {
++    n = 512 - (UINT)(fp->fptr % 512);
++    if (n > len - done) n = len - done;
++    ff_sd_offload = 1;
++    sd_offload_tgt = 3;
++    fr = f_read(fp, hx_buf, n, &br);
++    if (fr != FR_OK) break;
++    done += br;
++    if (br < n) break;                     /* end of file */
++  }
++  hx_offload_off();
++  fp->dsect = 0;                           /* the DMA bypassed FatFs's cache */
++  *res = fr;
++  return done;
++}
++
++/* Fill up to max bytes of free ring space. Returns bytes written. */
++static uint32_t hx_lane_fill(int ln, uint32_t max) {
++  struct hx_lane *L = &hx_lane[ln];
++  uint32_t rd = hx_str_rdpos(ln);
++  uint32_t used = L->wr_u - L->rd_u;
++  uint32_t delta = (rd - (L->rd_u & 0xfffff)) & 0xfffff;
++  uint32_t space, total = 0;
++  FRESULT fr;
++  if (!L->rd_live && rd != L->rd_stale) L->rd_live = 1;
++  if (L->rd_live && delta <= used) L->rd_u += delta;   /* forward, and not past what we wrote */
++  used = L->wr_u - L->rd_u;
++  space = (L->ring_frames - used) * L->fb;
++  if (space > max) space = max;
++  space -= space % L->fb;
++  while (space && !L->eof) {
++    uint32_t slot = (L->wr_u & (L->ring_frames - 1)) * L->fb;
++    uint32_t n = space, left = L->size - (uint32_t)L->fil.fptr, got;
++    if (n > L->ring_bytes - slot) n = L->ring_bytes - slot;   /* split at the ring's end */
++    if (n > left) n = left - left % L->fb;                     /* and at the file's */
++    if (!n) {                                                  /* end of file */
++      if (L->loop == HX_NO_LOOP) { L->eof = 1; break; }
++      f_lseek(&L->fil, L->loop);                               /* the seam */
++      continue;
++    }
++    got = hx_sram2_read(&L->fil, L->ring_base + slot, n, &fr);
++    if (fr != FR_OK || got != n) { L->err = fr ? fr : 0xff; L->eof = 1; break; }
++    L->wr_u += n / L->fb;
++    space -= n;
++    total += n;
++  }
++  if (total) {
++    hx_str_publish(ln, L->wr_u & 0xfffff);
++    L->refills++;
++  }
++  return total;
++}
++
++static void hx_lane_close(int ln) {
++  if (hx_lane[ln].open) f_close(&hx_lane[ln].fil);
++  memset(&hx_lane[ln], 0, sizeof(hx_lane[ln]));
++  hx_lane_mirror(ln);
++}
++
++static uint8_t hx_op_sopen(void) {
++  int ln = snescmd_readbyte(HX_B_SLOT);
++  struct hx_lane *L;
++  uint32_t off = snescmd_readlong(HX_B_OFF);
++  FRESULT fr;
++  if (ln >= HX_LANES) return HX_ST_BADSLOT;
++  if (!hx_resolve()) return HX_ST_BADPATH;
++  hx_lane_close(ln);
++  L = &hx_lane[ln];
++  L->ring_base  = hx_rd24(HX_B_ADDR);
++  L->ring_bytes = hx_rd24(HX_B_LEN);
++  L->fb         = snescmd_readbyte(HX_B_MODE);
++  L->loop       = snescmd_readlong(HX_B_SIZE);
++  if ((L->fb != 1 && L->fb != 2 && L->fb != 4)
++      || L->ring_bytes < 4096 || (L->ring_bytes & (L->ring_bytes - 1))
++      || L->ring_base + L->ring_bytes > 0x80000
++      || off % L->fb || (L->loop != HX_NO_LOOP && L->loop % L->fb))
++    return HX_ST_BADSTRM;
++  L->ring_frames = L->ring_bytes / L->fb;
++  fr = f_open(&L->fil, (TCHAR *)hx_path, FA_READ);
++  if (fr != FR_OK) return HX_ST_FAT | fr;
++  L->size = f_size(&L->fil);
++  fr = f_lseek(&L->fil, off);
++  if (fr != FR_OK || off >= L->size) { f_close(&L->fil); return fr ? (HX_ST_FAT | fr) : HX_ST_BADSTRM; }
++  L->open = 1;
++  L->wr_u = L->rd_u = off / L->fb;         /* frames before here are the head */
++  L->rd_stale = hx_str_rdpos(ln);          /* whatever the lane held: not ours */
++  hx_str_publish(ln, L->wr_u & 0xfffff);
++  printf("hx422 stream %d %s @%lu ring %05lx+%lu fb %lu loop %lx\n",
++         ln, hx_path, off, L->ring_base, L->ring_bytes, L->fb, L->loop);
++  while (hx_lane_fill(ln, 0x80000)) ;      /* prefill: return with the ring full */
++  hx_lane_mirror(ln);
++  return L->err ? (HX_ST_FAT | L->err) : HX_ST_OK;
++}
++
++/* every pass of the main loop: top up each open lane, a bounded amount */
++static void hx_stream_service(void) {
++  int ln;
++  for (ln = 0; ln < HX_LANES; ln++) {
++    struct hx_lane *L = &hx_lane[ln];
++    if (!L->open) continue;
++    if (!L->eof && getticks() >= L->pause_until) {
++      uint32_t used = L->wr_u - L->rd_u;
++      /* refill once a run's worth is free; read rd first so that's current */
++      hx_lane_fill(ln, (L->ring_frames - used) * L->fb >= HX_REFILL_MAX ? HX_REFILL_MAX : 0);
++    }
++    hx_lane_mirror(ln);
++  }
++}
++
 +static uint8_t hx_op_open(int slot) {
 +  uint8_t mode = snescmd_readbyte(HX_B_MODE);
 +  BYTE fm = 0;
@@ -396,13 +582,16 @@ diff -ruN a/src/main.c b/src/main.c
 +     * game left open, and forget the sequence — the next game starts its
 +     * own, and a reconfigured FPGA hands it a zeroed block */
 +    if (hx_fil_open[0] | hx_fil_open[1]) hx_close_all();
++    if (hx_lane[0].open) { f_close(&hx_lane[0].fil); hx_lane[0].open = 0; }
++    if (hx_lane[1].open) { f_close(&hx_lane[1].fil); hx_lane[1].open = 0; }
 +    hx_seq_valid = 0;
 +    return;
 +  }
 +
 +  seq = snescmd_readbyte(HX_CMD_BLOCK + 0);
 +  op = snescmd_readbyte(HX_CMD_BLOCK + 1);
-+  by_seq = (op == HX_OP_PING || op == HX_OP_LOAD2);
++  by_seq = (op == HX_OP_PING || op == HX_OP_LOAD2
++            || op == HX_OP_SOPEN || op == HX_OP_SCLOSE || op == HX_OP_SPAUSE);
 +
 +  /* Everything but PING runs in a release, and BUSY is its doorbell: the
 +   * 65816 writes it from the WRAM stub, and we answer with DONE, so it is
@@ -434,6 +623,22 @@ diff -ruN a/src/main.c b/src/main.c
 +      case HX_OP_LOAD2:
 +        status = hx422_load2();
 +        break;
++      case HX_OP_SOPEN:
++        status = hx_op_sopen();
++        break;
++      case HX_OP_SCLOSE:
++        if (snescmd_readbyte(HX_B_SLOT) >= HX_LANES) status = HX_ST_BADSLOT;
++        else { hx_lane_close(snescmd_readbyte(HX_B_SLOT)); status = HX_ST_OK; }
++        break;
++      case HX_OP_SPAUSE: {
++        int ln = snescmd_readbyte(HX_B_SLOT);
++        uint32_t ms = hx_rd24(HX_B_LEN);
++        if (ln >= HX_LANES) { status = HX_ST_BADSLOT; break; }
++        if (ms > 10000) ms = 10000;
++        hx_lane[ln].pause_until = getticks() + (ms * HZ + 999) / 1000;
++        status = HX_ST_OK;
++        break;
++      }
 +      case HX_OP_RELEASE:
 +        status = HX_ST_OK;
 +        break;
@@ -465,6 +670,10 @@ diff -ruN a/src/main.c b/src/main.c
 +    if (!by_seq) snescmd_writebyte(HX_DONE, HX_B_SENTINEL);
 +  }
 +
++  /* Stream lanes: top up every open ring, a bounded amount a pass. Here,
++   * after the command, and never instead of the clock below. */
++  hx_stream_service();
++
 +  /* Publish the moment the RTC's second changes, checked on every pass,
 +   * so the block's second edge tracks the RTC's to within one pass of
 +   * this loop (the T4 test times the tick counter against it). A stopped
@@ -493,7 +702,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +953,20 @@
+@@ -481,12 +1162,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

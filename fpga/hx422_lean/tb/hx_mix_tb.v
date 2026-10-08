@@ -10,6 +10,12 @@
 // a pass. Each frame: the scene's register writes for that frame (made while
 // the mixer is between passes, as mix_ref.c assumes), one tick, wait for the
 // pass, then compare both channels with the model's.
+//
+// Command lines: "f W aa dd" a register write at $3C90+aa; "f C src dst len"
+// a block copy inside the SRAM, which is what the SD DMA does for a stream
+// refill; "f M lane wr" a write index published through the MCU (SPI) port.
+// The last line of expected.txt, "X u0 u1 rd0 rd1", is each lane's underrun
+// count and read index at the end.
 module hx_mix_tb;
   reg         clk = 0;
   reg  [23:0] addr = 24'h000000;
@@ -25,6 +31,9 @@ module hx_mix_tb;
   wire [7:0]  m_dout, s_dout;
   wire [18:0] ram_addr;
   wire [7:0]  ram_dout, dq;
+  reg         mcu_we = 0, mcu_lane = 0;
+  reg  [19:0] mcu_val = 20'd0;
+  wire [19:0] rd0, rd1;
   wire        ram_drive, ram_we_n, ram_oe_n;
 
   always #5.208 clk = ~clk;          // ~96 MHz
@@ -33,7 +42,9 @@ module hx_mix_tb;
     .clk(clk), .addr_q(addr), .wr_end(wr_end), .din(din),
     .reg_hit(m_hit), .dout(m_dout), .tick(tick), .mix_en(mix_en),
     .out_l(out_l), .out_r(out_r),
-    .mx_req(mx_req), .mx_addr(mx_addr), .mx_ack(mx_ack), .mx_rdata(mx_rdata));
+    .mx_req(mx_req), .mx_addr(mx_addr), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
+    .mcu_wr_we(mcu_we), .mcu_wr_lane(mcu_lane), .mcu_wr_val(mcu_val),
+    .rd0(rd0), .rd1(rd1));
 
   hx_sram2 bus (
     .clk(clk), .addr_q(addr), .wr_end(wr_end), .din(din),
@@ -58,6 +69,8 @@ module hx_mix_tb;
 
   reg [1023:0] dir;
   integer frames, f, fails, cf, ef, cfr, cra, cdat, efr, el, er, rc, maxlen;
+  integer csrc, cdst, clen, k, xu0, xu1, xr0, xr1, xph;
+  reg [7:0] ctype;
   reg pending;
   reg [7:0] hexbyte [0:131071];
 
@@ -74,13 +87,23 @@ module hx_mix_tb;
     repeat (4) @(negedge clk);
     wr(24'h003C72, 8'd6);             // the model's floor; the cart runs at 5
 
-    rc = $fscanf(cf, "%d %h %h\n", cfr, cra, cdat);
-    pending = (rc == 3);
+    rc = $fscanf(cf, "%d %c", cfr, ctype);
+    pending = (rc == 2);
     for (f = 0; f < frames; f = f + 1) begin
       while (pending && cfr == f) begin
-        wr(24'h003C90 + cra, cdat[7:0]);
-        rc = $fscanf(cf, "%d %h %h\n", cfr, cra, cdat);
-        pending = (rc == 3);
+        if (ctype == "W") begin
+          rc = $fscanf(cf, " %h %h\n", cra, cdat);
+          wr(24'h003C90 + cra, cdat[7:0]);
+        end else if (ctype == "C") begin       // the SD DMA refilling a ring
+          rc = $fscanf(cf, " %h %h %h\n", csrc, cdst, clen);
+          for (k = 0; k < clen; k = k + 1) mem.mem[cdst + k] = mem.mem[csrc + k];
+        end else begin                          // "M": the ARM publishes over SPI
+          rc = $fscanf(cf, " %h %h\n", cra, cdat);
+          @(negedge clk); mcu_lane = cra[0]; mcu_val = cdat[19:0]; mcu_we = 1;
+          @(negedge clk); mcu_we = 0;
+        end
+        rc = $fscanf(cf, "%d %c", cfr, ctype);
+        pending = (rc == 2);
       end
       @(negedge clk); tick = 1;
       @(negedge clk); tick = 0;
@@ -94,6 +117,20 @@ module hx_mix_tb;
       repeat (16) @(negedge clk);
     end
 
+    rc = $fscanf(ef, "X %h %h %h %h %h\n", xu0, xu1, xr0, xr1, xph);
+    if (rc == 5) begin
+      if (dut.vram[8][16] !== xph[0]) begin
+        $display("FAIL voice 0 past-head bit %b want %b", dut.vram[8][16], xph[0]); fails = fails + 1;
+      end
+      if (dut.und0 !== xu0[7:0] || dut.und1 !== xu1[7:0]) begin
+        $display("FAIL underruns %h %h want %h %h", dut.und0, dut.und1, xu0[7:0], xu1[7:0]); fails = fails + 1;
+      end
+      if (rd0 !== xr0[19:0] || rd1 !== xr1[19:0]) begin
+        $display("FAIL read index %h %h want %h %h", rd0, rd1, xr0[19:0], xr1[19:0]); fails = fails + 1;
+      end
+    end else begin
+      $display("FAIL expected.txt has no X line"); fails = fails + 1;
+    end
     if (mem.violations != 0) begin $display("FAIL %0d SRAM timing violations", mem.violations); fails = fails + 1; end
     if (dut.overruns != 0)   begin $display("FAIL %0d overruns", dut.overruns); fails = fails + 1; end
     if (fails == 0) $display("PASS hx_mix: %0d frames bit-exact to mix_ref.c, longest pass %0d of 2048 clocks", frames, maxlen);
