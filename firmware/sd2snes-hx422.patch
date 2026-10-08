@@ -13,8 +13,8 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-08 19:19:29.536557300 -0400
-@@ -54,6 +54,814 @@
++++ b/src/main.c	2026-10-08 19:28:27.489134000 -0400
+@@ -54,6 +54,839 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -463,6 +463,16 @@ diff -ruN a/src/main.c b/src/main.c
 +    fr = f_read(&L->fil, hx_sbuf, n, &br);
 +    if (fr != FR_OK || br != n) { L->err = fr ? fr : 0xff; L->eof = 1; break; }
 +    hx_sram2_write(L->ring_base + slot, hx_sbuf, n);
++    if (slot == 0) {
++      /* bring-up: what we sent to the ring's first byte, and from where in
++       * the file -- G3's ring check found stale bytes there after every
++       * wrap, and this says whether we sent them or something else did.
++       * In lane 1's mirror block, which G3 never opens. */
++      hx_wr32((uint32_t)hx_sbuf[0] | ((uint32_t)hx_sbuf[1] << 8)
++              | ((uint32_t)hx_sbuf[2] << 16) | ((uint32_t)hx_sbuf[3] << 24), 0x2b80);
++      hx_wr32(L->pos, 0x2b84);
++      hx_wr32(L->refills, 0x2b88);
++    }
 +    L->pos += n;
 +    L->wr_u += n / L->fb;
 +    space -= n;
@@ -566,6 +576,21 @@ diff -ruN a/src/main.c b/src/main.c
 +    }
 +    hx_lane_mirror(ln);
 +  }
++}
++
++/* A new ROM is starting on this core (memory.c init()). The FPGA keeps its
++ * configuration between ROMs that share a core, and we keep ours: without
++ * this a stream the last ROM opened kept refilling under the next one, and
++ * the next ROM's first command could repeat the last one's sequence number
++ * and be ignored. Close everything and forget the sequence. */
++void hx422_game_start(void) {
++  int ln;
++  for (ln = 0; ln < HX_LANES; ln++) {
++    if (hx_lane[ln].open) f_close(&hx_lane[ln].fil);
++    memset(&hx_lane[ln], 0, sizeof(hx_lane[ln]));
++  }
++  if (hx_fil_open[0] | hx_fil_open[1]) hx_close_all();
++  hx_seq_valid = 0;
 +}
 +
 +static uint8_t hx_op_open(int slot) {
@@ -829,7 +854,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1289,20 @@
+@@ -481,12 +1314,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
@@ -853,14 +878,18 @@ diff -ruN a/src/main.c b/src/main.c
        if (usbint_server_reset()) continue;
 diff -ruN a/src/memory.c b/src/memory.c
 --- a/src/memory.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/memory.c	2026-10-08 14:52:48.903591200 -0400
-@@ -549,11 +549,17 @@
++++ b/src/memory.c	2026-10-08 19:28:27.489134000 -0400
+@@ -548,12 +548,21 @@
+   }
  }
  
++void hx422_game_start(void);   /* main.c: close streams, forget the sequence */
++
  void init(uint8_t *filename) {
 -  snescmd_prepare_nmihook();
 -  if (CFG.reset_patch) snescmd_writebyte(0, SNESCMD_RESET_HOOK+1);
 -  cheat_yaml_load(filename);
++  if (romprops.has_hx422) hx422_game_start();
 +  /* HX-422: the lean core has no cheat or NMI-hook engine, so neither the
 +   * hook code nor the WRAM cheat patches could ever run. Skipping them
 +   * also keeps the command block at $2B00 clear: WRAM cheats grow upward

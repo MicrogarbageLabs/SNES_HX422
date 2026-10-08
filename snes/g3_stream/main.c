@@ -357,6 +357,25 @@ static void verify_ring(void) {
     blanked_hex16(10, 19, (u16)map_lo);
     blanked_print(16, 19, "AGAIN");
     blanked_hex16(22, 19, again);
+
+    /* Ring slot 0: what the ARM last SENT there ($2B80, recorded by the
+     * firmware as it bursts), from which file byte ($2B84), what the ring
+     * HOLDS there now, and what the FILE has at that byte. Sent = file but
+     * ring != sent: something wrote over it. Sent != file: the ARM read the
+     * wrong bytes. */
+    {
+        u32 pos = (u32)blk[0x84] | ((u32)blk[0x85] << 8) | ((u32)blk[0x86] << 16)
+                | ((u32)blk[0x87] << 24);
+        blanked_print(1, 6, "S0 SENT          AT          ");
+        blanked_print(1, 7, "S0 RING          FILE        ");
+        for (b = 0; b < 4; b++) {
+            blanked_hex8(9 + b * 2, 6, blk[0x80 + b]);
+            blanked_hex8(9 + b * 2, 7, win_byte(RING_BASE + b));
+        }
+        blanked_hex8(21, 6, (u16)(pos >> 16)); blanked_hex16(23, 6, (u16)pos);
+        load2_to(pos, CHECK_BASE, 4UL);
+        for (b = 0; b < 4; b++) blanked_hex8(22 + b * 2, 7, win_byte(CHECK_BASE + b));
+    }
 }
 
 int main(void) {

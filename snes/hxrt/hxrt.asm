@@ -114,6 +114,22 @@ hx_init:
         bcc +
         jsl hx_isr_install              ; handler + vectors in, armed, NMI on
 +       plp
+
+        ; The mixer arrived with core rev 0.22. The FPGA keeps its
+        ; configuration between ROMs that share a core, so the last ROM's
+        ; voices may still be playing: key all sixteen off.
+        php
+        sep #$20
+.accu 8
+        lda.l hx_sig_ok
+        beq +
+        lda.l hx_core_rev
+        cmp #22
+        bcc +
+        lda #$FF
+        sta.l $003C97                   ; keyoff mask, low (latched)
+        sta.l $003C98                   ; high: applies at the next pass
++       plp
         rtl
 
 hx_sig_expect:
