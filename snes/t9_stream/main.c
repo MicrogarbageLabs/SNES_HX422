@@ -535,7 +535,10 @@ int main(void) {
      *  f_room is the queue difference at all: while it is set, f_room is the
      *  raw fill position and climbs past f_depth, so the filler reads a full
      *  queue for ever. 0x09 would be it stuck set; 0x01 clear.  */
-    tm_print(18, 19, "FSTATE");
+    /*  Bytes of the stack gap still untouched since boot. The rings took
+     *  11,424 bytes of what used to be slack, so this is the number that
+     *  says whether that was safe. Falling towards zero means shrink them.  */
+    tm_print(18, 19, "STKFREE");
     tm_print(18, 20, "DRAIN");
     /*  Either side of the subtraction that decides whether stage 2 has
      *  anywhere to put a burst: room is 1024 - (LANEWR - LANERD). This row
@@ -953,7 +956,7 @@ int main(void) {
                 blanked_dec6(25, 22, (u32)hook_sps);
             }
             /*  Stage 2's own counters, which say which END is broken.  */
-            blanked_hex16(27, 19, (u16)HX_MIX_FSTATE);
+            blanked_dec6(26, 19, perf24(51));
             blanked_dec6(24, 20, (u32)drain_sps);
         }
     }

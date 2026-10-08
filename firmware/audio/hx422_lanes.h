@@ -40,7 +40,20 @@
  *  LANE, because the core wraps a ring by mask -- this ring is wrapped in
  *  software, by comparison, so it can be whatever size the budget wants.
  *  Rounding it down to 8 KB to get a mask would cost 46 ms for nothing.  */
-#define HX422_RING_BYTES   12288u
+/*  18,000 bytes = 9,000 samples = 204 ms at 44.1 kHz, per lane.
+ *
+ *  Sized from the SRAM actually available, not chosen: .bss ended at
+ *  0x2000BF94 with 16,492 bytes to the top of RAM, and dropping
+ *  HX422_STREAM_MAX from 4 to 2 returns another 1,104 from hx_sfil. Taking
+ *  11,424 of that leaves about 6.1 KB for stack, which the STKFREE readout
+ *  now measures rather than assumes -- the heap stays unused at runtime
+ *  because every printf in the tree is in bootldr, a separate binary.
+ *
+ *  Why 200 ms matters: the ring has to cover an SD stall, and a card that
+ *  pauses to do internal housekeeping can take over 100 ms. 139 ms left no
+ *  margin for that; this does. Not a power of two, which the arbiter
+ *  accepts -- that constraint belonged to the core masking a PSRAM ring.  */
+#define HX422_RING_BYTES   18000u
 
 typedef struct {
     uint8_t  *ring;          /* HX422_RING_BYTES of ARM SRAM */

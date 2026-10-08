@@ -35,7 +35,7 @@ diff --git a/src/main.c b/src/main.c
  #include "snes.h"
  #include "led.h"
  #include "sort.h"
-@@ -54,6 +56,1124 @@ extern volatile tick_t ticks;
+@@ -54,6 +56,1182 @@ extern volatile tick_t ticks;
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -361,6 +361,46 @@ diff --git a/src/main.c b/src/main.c
 +static uint32_t  hx_dbg_rdpos;
 +static uint32_t  hx_dbg_lanewr;
 +static uint32_t  hx_dbg_fpgawr;
++
++/*  Stack headroom, measured rather than assumed.
++ *
++ *  The rings took 11,424 bytes of what used to be slack, leaving about
++ *  6.1 KB between the top of .bss and the top of RAM. That is enough -- no
++ *  recursion, FatFs is iterative, and the heap is unused because every
++ *  printf in the tree lives in bootldr -- but "enough" is exactly the kind
++ *  of claim that should be a number on the screen instead of a sentence in
++ *  a commit. A stack overflow here is a silent hang.
++ *
++ *  Paint the gap once at boot, then count the words still intact. STKFREE
++ *  falling towards zero is the warning; the rings come back down if it
++ *  does.  */
++/*  Declared as incomplete arrays and walked through uintptr_t: these are
++ *  linker symbols marking addresses, not objects, and taking an offset from
++ *  a scalar extern makes GCC's -Warray-bounds reject it outright.  */
++extern uint32_t __heap_start[];
++extern uint32_t __stack[];
++#define HX_PAINT      0xC0DEFACEu
++#define HX_LIVE_STACK 1024u               /* left alone: our own frames */
++
++static uint32_t *hx_paint_end(void) {
++  return (uint32_t *)((uintptr_t)__stack - HX_LIVE_STACK);
++}
++
++static void hx_stack_paint(void) {
++  uint32_t *p   = __heap_start;
++  uint32_t *end = hx_paint_end();
++  while (p < end) *p++ = HX_PAINT;
++}
++
++static uint32_t hx_stack_free(void) {
++  const uint32_t *p   = __heap_start;
++  const uint32_t *end = hx_paint_end();
++  uint32_t n = 0;
++  /*  Bounded by the paint's own end, so an untouched gap stops here
++   *  instead of reading on into live stack and past the top of RAM.  */
++  while (p < end && *p == HX_PAINT) { n += 4; p++; }
++  return n;
++}
 +
 +/*  The stream opcodes hx_stream_cmd.v decodes, beside mcu_cmd's own.  */
 +#define HX_CMD_STREAM_WRPOS  0xda
@@ -931,6 +971,22 @@ diff --git a/src/main.c b/src/main.c
 +         *  this project four debugging sessions.  */
 +        if (slot < HX422_LANES && chan < 16) {
 +          hx422_lane_open(&hx_lane[slot], (uint8_t)slot, hx_ring[slot]);
++
++          /*  Seed lane_wr from the FPGA instead of leaving it at zero.
++           *
++           *  The ARM's counters restart at zero on every open; the FPGA's
++           *  str_wrpos and str_rdpos are 24-bit counters that only clear on
++           *  a reset the cart never issues. So a SECOND start computed
++           *  in_lane = 0 - rdpos, underflowed, read a permanently full lane
++           *  and never wrote again -- the first play worked and every
++           *  restart after it was silent, which is what pressing B and
++           *  replaying showed.
++           *
++           *  Seeding makes the two share an origin without resetting
++           *  anything in the core, and the write address follows from
++           *  lane_wr, so the cursor also lands where the FPGA's
++           *  auto-increment actually left off.  */
++          hx_lane[slot].lane_wr = hx_stream_wrpos((uint8_t)slot);
 +          hx_chan_lane[chan] = (uint8_t)slot;
 +          hx_stream_set_addr(hx422_lane_addr(&hx_lane[slot]));
 +        }
@@ -1021,6 +1077,7 @@ diff --git a/src/main.c b/src/main.c
 +     *  in-game stereo music needs about 265 KB/s, so this is a number to
 +     *  measure from rather than a considered choice.  */
 +    hx422_stream_arb_init(&hx_arb, &hx_stream_plat, 4096);
++    hx_stack_paint();
 +    hx_strm_inited = 1;
 +  }
 +  hx422_stream_cmd();
@@ -1069,6 +1126,7 @@ diff --git a/src/main.c b/src/main.c
 +    hx_wr24(hx_lane[0].active ? hx422_lane_fill(&hx_lane[0]) : 0,
 +                                   HX_PERF_BASE + 45);
 +    hx_wr24(hx_hook_runs,          HX_PERF_BASE + 48);
++    hx_wr24(hx_stack_free(),       HX_PERF_BASE + 51);
 +  }
 +
 +  seq = snescmd_readbyte(HX_CMD_BLOCK + 0);
@@ -1160,7 +1218,7 @@ diff --git a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -127,6 +1247,7 @@ int main(void) {
+@@ -127,6 +1305,7 @@ int main(void) {
    cic_init(0);
  
    fpga_init();
@@ -1168,7 +1226,7 @@ diff --git a/src/main.c b/src/main.c
    firstboot = 1;
    while(1) {
      snes_boot_configured = 0;
-@@ -481,12 +1602,21 @@ int main(void) {
+@@ -481,12 +1660,21 @@ int main(void) {
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

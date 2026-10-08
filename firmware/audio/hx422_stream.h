@@ -28,7 +28,12 @@
 
 #include <stdint.h>
 
-#define HX422_STREAM_MAX 4      /* music A, music B, dialogue, FMV */
+/*  Two, matching the lane count. Each slot carries a FIL (552 bytes), and
+ *  a slot with no lane to feed cannot stream anyway, so the other two were
+ *  1,104 bytes of SRAM held for nothing -- and that SRAM is worth more as
+ *  ring. Raise this and HX422_LANES together if a third lane is ever
+ *  wanted.  */
+#define HX422_STREAM_MAX 2
 
 typedef struct {
     void *ctx;
