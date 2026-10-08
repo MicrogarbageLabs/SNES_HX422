@@ -312,6 +312,10 @@ static void verify_ring(void) {
         }
         checked += 2048UL;
         blanked_hex16(5, 9, (u16)(checked >> 8));
+        /* the pause is at most 10 s and a check takes longer: renew it, or
+         * refills resume and overwrite the ring under the compare (the first
+         * cart run's 99% "bad" was very likely that) */
+        if ((checked & 0x3FFFUL) == 0) lane_cmd(OP_SPAUSE, 10000UL);
     }
     blanked_hex16(14, 9, (u16)(bad > 0xFFFFUL ? 0xFFFFUL : bad));
     blanked_hex8(22, 9, (u16)(first_bad >> 16));

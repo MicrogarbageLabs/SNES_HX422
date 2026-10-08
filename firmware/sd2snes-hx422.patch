@@ -13,8 +13,8 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-08 16:31:06.354265000 -0400
-@@ -54,6 +54,687 @@
++++ b/src/main.c	2026-10-08 18:04:38.198458000 -0400
+@@ -54,6 +54,704 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -122,6 +122,8 @@ diff -ruN a/src/main.c b/src/main.c
 +
 +/* A failed offloaded f_read can leave FatFs's offload flags set, which
 + * would send the firmware's own later reads to PSRAM. */
++extern void flush_write(void);   /* sdnative.c: STOP_TRANSMISSION, transfer state reset */
++
 +static void hx_offload_off(void) {
 +  ff_sd_offload = 0;
 +  sd_offload = 0;
@@ -268,6 +270,7 @@ diff -ruN a/src/main.c b/src/main.c
 +    }
 +  }
 +  hx_offload_off();
++  flush_write();                           /* never leave the card mid-block */
 +  snescmd_writebyte(4, HX_B_STAGE);
 +  f_close(&fil);
 +  snescmd_writebyte(5, HX_B_STAGE);
@@ -342,6 +345,19 @@ diff -ruN a/src/main.c b/src/main.c
 +  snescmd_writebyte(L->err, a + 13);
 +}
 +
++/* The stock SD driver leaves the card MID-BLOCK when a read ends partway
++ * through a sector, so the next read can resume from that byte without a
++ * command (sdnative.c read_block, TRANS_MID). That resume is what MSU-1's
++ * sequential reads use; it is not what ours need. A ring refill or a LOAD2
++ * often ends mid-sector (a stream's head is 44,100 bytes), and the resume
++ * on the next read came back wrong on the cart: G3's ring check found the
++ * bad bytes exactly at the refill joins, ~one sector each. So every read
++ * of ours ends the card's transfer, and the next one always starts with a
++ * fresh READ_MULTIPLE_BLOCK -- the path G1 proved, mid-sector starts and
++ * ends included. flush_write() is the driver's own STOP_TRANSMISSION +
++ * reset of its transfer state; despite the name it is right after a read.
++ * (Declared above hx_offload_off, where LOAD2 can see it too.) */
++
 +/* file -> the second bus at dst, exact length, as LOAD2 does it */
 +static uint32_t hx_sram2_read(FIL *fp, uint32_t dst, uint32_t len, FRESULT *res) {
 +  uint32_t done = 0;
@@ -360,6 +376,7 @@ diff -ruN a/src/main.c b/src/main.c
 +  }
 +  hx_offload_off();
 +  fp->dsect = 0;                           /* the DMA bypassed FatFs's cache */
++  flush_write();                           /* never leave the card mid-block */
 +  *res = fr;
 +  return done;
 +}
@@ -702,7 +719,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1162,20 @@
+@@ -481,12 +1179,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
