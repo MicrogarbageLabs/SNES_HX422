@@ -177,6 +177,7 @@ static u16 wavinfo(void) {
 
 static u16 load_head(void) {
     put_path("g3song.wav");
+    blk[20] = 0;                          /* the SD DMA path, as G1 proved it */
     put32(4, data_off);
     put24(8, HEAD_BASE);
     put24(11, HEAD_BYTES);
@@ -256,8 +257,12 @@ static u8 win_byte(u32 a) {
     return win[(u16)(a & 0x1FFFUL)];
 }
 
+/* the check's reference reads: LOAD2's BUFFERED mode (+20 bit 0), the same
+ * f_read + SPI burst the streams use, so the reference never goes through
+ * the SD DMA's partial-sector path -- which is what is under suspicion */
 static void load2_to(u32 file_off, u32 dst, u32 len) {
     put_path("g3song.wav");
+    blk[20] = 1;
     put32(4, file_off);
     put24(8, dst);
     put24(11, len);
@@ -415,6 +420,7 @@ int main(void) {
         if (traffic && ++traffic_n >= 6 && blk[2] == cmd_seq) {
             traffic_n = 0;
             put_path("g3song.wav");
+            blk[20] = 0;                  /* the SD DMA path: this tests its bursts */
             put32(4, 400000UL);
             put24(8, CHECK_BASE);
             put24(11, 16384UL);

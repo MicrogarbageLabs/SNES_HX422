@@ -13,8 +13,8 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-08 18:37:12.091850400 -0400
-@@ -54,6 +54,783 @@
++++ b/src/main.c	2026-10-08 18:59:09.695622100 -0400
+@@ -54,6 +54,801 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -236,6 +236,10 @@ diff -ruN a/src/main.c b/src/main.c
 + * release, and the command goes by the sequence byte like PING. Exact
 + * length -- the first and last sectors may be partial -- using READ's
 + * loop, because stream rings will need exactly that. */
++/* LOAD2's buffered mode uses the streams' path, defined further down */
++static void hx_sram2_write(uint32_t dst, const uint8_t *buf, uint32_t n);
++static uint8_t hx_sbuf[4096] __attribute__((aligned(4)));
++
 +static uint8_t hx422_load2(void) {
 +  static FIL fil;
 +  uint32_t off, dst, len, done = 0;
@@ -254,7 +258,21 @@ diff -ruN a/src/main.c b/src/main.c
 +  if (fr != FR_OK) return HX_ST_FAT | fr;
 +  snescmd_writebyte(2, HX_B_STAGE);
 +  fr = f_lseek(&fil, off);
-+  if (fr == FR_OK) {
++  if (fr == FR_OK && (snescmd_readbyte(HX_B_MODE) & 1)) {
++    /* buffered: a plain f_read into our buffer, then an SPI burst -- the
++     * streams' path, with no SD DMA and no partial-sector offload at all */
++    snescmd_writebyte(3, HX_B_STAGE);
++    while (done < len) {
++      UINT br, want = (len - done > sizeof(hx_sbuf)) ? sizeof(hx_sbuf) : (UINT)(len - done);
++      ff_sd_offload = 0;
++      fr = f_read(&fil, hx_sbuf, want, &br);
++      if (fr != FR_OK || !br) break;
++      hx_sram2_write(dst + done, hx_sbuf, br);
++      done += br;
++      hx_wr24(done, HX_B_DONE);
++      if (br < want) break;
++    }
++  } else if (fr == FR_OK) {
 +    set_mcu_addr(dst);
 +    snescmd_writebyte(3, HX_B_STAGE);
 +    while (done < len) {
@@ -331,7 +349,6 @@ diff -ruN a/src/main.c b/src/main.c
 +  tick_t pause_until;
 +};
 +static struct hx_lane hx_lane[HX_LANES];
-+static uint8_t hx_sbuf[HX_SBUF] __attribute__((aligned(4)));
 +
 +static void hx_str_publish(int ln, uint32_t wr) {
 +  FPGA_SELECT();
@@ -355,6 +372,7 @@ diff -ruN a/src/main.c b/src/main.c
 +
 +/* our buffer -> the second bus at dst, one SPI burst */
 +static void hx_sram2_write(uint32_t dst, const uint8_t *buf, uint32_t n) {
++  if (!n) return;
 +  FPGA_SELECT();
 +  FPGA_TX_BYTE(0xcc);
 +  FPGA_TX_BYTE((dst >> 16) & 0x07);
@@ -798,7 +816,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1258,20 @@
+@@ -481,12 +1276,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
