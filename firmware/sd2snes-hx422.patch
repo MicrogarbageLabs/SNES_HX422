@@ -13,8 +13,8 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-08 18:04:38.198458000 -0400
-@@ -54,6 +54,704 @@
++++ b/src/main.c	2026-10-08 18:27:55.841525000 -0400
+@@ -54,6 +54,754 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -123,6 +123,15 @@ diff -ruN a/src/main.c b/src/main.c
 +/* A failed offloaded f_read can leave FatFs's offload flags set, which
 + * would send the firmware's own later reads to PSRAM. */
 +extern void flush_write(void);   /* sdnative.c: STOP_TRANSMISSION, transfer state reset */
++/* For the streams' own whole-sector read mode (hx_raw_read below). */
++extern int cmd_fast(uint8_t cmd, uint32_t param, uint8_t crc, uint8_t *dat, uint8_t *rsp);
++extern int stream_datablock(uint8_t *buf);
++extern uint8_t rsp[17];
++extern uint8_t ccs;
++extern int during_blocktrans;
++extern int sd_offload_partial;
++DWORD clust2sect(FATFS *fs, DWORD clst);
++DWORD get_fat(FATFS *fs, DWORD clst);
 +
 +static void hx_offload_off(void) {
 +  ff_sd_offload = 0;
@@ -308,7 +317,7 @@ diff -ruN a/src/main.c b/src/main.c
 +  FIL fil;
 +  uint8_t open, eof, err, rd_live;
 +  uint32_t rd_stale;
-+  uint32_t ring_base, ring_bytes, ring_frames, fb, loop, size;
++  uint32_t ring_base, ring_bytes, ring_frames, fb, loop, size, pos;
 +  uint32_t wr_u, rd_u, refills;
 +  tick_t pause_until;
 +};
@@ -358,27 +367,59 @@ diff -ruN a/src/main.c b/src/main.c
 + * reset of its transfer state; despite the name it is right after a read.
 + * (Declared above hx_offload_off, where LOAD2 can see it too.) */
 +
-+/* file -> the second bus at dst, exact length, as LOAD2 does it */
-+static uint32_t hx_sram2_read(FIL *fp, uint32_t dst, uint32_t len, FRESULT *res) {
-+  uint32_t done = 0;
-+  UINT n, br;
-+  FRESULT fr = FR_OK;
++/* ---- the streams' own SD read mode -----------------------------------------
++ * Whole sectors only, straight to the second bus, with none of FatFs's
++ * data path and none of the driver's partial-sector or mid-block resume
++ * machinery (the MSU-1 path). The file's sectors come from its cluster
++ * chain, walked from the start cluster with get_fat (the FAT is cached),
++ * and each run of sectors inside one cluster is one READ_MULTIPLE_BLOCK,
++ * every block DMAed whole through SD target 3, then STOP_TRANSMISSION.
++ * Nothing is left open: the next read always starts with a fresh command.
++ *
++ * pos must be a multiple of 512. len is rounded UP to whole sectors: the
++ * caller must have room for that in the ring (only the last read before an
++ * end of file without a loop can be a partial sector of the file). */
++#define HX_READ_MULTIPLE 18
++
++static int hx_raw_run(DWORD lba, uint32_t nsec, uint32_t dst) {
++  uint32_t i;
++  if (during_blocktrans) flush_write();    /* end whatever the driver left open */
 +  set_mcu_addr(dst);
-+  while (done < len) {
-+    n = 512 - (UINT)(fp->fptr % 512);
-+    if (n > len - done) n = len - done;
-+    ff_sd_offload = 1;
-+    sd_offload_tgt = 3;
-+    fr = f_read(fp, hx_buf, n, &br);
-+    if (fr != FR_OK) break;
-+    done += br;
-+    if (br < n) break;                     /* end of file */
++  sd_offload_tgt = 3;
++  sd_offload_partial = 0;
++  sd_offload = 1;
++  cmd_fast(HX_READ_MULTIPLE, ccs ? lba : lba << 9, 0, hx_buf, rsp);   /* block 1 */
++  for (i = 1; i < nsec; i++) stream_datablock(hx_buf);                 /* the rest */
++  sd_offload = 0;
++  during_blocktrans = 1;                    /* so flush_write's STOP is meant */
++  flush_write();                            /* STOP_TRANSMISSION, state reset */
++  return 0;
++}
++
++static int hx_raw_read(FIL *fp, uint32_t pos, uint32_t len, uint32_t dst) {
++  FATFS *fs = fp->fs;
++  uint32_t csz = fs->csize, cl_bytes = csz * 512;
++  uint32_t nsec_total = (len + 511) / 512, csect, n, k;
++  DWORD clst = fp->sclust;
++  if (pos % 512) return -1;
++  for (k = pos / cl_bytes; k; k--) {        /* the cluster holding pos */
++    clst = get_fat(fs, clst);
++    if (clst < 2 || clst >= fs->n_fatent) return -2;
 +  }
-+  hx_offload_off();
-+  fp->dsect = 0;                           /* the DMA bypassed FatFs's cache */
-+  flush_write();                           /* never leave the card mid-block */
-+  *res = fr;
-+  return done;
++  csect = (pos / 512) % csz;
++  while (nsec_total) {
++    n = csz - csect;                        /* to the end of this cluster */
++    if (n > nsec_total) n = nsec_total;
++    hx_raw_run(clust2sect(fs, clst) + csect, n, dst);
++    dst += n * 512;
++    nsec_total -= n;
++    csect = 0;
++    if (nsec_total) {
++      clst = get_fat(fs, clst);
++      if (clst < 2 || clst >= fs->n_fatent) return -3;
++    }
++  }
++  return 0;
 +}
 +
 +/* Fill up to max bytes of free ring space. Returns bytes written. */
@@ -394,21 +435,23 @@ diff -ruN a/src/main.c b/src/main.c
 +  used = L->wr_u - L->rd_u;
 +  space = (L->ring_frames - used) * L->fb;
 +  if (space > max) space = max;
-+  space -= space % L->fb;
++  space -= space % 512;                     /* whole sectors only */
++  (void)fr;
 +  while (space && !L->eof) {
-+    uint32_t slot = (L->wr_u & (L->ring_frames - 1)) * L->fb;
-+    uint32_t n = space, left = L->size - (uint32_t)L->fil.fptr, got;
++    uint32_t slot = (L->wr_u & (L->ring_frames - 1)) * L->fb;   /* always 512-aligned */
++    uint32_t n = space, left = L->size - L->pos;
 +    if (n > L->ring_bytes - slot) n = L->ring_bytes - slot;   /* split at the ring's end */
-+    if (n > left) n = left - left % L->fb;                     /* and at the file's */
-+    if (!n) {                                                  /* end of file */
++    if (!left) {                                               /* end of file */
 +      if (L->loop == HX_NO_LOOP) { L->eof = 1; break; }
-+      f_lseek(&L->fil, L->loop);                               /* the seam */
++      L->pos = L->loop;                                        /* the seam: whole sectors */
 +      continue;
 +    }
-+    got = hx_sram2_read(&L->fil, L->ring_base + slot, n, &fr);
-+    if (fr != FR_OK || got != n) { L->err = fr ? fr : 0xff; L->eof = 1; break; }
++    if (n > left) n = left - left % L->fb;  /* the file's last, partial sector (no loop) */
++    if (!n) { L->eof = 1; break; }
++    if (hx_raw_read(&L->fil, L->pos, n, L->ring_base + slot)) { L->err = 0xfe; L->eof = 1; break; }
++    L->pos += n;
 +    L->wr_u += n / L->fb;
-+    space -= n;
++    space -= (n + 511) & ~511u;
 +    total += n;
 +  }
 +  if (total) {
@@ -437,17 +480,24 @@ diff -ruN a/src/main.c b/src/main.c
 +  L->ring_bytes = hx_rd24(HX_B_LEN);
 +  L->fb         = snescmd_readbyte(HX_B_MODE);
 +  L->loop       = snescmd_readlong(HX_B_SIZE);
++  /* The streams' read mode moves whole sectors, so the ring start (the
++   * head's length), the loop point and -- for a looping stream -- the end of
++   * the file must sit on 512-byte boundaries: 128 stereo frames, 2.9 ms. An
++   * asset tool pads to that. Then file and ring stay aligned for ever. */
 +  if ((L->fb != 1 && L->fb != 2 && L->fb != 4)
 +      || L->ring_bytes < 4096 || (L->ring_bytes & (L->ring_bytes - 1))
-+      || L->ring_base + L->ring_bytes > 0x80000
-+      || off % L->fb || (L->loop != HX_NO_LOOP && L->loop % L->fb))
++      || L->ring_base + L->ring_bytes > 0x80000 || (L->ring_base & 511)
++      || off % 512 || (L->loop != HX_NO_LOOP && L->loop % 512))
 +    return HX_ST_BADSTRM;
 +  L->ring_frames = L->ring_bytes / L->fb;
 +  fr = f_open(&L->fil, (TCHAR *)hx_path, FA_READ);
 +  if (fr != FR_OK) return HX_ST_FAT | fr;
 +  L->size = f_size(&L->fil);
-+  fr = f_lseek(&L->fil, off);
-+  if (fr != FR_OK || off >= L->size) { f_close(&L->fil); return fr ? (HX_ST_FAT | fr) : HX_ST_BADSTRM; }
++  if (off >= L->size || (L->loop != HX_NO_LOOP && (L->size % 512 || L->loop >= L->size))) {
++    f_close(&L->fil);
++    return HX_ST_BADSTRM;
++  }
++  L->pos = off;
 +  L->open = 1;
 +  L->wr_u = L->rd_u = off / L->fb;         /* frames before here are the head */
 +  L->rd_stale = hx_str_rdpos(ln);          /* whatever the lane held: not ours */
@@ -719,7 +769,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1179,20 @@
+@@ -481,12 +1229,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

@@ -99,8 +99,8 @@
 #define K_L      0x0020
 #define K_R      0x0010
 #define SR2_PAGE (*(volatile u8 *)0x003C73)
-#define SONG_FRAMES 264600UL          /* 6 s */
-#define LOOP_FRAMES 88200UL           /* the loop starts 2 s in */
+#define SONG_FRAMES 264576UL          /* ~6 s, whole sectors */
+#define LOOP_FRAMES 88192UL           /* the loop starts ~2 s in */
 #define CHECK_BASE  0x40000UL         /* spare second-bus space for the copy */
 #define SD_FIFO  (*(volatile u8 *)0x003C87)
 #define SD_CLR   (*(volatile u8 *)0x003C80)
@@ -110,12 +110,12 @@
 #define STREAM (1UL << 27)
 
 #define HEAD_BASE   0x00000UL
-#define HEAD_FRAMES 11025UL           /* 250 ms */
-#define HEAD_BYTES  44100UL
+#define HEAD_FRAMES 11008UL           /* ~250 ms, a multiple of 128 frames */
+#define HEAD_BYTES  44032UL           /* 86 sectors: streams move whole sectors */
 #define RING_BASE   0x10000UL
 #define RING_BYTES  65536UL           /* 16,384 frames = 371 ms */
 #define RING_LOG    14UL
-#define LOOP_BYTES  352800UL          /* the intro: 2 s of frames */
+#define LOOP_BYTES  352768UL          /* the intro: 88,192 frames, 689 sectors */
 #define STEP_44K    61656UL
 
 static volatile u8 *blk;
