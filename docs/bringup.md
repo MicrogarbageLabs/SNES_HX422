@@ -491,3 +491,16 @@ counter to match.
 - Failures that start on the CHKR or WALK rows first point at the data lines. Failures on
   HASH alone at a long length point at an address line.
 
+**G0 PASSED ON THE CART 2026-10-08** (core rev 0.20, `hx422_g0.sfc`, FXPak Pro):
+- every window row clean, L7 clean, run counter matched;
+- **FASTEST CLEAN LEN = 4**, with L3 failing.
+
+That's faster than the bench's datasheet model, which put the floor at 6. At 4 clocks the read
+is sampled 41.7 ns after the address and WE is low for only 20.8 ns, so this chip has margin
+over its 45 ns rating.
+
+**Operating point: 5 clocks per access, one clock above the measured floor.** Measured once,
+at room temperature, on one cart, so the margin is kept. That gives 10 clocks per 16-bit
+sample, exactly what the mixer budget assumed. The length stays a register: if another cart or
+a hot room disagrees, the fix is a write, not a rebuild.
+

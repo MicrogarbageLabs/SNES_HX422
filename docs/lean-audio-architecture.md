@@ -49,7 +49,7 @@ Both carts have it. The shared port list in `third_party/sd2snes/verilog/sd2snes
 
 | | |
 |---|---|
-| Access | 8-bit, 45 ns: 5 clocks at 96 MHz, so a 16-bit sample is ~10 clocks |
+| Access | 8-bit, rated 45 ns. **Measured at G0: clean down to 4 clocks, fails at 3.** Run at 5 (one clock of margin), so a 16-bit sample is 10 clocks |
 | Capacity | ~19 M accesses/s |
 | SD DMA burst | 1 byte per 8 clocks (`sd_dma.v:78`) = 63% of the bus at most, while a block runs |
 | Mixer reads, 2 stereo streams at 44.1 kHz | 176 KB/s each, ~2% of the bus together |
