@@ -14,6 +14,15 @@
  *        $10000 -- the burst after a ring-end split
  *    T3  a 4-byte burst at $40000
  *    T4  sixteen 4 KB bursts back to back from $20000 (64 KB)
+ *    T5  T0 again, two seconds later
+ *
+ *  Row 18, read BEFORE any test: the state this ROM inherited.
+ *    ACT   the mixer's active-voice mask ($3C95/96): 0000 on a freshly
+ *          configured FPGA (and hx_init keys everything off anyway)
+ *    PS    the mixer's pass counter ($3C9F): moving = the mixer runs
+ *    WR    lane 0's write index in the FPGA ($3CA0): 00000 when fresh
+ *    FL    lane 0's flags in the ARM's mirror ($2B7C): 01 = the ARM still
+ *          has the lane open
  *
  *  Each row: BAD (wrong bytes), AT (the first wrong address), G/E (the byte
  *  read there and the byte expected), P (bytes the FPGA counted into its
@@ -111,6 +120,16 @@ int main(void) {
         for (;;) ;
     }
     tm_print(1, 3, "SPI BURST PATH  BAD AT G E P");
+    /* what we inherited -- before touching anything */
+    tm_print(1, 18, "ACT");
+    tm_hex8(5, 18, *(volatile u8 *)0x003C96); tm_hex8(7, 18, *(volatile u8 *)0x003C95);
+    tm_print(10, 18, "PS");
+    tm_hex8(13, 18, *(volatile u8 *)0x003C9F);
+    tm_print(16, 18, "WR");
+    tm_hex8(19, 18, *(volatile u8 *)0x003CA2);
+    tm_hex16(21, 18, (u16)(*(volatile u8 *)0x003CA0) | ((u16)(*(volatile u8 *)0x003CA1) << 8));
+    tm_print(26, 18, "FL");
+    tm_hex8(29, 18, blk[0x7C]);
     tm_screen_on();
     SR2_LEN = 5;
 
@@ -146,6 +165,14 @@ int main(void) {
     for (i = 0; i < 16; i++) check(0x20000UL + (u32)i * 4096UL, 4096, (u8)(0x50 + i));
     row(13, "T4");
 
+    /* T5: the window again, later */
+    for (i = 0; i < 120; i++) hx_wait_vblank();
+    start_test();
+    for (i = 0; i < 1024; i++) wr_win(0x30000UL + i, pat(0x6B, i));
+    check(0x30000UL, 1024, 0x6B);
+    row(15, "T5");
+    blanked_print(1, 20, "PS");
+    blanked_hex8(4, 20, *(volatile u8 *)0x003C9F);
     blanked_print(1, 16, "DONE");
     for (;;) hx_wait_vblank();
     return 0;
