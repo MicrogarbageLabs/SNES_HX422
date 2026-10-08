@@ -3,7 +3,16 @@
 //  hx_sram2.v -- the cart's second memory bus (G0): a 512 KB, 8-bit, 45 ns
 //  SRAM that both MK2 and MK3 carry and the base core never drives.
 //
-//  Two ways in, both for bring-up:
+//  Three ways in. The SD DMA (G1) is the one that ships; the other two are
+//  bring-up:
+//
+//    SD DMA target 3  the ARM's offloaded file reads land here, at the
+//                     MCU address, with stock's PSRAM write timing. Never
+//                     touches PSRAM, so the 65816 keeps running throughout.
+//                     While a block runs it owns the pins (a G1-level seize;
+//                     the arbiter replaces it when the mixer arrives), so a
+//                     window access or a self-test run in that time is
+//                     undefined -- the test ROM does neither.
 //
 //    $3F:6000-7FFF  an 8 KB SNES window (and its A22 mirror, $BF). The
 //                   page register picks which 8 KB of the 512 KB it shows,
@@ -30,6 +39,11 @@
 //    +D  R the self-test's state, for a hang
 //    +E..F  R runs completed since configuration -- proves a run happened
 //
+//  SD DMA instruments, $3C80-$3C8F:
+//    +0..2  R bytes the SD DMA has written here (W to +0: clear the counts)
+//    +3     R SD DMA blocks that targeted this bus
+//    +4..6  R the address of the last byte written
+//
 //  One access of length L, in clocks from the address going out:
 //    write  data driven all L; WE low for clocks 1..L-2
 //    read   OE low, sampled on the edge that ends clock L-1
@@ -53,6 +67,12 @@ module hx_sram2 #(
   output            reg_hit,
   output reg  [7:0] dout,         // register reads
 
+  // ---- SD DMA, target 3 (stock's PSRAM write timing) ----
+  input             sd_active,    // SD_DMA_STATUS && target 3
+  input      [18:0] sd_addr,      // MCU address: the DMA advances it
+  input       [7:0] sd_data,
+  input             sd_we_n,      // SD_DMA_SRAM_WE
+
   // ---- the pins, before main.v's tristate ----
   output     [18:0] ram_addr,
   output      [7:0] ram_dout,
@@ -65,7 +85,8 @@ module hx_sram2 #(
   // ---- decode ------------------------------------------------------------
   wire sysbank = ~addr_q[22];
   assign win_hit = sysbank & (addr_q[21:16] == 6'h3F) & (addr_q[15:13] == 3'b011);
-  assign reg_hit = sysbank & (addr_q[15:4]  == 12'h3C7);
+  assign reg_hit = sysbank & ((addr_q[15:4] == 12'h3C7) | (addr_q[15:4] == 12'h3C8));
+  wire   sd_page = addr_q[7];                                      // $3C8x
 
   // ---- registers ----------------------------------------------------------
   reg  [3:0] r_mode = 4'd0;
@@ -115,8 +136,28 @@ module hx_sram2 #(
   wire [15:0] lfsr_next = {1'b0, lfsr[15:1]} ^ (lfsr[0] ? 16'hB400 : 16'h0000);
   wire [15:0] seed_ok   = (r_seed == 16'd0) ? 16'h0001 : r_seed;
 
+  // ---- SD DMA instruments ---------------------------------------------------
+  reg [23:0] sd_bytes = 24'd0;
+  reg  [7:0] sd_blocks = 8'd0;
+  reg [18:0] sd_last = 19'd0;
+  reg        sd_we_q = 1'b1, sd_act_q = 1'b0;
   always @(posedge clk) begin
-    if (wr_end & reg_hit) begin
+    sd_we_q  <= sd_we_n;
+    sd_act_q <= sd_active;
+    if (wr_end & reg_hit & sd_page & (addr_q[3:0] == 4'h0)) begin
+      sd_bytes  <= 24'd0;
+      sd_blocks <= 8'd0;
+    end else begin
+      if (sd_active & ~sd_we_n & sd_we_q) begin   // a write strobe starting
+        sd_bytes <= sd_bytes + 24'd1;
+        sd_last  <= sd_addr;
+      end
+      if (sd_active & ~sd_act_q) sd_blocks <= sd_blocks + 8'd1;
+    end
+  end
+
+  always @(posedge clk) begin
+    if (wr_end & reg_hit & ~sd_page) begin
       case (addr_q[3:0])
         4'h0: if (din[0]) start_req <= 1'b1;
         4'h1: r_mode <= din[3:0];
@@ -198,15 +239,30 @@ module hx_sram2 #(
   wire snes_wr = win_hit & ~snes_write_n;
   wire run     = (st != S_IDLE);
 
-  assign ram_addr  = run ? a19 : {r_page, addr_q[12:0]};
-  assign ram_dout  = run ? pat : din;
-  assign ram_drive = run ? (st == S_WRITE) : snes_wr;
-  assign ram_we_n  = run ? ~((st == S_WRITE) & (c != 4'd0) & ~last)
-                          : ~(win_hit & snes_cpu_clk & ~snes_write_n);
+  // The SD DMA first: it has no backpressure, so it cannot wait. It drives
+  // the data for its whole block with OE off, so the chip never drives back.
+  assign ram_addr  = sd_active ? sd_addr : run ? a19 : {r_page, addr_q[12:0]};
+  assign ram_dout  = sd_active ? sd_data : run ? pat : din;
+  assign ram_drive = sd_active ? 1'b1    : run ? (st == S_WRITE) : snes_wr;
+  assign ram_we_n  = sd_active ? sd_we_n
+                   : run ? ~((st == S_WRITE) & (c != 4'd0) & ~last)
+                         : ~(win_hit & snes_cpu_clk & ~snes_write_n);
   assign ram_oe_n  = ram_drive;
 
   // ---- register reads ---------------------------------------------------
   always @* begin
+    if (sd_page) begin
+      case (addr_q[3:0])
+        4'h0: dout = sd_bytes[7:0];
+        4'h1: dout = sd_bytes[15:8];
+        4'h2: dout = sd_bytes[23:16];
+        4'h3: dout = sd_blocks;
+        4'h4: dout = sd_last[7:0];
+        4'h5: dout = sd_last[15:8];
+        4'h6: dout = {5'd0, sd_last[18:16]};
+        default: dout = 8'h00;
+      endcase
+    end else
     case (addr_q[3:0])
       4'h0: dout = {5'd0, f_done, f_fail, busy};
       4'h1: dout = {4'd0, r_mode};

@@ -319,7 +319,7 @@ Each gate closes with a test ROM, or with co-sim plus mutants, as T0–T9 did.
 | Gate | What | Proves |
 |---|---|---|
 | **G0 — PASSED 2026-10-08** | Second bus: paged SNES window + in-fabric self-test, cross-checked, sweep 7→3 clocks (`hx_sram2.v`, rev 0.20, `hx422_g0.sfc`). Fastest clean = 4 clocks | The bus exists, holds data, and runs at 5 clocks with margin |
-| **G1** | SD offload target 3 into the second bus while the test ROM runs FastROM from PSRAM; contents checked through the window against a known file | Assets and streams reach the second bus with no release, and the SNES never notices |
+| **G1 — built** | SD offload target 3 into the second bus while the test ROM runs FastROM from PSRAM and checks a PSRAM pattern throughout; firmware op 9 `LOAD2` (no release, exact length); core rev 0.21; `hx422_g1.sfc` + `g1data.bin`. How to run: `bringup.md` | Assets and streams reach the second bus with no release, the SNES never notices, and the card's real rate |
 | G2 | Serial mixer: `mix_serial.c`, co-sim, mutants; then the DAC path through it with a resident SFX | The ALU and sequencer |
 | G3 | One stream end to end: head → ring, intro → loop seam, a forced stall, with index / `wr` / underrun readouts **built before the first cart run** | The guard and the seam |
 | G4 | Full load: 2 streams + 12 SFX + a voice line driving a lip-sync readout, the SNES window active through the arbiter, the APU playing alongside | The whole core |

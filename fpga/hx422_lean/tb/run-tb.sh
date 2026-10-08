@@ -76,7 +76,10 @@ mutant sram2 "verify-only still writes"                           "s#st   <= r_m
 mutant sram2 "LFSR not restarted for the read pass"               "/st   <= S_READ;/{n;s#lfsr <= seed_ok;#lfsr <= lfsr;#}"
 mutant sram2 "window ignores the page register"                   "s#{r_page, addr_q\[12:0\]}#{6'd0, addr_q[12:0]}#"
 mutant sram2 "window decode ignores the bank"                     "s#(addr_q\[21:16\] == 6'h3F) \& ##"
-mutant sram2 "the window takes the pins mid-run"                  "s#= run ?#= (run \\& ~win_hit) ?#g"
+mutant sram2 "SD DMA writes at the window's address"             "s#sd_active ? sd_addr :#sd_active ? {r_page, addr_q[12:0]} :#"
+mutant sram2 "SD DMA has no say over WE"                          "s#assign ram_we_n  = sd_active ? sd_we_n#assign ram_we_n  = 1'b0 ? sd_we_n#"
+mutant sram2 "SD byte counter counts every clock of the strobe"   "s#sd_active \& ~sd_we_n \& sd_we_q#sd_active \& ~sd_we_n#"
+mutant sram2 "the window takes the pins mid-run"                  "s#: run ?#: (run \\& ~win_hit) ?#g"
 
 rm -rf "$T"
 [ "$bad" -eq 0 ] && echo "TB PASS: directed tests + negative controls" || { echo "TB FAIL"; exit 1; }

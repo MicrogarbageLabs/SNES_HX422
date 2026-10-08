@@ -5,6 +5,8 @@
     .\snes\build-rom.ps1 -Project t2_load
     .\snes\build-rom.ps1 -Project t3_files
     .\snes\build-rom.ps1 -Project t4_vblank
+    .\snes\build-rom.ps1 -Project g0_sram2     # lean-audio G0: the second bus
+    .\snes\build-rom.ps1 -Project g1_sdload    # lean-audio G1: SD -> the second bus (+ g1data.bin)
 
   Produces build\sd\hx422\hx422_<project>.sfc (HiROM, map $31, carttype
   $E3), plus the known files the tests use: t2data.bin for t2_load;
@@ -22,7 +24,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "t5_copy", "t6_arbiter", "g0_sram2")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "t5_copy", "t6_arbiter", "g0_sram2", "g1_sdload")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
 )
@@ -119,7 +121,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "t5_copy" = "hx422_t5"; "t6_arbiter" = "hx422_t6"; "g0_sram2" = "hx422_g0" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "t5_copy" = "hx422_t5"; "t6_arbiter" = "hx422_t6"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"
@@ -156,6 +158,20 @@ try {
         for ($i = 0; $i -lt $n; $i++) { $d[$i] = [byte]((($i * 11) + 5) -band 0xFF) }
         [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "t6data.bin")), $d)
         Step "wrote t6data.bin ($n bytes)"
+    }
+
+    # ---- G1's file: 512 KB, loaded whole into the second bus. Byte i is
+    # ((lo ^ (mid * 3)) + hi * 5 + $5B) & $FF, with lo/mid/hi the bytes of i,
+    # which is what the ROM's f() computes from a window page and offset. ----
+    if ($Project -eq "g1_sdload") {
+        $n = 524288
+        $d = New-Object byte[] $n
+        for ($i = 0; $i -lt $n; $i++) {
+            $lo = $i -band 0xFF; $mid = ($i -shr 8) -band 0xFF; $hi = ($i -shr 16) -band 0xFF
+            $d[$i] = [byte]((($lo -bxor (($mid * 3) -band 0xFF)) + $hi * 5 + 0x5B) -band 0xFF)
+        }
+        [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "g1data.bin")), $d)
+        Step "wrote g1data.bin ($n bytes)"
     }
 
     # ---- check the header the firmware matches on ----

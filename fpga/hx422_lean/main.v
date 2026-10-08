@@ -101,8 +101,9 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd20;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd21;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
+                                            // 0.21 SD DMA target 3 -> Bus 2 (G1)
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -273,6 +274,9 @@ sd_dma snes_sd_dma(
 // block. Only safe while the SNES isn't reading PSRAM (reset, or parked in
 // WRAM), which is how the firmware uses it.
 wire SD_DMA_TO_ROM = SD_DMA_STATUS && (SD_DMA_TGT == 2'b00);
+// Target 3 (HX-422, G1): the second bus. It never touches PSRAM, so it is
+// safe while the 65816 runs; hx_sram2 gives it the RAM_* pins.
+wire SD_DMA_TO_SR2 = SD_DMA_STATUS && (SD_DMA_TGT == 2'b11);
 
 // ---- snescmd BRAM ($2A00-$2FFF; SNES port A, MCU port B) ---------------------
 wire [7:0] snescmd_dout;
@@ -539,6 +543,10 @@ hx_sram2 sram2 (
   .win_hit(SR2_WIN_HIT),
   .reg_hit(SR2_REG_HIT),
   .dout(sr2_dout),
+  .sd_active(SD_DMA_TO_SR2),
+  .sd_addr(MCU_ADDR[18:0]),
+  .sd_data(MCU_DOUT),
+  .sd_we_n(SD_DMA_SRAM_WE),
   .ram_addr(RAM_ADDR),
   .ram_dout(SR2_DOUT),
   .ram_drive(SR2_DRIVE),

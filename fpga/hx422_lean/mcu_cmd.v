@@ -460,6 +460,7 @@ always @(posedge clk) begin
       2'b00: ADDR_OUT_BUF <= ADDR_OUT_BUF + 1;
       2'b01: DAC_ADDR_OUT_BUF <= DAC_ADDR_OUT_BUF + 1;
       2'b10: MSU_ADDR_OUT_BUF <= MSU_ADDR_OUT_BUF + 1;
+      2'b11: ADDR_OUT_BUF <= ADDR_OUT_BUF + 1;   // HX-422: the second bus (G1)
     endcase
   end
 end

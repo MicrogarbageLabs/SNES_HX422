@@ -72,6 +72,9 @@ module hx_sram2_tb;
   reg         wr_end = 0;
   reg  [7:0]  din = 8'h00;
   reg         snes_write_n = 1, snes_cpu_clk = 0;
+  reg         sd_active = 0, sd_we_n = 1;
+  reg  [18:0] sd_addr = 19'd0;
+  reg  [7:0]  sd_data = 8'h00;
   wire        win_hit, reg_hit;
   wire [7:0]  dout;
   wire [18:0] ram_addr;
@@ -85,6 +88,7 @@ module hx_sram2_tb;
     .clk(clk), .addr_q(addr), .wr_end(wr_end), .din(din),
     .snes_write_n(snes_write_n), .snes_cpu_clk(snes_cpu_clk),
     .win_hit(win_hit), .reg_hit(reg_hit), .dout(dout),
+    .sd_active(sd_active), .sd_addr(sd_addr), .sd_data(sd_data), .sd_we_n(sd_we_n),
     .ram_addr(ram_addr), .ram_dout(ram_dout), .ram_drive(ram_drive),
     .ram_we_n(ram_we_n), .ram_oe_n(ram_oe_n), .ram_din(dq));
 
@@ -163,6 +167,37 @@ module hx_sram2_tb;
       @(negedge clk); addr = a;
       repeat (12) @(negedge clk);        // ~125 ns: inside a 279 ns FastROM cycle
       d = dq;
+    end
+  endtask
+
+  // An SD DMA block with sd_dma.v's own timing, 8 clocks a byte. Edge 0 of a
+  // byte raises the previous strobe, edge 1 latches the high nibble, edge 2
+  // advances the address (not before the first byte: stock's NEXTADDR waits
+  // for cyclecnt > start), edge 3 drops the strobe, edge 5 the low nibble.
+  function [7:0] sdbyte(input integer k);
+    sdbyte = (k * 37 + 11) ^ (k >> 3);
+  endfunction
+
+  task sd_block(input [18:0] start, input integer n);
+    integer k, e;
+    begin
+      @(posedge clk); #1 sd_active = 1; sd_addr = start;
+      repeat (3) @(posedge clk);
+      for (k = 0; k < n; k = k + 1) begin
+        for (e = 0; e < 8; e = e + 1) begin
+          @(posedge clk); #1;
+          case (e)
+            0: sd_we_n = 1'b1;
+            1: sd_data[7:4] = sdbyte(k) >> 4;
+            2: if (k > 0) sd_addr = sd_addr + 19'd1;
+            3: sd_we_n = 1'b0;
+            5: sd_data[3:0] = sdbyte(k);
+            default: ;
+          endcase
+        end
+      end
+      @(posedge clk); #1 sd_we_n = 1'b1;
+      repeat (3) @(posedge clk); #1 sd_active = 0;
     end
   endtask
 
@@ -248,7 +283,27 @@ module hx_sram2_tb;
     check("a window write mid-run leaves the run clean", b, 8'h04);
     check("a window write mid-run never reaches the chip", mem.mem[13'h0FFF], hash(19'h0FFF));
 
-    if (fails == 0) $display("PASS hx_sram2: registers, sweep, verify-only, stuck line, window");
+    // ---- 8. G1: an SD DMA block lands at the MCU address, byte-exact ----
+    mem.violations = 0;
+    for (i = 0; i < 48; i = i + 1) mem.mem[19'h23450 + i] = 8'hEE;   // guards around it
+    wr(24'h003C80, 8'h00);                                            // clear the counts
+    sd_block(19'h23456, 40);
+    for (i = 0; i < 40; i = i + 1) check("SD byte lands at start + k", mem.mem[19'h23456 + i], sdbyte(i));
+    check("SD leaves the byte before alone", mem.mem[19'h23455], 8'hEE);
+    check("SD leaves the byte after alone",  mem.mem[19'h23456 + 40], 8'hEE);
+    check("SD writes meet the chip's timing", mem.violations, 0);
+    rd(24'h003C80, lo); rd(24'h003C81, hi); rd(24'h003C82, x);
+    check("SD byte counter", {x, hi, lo}, 24'd40);
+    rd(24'h003C83, b); check("SD block counter", b, 8'd1);
+    rd(24'h003C86, x); rd(24'h003C85, hi); rd(24'h003C84, lo);
+    check("SD last address", {x, hi, lo}, 24'h23456 + 24'd39);
+    wr(24'h003C73, 8'h11);                                            // $23456 = page $11, $1456
+    snes_read(24'h3F7456, b); check("the window reads what the SD DMA wrote", b, sdbyte(0));
+    wr(24'h003C80, 8'h00);
+    rd(24'h003C80, b); check("writing $3C80 clears the counts", b, 8'h00);
+    rd(24'h003C70, b); check("an SD block is not a self-test run", b & 8'h01, 8'h00);
+
+    if (fails == 0) $display("PASS hx_sram2: registers, sweep, verify-only, stuck line, window, SD DMA");
     else            $display("FAIL hx_sram2: %0d checks", fails);
     $finish;
   end

@@ -1,6 +1,6 @@
 diff -ruN a/src/fpga.h b/src/fpga.h
 --- a/src/fpga.h	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/fpga.h	2026-09-27 08:30:02.804209100 -0400
++++ b/src/fpga.h	2026-10-08 14:52:48.902615100 -0400
 @@ -45,6 +45,9 @@
  
  #define FPGA_CX4 ((const uint8_t*)"/sd2snes/fpga_cx4." FPGA_CONF_EXT)
@@ -13,8 +13,8 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-09-27 08:30:12.886450000 -0400
-@@ -54,6 +54,422 @@
++++ b/src/main.c	2026-10-08 14:53:41.201504400 -0400
+@@ -54,6 +54,478 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -31,8 +31,10 @@ diff -ruN a/src/main.c b/src/main.c
 + *   +18 stage (bring-up)     +19 slot     +20 mode
 + *   +24..27 file size        +32..95 path, NUL terminated
 + *
-+ * Every op but PING runs inside a release: the 65816 parks in WRAM and
-+ * posts BUSY, we run the op, then post DONE last.
++ * Every op but PING and LOAD2 runs inside a release: the 65816 parks in
++ * WRAM and posts BUSY, we run the op, then post DONE last. PING and LOAD2
++ * never touch PSRAM, so the 65816 keeps running and they go by the
++ * sequence byte instead.
 + *
 + * The clock at $2B40 is published once a second. Its sequence byte is
 + * bumped before and after the update, so an odd value tells the game a
@@ -52,6 +54,7 @@ diff -ruN a/src/main.c b/src/main.c
 +#define HX_OP_WRITE    6
 +#define HX_OP_CLOSE    7
 +#define HX_OP_HOLD     8   /* hold a release for <length> ms, max 10 s (bring-up) */
++#define HX_OP_LOAD2    9   /* file -> the second bus (512 KB SRAM), no release */
 +
 +#define HX_B_OFF       (HX_CMD_BLOCK + 4)
 +#define HX_B_ADDR      (HX_CMD_BLOCK + 8)
@@ -75,6 +78,7 @@ diff -ruN a/src/main.c b/src/main.c
 +#define HX_ST_BADSLOT  0x03
 +#define HX_ST_NOTOPEN  0x04
 +#define HX_ST_BADPATH  0x05
++#define HX_ST_RANGE    0x06   /* LOAD2 would run past the end of the second bus */
 +#define HX_ST_SHORT    0x20   /* fewer bytes than asked: end of file, or disk full */
 +#define HX_ST_FAT      0x40   /* | FRESULT */
 +
@@ -219,6 +223,54 @@ diff -ruN a/src/main.c b/src/main.c
 +  return (done >= len) ? HX_ST_OK : HX_ST_SHORT;
 +}
 +
++/* LOAD2: a span of a file into the cart's second memory bus, the 512 KB
++ * SRAM on RAM_ADDR/RAM_DATA. SD DMA target 3 writes it there and never
++ * touches PSRAM, so the 65816 keeps running from PSRAM the whole time: no
++ * release, and the command goes by the sequence byte like PING. Exact
++ * length -- the first and last sectors may be partial -- using READ's
++ * loop, because stream rings will need exactly that. */
++static uint8_t hx422_load2(void) {
++  static FIL fil;
++  uint32_t off, dst, len, done = 0;
++  UINT n, br;
++  FRESULT fr;
++
++  if (!hx_resolve()) return HX_ST_BADPATH;
++  off = snescmd_readlong(HX_B_OFF);
++  dst = hx_rd24(HX_B_ADDR);
++  len = hx_rd24(HX_B_LEN);
++  if (dst >= 0x80000 || len > 0x80000 - dst) return HX_ST_RANGE;
++
++  printf("hx422 load2 %s @%lu -> sram2 %05lx, %lu bytes\n", hx_path, off, dst, len);
++
++  fr = f_open(&fil, (TCHAR *)hx_path, FA_READ);
++  if (fr != FR_OK) return HX_ST_FAT | fr;
++  snescmd_writebyte(2, HX_B_STAGE);
++  fr = f_lseek(&fil, off);
++  if (fr == FR_OK) {
++    set_mcu_addr(dst);
++    snescmd_writebyte(3, HX_B_STAGE);
++    while (done < len) {
++      n = 512 - (UINT)(fil.fptr % 512);
++      if (n > len - done) n = len - done;
++      /* re-armed every read: FatFs clears these as it goes */
++      ff_sd_offload = 1;
++      sd_offload_tgt = 3;
++      fr = f_read(&fil, hx_buf, n, &br);
++      if (fr != FR_OK) break;
++      done += br;
++      hx_wr24(done, HX_B_DONE);
++      if (br < n) break;                   /* end of file */
++    }
++  }
++  hx_offload_off();
++  snescmd_writebyte(4, HX_B_STAGE);
++  f_close(&fil);
++  snescmd_writebyte(5, HX_B_STAGE);
++  if (fr != FR_OK) return HX_ST_FAT | fr;
++  return (done >= len) ? HX_ST_OK : HX_ST_SHORT;
++}
++
 +static uint8_t hx_op_open(int slot) {
 +  uint8_t mode = snescmd_readbyte(HX_B_MODE);
 +  BYTE fm = 0;
@@ -336,7 +388,7 @@ diff -ruN a/src/main.c b/src/main.c
 +}
 +
 +static void hx422_service(void) {
-+  uint8_t seq, op, status;
++  uint8_t seq, op, status, by_seq;
 +  uint16_t payload, reply;
 +
 +  if (!romprops.has_hx422) {
@@ -350,6 +402,7 @@ diff -ruN a/src/main.c b/src/main.c
 +
 +  seq = snescmd_readbyte(HX_CMD_BLOCK + 0);
 +  op = snescmd_readbyte(HX_CMD_BLOCK + 1);
++  by_seq = (op == HX_OP_PING || op == HX_OP_LOAD2);
 +
 +  /* Everything but PING runs in a release, and BUSY is its doorbell: the
 +   * 65816 writes it from the WRAM stub, and we answer with DONE, so it is
@@ -357,11 +410,11 @@ diff -ruN a/src/main.c b/src/main.c
 +   * (It did until T4, and went stale: returning to the menu reconfigures
 +   * the FPGA, which zeroes the block, so the next game's first request
 +   * could repeat a number we had already run and be ignored for ever.)
-+   * PING has no release, so it still goes by the sequence. */
++   * PING and LOAD2 have no release, so they still go by the sequence. */
 +  /* Note the shape: no early return here. The clock below has to be
 +   * published on every pass, whether or not a command is pending. */
-+  if (op == HX_OP_PING ? (!hx_seq_valid || seq != hx_last_seq)
-+                       : (snescmd_readbyte(HX_B_SENTINEL) == HX_BUSY)) {
++  if (by_seq ? (!hx_seq_valid || seq != hx_last_seq)
++             : (snescmd_readbyte(HX_B_SENTINEL) == HX_BUSY)) {
 +    hx_last_seq = seq;
 +    hx_seq_valid = 1;
 +    if (op != HX_OP_PING) snescmd_writebyte(1, HX_B_STAGE);
@@ -377,6 +430,9 @@ diff -ruN a/src/main.c b/src/main.c
 +        break;
 +      case HX_OP_LOAD:
 +        status = hx422_load();
++        break;
++      case HX_OP_LOAD2:
++        status = hx422_load2();
 +        break;
 +      case HX_OP_RELEASE:
 +        status = HX_ST_OK;
@@ -406,7 +462,7 @@ diff -ruN a/src/main.c b/src/main.c
 +     * alone, so DONE must come after the results are already in the
 +     * block and the SD DMA has finished with PSRAM. */
 +    snescmd_writebyte(seq, HX_CMD_BLOCK + 2);
-+    if (op != HX_OP_PING) snescmd_writebyte(HX_DONE, HX_B_SENTINEL);
++    if (!by_seq) snescmd_writebyte(HX_DONE, HX_B_SENTINEL);
 +  }
 +
 +  /* Publish the moment the RTC's second changes, checked on every pass,
@@ -437,7 +493,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +897,20 @@
+@@ -481,12 +953,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
@@ -461,7 +517,7 @@ diff -ruN a/src/main.c b/src/main.c
        if (usbint_server_reset()) continue;
 diff -ruN a/src/memory.c b/src/memory.c
 --- a/src/memory.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/memory.c	2026-09-27 08:30:02.806196600 -0400
++++ b/src/memory.c	2026-10-08 14:52:48.903591200 -0400
 @@ -549,11 +549,17 @@
  }
  
@@ -486,7 +542,7 @@ diff -ruN a/src/memory.c b/src/memory.c
    fpga_reset_srtc_state();
 diff -ruN a/src/smc.c b/src/smc.c
 --- a/src/smc.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/smc.c	2026-09-27 08:30:02.805203100 -0400
++++ b/src/smc.c	2026-10-08 14:52:48.904592700 -0400
 @@ -78,6 +78,7 @@
    props->has_sa1 = 0;
    props->has_sdd1 = 0;
@@ -526,7 +582,7 @@ diff -ruN a/src/smc.c b/src/smc.c
          props->fpga_conf = FPGA_DSP;
 diff -ruN a/src/smc.h b/src/smc.h
 --- a/src/smc.h	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/smc.h	2026-09-27 08:30:02.805203100 -0400
++++ b/src/smc.h	2026-10-08 14:52:48.904592700 -0400
 @@ -88,6 +88,7 @@
    uint8_t has_sdd1;           /* S-DD1 presence flag */
    uint8_t has_spc7110;        /* SPC7110 presence flag */

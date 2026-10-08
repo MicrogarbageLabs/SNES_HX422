@@ -504,3 +504,57 @@ at room temperature, on one cart, so the margin is kept. That gives 10 clocks pe
 sample, exactly what the mixer budget assumed. The length stays a register: if another cart or
 a hot room disagrees, the fix is a write, not a rebuild.
 
+
+## Running G1, SD to the second bus (lean core rev 0.21 + firmware `20261008145343`)
+
+G1 proves the path every audio byte will take. The ARM reads a file with the stock SD offload,
+aimed at a new target, 3, which lands on the second bus and never touches PSRAM. So there is no
+release: the 65816 keeps running from PSRAM throughout.
+
+**What changed:**
+- **Firmware:** op 9 `LOAD2`. It uses the same block as `LOAD` (+4 file offset, +8 second-bus
+  address, +11 length, +32 path), but goes by the sequence byte like `PING`, with no BUSY/DONE.
+  Exact length: the first and last sectors may be partial, using T3's `READ` loop. Status `$06`
+  means the span runs past the bus's 512 KB. Stock's `fpga_sddma()` already passes `tgt & 3`, so
+  the SD driver is untouched.
+- **Core:**
+  - `mcu_cmd` advances the MCU address for target 3, as it does for 0.
+  - `main.v` hands target 3 to `hx_sram2`, which gives it the pins with stock's PSRAM write timing.
+  - New instruments at `$3C80`: bytes written (`+0..2`, write `+0` to clear), blocks (`+3`), and
+    the last address written (`+4..6`).
+  - While a block runs, the SD DMA owns the bus. That's a G1-level seize, replaced by the
+    arbiter when the mixer arrives.
+  - Fit: 2,022 LE, 0 multipliers, +0.143 ns.
+- **Bench:** `tb/hx_sram2_tb.v` drives a block with `sd_dma.v`'s own nibble timing into the
+  timing-enforcing SRAM model: byte-exact, guards intact, no violations. 3 new negative controls.
+
+**Build:**
+
+    .\tools\build-fpga.ps1
+    $env:TMP=$env:TEMP='C:\mgtmp'; & C:\msys64\usr\bin\bash.exe firmware/build-firmware.sh
+    .\snes\build-rom.ps1 -Project g1_sdload
+
+The firmware build needs `git submodule update --init` once in this worktree, and
+`build\firmware\verilog\sd2snes_mini\fpga_mini.bi3`. The main checkout's copy is the same file.
+
+**Card:**
+- `firmware.stm` and `fpga_hx422.bi3` go in `/sd2snes/`. This **is** a reflash: it replaces
+  `main`'s T9 firmware.
+- `hx422_g1.sfc` and `g1data.bin` (512 KB) go together in one folder: paths resolve beside the
+  ROM.
+
+**What the screen shows** (backdrop blue while running, green PASS, red FAIL):
+
+| Row | Meaning |
+|---|---|
+| PING | the command window answers |
+| WHOLE FILE | `LOAD2` of all 512 KB to second-bus 0: the status byte |
+| SD BYTES | the core's own count must be exactly 524,288, with the last address `$7FFFF`. Shown in units of 256 (`0800`) |
+| TIME US / KB S | how long the 512 KB took, and the rate. **Bring this number back**: two 44.1 kHz stereo streams need 353 KB/s |
+| PSRAM DURING | passes of a PSRAM pattern check the CPU ran *while* the card was read (hex, must be non-zero), and the misses (must be 0) |
+| VERIFY DENSE / SPARSE | pages 0 and 63 byte by byte, and 15 offsets in all 64 pages, against the file |
+| UNALIGNED | 3,001 bytes from file offset 1000 (mid-sector) to `$23456`, crossing into window page `$12`. The number counts wrong bytes; `8000` status, `4000` count, `2000` last address |
+| GUARDS | 64 bytes of `$EE` either side must survive |
+| RANGE | a load past the end of the bus is refused with `$06` and writes nothing |
+| MISSING FILE | `$44`, FatFs "no file" |
+| PSRAM AFTER | the whole 16 KB pattern intact afterwards |
