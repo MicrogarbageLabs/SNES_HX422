@@ -27,6 +27,10 @@
 //  Writes: allowed for P >= 0x080000. The low 512 KB is the code region and
 //  read-only from the SNES (the MCU can still load it).
 //
+//  Bus 2 (rev 0.20, lean-audio G0): the 512 KB 8-bit SRAM, through
+//  hx_sram2.v -- an 8 KB paged window at $3F:6000-7FFF and a self-test at
+//  $3C70-$3C7F. Stock left these pins undriven.
+//
 //  Signature: $2800-$2807 (banks $00-$3F/$80-$BF) read
 //      'H' 'X' '4' '2' '2' <rev major> <rev minor> $A5
 //  from the fabric. It sits outside PSRAM, so it stays readable while
@@ -72,7 +76,7 @@ module main(
   output ROM_BHE,
   output ROM_BLE,
 
-  /* Bus 2 (not used; left undriven exactly as stock does) */
+  /* Bus 2: SRAM, 4 Mbit, 8 bit, 45 ns (hx_sram2.v) */
   inout [7:0] RAM_DATA,
   output [18:0] RAM_ADDR,
   output RAM_OE,
@@ -97,7 +101,8 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd10;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd20;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+                                            // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -518,6 +523,31 @@ hx_sys sys (
   .armed_o(SYS_ARMED)
 );
 
+// ---- Bus 2 SRAM (G0): window + self-test --------------------------------------
+wire       SR2_WIN_HIT, SR2_REG_HIT;
+wire [7:0] sr2_dout;
+wire [7:0] SR2_DOUT;
+wire       SR2_DRIVE;
+
+hx_sram2 sram2 (
+  .clk(CLK2),
+  .addr_q(ADDR_q),
+  .wr_end(SNES_WR_end),
+  .din(SNES_DATA),
+  .snes_write_n(SNES_WRITE),
+  .snes_cpu_clk(SNES_CPU_CLK),
+  .win_hit(SR2_WIN_HIT),
+  .reg_hit(SR2_REG_HIT),
+  .dout(sr2_dout),
+  .ram_addr(RAM_ADDR),
+  .ram_dout(SR2_DOUT),
+  .ram_drive(SR2_DRIVE),
+  .ram_we_n(RAM_WE),
+  .ram_oe_n(RAM_OE),
+  .ram_din(RAM_DATA)
+);
+assign RAM_DATA = SR2_DRIVE ? SR2_DOUT : 8'bZ;
+
 // ---- SNES data bus ---------------------------------------------------------
 // VEC_HIT wins over PSRAM: an armed vector fetch reads BRAM even while the
 // SD DMA owns PSRAM.
@@ -525,12 +555,14 @@ assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
                                : CMD_HIT ? snescmd_dout
                                : (SYS_HIT | VEC_HIT) ? sys_dout
                                : ENG_HIT ? eng_dout
+                               : SR2_WIN_HIT ? RAM_DATA
+                               : SR2_REG_HIT ? sr2_dout
                                : (ROM_ADDR0 ? ROM_DATA[7:0] : ROM_DATA[15:8]))
                               : 8'bZ;
 
 // transceiver enable (active low): on for cartridge accesses and our
 // register windows, off otherwise so we never fight WRAM or the PPU
-assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | ENG_HIT) & ReadOrWrite_r) ? 1'b0
+assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | ENG_HIT | SR2_WIN_HIT | SR2_REG_HIT) & ReadOrWrite_r) ? 1'b0
                        : (SNES_ROMSEL | (SNES_READ & SNES_WRITE));
 // direction: 1 = FPGA -> SNES, only while the SNES reads
 assign SNES_DATABUS_DIR = ~SNES_READ;

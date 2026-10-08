@@ -441,3 +441,53 @@ never met. The stub now waits for the ARM's progress byte to reach stage 3 (seek
 before setting the engine going. A pass that never exercises the contested path is worth saying out
 loud rather than banking.
 
+## Running G0, the second bus (lean core rev 0.20, `lean-audio` branch)
+
+The lean-audio design (`lean-audio-architecture.md`) puts the music rings on the cart's second
+memory bus: a 512 KB, 8-bit, 45 ns SRAM on `RAM_ADDR/RAM_DATA/RAM_WE/RAM_OE`, which stock's base
+core never drives and the GSU core uses for save RAM. G0 proves it is there, holds data, and
+measures its speed.
+
+**Build:** `.	oolsuild-fpga.ps1` (rev 0.20: 1,915 LE, 0 multipliers, +0.146 ns) and
+`.\snesuild-rom.ps1 -Project g0_sram2`. Copy `build\sd\sd2snespga_hx422.bi3` to
+`/sd2snes/` and `build\sd\hx422\hx422_g0.sfc` anywhere. **Keep the card's current
+`fpga_hx422.bi3`:** it is `main`'s T9 core, and this one replaces it. No firmware change is
+needed. Any HX-422 firmware loads the core for a `$31/$E3` ROM, and G0 talks to no ARM.
+
+**The hardware:** `fpga/hx422_lean/hx_sram2.v`.
+- **The 8 KB window** at `$3F:6000-7FFF` (and `$BF`) shows page `$3C73` (0-63) of the SRAM.
+  It is wired straight to the pins, as the GSU core wires its save RAM.
+- **The self-test** at `$3C70-$3C7F` walks all 512 KB: write, then verify, or verify only. It
+  runs one of four patterns, each optionally inverted, at an access length of 3-15 clocks. It
+  reports:
+  - the first failing address, with the expected byte and the byte read;
+  - a saturating error count;
+  - a run counter, so a test can show the instrument moved.
+- **Bench:** `tb/hx_sram2_tb.v` uses an SRAM model that enforces access time and write
+  timing, and returns definite wrong bytes rather than X. Its 10 negative controls are in
+  `run-tb.sh`.
+
+**What the screen shows** (backdrop blue while running, green PASS, red FAIL):
+
+| Row | Meaning |
+|---|---|
+| WINDOW PAGE 0 / 63 | every byte of one page through the window; the number is the error count |
+| PAGES SPARSE | 15 offsets in all 64 pages, all written before any is read: a stuck page bit aliases |
+| SELFTEST TO WINDOW | the self-test writes its address hash, and the CPU reads it back. `8000` plus a count means the run itself failed |
+| WINDOW TO SELFTEST | the CPU spoils one byte (page 37, `$1234` = SRAM `$4B234`), and a verify-only run must report exactly it. The number is a bit mask: 1 clean run failed, 2 not detected, 4 count not 1, 8 wrong address, 16 wrong byte |
+| L7 ... L3 | the sweep: OK, or the worse error count of plain and inverted for HASH / LFSR / CHKR (`$55/$AA`) / WALK (walking one) |
+| FASTEST CLEAN LEN | the shortest length with every pattern clean (and all longer ones clean too) |
+| AT LEN | where the next-shorter length first broke: address, expected, got |
+| RUNS COUNTED | the core's run counter delta against the runs the ROM made; they must match |
+
+**G0 PASS** needs every window row OK, all of L7 clean (stock's GSU timing), and the run
+counter to match.
+
+**Reading the sweep:**
+- **The number to bring back is FASTEST CLEAN.** The mixer budget assumed 5 clocks an access;
+  the bench's datasheet model says 6.
+- A length that fails only some patterns is marginal, not broken. Treat the next length up as
+  the floor.
+- Failures that start on the CHKR or WALK rows first point at the data lines. Failures on
+  HASH alone at a long length point at an address line.
+

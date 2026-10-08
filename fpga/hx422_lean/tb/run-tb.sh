@@ -21,7 +21,7 @@ srcs_for() {
   esac
 }
 
-for m in sys engine eng_psram; do
+for m in sys engine eng_psram sram2; do
   iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
   vvp -n "hx_${m}_sim" | grep -E "^(PASS|FAIL)"
   vvp -n "hx_${m}_sim" | grep -q "^PASS" || { echo "TB FAIL: hx_$m"; exit 1; }
@@ -66,6 +66,17 @@ mutant eng_psram "read lanes not swapped"  "s#{rom_data_in\[7:0\], rom_data_in\[
 mutant eng_psram "starts without waiting for a free slot"  "s#req & slot & ~blocked#req \& ~blocked#"
 mutant eng_psram "ignores the SD DMA seizing the bus"      "s#E_RUN:  if (blocked)#E_RUN:  if (1'b0)#"
 mutant eng_psram "acks an access the SD DMA interrupted"   "s#aborts_o <= ~aborts_o;#ack <= 1'b1;#"
+# G0: the second bus
+mutant sram2 "hash ignores A15-A8, so a stuck A9 aliases unseen"  's#a19\[7:0\] ^ a19\[15:8\] ^#a19[7:0] ^#'
+mutant sram2 "WE falls with the address (no setup)"               "s#(c != 4'd0) \& ~last#~last#"
+mutant sram2 "WE held through the last clock (no hold)"           "s#(c != 4'd0) \& ~last#(c != 4'd0)#"
+mutant sram2 "every access one clock short"                       "s#wire last = (c == r_len - 4'd1);#wire last = (c == r_len - 4'd2);#"
+mutant sram2 "later mismatches overwrite the first"              "s#if (!f_fail) begin#if (1'b1) begin#"
+mutant sram2 "verify-only still writes"                           "s#st   <= r_mode\[3\] ? S_READ : S_WRITE;#st   <= S_WRITE;#"
+mutant sram2 "LFSR not restarted for the read pass"               "/st   <= S_READ;/{n;s#lfsr <= seed_ok;#lfsr <= lfsr;#}"
+mutant sram2 "window ignores the page register"                   "s#{r_page, addr_q\[12:0\]}#{6'd0, addr_q[12:0]}#"
+mutant sram2 "window decode ignores the bank"                     "s#(addr_q\[21:16\] == 6'h3F) \& ##"
+mutant sram2 "the window takes the pins mid-run"                  "s#= run ?#= (run \\& ~win_hit) ?#g"
 
 rm -rf "$T"
 [ "$bad" -eq 0 ] && echo "TB PASS: directed tests + negative controls" || { echo "TB FAIL"; exit 1; }

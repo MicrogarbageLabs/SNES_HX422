@@ -290,7 +290,7 @@ Each gate closes with a test ROM, or with co-sim plus mutants, as T0–T9 did.
 
 | Gate | What | Proves |
 |---|---|---|
-| **G0** | SRAM2 memtest on the FXPak Pro: first the ARM via `$E0xxxx`, then a fabric controller at 5 clocks | The bus exists and holds data at speed. **Everything rests on this, so it comes first** |
+| **G0** | SRAM2 on the FXPak Pro: the 65816 through a paged window (`$3F:6000`, page reg `$3C73`), cross-checked against an in-fabric self-test that sweeps the access length 7→3 clocks (`hx_sram2.v`, core rev 0.20, ROM `hx422_g0.sfc`). How to run: `bringup.md` | The bus exists, holds data, and how fast it really is (the budget assumed 5 clocks). **Everything rests on this, so it comes first** |
 | G1 | SD offload target 3 into SRAM2 while a test ROM runs FastROM from PSRAM, compared byte-exact on the PC | Streaming needs no release, and the SNES never notices |
 | G2 | Serial mixer: `mix_serial.c`, co-sim, mutants; then the DAC tone path through it | The ALU and sequencer |
 | G3 | One stream end to end: head copy in releases → ARM handoff → loop seam, with underrun counter and `rd`/`wr`/limit readouts **built before the first cart run** | The guard and the handoff |
