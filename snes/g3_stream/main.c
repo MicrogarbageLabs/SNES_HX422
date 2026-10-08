@@ -16,16 +16,19 @@
  *    B       the card stalls 1 s: longer than the ring. UND climbs, the
  *            music stops, then resumes WHERE IT STOPPED (it held its place)
  *    START   stop
- *    SELECT  cycle the second bus's access length 4 -> 5 -> 6. Not 7 or 8:
- *            an SD byte arrives every 8 clocks and a write takes length+1,
- *            so at 7 the FIFO never drains and at 8 it overflows (fuzz).
+ *    SELECT  SD TRAFFIC TEST: the 250 ms head loops as an ordinary resident
+ *            sound (the ring is never read), while the ROM fires a 16 KB
+ *            card read into spare space every 6 frames -- the same rhythm
+ *            as the refills. Pops here: the card's activity disturbs the
+ *            bus or the audio itself, and the ring's data is innocent.
+ *            Clean here: the pops are in the ring's data (see R).
  *    R       VERIFY THE RING: stop playback and refills, read the same part
  *            of g3song.bin again with LOAD2 into spare space ($40000), and
  *            compare it with the ring byte for byte through the window.
  *            Tells whether the skipping is wrong data in the ring. Use it
  *            within ~20 s of a restart (the frame index wraps at 2^20).
- *            Rows VERIFY / BAD / FIRST: bytes checked, bytes wrong, and the
- *            first wrong frame. Press A to play again.
+ *            Row 9: VFY (bytes checked / 256), BAD (wrong bytes), AT (the
+ *            first wrong frame). Press A to play again.
  *    L       hold: freeze the readouts (rule the display out)
  *
  *  Diagnostic rows (added after the first cart run: skipping and a
@@ -112,7 +115,7 @@
 #define STEP_44K    61656UL
 
 static volatile u8 *blk;
-u16 last_status, bus_len, buf_min;
+u16 last_status, bus_len, buf_min, traffic, traffic_n;
 
 static void blanked_print(u16 x, u16 y, const char *t) {
     REG_INIDISP = 0x8F; tm_print(x, y, t); REG_INIDISP = 0x0F;
@@ -198,6 +201,7 @@ static void voices(u32 head_frames) {
 static void restart_stats(void) { buf_min = 0xFFFF; SD_CLR = 0; }
 
 static void cold_start(void) {
+    traffic = 0;
     restart_stats();
     keyoff(0x0003);
     lane_cmd(OP_SCLOSE, 0);
@@ -208,6 +212,7 @@ static void cold_start(void) {
 }
 
 static void prepared_start(void) {
+    traffic = 0;
     restart_stats();
     keyoff(0x0003);
     lane_cmd(OP_SCLOSE, 0);
@@ -245,6 +250,19 @@ static void load2_to(u32 file_off, u32 dst, u32 len) {
 /* Stop, then compare the ring's 16,384 frames (64 KB) with the file, 512
  * frames at a time: each chunk is read again from the card into
  * CHECK_BASE (split where the stream wrapped to the loop point). */
+static void traffic_test(void) {
+    restart_stats();
+    keyoff(0x0003);
+    lane_cmd(OP_SCLOSE, 0);
+    /* the head as an ordinary looping stereo pair: no stream flag */
+    vw(0, 0, HEAD_BASE | W16 | STEREO | (1UL << 26));
+    vw(0, 1, HEAD_FRAMES); vw(0, 2, 0UL);
+    vw(1, 0, (HEAD_BASE + 2) | W16 | STEREO | (1UL << 26));
+    vw(1, 1, HEAD_FRAMES); vw(1, 2, 0UL);
+    keyon(0x0003);
+    traffic = 1; traffic_n = 0;
+}
+
 static void verify_ring(void) {
     u32 w, f, g, n, first_bad, checked, bad, k, ring_a;
     u16 c;
@@ -252,7 +270,8 @@ static void verify_ring(void) {
     lane_cmd(OP_SPAUSE, 10000UL);         /* no refills while we look */
     for (c = 0; c < 4; c++) hx_wait_vblank();
     w = rd24(&LN_WR0);
-    blanked_print(1, 26, "VERIFY      BAD     FIRST");
+    traffic = 0;
+    blanked_print(1, 9, "VFY      BAD      AT        ");
     checked = 0; bad = 0; first_bad = 0xFFFFFUL;
     for (f = w - 16384UL; f != w; f += 512UL) {
         g = file_frame(f);
@@ -268,11 +287,11 @@ static void verify_ring(void) {
             }
         }
         checked += 2048UL;
-        blanked_hex16(8, 26, (u16)(checked >> 8));
+        blanked_hex16(5, 9, (u16)(checked >> 8));
     }
-    blanked_hex16(16, 26, (u16)(bad > 0xFFFFUL ? 0xFFFFUL : bad));
-    blanked_hex8(26, 26, (u16)(first_bad >> 16));
-    blanked_hex16(28, 26, (u16)first_bad);
+    blanked_hex16(14, 9, (u16)(bad > 0xFFFFUL ? 0xFFFFUL : bad));
+    blanked_hex8(22, 9, (u16)(first_bad >> 16));
+    blanked_hex16(24, 9, (u16)first_bad);
 }
 
 int main(void) {
@@ -297,7 +316,7 @@ int main(void) {
     tm_print(1, 4,  "HEAD LOAD");
     tm_print(1, 6,  "A RESTART  Y PREPARED");
     tm_print(1, 7,  "X STALL 300MS  B STALL 1S");
-    tm_print(1, 8,  "START STOP");
+    tm_print(1, 8,  "START STOP  SEL SD  R VERIFY");
     tm_print(1, 10, "MIX WR");
     tm_print(1, 11, "MIX RD");
     tm_print(1, 12, "MIX UND");
@@ -334,12 +353,17 @@ int main(void) {
         if (nw & K_Y) prepared_start();
         if (nw & K_X) last_status = lane_cmd(OP_SPAUSE, 300UL);
         if (nw & K_B) last_status = lane_cmd(OP_SPAUSE, 1000UL);
-        if (nw & K_START) { keyoff(0x0003); last_status = lane_cmd(OP_SCLOSE, 0); }
+        if (nw & K_START) { traffic = 0; keyoff(0x0003); last_status = lane_cmd(OP_SCLOSE, 0); }
         if (nw & K_R) verify_ring();
-        if (nw & K_SELECT) {
-            bus_len = (bus_len >= 6) ? 4 : bus_len + 1;
-            SR2_LEN = (u8)bus_len;
-            restart_stats();
+        if (nw & K_SELECT) traffic_test();
+        /* the traffic test: a 16 KB card read every 6 frames, never waited on */
+        if (traffic && ++traffic_n >= 6 && blk[2] == cmd_seq) {
+            traffic_n = 0;
+            put_path("g3song.bin");
+            put32(4, 400000UL);
+            put24(8, CHECK_BASE);
+            put24(11, 16384UL);
+            post(OP_LOAD2);
         }
 
         /* the low-water mark, every frame, not just when the display runs */
