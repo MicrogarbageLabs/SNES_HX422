@@ -1,21 +1,30 @@
-# Lean audio: stream rings on the second bus, a serial mixer
+# Lean audio: everything audio on the second bus, a serial mixer
 
-Status: **design, nothing built.** Branch `lean-audio`, started from `leancore-base` (b252b7f):
-T0–T6, the data-movement layer, proven on the cart.
+Status: **G0 passed on the cart; G1 next.** Branch `lean-audio`, started from `leancore-base`
+(b252b7f): T0–T6, the data-movement layer, proven on the cart.
 
-The frame model is unchanged from the plan. The 65816 runs FastROM from PSRAM, and a release is
-the short, already-paid window where the FPGA owns PSRAM: copies, file loads, collider and sorter
-calls. This rework changes only the audio, in three ways:
+## The rule
 
-1. **The two music streams play from large rings on the cart's second memory bus.** This is a
-   512 KB, 8-bit SRAM that the SD card writes into directly. It's never contended with the SNES,
-   so streaming needs no release, no ARM ring, no SysTick drain and no stream BRAM. SD seek and
-   read stalls disappear into the ring's depth.
-2. **SFX and primed heads stay in PSRAM.** They reach the mixer through the release, as now.
-3. **The mixer becomes a serial ALU:** 16 voices, **one** 18×18 multiplier, and per-voice state in
-   one RAM.
+**PSRAM is the 65816's. The second bus and block RAM are the FPGA's.**
+
+The lean audio core is for a traditional SNES game that also has SD card access:
+
+- **The 65816 runs FastROM from PSRAM**, an 8 MB window, as an ordinary cart does, and the SNES
+  APU stays available for traditional sound effects.
+- **Cart audio comes in on top.** The cart's DAC is summed with the APU in the console's analog
+  path, the way MSU-1 audio is.
+- **There are no per-frame releases.** Every audio byte lives on the cart's second memory bus,
+  and the SD card writes there directly, so nothing in the audio path ever needs PSRAM.
 
 The design target is a core small enough for the original sd2snes's Spartan-3 (XC3S400) later.
+Extra accelerators can be added on top when there's room, and stay release-free if their data
+lives on the second bus or in block RAM (below).
+
+1. **Streams, heads and SFX all live on the second bus.** This is a 512 KB, 8-bit SRAM that the SD
+   card writes into directly. Streaming and asset loading need no release, no ARM ring, no SysTick
+   drain and no stream BRAM.
+2. **The mixer is a serial ALU:** 16 voices, **one** 18×18 multiplier, and per-voice state in one
+   RAM. It reads its samples straight from the second bus, with no queues and no filler.
 
 ## Why
 
@@ -28,10 +37,8 @@ On `main` (T9 build: 8,733 LE, 44 of 56 M9K), audio is the biggest consumer of b
 | yield window, `hx_audio_us`, lag-frame starvation | queues could only refill when the CPU was off PSRAM |
 | 22–26 multipliers, ~4,500 LE | parallel cubic datapath, 16 channels of queue bookkeeping |
 
-The streams cause most of this. They are the high-rate, never-ending voices, and today they cross
-PSRAM, so they pay the release tax every frame. Move them to a bus the SNES never uses and
-the remaining PSRAM audio is the SFX and heads, which are low-rate and bursty. Those pay a small
-tax, and the release already exists to collect it.
+Every row comes from audio sharing PSRAM with a running 65816. Move all of it to a bus the SNES
+never uses and the rows have no reason to exist.
 
 ## The second bus
 
@@ -40,118 +47,157 @@ Both carts have it. The shared port list in `third_party/sd2snes/verilog/sd2snes
     /* Bus 2: SRAM, 4Mbit, 8bit, 45ns */
     inout [7:0] RAM_DATA,  output [18:0] RAM_ADDR,  output RAM_OE,  output RAM_WE
 
-- **Unused today.** The base and lean cores declare these pins and never drive them.
-- **Populated and reachable.** The GSU core drives the bus (`sd2snes_gsu/main.v:~970`) on both MK2
-  and MK3, and the ARM reaches it through the existing MCU path at `MCU_ADDR $E00000–$E7FFFF`.
+- **Unused by stock's base core.** The GSU core uses it for save RAM (`sd2snes_gsu/main.v:~970`) on
+  both MK2 and MK3.
 - **Independent of the SNES.** An SD DMA aimed at it doesn't seize PSRAM: the lean core's seizure
-  is `SD_DMA_TO_ROM = SD_DMA_STATUS && (SD_DMA_TGT == 2'b00)` (`main.v:270`). Target `2'b11` is
-  free, and the plan is to wire it to this bus.
+  is `SD_DMA_TO_ROM = SD_DMA_STATUS && (SD_DMA_TGT == 2'b00)` (`main.v:270`), and target `2'b11`
+  is free for it (G1).
+- **Proven at G0** (core rev 0.20, `hx_sram2.v`): the chip holds data across all 512 KB, through a
+  paged SNES window and through an in-fabric self-test that agree on every address.
 
 | | |
 |---|---|
 | Access | 8-bit, rated 45 ns. **Measured at G0: clean down to 4 clocks, fails at 3.** Run at 5 (one clock of margin), so a 16-bit sample is 10 clocks |
-| Capacity | ~19 M accesses/s |
+| Capacity | ~19 M accesses/s at 5 clocks |
 | SD DMA burst | 1 byte per 8 clocks (`sd_dma.v:78`) = 63% of the bus at most, while a block runs |
 | Mixer reads, 2 stereo streams at 44.1 kHz | 176 KB/s each, ~2% of the bus together |
 
-**Layout** (runtime data, power-of-two rings):
+### Layout
 
-| Region | Size | At 44.1 kHz stereo 16-bit |
+Runtime data, written by the game through the API, not fixed in RTL:
+
+| Region | Size | Holds |
 |---|---|---|
-| Stream ring A | 128 KB | **743 ms** |
-| Stream ring B | 128 KB | 743 ms |
-| SFX rings | 96 KB | 12 × 8 KB, filled from PSRAM in releases |
-| Spare | 160 KB | resident hot SFX, a third ring, or larger stream rings |
+| Stream ring A | 64 KB | 371 ms at 44.1 kHz stereo 16-bit |
+| Stream ring B | 64 KB, or 32 KB | 32 KB = 371 ms at 22.05 kHz stereo |
+| Primed heads | ~176 KB | e.g. 4 × 250 ms at 44.1 kHz stereo (44 KB each); half that at 22 kHz |
+| SFX bank | ~200 KB | e.g. 18 s of 11 kHz 8-bit mono, or 4.5 s of 22 kHz 16-bit mono |
 
-743 ms is 7× the SD spec's 100 ms worst-case read. The rings can be resized to 2 × 256 KB
-(1.49 s) when a scene doesn't want the spare.
+- **Rings are powers of two.** The wrap is then a mask, and the read index can count absolute
+  samples, which keeps the guard a single unsigned subtraction (T9's lesson). A 250 ms target
+  rounds up to the next power of two: 64 KB at 44.1 kHz stereo, 32 KB at 22 kHz stereo.
+- **371 ms vs the SD card.** The SD spec's worst-case read is 100 ms. The ARM keeps each ring
+  topped up (below), so ~220 ms of cover is normal.
 
 ## How a stream plays
 
-    PSRAM head ──copy (in releases)──┐
-                                     ├──► SRAM2 ring ──► mixer (any time, inline)
-    SD card ──SD DMA, TGT 3 (any time)┘
+    SD card --SD DMA, target 3 (any time)--> ring ---\
+    head (loaded earlier, resident) ------------------+--> mixer
 
-1. **Start.** The game calls `hx_stream_play`. The release's copy engine starts moving the primed
-   head (~250 ms, in PSRAM) into the ring at offset 0. The voice starts as soon as the first few
-   hundred samples have landed.
+**A voice reads sample `i` of its file from one of two places:**
 
-   The copy runs at about **60× real time**: one PSRAM word read (7 clocks) overlapped with two
-   SRAM2 byte writes on the other bus (10). A frame's worth of playback (~2.9 KB) costs ~0.3 ms
-   of release. Any spare window time pulls further ahead.
-2. **Meanwhile** the ARM opens the file and seeks past the head. That latency is what the head
-   exists to cover. It then SD-DMAs straight into the ring, from the head's end onwards. This runs
-   whenever it likes, release or not, because it never touches PSRAM.
-3. **The guard.** The mixer never reads past a per-voice write limit:
-   `limit = head_done ? arm_wr : copy_wr`. Two writers in sequence give one guard and one
-   comparison. As T9 settled, the comparison is a **distance** (`limit − rd`, unsigned, against
-   the ring size) and never a `<`. A stall plays silence and counts an underrun, rather than
-   replaying stale ring contents.
-4. **Intro + loop is the ARM's job.** At the intro's end it simply keeps reading from the file's
-   loop offset into the same ring, so the mixer sees one endless ring. That removes T9's segment
-   chains, the `f_pos`/`f_off` split and the head→ring handoff inside the RTL.
+    i <  head_len :  head_base + i
+    i >= head_len :  ring_base + (i & ring_mask)
 
-**The ARM's whole job per stream:**
-- when free space (`ring − (wr − rd)`, `rd` from an FPGA register) reaches half the ring, read
-  the next sector run with offload target 3;
-- split the read at the ring's wrap;
+The ARM writes file sample `i` into the ring at `i & ring_mask` too, so the ring and the file
+stay in step through the head and past it. The head covers the open+seek latency at a cold start.
+After that the ring takes over, with no handoff state: it's one compare and a mux in the shared
+datapath. This replaces T9's segment chains and its `f_pos`/`f_off` split.
+
+1. **Load time.** The game loads the heads of the cues it may need instantly (music intros,
+   stingers) into the head region. This uses the ARM over SD, the same as any other asset.
+2. **Start.** `hx_stream_play` points a voice at its head and tells the ARM to start the file at
+   `head_len`. The voice sounds at once from the head while the ARM opens and seeks.
+3. **Prepare instead of head.** A stream that can be anticipated needs no head.
+   `hx_stream_prepare` asks the ARM to fill the ring with the voice stopped, and play is then
+   instant. Voice acting works this way: open the line when the dialogue box appears.
+4. **The guard.** The mixer never reads a ring sample at or past the ARM-published write index.
+   This is a **distance** test (`wr − i`, unsigned, against the ring size), never a `<`. Heads need
+   no guard: they're resident.
+   - On a stall the voice plays silence and counts an underrun, rather than replaying stale ring
+     contents.
+   - **The voice holds its position** until the data arrives, so a late card shows up as a gap,
+     not as lost sync.
+5. **Intro + loop is the ARM's job.** At the intro's end it keeps reading from the file's loop
+   offset into the same ring, so the mixer sees one endless sample index. The loop needs no head
+   of its own: the ARM crosses the seam while the ring still holds ~220 ms.
+
+**The ARM's whole job per open stream:**
+- read the voice's index from an FPGA register;
+- when at least ~16 KB of ring is free, read the next sector run with offload target 3, split at
+  the ring's wrap;
 - publish the new `wr` over SPI.
 
-It can live in the main loop, since 743 ms dwarfs any loop latency. The firmware change is one
-new offload target. The RTL change is the SD DMA write port muxed onto SRAM2, using
-`MCU_ADDR[18:0]`.
+Small, frequent refills keep the ring near full, which is where the ~220 ms of cover comes from.
+They also keep any one read short, so a file command arriving mid-refill waits only a few ms. This
+all runs in the firmware's main loop: no ISR, no ARM ring, no SPI data copies.
 
-One cost to note: a stream refill blocks the ARM's loop for the length of the read, so a file
-command posted at that moment waits a few ms. That's harmless for loads, and the reason to keep
-refill reads to tens of KB rather than the whole half-ring when commands are pending.
+## How SFX play
 
-## How SFX play: queues in SRAM2, not BRAM
+SFX are **resident** in the SFX bank, loaded from SD by the ARM at scene start through the same
+target-3 path. A voice plays a span: `{start, length, loop_start, flags}`. Nothing refills it,
+and nothing can starve it.
 
-SFX and heads stay in PSRAM, so each SFX voice still needs a buffer that the release fills and the
-mixer drains. That buffer is a small ring in SRAM2, not a BRAM queue. With 12 SFX voices, BRAM
-queues would be T8's mechanism at 12 M9K. SRAM2 rings cost no BRAM.
+- **Any sample rate.** Rate is just the voice's step (16.16, source rate over 46,875 Hz), so 8,
+  11.025, 22.05 and 32 kHz are all the same feature.
+- **8- or 16-bit.** One flag: fetch one byte, sign-extend and shift, or fetch two.
+- **Mono or stereo.** The stereo-pair flag, shared with the streams.
+- **Pitch bend and speed, together.** The game can write the step at any time, which changes pitch
+  and speed together, like the APU's pitch. An optional per-voice **step slew** (a signed delta
+  added once per output sample, using the shared adder) gives smooth bends for ~30 LE and one
+  config word. Speed without a pitch change is time-stretching, a different and much heavier
+  algorithm, and is not in the lean core.
+- **Capacity lever, if the bank ever runs out:** IMA ADPCM at 4 bits per sample, for ~150–250 LE.
+  Deferred until it's needed.
+- **Later, if wanted:** a higher-quality SFX space pumped from PSRAM through releases (the earlier
+  draft's rings + filler). It isn't needed for this core and bolts on cleanly, because a pumped
+  SFX ring is just another ring with a guard.
 
-- **Ring size: 8 KB per SFX voice** = 186 ms at 22.05 kHz mono, 11 frames. 12 voices take 96 KB of
-  the spare 256 KB. The release's filler is the same PSRAM→SRAM2 copy that moves stream heads.
-- **Every voice is the same thing:** an SRAM2 ring, read inline, with a write limit. The mixer
-  has one fetch path, and audio holds **no BRAM except its state RAM**.
-- **Lag frames stop mattering.** 11 frames of buffer means only a sustained stall starves an SFX.
-  The vblank yield window and `hx_audio_us` become optional rather than load-bearing.
-- **The release tax.** On average the filler moves what plays: ~367 samples per frame per 22 kHz
-  voice. At ~10 clocks each (pipelined across the two buses) that's ~38 µs a voice, so **all 12
-  SFX voices sounding at once cost ~0.46 ms of release per frame**. At T8's measured 15.2 clocks
-  it would be ~0.7 ms. Only sounding voices cost anything.
-  If a release is shorter than the fill it owes, the ring makes up the difference for a while but
-  not for ever. Example: a 300 µs release with all 12 voices sounding drains each ring by ~128
-  samples a frame, so the voices last ~32 frames. Sustained 12-voice SFX needs the release to
-  cover the fill, or some of those voices resident in SRAM2.
-- **SD DMA holds off during a release.** A stream refill burst takes up to 63% of SRAM2, which
-  would slow the filler to ~27 clocks a sample just when it has the window. The FPGA already
-  sees the ARM kick each 512-byte block, so it defers the next stream block until the release
-  ends. Streams have ~740 ms of slack; a few hundred µs costs them nothing.
-- **Start latency:** a PSRAM-sourced SFX can't sound before its first fill, which is at most one
-  frame (the next release, or the vblank window if it's kept). Anything that must start
-  instantly is resident in SRAM2.
-- **New hardware:** the filler writes SRAM2 instead of BRAM, sharing the copy engine's datapath.
+## Lip sync and other timing
 
-**Resident hot SFX, also possible.** Anything loaded into the remaining ~160 KB of SRAM2 plays
-with no filler and no release at all. That suits footsteps, UI blips and the gunshot that must
-never be late.
+Each voice exposes:
+- **its sample index**, latched on read like the µs counter;
+- **a playing flag**;
+- **the µs timestamp of its first audible sample.**
+
+A game drives mouths (or anything else timed to audio) by comparing the index against a cue table
+authored from the dialogue. The index is exactly what's being heard, apart from a fixed output
+delay well under a millisecond. Buffer fill is the wrong signal: it moves with the SD card.
+Cost: ~20–40 LE.
 
 ## Voices: 16, all one kind
 
 | Voices | Default use | Source |
 |---|---|---|
-| 0–1 | stream A, stereo pair | SRAM2 ring A |
-| 2–3 | stream B, stereo pair | SRAM2 ring B |
-| 4–15 | **12 SFX one-shots**, mono | SRAM2 per-voice rings filled from PSRAM in releases, or resident in SRAM2 |
+| 0–1 | stream A, stereo pair | head, then ring A |
+| 2–3 | stream B, stereo pair, or voice acting | head, then ring B |
+| 4–15 | **12 SFX**, mono or paired | SFX bank, resident |
 
-Roles are runtime data, as before. A mono stream frees a voice. The stereo-pair flag on an even
-voice makes it and its neighbour share one phase over interleaved L/R frames.
+Roles are runtime data. A mono stream frees a voice.
 
 **16 costs no more BRAM than 8.** The state RAM is 16 × 16 words × 32 bits = 8 Kbit. That fits one
 Spartan RAMB16 (16 Kbit) or one Cyclone M9K (256 × 36). In a serial mixer the extra voices cost
-**mix time** (below) and **SRAM2 space** for their rings, not LUTs and not BRAM.
+**mix time** (below), not LUTs and not BRAM.
+
+## The SNES window, once the mixer runs
+
+At G0 the `$3F:6000` window is wired straight to the pins. Once the mixer and the SD DMA share the
+bus, the window goes through the second bus's arbiter. Priority, from highest:
+
+1. **SD DMA writes**, through a 2-byte buffer, because the stock SD engine has no backpressure.
+2. **The SNES**, which has a hard cycle deadline.
+3. **The mixer**, which has ~770 clocks of slack per output sample.
+
+The numbers fit. A FastROM cycle is ~27 FPGA clocks, an access is 5, and SD DMA takes at most 5 of
+every 8.
+
+**The window is also a release-free path for small in-game loads:** SD → second bus → SNES DMA
+from the window into VRAM or WRAM. The window sits on the SNES's main bus, so ordinary DMA can
+read it. Bulk loads into PSRAM still use the T2/T3 release: a one-off pause at a load screen, not
+a per-frame cost.
+
+## Accelerators and FMV, on the same rule
+
+- **Accelerators** (collider, sorter, math) can be added when there's room. Keep their inputs in
+  block RAM or on the second bus and they need no release. For example, collision masks would
+  load from SD onto the second bus, and the actor table would go into block RAM scratch. Only an
+  accelerator that reads PSRAM brings releases back.
+- **FMV could also go release-free**, worth its own look later:
+  - Video streams SD → second bus, and the vblank handler DMAs it through the window. The 8 KB
+    window means two DMAs per vblank with a page switch between them.
+  - The second bus is split differently for this mode: a large video ring plus one audio ring.
+  - The 65816 keeps running C from PSRAM, which is the interactive-FMV case that used to need
+    in-game streaming.
 
 ## The serial mixer
 
@@ -161,8 +207,8 @@ Spartan RAMB16 (16 Kbit) or one Cyclone M9K (256 × 36). In a serial mixer the e
 - **State and config in one dual-port RAM:** 16 voices × 16 words × 32 bit (8 Kbit). The SNES config
   port writes config words; the sequencer reads config and reads/writes state. That's 1 BRAM
   either part. Flags stay in reset registers, as T8 found best.
-- **Inline fetch.** When the phase crosses an integer, the sequencer fetches the new sample(s)
-  from SRAM2 and shifts the 4-tap window held in state. **There is no queue position separate from
+- **Inline fetch.** When the phase crosses an integer, the sequencer fetches the new sample(s),
+  from the head or the ring by the index rule above, and shifts the 4-tap window held in state. **There is no queue position separate from
   the mixer position.** That separation is the shape behind all five T8 bugs and the T9 lane
   deadlock.
 
@@ -243,18 +289,6 @@ muxes. That bookkeeping is gone, not serialized, so the remaining saving availab
 serialization is small. LEs follow the *number of distinct operations*, and that's already at
 its floor of one adder and one multiplier.
 
-## What the release carries now
-
-| Release work | Per frame |
-|---|---|
-| SFX ring fill, 12 voices at 22 kHz, all sounding | ~0.46 ms (0.7 ms at T8's 15.2 clk) |
-| Stream head copy, only while a stream is starting | ~0.3 ms per stream |
-| Collider (measured) | 0.23 ms |
-| Sorter, metatile, staging copy | as planned |
-
-Streams cost the release **nothing** once their heads are copied. That's the change that
-matters: the old budget had 2 × 44.1 kHz lanes at ~230 µs every frame for the life of the track.
-
 ## Budget
 
 These are estimates. Spartan-3 XC3S400-4 has 7,168 LUT4, 16 RAMB16 (2 KB each) and 16
@@ -262,27 +296,21 @@ MULT18X18; a LUT4+FF is roughly one Cyclone LE.
 
 | Block | LE | BRAM: Spartan / Cyclone | Mult |
 |---|---:|---:|---:|
-| `leancore-base` (bus, SPI, mcu_cmd, SD DMA, snescmd, ISR/vectors, copy engine, timer, 8 KB staging, 2 KB scratch) | ~1,600 | 7 / 12 | 0 |
-| SRAM2 controller + SD DMA target 3 + filler-to-SRAM2 | 150–250 | 0 | 0 |
-| Serial mixer + config path | 500–800 | 1 / 1–2 | 1 |
+| Base: bus, SPI, mcu_cmd, SD DMA, snescmd, ISR/vectors, µs timer (`leancore-base` without T5) | ~1,150 | 1–2 / 2 | 0 |
+| Second-bus arbiter + controller + SD target 3 + SNES window | 250–400 | 0 | 0 |
+| G0 self-test (bring-up; optional in a shipping core) | ~250 | 0 | 0 |
+| Serial mixer: config path, heads, guard, positions, 8/16-bit, step slew | 600–900 | 1 / 1 | 1 |
 | `hx_dac` (from `main`) | ~150 | 0 | 0 |
-| **Audio-capable core** | **~2,400–2,800** | **8 / 13–14** | **1** |
-| + collider (measured 1,484 LE, 3 M9K) | ~1,500 | 2 / 3 | 0 |
-| **With collider** | **~3,900–4,300 (54–60% of XC3S400)** | **10 / 16–17** | **1** |
+| **Lean audio core** | **~2,150–2,850 (30–40% of XC3S400)** | **2–3 / 3** | **1** |
 
 Against `main`'s 8,733 LE, 44 M9K and 26 multipliers.
 
-**On the Spartan the tight resource is BRAM, and the lever is staging.** At 8 KB it's 4 of 16
-RAMB16; T8's planned 16 KB would be 8. Options there:
-- smaller staging;
-- DMA straight from PSRAM in vblank with no engines running alongside (losing the DMA/engine
-  overlap the plan relies on);
-- putting staging in SRAM2 — not readable by SNES DMA unless mapped, and an 8-bit bus would
-  have to serve 2.68 MB/s, which it can.
-
-That's a decision for G5, not now. Timing at 96 MHz on -4 is the other risk: register every
-RAM output, and never put one in a one-cycle decision (T8's lessons, which matter twice as much
-there).
+- **The T5 copy engine, scratch and 8 KB staging** (~400 LE, 10 M9K) aren't needed by this core.
+  A traditional game DMAs from PSRAM in vblank like any other cart. They stay in the tree as an
+  accelerator-tier option.
+- **On the Spartan, that leaves ~13 RAMB16 and ~4,500 LUTs** for accelerators. Timing at 96 MHz on
+  -4 is the real risk: register every RAM output, and never put one in a one-cycle decision
+  (T8's lessons, which matter twice as much there).
 
 ## Gates
 
@@ -290,22 +318,21 @@ Each gate closes with a test ROM, or with co-sim plus mutants, as T0–T9 did.
 
 | Gate | What | Proves |
 |---|---|---|
-| **G0** | SRAM2 on the FXPak Pro: the 65816 through a paged window (`$3F:6000`, page reg `$3C73`), cross-checked against an in-fabric self-test that sweeps the access length 7→3 clocks (`hx_sram2.v`, core rev 0.20, ROM `hx422_g0.sfc`). How to run: `bringup.md` | The bus exists, holds data, and how fast it really is (the budget assumed 5 clocks). **Everything rests on this, so it comes first** |
-| G1 | SD offload target 3 into SRAM2 while a test ROM runs FastROM from PSRAM, compared byte-exact on the PC | Streaming needs no release, and the SNES never notices |
-| G2 | Serial mixer: `mix_serial.c`, co-sim, mutants; then the DAC tone path through it | The ALU and sequencer |
-| G3 | One stream end to end: head copy in releases → ARM handoff → loop seam, with underrun counter and `rd`/`wr`/limit readouts **built before the first cart run** | The guard and the handoff |
-| G4 | SFX via SRAM2 rings: 2 streams + 12 SFX, deliberate lag frames, collider running in the same releases | The whole audio core under load |
+| **G0 — PASSED 2026-10-08** | Second bus: paged SNES window + in-fabric self-test, cross-checked, sweep 7→3 clocks (`hx_sram2.v`, rev 0.20, `hx422_g0.sfc`). Fastest clean = 4 clocks | The bus exists, holds data, and runs at 5 clocks with margin |
+| **G1** | SD offload target 3 into the second bus while the test ROM runs FastROM from PSRAM; contents checked through the window against a known file | Assets and streams reach the second bus with no release, and the SNES never notices |
+| G2 | Serial mixer: `mix_serial.c`, co-sim, mutants; then the DAC path through it with a resident SFX | The ALU and sequencer |
+| G3 | One stream end to end: head → ring, intro → loop seam, a forced stall, with index / `wr` / underrun readouts **built before the first cart run** | The guard and the seam |
+| G4 | Full load: 2 streams + 12 SFX + a voice line driving a lip-sync readout, the SNES window active through the arbiter, the APU playing alongside | The whole core |
 | G5 | Spartan port: DCM for the PLL, RAMB16 for M9K, ucf for qsf, ISE 14.7 (**not installed here**); plus the LPC175x side of the firmware patch (MK2's MCU is not the STM32) | The later goal |
 
 **Cherry-picked from `main`:**
 - `fpga/hx422_lean/hx_dac.v` (T7, 8a6c1c5, plus the boot fade from 451298f);
-- `snes/hxrt/apu.asm`, the APU wake, without which the console mutes cart audio;
-- the vblank handler's yield window, optional (insurance for sustained lag);
-- the copy engine's FIFO and arbiter fixes as needed.
+- `snes/hxrt/apu.asm`, the APU wake. A normal game initialises the APU anyway, but the test ROMs
+  need it, or the console keeps cart audio muted.
 
 **Left behind:**
 - the 16-channel `hx_mixer_bram` and its parallel datapath;
-- `hx_audio.v`'s 16 queues and segment chains;
+- `hx_audio.v`'s queues, filler and segment chains;
 - `hx_stream_buf` / `hx_stream_cmd` and the lanes;
-- the voice cap;
+- the voice cap and the yield window;
 - the ARM's SRAM rings, SysTick drain and SPI guard.
