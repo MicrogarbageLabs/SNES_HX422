@@ -172,4 +172,13 @@ void tm_hex8(u16 x, u16 y, u16 value);        /* two hex digits */
 void tm_hex16(u16 x, u16 y, u16 value);       /* four hex digits */
 void tm_dec2(u16 x, u16 y, u16 value);        /* two decimal digits, zero padded */
 
+/* ---- the APU wake (from main's T7) ----
+ *  The console keeps its audio output muted, cartridge audio included,
+ *  until the APU's DSP is brought up. hx_apu_init uploads a tiny SPC
+ *  program that unmutes it and then idles. A real game initialises the APU
+ *  anyway; test ROMs that only use cart audio need this. Blocks until the
+ *  APU answers, so call it once at start-up.
+ */
+void hx_apu_init(void);
+
 #endif /* HX422_H */

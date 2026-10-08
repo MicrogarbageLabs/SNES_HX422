@@ -14,57 +14,6 @@
 // 52.1 ns (< TAA) and pulses WE for 31.3 ns (< TWP). The cart's own sweep
 // is what gives the real number; this only proves the sweep can see one.
 
-module sram_model (
-  input      [18:0] addr,
-  input             we_n,
-  input             oe_n,
-  input      [7:0]  d_in,         // what the FPGA drives, valid when it drives
-  input             d_drive,
-  output reg [7:0]  dq
-);
-  parameter real TAA = 53.0, TOE = 20.0, TWP = 35.0, TAS = 1.0, TDW = 25.0;
-
-  reg  [7:0] mem [0:524287];
-  reg [18:0] stuck_mask = 19'd0;          // address lines the test ties low
-  wire [18:0] ea = addr & ~stuck_mask;
-
-  realtime t_addr = 0, t_oe = 0, t_wf = 0, t_data = 0, t_und = 0;
-  integer  violations = 0;
-
-  always @(addr)   t_addr = $realtime;
-  always @(d_in)   t_data = $realtime;
-  always @(negedge oe_n) t_oe = $realtime;
-  reg fell = 1'b0;                        // a real pulse, not power-up's X -> 1
-  always @(negedge we_n) begin t_wf = $realtime; fell = 1'b1; end
-  always @(negedge d_drive) t_und = $realtime;
-
-  always @(posedge we_n) if (fell) begin : wr
-    realtime t_rise;
-    reg ok;
-    fell = 1'b0;
-    t_rise = $realtime;
-    #0.1;                                 // let same-edge address/data changes land
-    ok = (t_rise - t_wf >= TWP)           // pulse wide enough
-       & (t_addr <= t_wf - TAS)           // address settled before the fall, unchanged since
-       & (t_data <= t_rise - TDW)         // data settled before the rise, unchanged since
-       & (d_drive | (t_und >= t_rise));   // the FPGA drove the data up to the rise
-    if (!ok) begin
-      violations = violations + 1;
-      if (violations <= 3) $display("model: write violation at %0t: pulse %0t addr-settle %0t data-settle %0t drive %b und %0t", $realtime, t_rise - t_wf, t_wf - t_addr, t_rise - t_data, d_drive, t_und);
-    end
-    mem[ea] = ok ? d_in : (d_in ^ 8'h5A);
-  end
-
-  always #1 begin
-    if (!oe_n && we_n && !d_drive)
-      dq = (($realtime - t_addr >= TAA) && ($realtime - t_oe >= TOE)) ? mem[ea] : (mem[ea] ^ 8'hC3);
-    else
-      dq = 8'hFF;                         // nobody driving: a pull-up, not X
-  end
-
-  integer i;
-  initial for (i = 0; i < 524288; i = i + 1) mem[i] = 8'h00;
-endmodule
 
 module hx_sram2_tb;
   reg         clk = 0;
@@ -75,6 +24,10 @@ module hx_sram2_tb;
   reg         sd_active = 0, sd_we_n = 1;
   reg  [18:0] sd_addr = 19'd0;
   reg  [7:0]  sd_data = 8'h00;
+  reg         mx_req = 0;
+  reg  [18:0] mx_addr = 19'd0;
+  wire        mx_ack;
+  wire [7:0]  mx_rdata;
   wire        win_hit, reg_hit;
   wire [7:0]  dout;
   wire [18:0] ram_addr;
@@ -89,6 +42,7 @@ module hx_sram2_tb;
     .snes_write_n(snes_write_n), .snes_cpu_clk(snes_cpu_clk),
     .win_hit(win_hit), .reg_hit(reg_hit), .dout(dout),
     .sd_active(sd_active), .sd_addr(sd_addr), .sd_data(sd_data), .sd_we_n(sd_we_n),
+    .mx_req(mx_req), .mx_addr(mx_addr), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
     .ram_addr(ram_addr), .ram_dout(ram_dout), .ram_drive(ram_drive),
     .ram_we_n(ram_we_n), .ram_oe_n(ram_oe_n), .ram_din(dq));
 
@@ -143,6 +97,7 @@ module hx_sram2_tb;
 
   reg [7:0]  b, lo, hi, x;
   reg [15:0] errs, runs0, runs1;
+  integer    mx_errs, mx_done;
   integer    i;
 
   // a CPU write through the window, with the strobes the core sees
@@ -275,7 +230,9 @@ module hx_sram2_tb;
     //         it reads it back, so a leak would corrupt a byte the test checks.
     wr(24'h003C73, 8'd0);
     wr(24'h003C71, 8'd0); wr(24'h003C72, 8'd15); wr(24'h003C70, 8'h01);
-    repeat (4096 * 15 + 2000) @(negedge clk);          // past the write pass
+    b = 0;                                            // wait for the read pass
+    while ((b & 8'h03) != 8'h02) begin repeat (64) @(negedge clk); rd(24'h003C7D, b); end
+    repeat (2000) @(negedge clk);                      // a little way into it
     rd(24'h003C7D, b); check("the run is in its read pass", b & 8'h03, 8'h02);
     snes_write(24'h3F6FFF, 8'hEE);                    // offset $FFF: written, not yet read
     rd(24'h003C70, b);
@@ -285,9 +242,13 @@ module hx_sram2_tb;
 
     // ---- 8. G1: an SD DMA block lands at the MCU address, byte-exact ----
     mem.violations = 0;
+    // L = 6: this model is datasheet-pessimistic (floor 6); the cart measured
+    // 4 and runs at 5. The sweep tests above are what prove a short L fails.
+    wr(24'h003C72, 8'd6);
     for (i = 0; i < 48; i = i + 1) mem.mem[19'h23450 + i] = 8'hEE;   // guards around it
     wr(24'h003C80, 8'h00);                                            // clear the counts
     sd_block(19'h23456, 40);
+    repeat (20) @(negedge clk);                                       // the FIFO drains
     for (i = 0; i < 40; i = i + 1) check("SD byte lands at start + k", mem.mem[19'h23456 + i], sdbyte(i));
     check("SD leaves the byte before alone", mem.mem[19'h23455], 8'hEE);
     check("SD leaves the byte after alone",  mem.mem[19'h23456 + 40], 8'hEE);
@@ -303,7 +264,33 @@ module hx_sram2_tb;
     rd(24'h003C80, b); check("writing $3C80 clears the counts", b, 8'h00);
     rd(24'h003C70, b); check("an SD block is not a self-test run", b & 8'h01, 8'h00);
 
-    if (fails == 0) $display("PASS hx_sram2: registers, sweep, verify-only, stuck line, window, SD DMA");
+    // ---- 9. G2: mixer reads interleave with an SD block, neither loses ----
+    for (i = 0; i < 64; i = i + 1) mem.mem[19'h40000 + i] = 8'hA0 ^ i[7:0];
+    wr(24'h003C80, 8'h00);
+    mx_errs = 0; mx_done = 0;
+    fork
+      sd_block(19'h50000, 96);
+      begin : mixer_reads
+        integer m;
+        for (m = 0; m < 64; m = m + 1) begin
+          @(negedge clk); mx_addr = 19'h40000 + m; mx_req = 1;
+          @(posedge clk); while (!mx_ack) @(posedge clk);
+          #1 if (mx_rdata !== (8'hA0 ^ m[7:0])) mx_errs = mx_errs + 1;
+          mx_req = 0;
+          mx_done = mx_done + 1;
+        end
+      end
+    join
+    repeat (20) @(negedge clk);
+    check("mixer reads all came back", mx_done, 64);
+    check("mixer reads correct under SD traffic", mx_errs, 0);
+    for (i = 0; i < 96; i = i + 1) check("SD bytes intact under mixer traffic", mem.mem[19'h50000 + i], sdbyte(i));
+    rd(24'h003C87, b);
+    check("SD FIFO never overflowed", b & 8'h80, 8'h00);
+    if ((b & 8'h07) > 3) begin $display("FAIL SD FIFO reached %0d", b & 7); fails = fails + 1; end
+    check("contention met the chip's timing", mem.violations, 0);
+
+    if (fails == 0) $display("PASS hx_sram2: registers, sweep, verify-only, stuck line, window, SD DMA, mixer contention");
     else            $display("FAIL hx_sram2: %0d checks", fails);
     $finish;
   end

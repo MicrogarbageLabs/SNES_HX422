@@ -101,9 +101,10 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd21;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd22;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
+                                            // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -532,6 +533,9 @@ wire       SR2_WIN_HIT, SR2_REG_HIT;
 wire [7:0] sr2_dout;
 wire [7:0] SR2_DOUT;
 wire       SR2_DRIVE;
+wire       MX_REQ, MX_ACK;
+wire [18:0] MX_ADDR;
+wire [7:0] MX_RDATA;
 
 hx_sram2 sram2 (
   .clk(CLK2),
@@ -547,6 +551,10 @@ hx_sram2 sram2 (
   .sd_addr(MCU_ADDR[18:0]),
   .sd_data(MCU_DOUT),
   .sd_we_n(SD_DMA_SRAM_WE),
+  .mx_req(MX_REQ),
+  .mx_addr(MX_ADDR),
+  .mx_ack(MX_ACK),
+  .mx_rdata(MX_RDATA),
   .ram_addr(RAM_ADDR),
   .ram_dout(SR2_DOUT),
   .ram_drive(SR2_DRIVE),
@@ -555,6 +563,40 @@ hx_sram2 sram2 (
   .ram_din(RAM_DATA)
 );
 assign RAM_DATA = SR2_DRIVE ? SR2_DOUT : 8'bZ;
+
+// ---- the serial mixer and the DAC stage (G2) ----------------------------------
+wire       MIX_HIT, MIX_EN, SAMPLE_REQ;
+wire [7:0] mix_dout;
+wire signed [15:0] MIX_L, MIX_R;
+
+hx_mix mix (
+  .clk(CLK2),
+  .addr_q(ADDR_q),
+  .wr_end(SNES_WR_end),
+  .din(SNES_DATA),
+  .reg_hit(MIX_HIT),
+  .dout(mix_dout),
+  .tick(SAMPLE_REQ),
+  .mix_en(MIX_EN),
+  .out_l(MIX_L),
+  .out_r(MIX_R),
+  .mx_req(MX_REQ),
+  .mx_addr(MX_ADDR),
+  .mx_ack(MX_ACK),
+  .mx_rdata(MX_RDATA)
+);
+
+hx_dac dac (
+  .clk(CLK2),
+  .sample_req(SAMPLE_REQ),
+  .mix_en(MIX_EN),
+  .mix_l(MIX_L),
+  .mix_r(MIX_R),
+  .mclk_out(DAC_MCLK),
+  .lrck_out(DAC_LRCK),
+  .sclk_out(),             // mk3 leaves the bit clock unconnected, as stock does
+  .sdout(DAC_SDOUT)
+);
 
 // ---- SNES data bus ---------------------------------------------------------
 // VEC_HIT wins over PSRAM: an armed vector fetch reads BRAM even while the
@@ -565,19 +607,17 @@ assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
                                : ENG_HIT ? eng_dout
                                : SR2_WIN_HIT ? RAM_DATA
                                : SR2_REG_HIT ? sr2_dout
+                               : MIX_HIT ? mix_dout
                                : (ROM_ADDR0 ? ROM_DATA[7:0] : ROM_DATA[15:8]))
                               : 8'bZ;
 
 // transceiver enable (active low): on for cartridge accesses and our
 // register windows, off otherwise so we never fight WRAM or the PPU
-assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | ENG_HIT | SR2_WIN_HIT | SR2_REG_HIT) & ReadOrWrite_r) ? 1'b0
+assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | ENG_HIT | SR2_WIN_HIT | SR2_REG_HIT | MIX_HIT) & ReadOrWrite_r) ? 1'b0
                        : (SNES_ROMSEL | (SNES_READ & SNES_WRITE));
 // direction: 1 = FPGA -> SNES, only while the SNES reads
 assign SNES_DATABUS_DIR = ~SNES_READ;
 
 assign SNES_IRQ  = 1'b0;
-assign DAC_MCLK  = 1'b0;
-assign DAC_LRCK  = 1'b0;
-assign DAC_SDOUT = 1'b0;
 
 endmodule

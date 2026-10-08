@@ -305,6 +305,18 @@ MULT18X18; a LUT4+FF is roughly one Cyclone LE.
 
 Against `main`'s 8,733 LE, 44 M9K and 26 multipliers.
 
+**Measured at G2 (core rev 0.22, Cyclone IV):** 3,703 LE whole core, still carrying the T5 copy
+engine/staging (371 LE, 10 M9K) and the G0 self-test.
+- The mixer is **1,210 LE**, above the 600-900 estimate, the usual ~1.5x on a first fit.
+- The DAC is 270 and the second-bus controller 564.
+- One 18x18 multiplier for everything.
+
+Trim candidates if a Spartan fit needs them:
+- the pass-length/overrun instruments (~50 LE);
+- the keyon latch `on_l` (~20);
+- the self-test (~250);
+- the T5 engine (371 LE, 10 M9K).
+
 - **The T5 copy engine, scratch and 8 KB staging** (~400 LE, 10 M9K) aren't needed by this core.
   A traditional game DMAs from PSRAM in vblank like any other cart. They stay in the tree as an
   accelerator-tier option.
@@ -320,7 +332,7 @@ Each gate closes with a test ROM, or with co-sim plus mutants, as T0–T9 did.
 |---|---|---|
 | **G0 — PASSED 2026-10-08** | Second bus: paged SNES window + in-fabric self-test, cross-checked, sweep 7→3 clocks (`hx_sram2.v`, rev 0.20, `hx422_g0.sfc`). Fastest clean = 4 clocks | The bus exists, holds data, and runs at 5 clocks with margin |
 | **G1 — PASSED 2026-10-08** | SD offload target 3 into the second bus while the test ROM runs FastROM from PSRAM and checks a PSRAM pattern throughout; firmware op 9 `LOAD2` (no release, exact length); core rev 0.21; `hx422_g1.sfc` + `g1data.bin`. How to run: `bringup.md` | Assets and streams reach the second bus with no release, the SNES never notices, and the card's real rate |
-| G2 | Serial mixer: `mix_serial.c`, co-sim, mutants; then the DAC path through it with a resident SFX | The ALU and sequencer |
+| **G2 — built** | Serial mixer `hx_mix.v` (16 voices, 1 multiplier, Catmull-Rom table MACs), bit-exact to `ref/mix_ref.c` through the real bus controller; lean `hx_dac.v` (0 multipliers); `hx_sram2` becomes one access machine for SD (FIFO), mixer and self-test. Core rev 0.22: 3,703 LE, 1 multiplier (mixer 1,210 LE, DAC 270). ROM `hx422_g2.sfc` + `g2sfx.bin` sound board | The ALU, sequencer, arbitration and DAC path |
 | G3 | One stream end to end: head → ring, intro → loop seam, a forced stall, with index / `wr` / underrun readouts **built before the first cart run** | The guard and the seam |
 | G4 | Full load: 2 streams + 12 SFX + a voice line driving a lip-sync readout, the SNES window active through the arbiter, the APU playing alongside | The whole core |
 | G5 | Spartan port: DCM for the PLL, RAMB16 for M9K, ucf for qsf, ISE 14.7 (**not installed here**); plus the LPC175x side of the firmware patch (MK2's MCU is not the STM32) | The later goal |

@@ -569,3 +569,107 @@ build 1008 1514):
 
 The first run failed only PSRAM DURING. That was an instrument too coarse for a load this fast
 (whole 16 KB check passes); counting 64-byte slices fixed it.
+
+## Running G2, the serial mixer (lean core rev 0.22, firmware `20261008145343`)
+
+G2 is the mixer and the DAC stage, playing from the second bus. The firmware is unchanged from G1;
+only the core and the ROM are new.
+
+**What changed in the core:**
+- **`hx_mix.v`**, 16 voices and **one** 18x18 multiplier:
+  - interpolation is four multiply-accumulates against a 256-phase Catmull-Rom weight table (one
+    block RAM, symmetric, read twice);
+  - gains and master volume go through the same multiplier, and the master ramps, which is
+    the fade-in;
+  - voice state lives in one dual-port RAM that the 65816 can read back, for positions and lip
+    sync;
+  - bit-exact to `ref/mix_ref.c`, the specification.
+- **`hx_dac.v`**, main's T7 stage minus the test tone, its registers and all four of its
+  multipliers: shifts and registers only.
+- **`hx_sram2.v`**, now one access machine for three clients:
+  - SD DMA, through a 4-entry FIFO, because the stock SD engine can't wait;
+  - the mixer;
+  - the G0 self-test.
+
+  WE now comes from a register. The bench caught a zero-width write strobe in the
+  combinational version.
+- **Fit:**
+
+  | | LE | M9K | 18x18 |
+  |---|---:|---:|---:|
+  | whole core | 3,703 | 15 | 1 |
+  | `hx_mix` | 1,210 | 3 | 1 |
+  | `hx_dac` | 270 | 0 | 0 |
+  | `hx_sram2` | 564 | 0 | 0 |
+
+  Timing +0.123 ns. `main`'s T8 audio block was 4,548 LE with 26 multipliers, and its DAC stage
+  had 4 more.
+
+**Registers, `$3C90-$3C9F`:**
+
+| | |
+|---|---|
+| `+0` | voice word address `{voice, word}` |
+| `+1..4` | data (writing `+4` stores the word and steps the address) |
+| `+5/+6` | keyon (R: active mask) |
+| `+7/+8` | keyoff |
+| `+9` | enable |
+| `+A/+B` | master target (256 = unity) |
+| `+C` | overruns |
+| `+D/+E` | last pass in clocks |
+| `+F` | pass counter |
+
+The voice word layout is in `hx_mix.v` and `ref/mix_ref.c`.
+
+**Bench:**
+- `tb/hx_mix_tb.v` runs the mixer through the real bus controller and the timing-enforcing SRAM
+  model, against `mix_ref.c`, on two scenes.
+  - Scene 2 covers 16 voices: 8/16-bit, stereo pairs, steps 0.5x to 3.875x, loops, ends,
+    keyoff, retrigger, keyon+keyoff in one frame, a bend, a pan change, the master ramp, and
+    full-scale alternating samples.
+  - Bit-exact. Its longest pass is 992 of 2,048 clocks, at the model's pessimistic 6-clock
+    access.
+- `tb/hx_dac_tb.v` decodes the I2S line the way the DAC does.
+- 42 + 3 negative controls, all caught. One first exposed a scene gap: no loop ever wrapped at
+  a non-zero loop start. The scene now does.
+
+**Build:**
+
+    .\tools\build-fpga.ps1
+    .\snes\build-rom.ps1 -Project g2_mix
+
+**Card:**
+- Copy `fpga_hx422.bi3` to `/sd2snes/`.
+- Copy `hx422_g2.sfc` and `g2sfx.bin` (143 KB) to one folder.
+- **Rerun G0 and G1 on this core as well**: the self-test and the SD path both moved onto the
+  shared access machine.
+
+**The sound board:**
+
+| Button | Sound | Proves |
+|---|---|---|
+| A | pluck, 16-bit 22.05 kHz, 440 Hz | 16-bit fetch, resampling up |
+| B | blip, 8-bit 11.025 kHz, 880 Hz square | 8-bit samples |
+| X | noise burst, 8-bit 8 kHz | low rates |
+| Y | stereo pair on/off: 330 Hz **left only**, 440 Hz **right only** | the stereo frame stride, and the wiring |
+| L / R (hold) | a looping 440 Hz tone bending down / up | loops, and a step write is a bend |
+| SELECT | ten plucks at ten pitches | load: watch PASS CLK and OVERRUNS |
+| START | master 256 <-> 64 | the ramp: a fade, not a step |
+
+**Readouts:**
+
+| Row | Meaning |
+|---|---|
+| PASS CLK | clocks the last pass took (of 2,048) |
+| PEAK CLK | the longest seen |
+| OVERRUNS | passes that ran out of time; must stay `00` |
+| ACTIVE | the active-voice mask |
+| PASSES | the pass counter; must keep moving |
+| SD FIFO | bit 7 must be 0 |
+| V0 POS | voice 0's next frame index, which is what lip sync will read |
+
+**G2 PASS needs:**
+- every sound correct by ear, with Y's two notes one in each speaker and START a smooth fade;
+- OVERRUNS `00` and PEAK CLK under `0800` after SELECT;
+- PASSES moving;
+- the SD FIFO showing no overflow.

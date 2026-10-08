@@ -7,6 +7,7 @@
     .\snes\build-rom.ps1 -Project t4_vblank
     .\snes\build-rom.ps1 -Project g0_sram2     # lean-audio G0: the second bus
     .\snes\build-rom.ps1 -Project g1_sdload    # lean-audio G1: SD -> the second bus (+ g1data.bin)
+    .\snes\build-rom.ps1 -Project g2_mix       # lean-audio G2: the mixer sound board (+ g2sfx.bin)
 
   Produces build\sd\hx422\hx422_<project>.sfc (HiROM, map $31, carttype
   $E3), plus the known files the tests use: t2data.bin for t2_load;
@@ -24,7 +25,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "t5_copy", "t6_arbiter", "g0_sram2", "g1_sdload")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "t5_copy", "t6_arbiter", "g0_sram2", "g1_sdload", "g2_mix")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
 )
@@ -109,7 +110,7 @@ try {
     }
 
     # ---- runtime assembly ----
-    foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "engine")) {
+    foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "engine", "apu")) {
         $o = "$obj\$a.obj"
         Step "assembling $a.asm"
         Invoke-Tool $wla @("-d", "-s", "-x", "-I", $rt, "-o", $o, "$rt\$a.asm") "wla-65816"
@@ -121,7 +122,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "t5_copy" = "hx422_t5"; "t6_arbiter" = "hx422_t6"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "t5_copy" = "hx422_t5"; "t6_arbiter" = "hx422_t6"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"
@@ -172,6 +173,52 @@ try {
         }
         [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "g1data.bin")), $d)
         Step "wrote g1data.bin ($n bytes)"
+    }
+
+    # ---- G2's sound bank, loaded onto the second bus with LOAD2. Offsets match
+    # snes/g2_mix/main.c. All samples signed; 16-bit little-endian.
+    if ($Project -eq "g2_mix") {
+        $n = 0x23080
+        $d = New-Object byte[] $n
+        function Put16([int]$at, [double]$v) {
+            $s = [int][Math]::Round([Math]::Max(-32768, [Math]::Min(32767, $v)))
+            $d[$at] = [byte]($s -band 0xFF); $d[$at + 1] = [byte](($s -shr 8) -band 0xFF)
+        }
+        function Put8([int]$at, [double]$v) {
+            $s = [int][Math]::Round([Math]::Max(-128, [Math]::Min(127, $v)))
+            $d[$at] = [byte]($s -band 0xFF)
+        }
+        # pluck: 16-bit 22,050 Hz, 1 s, 440 Hz, decaying
+        for ($i = 0; $i -lt 22050; $i++) {
+            $t = $i / 22050.0
+            Put16 (0x00000 + 2 * $i) (26000 * [Math]::Sin(2 * [Math]::PI * 440 * $t) * [Math]::Exp(-3 * $t))
+        }
+        # blip: 8-bit 11,025 Hz, 0.25 s, 880 Hz square, linear decay
+        for ($i = 0; $i -lt 2756; $i++) {
+            $t = $i / 11025.0
+            $sq = if (([Math]::Floor(2 * 880 * $t) % 2) -eq 0) { 1 } else { -1 }
+            Put8 (0x0B000 + $i) (90 * $sq * (1 - $i / 2756.0))
+        }
+        # stereo: 16-bit 44,100 Hz, 0.5 s, LEFT 330 Hz, RIGHT 440 Hz; whole
+        # cycles both sides, so it loops without a click
+        for ($i = 0; $i -lt 22050; $i++) {
+            $t = $i / 44100.0
+            Put16 (0x0C000 + 4 * $i)     (14000 * [Math]::Sin(2 * [Math]::PI * 330 * $t))
+            Put16 (0x0C000 + 4 * $i + 2) (14000 * [Math]::Sin(2 * [Math]::PI * 440 * $t))
+        }
+        # noise: 8-bit 8,000 Hz, 0.3 s, decaying
+        $r = 12345
+        for ($i = 0; $i -lt 2400; $i++) {
+            $r = ($r * 1103515245 + 12345) -band 0x7FFFFFFF
+            $nz = (($r -shr 16) -band 0xFF) - 128
+            Put8 (0x22000 + $i) ($nz * [Math]::Exp(-10 * $i / 8000.0))
+        }
+        # one cycle of sine, 64 samples, for the bend
+        for ($i = 0; $i -lt 64; $i++) {
+            Put16 (0x23000 + 2 * $i) (24000 * [Math]::Sin(2 * [Math]::PI * $i / 64.0))
+        }
+        [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "g2sfx.bin")), $d)
+        Step "wrote g2sfx.bin ($n bytes)"
     }
 
     # ---- check the header the firmware matches on ----

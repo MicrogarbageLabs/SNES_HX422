@@ -1,36 +1,42 @@
 `timescale 1 ns / 1 ns
 // ============================================================
-//  hx_sram2.v -- the cart's second memory bus (G0): a 512 KB, 8-bit, 45 ns
-//  SRAM that both MK2 and MK3 carry and the base core never drives.
+//  hx_sram2.v -- the cart's second memory bus: a 512 KB, 8-bit, 45 ns SRAM
+//  that both MK2 and MK3 carry and the base core never drives.
 //
-//  Three ways in. The SD DMA (G1) is the one that ships; the other two are
-//  bring-up:
+//  One access machine owns the pins, with the timing G0 measured (clean at
+//  4 clocks, run at 5). Three clients share it, in this order:
 //
-//    SD DMA target 3  the ARM's offloaded file reads land here, at the
-//                     MCU address, with stock's PSRAM write timing. Never
-//                     touches PSRAM, so the 65816 keeps running throughout.
-//                     While a block runs it owns the pins (a G1-level seize;
-//                     the arbiter replaces it when the mixer arrives), so a
-//                     window access or a self-test run in that time is
-//                     undefined -- the test ROM does neither.
+//    SD DMA target 3  (G1) the ARM's offloaded file reads. The stock SD
+//                     engine cannot wait, so each byte is caught when its
+//                     write strobe ends and queued in a 4-entry FIFO. A byte
+//                     arrives every 8 clocks and a write takes L+1, so the
+//                     mixer still gets reads in between instead of losing
+//                     the bus for a whole 512-byte block (43 us -- longer than
+//                     two mixer frames).
+//    the mixer        (G2) sample reads.
+//    the self-test    (G0) bring-up: walks the chip at a chosen access length.
 //
-//    $3F:6000-7FFF  an 8 KB SNES window (and its A22 mirror, $BF). The
-//                   page register picks which 8 KB of the 512 KB it shows,
-//                   so SRAM2 address = {page[5:0], A[12:0]}. Reads and
-//                   writes go straight through to the pins, exactly as the
-//                   stock GSU core serves save RAM on these same pins.
-//    $3C70-$3C7F    registers, including a built-in self-test that walks
-//                   the whole chip at a programmable access length, so the
-//                   bus's real speed is measured rather than assumed.
+//  Arbitration: the FIFO goes first when it holds two or more bytes, the
+//  mixer next, then a lone FIFO byte, then the self-test. A mixer read takes
+//  L+1 clocks, in which at most one SD byte can arrive, so the FIFO never
+//  passes three entries; an overflow is counted anyway.
 //
-//  Registers:
+//  $3F:6000-7FFF  an 8 KB SNES window (and its A22 mirror, $BF), page
+//                 register $3C73, SRAM2 address = {page[5:0], A[12:0]}. It is
+//                 wired straight to the pins, as the GSU core serves save RAM,
+//                 but ONLY while no client is using or waiting for the bus.
+//                 With the mixer playing, a window access may collide; G4
+//                 replaces this with a latched SNES client.
+//
+//  Registers, $3C70-$3C7F:
 //    +0  W: command, bit 0 = start the self-test
 //        R: status, bit 0 busy, bit 1 a mismatch since the last start,
 //           bit 2 the last run finished
 //    +1  R/W mode: bits 1:0 pattern (0 address hash, 1 LFSR, 2 checkerboard
 //        $55/$AA, 3 walking one), bit 2 invert, bit 3 verify only (skip
 //        the write pass: checks what something else wrote)
-//    +2  R/W access length in clocks, 3..15 (reset 7 = the GSU core's)
+//    +2  R/W access length in clocks, 3..15, for EVERY client (reset 7, the
+//        GSU core's; G0 measured 4 as the floor, so games set 5)
 //    +3  R/W window page, 0..63
 //    +4..6  R first failing address
 //    +7  R expected byte there, +8 R the byte read
@@ -43,12 +49,12 @@
 //    +0..2  R bytes the SD DMA has written here (W to +0: clear the counts)
 //    +3     R SD DMA blocks that targeted this bus
 //    +4..6  R the address of the last byte written
+//    +7     R bit 7 the FIFO has overflowed (sticky, cleared with +0),
+//           bits 2:0 the deepest it has been
 //
 //  One access of length L, in clocks from the address going out:
 //    write  data driven all L; WE low for clocks 1..L-2
 //    read   OE low, sampled on the edge that ends clock L-1
-//  The self-test owns the pins while it runs; the window is not served
-//  then, and the test ROM only polls status.
 //
 //  Public domain (CC0). No warranty.
 // ============================================================
@@ -73,6 +79,12 @@ module hx_sram2 #(
   input       [7:0] sd_data,
   input             sd_we_n,      // SD_DMA_SRAM_WE
 
+  // ---- the mixer: hold req until ack; ack is one clock, with the byte ----
+  input             mx_req,
+  input      [18:0] mx_addr,
+  output reg        mx_ack = 1'b0,
+  output reg  [7:0] mx_rdata = 8'd0,
+
   // ---- the pins, before main.v's tristate ----
   output     [18:0] ram_addr,
   output      [7:0] ram_dout,
@@ -87,36 +99,49 @@ module hx_sram2 #(
   assign win_hit = sysbank & (addr_q[21:16] == 6'h3F) & (addr_q[15:13] == 3'b011);
   assign reg_hit = sysbank & ((addr_q[15:4] == 12'h3C7) | (addr_q[15:4] == 12'h3C8));
   wire   sd_page = addr_q[7];                                      // $3C8x
+  wire   reg_wr  = wr_end & reg_hit;
 
-  // ---- registers ----------------------------------------------------------
-  reg  [3:0] r_mode = 4'd0;
   reg  [3:0] r_len  = 4'd7;
   reg  [5:0] r_page = 6'd0;
-  reg [15:0] r_seed = 16'h0001;
 
+  // ---- the access machine --------------------------------------------------
+  localparam C_SD = 2'd0, C_MX = 2'd1, C_BI = 2'd2;
+  reg        x_busy = 1'b0;
+  reg  [1:0] x_who;
+  reg        x_we;
+  reg [18:0] x_addr;
+  reg  [7:0] x_data;
+  reg  [3:0] c = 4'd0;
+  reg        we_n_r = 1'b1;       // WE from a register: a decode of c can glitch
+  wire       last = (c == r_len - 4'd1);
+
+  // ---- SD FIFO: a byte is caught as its write strobe ends -------------------
+  reg [26:0] fifo [0:3];          // {addr, data}
+  reg  [1:0] f_wp = 2'd0, f_rp = 2'd0;
+  reg  [2:0] f_cnt = 3'd0, f_max = 3'd0;
+  reg        f_ovf = 1'b0;
+  reg        sd_we_q = 1'b1, sd_act_q = 1'b0;
+  wire       sd_push = sd_active & sd_we_n & ~sd_we_q;   // strobe just rose
+
+  // ---- the self-test, a client like any other ------------------------------
+  localparam S_IDLE = 2'd0, S_WRITE = 2'd1, S_READ = 2'd2;
+  reg  [3:0] r_mode = 4'd0;
+  reg [15:0] r_seed = 16'h0001;
+  reg  [1:0] st = S_IDLE;
+  reg [AW-1:0] a;
+  wire [18:0]  a19 = a;
+  reg [15:0] lfsr;
+  reg        start_req = 1'b0;
   reg        f_fail = 1'b0, f_done = 1'b0;
   reg [18:0] fail_addr = 19'd0;
   reg  [7:0] fail_exp = 8'd0, fail_got = 8'd0;
   reg [15:0] err_count = 16'd0;
   reg [15:0] runs = 16'd0;
+  reg        bi_ack = 1'b0;
+  reg  [7:0] bi_rdata;
 
-  // ---- self-test ----------------------------------------------------------
-  localparam S_IDLE = 2'd0, S_WRITE = 2'd1, S_READ = 2'd2;
-  reg  [1:0] st = S_IDLE;
-  reg [AW-1:0] a;               // address of the access in progress
-  wire [18:0]  a19 = a;         // zero-extended for the pattern and the pins
-  reg  [3:0] c;                 // clock within the access
-  reg [15:0] lfsr;
-  reg        start_req = 1'b0;
-
-  // A read's byte is registered at the end of its access and compared on
-  // the next clock, so the pin is never in the same cycle as the compare.
-  reg        chk = 1'b0, fin = 1'b0;
-  reg  [7:0] rd_q, exp_q;
-  reg [18:0] a_q;
-
-  wire busy = (st != S_IDLE) | chk;
-  wire last = (c == r_len - 4'd1);
+  wire bi_req = (st != S_IDLE) & ~bi_ack;
+  wire busy   = (st != S_IDLE);
 
   // The pattern for address a. The address hash changes in at least one bit
   // whenever any single address bit flips, so a stuck or shorted address
@@ -136,28 +161,84 @@ module hx_sram2 #(
   wire [15:0] lfsr_next = {1'b0, lfsr[15:1]} ^ (lfsr[0] ? 16'hB400 : 16'h0000);
   wire [15:0] seed_ok   = (r_seed == 16'd0) ? 16'h0001 : r_seed;
 
-  // ---- SD DMA instruments ---------------------------------------------------
+  // ---- arbitration ---------------------------------------------------------
+  wire mx_want = mx_req & ~mx_ack;
+  wire g_sd = ~x_busy & ((f_cnt >= 3'd2) | ((f_cnt != 3'd0) & ~mx_want));
+  wire g_mx = ~x_busy & ~g_sd & mx_want;
+  wire g_bi = ~x_busy & ~g_sd & ~g_mx & bi_req;
+
+  // ---- SD instruments ------------------------------------------------------
   reg [23:0] sd_bytes = 24'd0;
   reg  [7:0] sd_blocks = 8'd0;
   reg [18:0] sd_last = 19'd0;
-  reg        sd_we_q = 1'b1, sd_act_q = 1'b0;
+  wire clr_sd = reg_wr & sd_page & (addr_q[3:0] == 4'h0);
+
   always @(posedge clk) begin
     sd_we_q  <= sd_we_n;
     sd_act_q <= sd_active;
-    if (wr_end & reg_hit & sd_page & (addr_q[3:0] == 4'h0)) begin
+    mx_ack   <= 1'b0;
+    bi_ack   <= 1'b0;
+
+    // SD FIFO in and out, and the counters that watch it
+    if (sd_push) begin
+      fifo[f_wp] <= {sd_addr, sd_data};
+      f_wp <= f_wp + 2'd1;
+    end
+    if (sd_push & ~g_sd) begin
+      if (f_cnt == 3'd4) f_ovf <= 1'b1;
+      else f_cnt <= f_cnt + 3'd1;
+    end else if (g_sd & ~sd_push) f_cnt <= f_cnt - 3'd1;
+    if (f_cnt > f_max) f_max <= f_cnt;
+
+    if (clr_sd) begin
       sd_bytes  <= 24'd0;
       sd_blocks <= 8'd0;
+      f_ovf     <= 1'b0;
+      f_max     <= 3'd0;
     end else begin
-      if (sd_active & ~sd_we_n & sd_we_q) begin   // a write strobe starting
+      if (sd_push) begin
         sd_bytes <= sd_bytes + 24'd1;
         sd_last  <= sd_addr;
       end
       if (sd_active & ~sd_act_q) sd_blocks <= sd_blocks + 8'd1;
     end
+
+    // one access at a time
+    if (g_sd | g_mx | g_bi) begin
+      x_busy <= 1'b1;
+      c      <= 4'd0;
+      we_n_r <= 1'b1;                       // clock 0: address out, WE high
+      if (g_sd) begin
+        x_who  <= C_SD;
+        x_we   <= 1'b1;
+        {x_addr, x_data} <= fifo[f_rp];
+        f_rp   <= f_rp + 2'd1;
+      end else if (g_mx) begin
+        x_who  <= C_MX;
+        x_we   <= 1'b0;
+        x_addr <= mx_addr;
+      end else begin
+        x_who  <= C_BI;
+        x_we   <= (st == S_WRITE);
+        x_addr <= a19;
+        x_data <= pat;
+      end
+    end else if (x_busy) begin
+      c <= c + 4'd1;
+      we_n_r <= ~(x_we & (c < r_len - 4'd2));   // low for clocks 1..L-2
+      if (last) begin
+        x_busy <= 1'b0;
+        c      <= 4'd0;
+        we_n_r <= 1'b1;
+        if (x_who == C_MX) begin mx_ack <= 1'b1; mx_rdata <= ram_din; end
+        if (x_who == C_BI) begin bi_ack <= 1'b1; bi_rdata <= ram_din; end
+      end
+    end
   end
 
+  // ---- the self-test: registers and walk ------------------------------------
   always @(posedge clk) begin
-    if (wr_end & reg_hit & ~sd_page) begin
+    if (reg_wr & ~sd_page) begin
       case (addr_q[3:0])
         4'h0: if (din[0]) start_req <= 1'b1;
         4'h1: r_mode <= din[3:0];
@@ -176,77 +257,59 @@ module hx_sram2 #(
         f_done    <= 1'b0;
         err_count <= 16'd0;
         a    <= {AW{1'b0}};
-        c    <= 4'd0;
         lfsr <= seed_ok;
         st   <= r_mode[3] ? S_READ : S_WRITE;
       end
 
-      S_WRITE: begin
-        c <= c + 4'd1;
-        if (last) begin
-          c    <= 4'd0;
-          a    <= a + 1'b1;
-          lfsr <= lfsr_next;
-          if (&a) begin                       // whole chip written: verify it
-            st   <= S_READ;
-            lfsr <= seed_ok;
-          end
+      S_WRITE: if (bi_ack) begin
+        a    <= a + 1'b1;
+        lfsr <= lfsr_next;
+        if (&a) begin                         // whole chip written: verify it
+          st   <= S_READ;
+          lfsr <= seed_ok;
         end
       end
 
-      S_READ: begin
-        c <= c + 4'd1;
-        if (last) begin
-          rd_q  <= ram_din;
-          exp_q <= pat;
-          a_q   <= a19;
-          chk   <= 1'b1;
-          fin   <= &a;
-          c    <= 4'd0;
-          a    <= a + 1'b1;
-          lfsr <= lfsr_next;
-          if (&a) st <= S_IDLE;
+      S_READ: if (bi_ack) begin
+        if (bi_rdata != pat) begin
+          if (!f_fail) begin
+            fail_addr <= a19;
+            fail_exp  <= pat;
+            fail_got  <= bi_rdata;
+          end
+          f_fail <= 1'b1;
+          if (err_count != 16'hFFFF) err_count <= err_count + 16'd1;
+        end
+        a    <= a + 1'b1;
+        lfsr <= lfsr_next;
+        if (&a) begin
+          st     <= S_IDLE;
+          f_done <= 1'b1;
+          runs   <= runs + 16'd1;
         end
       end
 
       default: st <= S_IDLE;
     endcase
-
-    if (chk) begin
-      chk <= 1'b0;
-      if (rd_q != exp_q) begin
-        if (!f_fail) begin
-          fail_addr <= a_q;
-          fail_exp  <= exp_q;
-          fail_got  <= rd_q;
-        end
-        f_fail <= 1'b1;
-        if (err_count != 16'hFFFF) err_count <= err_count + 16'd1;
-      end
-      if (fin) begin
-        f_done <= 1'b1;
-        runs   <= runs + 16'd1;
-      end
-    end
   end
 
   // ---- the pins -----------------------------------------------------------
-  // Self-test when busy, otherwise the SNES window, wired as the GSU core
-  // wires its save RAM: the address follows the bus, WE follows the CPU's
-  // write strobe inside the CPU clock's high phase, and the SNES drives the
-  // data only for a write to the window. OE is held off whenever the FPGA
-  // drives the data, so the chip never fights it.
-  wire snes_wr = win_hit & ~snes_write_n;
-  wire run     = (st != S_IDLE);
+  // The access machine when it runs. Otherwise, and only when nothing is
+  // waiting for the bus, the SNES window, wired as the GSU core wires its
+  // save RAM: the address follows the bus, WE follows the CPU's write strobe
+  // inside the CPU clock's high phase, and the SNES drives the data only for
+  // a write to the window. OE is off whenever the FPGA drives the data.
+  // owned_d keeps the window off for one more clock after the bus frees, so
+  // its address and WE never change on the same edge as the machine's.
+  wire owned   = x_busy | (f_cnt != 3'd0) | mx_req | busy;
+  reg  owned_d = 1'b0;
+  always @(posedge clk) owned_d <= owned;
+  wire snes_wr = win_hit & ~snes_write_n & ~owned & ~owned_d;
 
-  // The SD DMA first: it has no backpressure, so it cannot wait. It drives
-  // the data for its whole block with OE off, so the chip never drives back.
-  assign ram_addr  = sd_active ? sd_addr : run ? a19 : {r_page, addr_q[12:0]};
-  assign ram_dout  = sd_active ? sd_data : run ? pat : din;
-  assign ram_drive = sd_active ? 1'b1    : run ? (st == S_WRITE) : snes_wr;
-  assign ram_we_n  = sd_active ? sd_we_n
-                   : run ? ~((st == S_WRITE) & (c != 4'd0) & ~last)
-                         : ~(win_hit & snes_cpu_clk & ~snes_write_n);
+  assign ram_addr  = x_busy ? x_addr : {r_page, addr_q[12:0]};
+  assign ram_dout  = x_busy ? x_data : din;
+  assign ram_drive = x_busy ? x_we   : snes_wr;
+  assign ram_we_n  = x_busy ? we_n_r : ~(snes_wr & snes_cpu_clk);
   assign ram_oe_n  = ram_drive;
 
   // ---- register reads ---------------------------------------------------
@@ -260,6 +323,7 @@ module hx_sram2 #(
         4'h4: dout = sd_last[7:0];
         4'h5: dout = sd_last[15:8];
         4'h6: dout = {5'd0, sd_last[18:16]};
+        4'h7: dout = {f_ovf, 4'd0, f_max};
         default: dout = 8'h00;
       endcase
     end else
@@ -277,7 +341,7 @@ module hx_sram2 #(
       4'hA: dout = err_count[15:8];
       4'hB: dout = r_seed[7:0];
       4'hC: dout = r_seed[15:8];
-      4'hD: dout = {4'd0, start_req, 1'b0, st};
+      4'hD: dout = {4'd0, start_req, x_busy, st};
       4'hE: dout = runs[7:0];
       default: dout = runs[15:8];
     endcase

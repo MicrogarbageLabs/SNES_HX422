@@ -17,15 +17,28 @@ cd "$(cd "$(dirname "$0")" && pwd)"
 srcs_for() {
   case $1 in
     eng_psram) echo "../hx_engine.v ../hx_eng_psram.v" ;;
+    sram2)     echo "../hx_sram2.v sram_model.v" ;;
+    mix)       echo "../hx_mix.v ../hx_sram2.v sram_model.v" ;;
     *)         echo "../hx_$1.v" ;;
   esac
 }
 
-for m in sys engine eng_psram sram2; do
+# the mixer's golden model makes its weight table and the co-sim scenes
+gcc -O2 -Wall -o mix_ref ../ref/mix_ref.c -lm
+./mix_ref rom ../hx_mix_rom.hex.chk
+cmp -s ../hx_mix_rom.hex ../hx_mix_rom.hex.chk || { echo "TB FAIL: hx_mix_rom.hex is stale -- run: mix_ref rom ../hx_mix_rom.hex"; exit 1; }
+rm -f ../hx_mix_rom.hex.chk
+mkdir -p mix_s1 mix_s2
+./mix_ref scene 1 mix_s1
+./mix_ref scene 2 mix_s2
+
+for m in sys engine eng_psram sram2 mix dac; do
   iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
   vvp -n "hx_${m}_sim" | grep -E "^(PASS|FAIL)"
   vvp -n "hx_${m}_sim" | grep -q "^PASS" || { echo "TB FAIL: hx_$m"; exit 1; }
 done
+vvp -n hx_mix_sim +dir=mix_s1 +frames=200 | grep -E "^(PASS|FAIL)"
+vvp -n hx_mix_sim +dir=mix_s1 +frames=200 | grep -q "^PASS" || { echo "TB FAIL: hx_mix scene 1"; exit 1; }
 
 # mktemp -d gives an MSYS path the native tools cannot open, so keep the
 # mutants in the working directory instead.
@@ -68,18 +81,38 @@ mutant eng_psram "ignores the SD DMA seizing the bus"      "s#E_RUN:  if (blocke
 mutant eng_psram "acks an access the SD DMA interrupted"   "s#aborts_o <= ~aborts_o;#ack <= 1'b1;#"
 # G0: the second bus
 mutant sram2 "hash ignores A15-A8, so a stuck A9 aliases unseen"  's#a19\[7:0\] ^ a19\[15:8\] ^#a19[7:0] ^#'
-mutant sram2 "WE falls with the address (no setup)"               "s#(c != 4'd0) \& ~last#~last#"
-mutant sram2 "WE held through the last clock (no hold)"           "s#(c != 4'd0) \& ~last#(c != 4'd0)#"
-mutant sram2 "every access one clock short"                       "s#wire last = (c == r_len - 4'd1);#wire last = (c == r_len - 4'd2);#"
+mutant sram2 "WE falls with the address (no setup)"               "s#we_n_r <= 1'b1;                       // clock 0#we_n_r <= 1'b0;                       // clock 0#"
+mutant sram2 "WE held through the last clock (no hold)"           "s#(c < r_len - 4'd2)#(c < r_len - 4'd1)#"
+mutant sram2 "every access one clock short"                       "s#wire       last = (c == r_len - 4'd1);#wire       last = (c == r_len - 4'd2);#"
 mutant sram2 "later mismatches overwrite the first"              "s#if (!f_fail) begin#if (1'b1) begin#"
 mutant sram2 "verify-only still writes"                           "s#st   <= r_mode\[3\] ? S_READ : S_WRITE;#st   <= S_WRITE;#"
 mutant sram2 "LFSR not restarted for the read pass"               "/st   <= S_READ;/{n;s#lfsr <= seed_ok;#lfsr <= lfsr;#}"
 mutant sram2 "window ignores the page register"                   "s#{r_page, addr_q\[12:0\]}#{6'd0, addr_q[12:0]}#"
 mutant sram2 "window decode ignores the bank"                     "s#(addr_q\[21:16\] == 6'h3F) \& ##"
-mutant sram2 "SD DMA writes at the window's address"             "s#sd_active ? sd_addr :#sd_active ? {r_page, addr_q[12:0]} :#"
-mutant sram2 "SD DMA has no say over WE"                          "s#assign ram_we_n  = sd_active ? sd_we_n#assign ram_we_n  = 1'b0 ? sd_we_n#"
-mutant sram2 "SD byte counter counts every clock of the strobe"   "s#sd_active \& ~sd_we_n \& sd_we_q#sd_active \& ~sd_we_n#"
-mutant sram2 "the window takes the pins mid-run"                  "s#: run ?#: (run \\& ~win_hit) ?#g"
+mutant sram2 "SD FIFO stores the window address"                  "s#fifo\[f_wp\] <= {sd_addr, sd_data};#fifo[f_wp] <= {r_page, addr_q[12:0], sd_data};#"
+mutant sram2 "an SD grant reads instead of writing"               "s#x_we   <= 1'b1;#x_we   <= 1'b0;#"
+mutant sram2 "SD byte caught as the strobe falls, before its low nibble" "s#sd_active \& sd_we_n \& ~sd_we_q#sd_active \& ~sd_we_n \& sd_we_q#"
+mutant sram2 "the window ignores who owns the bus"               "s#~snes_write_n \& ~owned \& ~owned_d;#~snes_write_n;#"
+mutant sram2 "mixer ack carries a stale byte"                    "s#mx_ack <= 1'b1; mx_rdata <= ram_din;#mx_ack <= 1'b1;#"
+
+# G2: the serial mixer, co-simulated against ref/mix_ref.c (scene 2)
+mutant mix "mirror weights not zeroed at t = 0"        "s#tz <= (frac\[15:8\] == 8'd0);#tz <= 1'b0;#"
+mutant mix "a loop goes back to 0, not the loop start"  "s#nf <= {1'b0, lstart};#nf <= 20'd0;#"
+mutant mix "8-bit sample lands in the low byte"         "s#p3 <= {mx_rdata, 8'd0};#p3 <= {8'd0, mx_rdata};#"
+mutant mix "stereo frame stride ignored"                "s#wire \[1:0\] sh = {1'b0, w16} + {1'b0, st2};#wire [1:0] sh = {1'b0, w16};#"
+mutant mix "keyoff wins over keyon"                     "s#on_l     <= pend_on;#on_l     <= pend_on \& ~pend_off;#"
+mutant mix "left gain used for both sides"              "s#opb = {9'd0, gr}; tag_i = T_MR;#opb = {9'd0, gl}; tag_i = T_MR;#"
+mutant mix "master jumps instead of ramping"            "s#if (master < r_mtgt) master <= master + 9'd1;#if (master < r_mtgt) master <= r_mtgt;#"
+mutant mix "a voice ends three frames early"            "s#({1'b0, len} + 20'd3)#{1'b0, len}#"
+mutant mix "interpolation sum carries over between voices" "s#T_ACC0: acc  <= mp\[31:0\];#T_ACC0: acc  <= acc + mp[31:0];#"
+mutant mix "16-bit sample bytes swapped"                "s#p3 <= {mx_rdata, lo};#p3 <= {lo, mx_rdata};#"
+mutant mix "phase carry dropped"                        "s#n    <= t_sum\[2:0\] + {2'd0, frac_sum\[16\]};#n    <= t_sum[2:0];#"
+mutant mix "mix not cleared between passes"             "s#if (st == S_IDLE \&\& tick) begin mixl <= 24'sd0; mixr <= 24'sd0; end##"
+
+# G2: the lean DAC stage
+mutant dac "the first quarter step is a half"            "s#2'd1:    quarter = d >>> 2;#2'd1:    quarter = d >>> 1;#"
+mutant dac "left and right swapped on the wire"          "s#smpshift <= lrck ? ip_l#smpshift <= lrck ? ip_r#"
+mutant dac "the DAC's clocks run before audio is enabled" "s#always @(posedge clk) if (mix_en) audio_live <= 1'b1;#always @(posedge clk) audio_live <= 1'b1;#"
 
 rm -rf "$T"
 [ "$bad" -eq 0 ] && echo "TB PASS: directed tests + negative controls" || { echo "TB FAIL"; exit 1; }
