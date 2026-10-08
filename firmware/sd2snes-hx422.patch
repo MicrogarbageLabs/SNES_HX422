@@ -13,8 +13,8 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-08 18:59:09.695622100 -0400
-@@ -54,6 +54,801 @@
++++ b/src/main.c	2026-10-08 19:19:29.536557300 -0400
+@@ -54,6 +54,814 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -59,6 +59,7 @@ diff -ruN a/src/main.c b/src/main.c
 +#define HX_OP_SCLOSE  11   /* close a stream lane */
 +#define HX_OP_SPAUSE  12   /* bring-up: hold a lane's refills for <length> ms */
 +#define HX_OP_WAVINFO 13   /* a WAV's data chunk and format */
++#define HX_OP_SBURST  14   /* bring-up: one $CC burst of a known pattern */
 +
 +#define HX_B_OFF       (HX_CMD_BLOCK + 4)
 +#define HX_B_ADDR      (HX_CMD_BLOCK + 8)
@@ -702,7 +703,7 @@ diff -ruN a/src/main.c b/src/main.c
 +  op = snescmd_readbyte(HX_CMD_BLOCK + 1);
 +  by_seq = (op == HX_OP_PING || op == HX_OP_LOAD2
 +            || op == HX_OP_SOPEN || op == HX_OP_SCLOSE || op == HX_OP_SPAUSE
-+            || op == HX_OP_WAVINFO);
++            || op == HX_OP_WAVINFO || op == HX_OP_SBURST);
 +
 +  /* Everything but PING runs in a release, and BUSY is its doorbell: the
 +   * 65816 writes it from the WRAM stub, and we answer with DONE, so it is
@@ -740,6 +741,18 @@ diff -ruN a/src/main.c b/src/main.c
 +      case HX_OP_WAVINFO:
 +        status = hx_op_wavinfo();
 +        break;
++      case HX_OP_SBURST: {
++        /* +8..10 address, +11..13 length (<= 4096), +4 seed. Byte i is
++         * (seed + i*7 + (i >> 8)) & $FF. Isolates the SPI burst -> FIFO ->
++         * chip path from FatFs and the stream. */
++        uint32_t dst = hx_rd24(HX_B_ADDR), len = hx_rd24(HX_B_LEN), i;
++        uint8_t seed = snescmd_readbyte(HX_B_OFF);
++        if (len > sizeof(hx_sbuf)) { status = HX_ST_BADSTRM; break; }
++        for (i = 0; i < len; i++) hx_sbuf[i] = (uint8_t)(seed + i * 7 + (i >> 8));
++        hx_sram2_write(dst, hx_sbuf, len);
++        status = HX_ST_OK;
++        break;
++      }
 +      case HX_OP_SCLOSE:
 +        if (snescmd_readbyte(HX_B_SLOT) >= HX_LANES) status = HX_ST_BADSLOT;
 +        else { hx_lane_close(snescmd_readbyte(HX_B_SLOT)); status = HX_ST_OK; }
@@ -816,7 +829,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1276,20 @@
+@@ -481,12 +1289,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
