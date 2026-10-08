@@ -30,7 +30,57 @@ lane-fill, then stalling. Three cart-only bugs found and fixed so far, below.**
 
    A later hardening option: wrap `wa` within the lane in the RTL, so a lane can
    never be written by its neighbour's overrun and the address never needs sending.
-   Deferred because it costs a resynthesis and the firmware fix is complete alone. This replaces the streaming half of T9. The
+   Deferred because it costs a resynthesis and the firmware fix is complete alone.
+
+4. **The starve catch-up deadlocks a lane** — the root cause of "plays once and goes
+   quiet", and the last of the four. `hx_audio.v:872` drags `f_off` to the mixer's
+   position when the mixer outruns the filler. For a PSRAM source that is correct
+   recovery: a file has data at any offset, so skip what was missed and carry on. A
+   lane only holds what the ARM has written, so the read head lands at or past
+   `f_wrpos`, `f_wahead` reads false for ever and the filler stops; meanwhile
+   `str_rdpos` still holds the last *fetched* offset, so the ARM computes
+   `lane_wr - rdpos`, sees a full lane and stops writing. Both sides individually
+   correct, jointly stuck, and one starve makes it permanent.
+
+   Fixed in `F_DEC` rather than beside the catch-up in `F_SYNC`, because `f_lane_q`
+   is *assigned* in `F_SYNC` — `f_wrpos` there still selects the previous channel's
+   lane, and taking the lane from `f_cur_src[0]` instead would put a segment-RAM
+   output into a one-cycle decision, the shape that has cost this core four timing
+   fixes. By `F_DEC` everything the clamp reads is a flop.
+
+   Behaviour change: a starved lane voice resumes at the **newest written sample**,
+   not at the mixer's position. Right for a live stream — drop the stale audio and
+   stay in sync — so a lag spike is a brief discontinuity instead of silence.
+   PSRAM voices are untouched; the clamp is gated on `f_bram`.
+
+### What the test suite could not have caught, and now can
+
+Two gaps let this reach hardware, and both are worth keeping in mind for the rest of
+the rework:
+
+- **`str_rdpos0` was never wired into the audio bench at all.** The number the ARM
+  bases its entire room calculation on was not observable from any testbench.
+- **No lane test ever starved the filler.** Every one keeps it fed, and the fault
+  only exists after a starve.
+
+The new checks were mutation-verified, which mattered: the obvious one — "a starved
+lane voice resumes fetching once refilled" — **passes with the clamp removed**,
+because the refill moves the write pointer past the overshot offset and the filler
+recovers unaided. Only the two *distance* checks catch it. Reading the PASS would
+have meant shipping with the clamp untested.
+
+A third instrument trap, after `HX_MIX_REQS` and `f_rdoff[9:0]`: the first version of
+the recovery test counted `FILL_REQ`, which is the PSRAM request line — a BRAM fetch
+never raises it, as the check two lines above it exists to prove. It now counts
+`ACCESSES`, which counts a fetch that actually landed.
+
+### Still open
+
+`f_drain > f_pos` at `hx_audio.v:872` is a bare comparison of two wrapping 24-bit
+counters — the same distance-versus-comparison trap, now the fifth in this core. At
+44.1 kHz those wrap every ~380 s, so a long music track will hit it. Left alone
+deliberately: changing it alters starve recovery for PSRAM voices too, and mode L
+currently passes on hardware. It belongs in its own change with its own test. This replaces the streaming half of T9. The
 core's segment chains, rings, resident loops and the mixer are verified on the cart and are not
 touched.
 

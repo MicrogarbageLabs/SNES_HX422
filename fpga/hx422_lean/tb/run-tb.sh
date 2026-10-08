@@ -205,7 +205,10 @@ mutant_audio ../hx_audio.v "a voice is released before its last samples play"   
 mutant_audio ../hx_audio.v "a console reset never reaches the audio block"   "s/aud_rst  = snes_dead | (soft_rst != 0);/aud_rst  = (soft_rst != 0);/"
 mutant_audio ../hx_psram_arb.v "a withdrawn request wedges the port for ever"   "s/    if (held \& ~p_ack \& ~p_active \& ~(owner ? r1_req : r0_req)) begin/    if (1'b0) begin/"
 mutant_audio ../hx_psram_arb.v "the arbiter always prefers the same client"   "s/prefer <= ~owner;/prefer <= 1'b0;/"
-mutant_audio ../hx_audio.v "the filler reads past the underrun guard"   "s/  wire        f_src_left = f_ring ? (~f_guarded | f_gahead)/  wire        f_src_left = f_ring ? (1'b1)/"
+#  Anchored on the ternary arm alone, not on the whole assignment: this
+#  pattern went stale when the f_bram branch split f_src_left over two lines,
+#  and matching the distinctive arm survives the next branch being added.
+mutant_audio ../hx_audio.v "the filler reads past the underrun guard"   "s/: f_ring ? (~f_guarded | f_gahead)/: f_ring ? (1'b1)/"
 mutant_audio ../hx_audio.v "the guard is a comparison, not a distance"   "s/wire        f_gahead = (f_gdist != 24'd0) \& ~f_gdist\[23\];/wire        f_gahead = (f_guard > f_off);/"
 mutant_audio ../hx_audio.v "the read position ignores the segment base"   "s/r_rdpos     <= f_pos - f_del;/r_rdpos     <= f_pos;/"
 mutant_audio ../hx_audio.v "a resident loop plays once and stops"   "s/                 if (f_loop) begin/                 if (1'b0) begin/"
@@ -230,7 +233,14 @@ mutant_audio ../hx_audio.v "the lane is read at the wrong offset"   "s/assign st
 #  The lane number comes from the segment's src. Hard-wiring it to lane 0
 #  passes anything that only ever uses lane 0, which is why section 3h
 #  puts its body in lane 3.
-mutant_audio ../hx_audio.v "every lane segment reads lane zero"   "s/assign str_lane = f_cur_src\[0\];/assign str_lane = 1'b0;/"
+mutant_audio ../hx_audio.v "every lane segment reads lane zero"   "s/assign str_lane = f_lane_q;/assign str_lane = 1'b0;/"
+
+#  And the same selector on the LIMIT side, which is a different failure: the
+#  data would come from the right lane while the write-pointer bound came from
+#  the other one, so a lane would read as empty whenever its neighbour was
+#  behind it. That was a live hypothesis for the cart deadlock and nothing
+#  covered it.
+mutant_audio ../hx_audio.v "a lane's write limit comes from the other lane"   "s/wire \[23:0\] f_wrpos = f_lane_q ? str_wrpos1 : str_wrpos0;/wire [23:0] f_wrpos = f_lane_q ? str_wrpos0 : str_wrpos1;/"
 
 #  The write-pointer limit, replacing the guard. Without it the filler runs
 #  past what the ARM has written -- the fault the old unarmed guard had,

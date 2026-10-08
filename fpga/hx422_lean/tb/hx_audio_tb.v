@@ -54,6 +54,13 @@ module hx_audio_tb;
   wire  [9:0] STR_OFF;
   wire [15:0] STR_DATA;
   wire [23:0] STR_WR0, STR_WR1;
+  //  The filler's published read positions. Never wired in before, which is
+  //  half of why the deadlock got to the cart: the number the ARM bases its
+  //  room calculation on was not observable from any bench.
+  wire [23:0] STR_RD0, STR_RD1;
+  //  The filler's live offset, so the published position can be checked
+  //  against what it is meant to mirror instead of merely against zero.
+  wire [23:0] f_off_probe = dut.f_off;
 
   reg         sb_set = 1'b0;
   reg  [11:0] sb_addr = 12'd0;
@@ -74,6 +81,7 @@ module hx_audio_tb;
     .psram_wdata(FILL_WDATA), .psram_rdata(FILL_RDATA), .psram_ack(FILL_ACK),
     .str_lane(STR_LANE), .str_off(STR_OFF), .str_data(STR_DATA),
     .str_wrpos0(STR_WR0), .str_wrpos1(STR_WR1),
+    .str_rdpos0(STR_RD0), .str_rdpos1(STR_RD1),
     .sample_req(sample_req), .mix_en(MIX_EN), .mix_l(MIX_L), .mix_r(MIX_R)
   );
 
@@ -651,6 +659,67 @@ module hx_audio_tb;
     //  window in which a wrongly-gated request would appear, so sampling
     //  after them would miss exactly the thing being tested.
     check("a lane voice raises no PSRAM request at all", fill_reqs - a_fill, 0);
+
+    //  ---- a starved lane voice must RECOVER, not deadlock --------------
+    //  This is the cart bug, and nothing above could have caught it: every
+    //  lane test so far keeps the filler fed, and the fault only appears
+    //  after the mixer has outrun it once.
+    //
+    //  The catch-up in F_SYNC drags f_off to the mixer's position, which for
+    //  a file means "skip what we missed" but for a lane means "go to or
+    //  past the write pointer". f_wahead then reads false for ever, so the
+    //  filler stops; and str_rdpos still holds the last FETCHED offset, so
+    //  the ARM sees lane_wr - rdpos as a full lane and stops writing too.
+    //  One starve, permanent silence.
+    //
+    //  Starve it the way frame 545 does, then feed it and insist it comes
+    //  back. The recovery, not the glitch, is what is being tested.
+    yield = 0;
+    repeat (40) run_frame(gl, gr);             // mixer runs past the filler
+    yield = 1;
+
+    //  Check the overshoot BEFORE refilling. This is the half the refill
+    //  below hides: topping the lane up moves the write pointer past the
+    //  overshot offset, so the filler recovers on its own and the resume
+    //  check passes with or without the clamp -- which a mutation run is
+    //  how I found out, not by reading the PASS.
+    //
+    //  A lane's read head may never be past its write pointer. If it is,
+    //  the ARM's lane_wr - rdpos underflows, room reads zero and it stops
+    //  writing for good, which is the other half of the cart deadlock.
+    check("a starved lane's read head is not past its write pointer",
+          (STR_WR0 - f_off_probe) < 24'h800000, 1);
+
+    lane_fill(1'b0, 10'd0, 64, 16'h0100);             // fresh samples
+
+    //  Counted with ACCESSES, not FILL_REQ. FILL_REQ is the PSRAM request
+    //  line and a BRAM segment never raises it -- which the check two above
+    //  this one exists to prove -- so measuring the recovery with it would
+    //  read zero whether the filler recovered or not. ACCESSES counts a
+    //  fetch that actually landed, from either source, and the F_DEC clamp
+    //  does not touch it.
+    rd(24'h003C46, v); a_fill = v;
+    rd(24'h003C47, v); a_fill = a_fill | (v << 8);
+    repeat (40) run_frame(gl, gr);
+    rd(24'h003C46, v); k = v;
+    rd(24'h003C47, v); k = k | (v << 8);
+
+    //  An end-to-end sanity check, and NOT a control on the clamp: it
+    //  passes with the clamp removed, because the refill above moves the
+    //  write pointer past the overshot offset and the filler then recovers
+    //  unaided. Measured, not assumed -- a mutation run is what showed it.
+    //  It stays because it would still catch the lane path breaking
+    //  outright, which the two distance checks either side of it would not.
+    if (k == a_fill)
+      $display("FAIL starved lane never fetched again (the lane path is dead)");
+    check("a starved lane voice resumes fetching once refilled",
+          k != a_fill, 1);
+
+    //  And the published read position must follow f_off wherever it moves,
+    //  or the ARM's room calculation stays stale and it stops writing even
+    //  though the filler is willing -- the other half of the same deadlock.
+    check("and its published read position tracks the filler",
+          STR_RD0 == (f_off_probe), 1);
 
     //  ---- a lane may be used as a ring SMALLER than the lane ----
     //  The offset is f_rdoff, the ring-masked offset, not simply the low

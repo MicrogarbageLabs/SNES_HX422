@@ -869,6 +869,17 @@ module hx_audio #(
         //  contents. On the cart that was the fifteenth press: fourteen
         //  channels, so the fifteenth is the first reuse of one, and it
         //  played garbage.
+        //  Correct for a PSRAM source and fatal for a BRAM lane, which is
+        //  why F_DEC below has to undo part of it. A file has data at any
+        //  offset, so skipping forward drops the audio that was missed and
+        //  carries on. A lane only has what the ARM has written, so skipping
+        //  f_off to the mixer's position puts the read head AT or PAST the
+        //  write pointer: f_wahead goes false and the filler never fetches
+        //  again. Meanwhile str_rdpos still holds the last FETCHED offset,
+        //  so the ARM computes lane_wr - rdpos, sees a full lane and stops
+        //  writing. Both sides are individually right and jointly stuck, and
+        //  one starve is enough to make it permanent -- which is the whole
+        //  of the "plays once and goes quiet" on the cart.
         if (f_started[fch] && f_drain > f_pos) begin
           f_pos       <= f_drain;
           fp_ram[fch] <= f_drain;
@@ -878,6 +889,30 @@ module hx_audio #(
       end
 
       F_DEC: begin
+        //  A lane's read head may not pass its write pointer, and the ARM
+        //  must be told wherever it moves.
+        //
+        //  Here and not in F_SYNC with the catch-up itself: f_lane_q is
+        //  ASSIGNED in F_SYNC, so f_wrpos there still selects the previous
+        //  channel's lane. Taking the lane from f_cur_src[0] instead would
+        //  put a segment-RAM output into a one-cycle decision, which is the
+        //  shape that has cost this core four timing fixes. By F_DEC
+        //  f_lane_q, f_flg_q and the caught-up f_off are all flops.
+        //
+        //  Run every visit rather than only after a catch-up. f_off equal to
+        //  the write pointer is the ordinary "nothing new" state and the
+        //  clamp is a no-op there, while publishing f_off unconditionally is
+        //  what keeps the ARM's room calculation from going stale at all --
+        //  the staleness, not just the overshoot, is half of the deadlock.
+        if (f_play[fch] & f_bram) begin
+          if (~f_wahead) begin
+            f_off       <= f_wrpos;        // back to the newest written sample
+            f_del       <= f_pos - f_wrpos;
+            fd_ram[fch] <= f_pos - f_wrpos;
+          end
+          if (f_lane_q) str_rdpos1 <= f_wahead ? f_off : f_wrpos;
+          else          str_rdpos0 <= f_wahead ? f_off : f_wrpos;
+        end
         //  Finished is a position, not an event. It used to be set only when
         //  a sample was actually fetched at the end of the span -- but a
         //  starved channel gets skipped forward by the catch-up above,
