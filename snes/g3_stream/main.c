@@ -392,6 +392,7 @@ int main(void) {
     tm_print(1, 18, "ARM FLAGS");
     tm_print(1, 20, "LAST OP");
     tm_print(1, 21, "PASS OVR");
+    tm_print(1, 22, "B2");
     tm_print(1, 23, "BUS LEN");
     tm_print(1, 24, "SD FIFO");
     tm_print(1, 25, "BUF MIN");
@@ -457,6 +458,20 @@ int main(void) {
             blanked_hex8(13, 20, last_status);
             blanked_hex16(13, 21, (u16)MX_PASSLEN_LO | ((u16)MX_PASSLEN_HI << 8));
             blanked_hex8(18, 21, MX_OVERRUNS);
+            /* bytes that reached the second bus's write queue since the
+             * restart, against what the ARM sent: (wr - 11025) * 4. Before
+             * R only -- R's own reference loads count too. Then the FIFO
+             * flags: bit 7 = overflowed. */
+            {
+                u32 got = (u32)SD_CLR | ((u32)(*(volatile u8 *)0x003C81) << 8)
+                        | ((u32)(*(volatile u8 *)0x003C82) << 16);
+                u32 exp = (wr - HEAD_FRAMES) * 4UL;
+                blanked_hex8(4, 22, (u16)(got >> 16)); blanked_hex16(6, 22, (u16)got);
+                blanked_print(11, 22, "X");
+                blanked_hex8(13, 22, (u16)(exp >> 16)); blanked_hex16(15, 22, (u16)exp);
+                blanked_print(20, 22, "F");
+                blanked_hex8(22, 22, SD_FIFO);
+            }
             blanked_hex8(13, 23, bus_len);
             blanked_hex8(13, 24, SD_FIFO);
             blanked_hex16(13, 25, buf_min);
