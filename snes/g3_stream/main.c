@@ -16,10 +16,16 @@
  *    B       the card stalls 1 s: longer than the ring. UND climbs, the
  *            music stops, then resumes WHERE IT STOPPED (it held its place)
  *    START   stop
- *    SELECT  cycle the second bus's access length 5 -> 6 -> 7 -> 8 -> 5.
- *            G0 measured writes-then-reads; a refill makes SD writes and
- *            mixer reads ALTERNATE, which G0 never did. If the noise goes
- *            at a longer length, the bus needs turnaround time.
+ *    SELECT  cycle the second bus's access length 4 -> 5 -> 6. Not 7 or 8:
+ *            an SD byte arrives every 8 clocks and a write takes length+1,
+ *            so at 7 the FIFO never drains and at 8 it overflows (fuzz).
+ *    R       VERIFY THE RING: stop playback and refills, read the same part
+ *            of g3song.bin again with LOAD2 into spare space ($40000), and
+ *            compare it with the ring byte for byte through the window.
+ *            Tells whether the skipping is wrong data in the ring. Use it
+ *            within ~20 s of a restart (the frame index wraps at 2^20).
+ *            Rows VERIFY / BAD / FIRST: bytes checked, bytes wrong, and the
+ *            first wrong frame. Press A to play again.
  *    L       hold: freeze the readouts (rule the display out)
  *
  *  Diagnostic rows (added after the first cart run: skipping and a
@@ -84,6 +90,11 @@
 #define K_START  0x1000
 #define K_SELECT 0x2000
 #define K_L      0x0020
+#define K_R      0x0010
+#define SR2_PAGE (*(volatile u8 *)0x003C73)
+#define SONG_FRAMES 264600UL          /* 6 s */
+#define LOOP_FRAMES 88200UL           /* the loop starts 2 s in */
+#define CHECK_BASE  0x40000UL         /* spare second-bus space for the copy */
 #define SD_FIFO  (*(volatile u8 *)0x003C87)
 #define SD_CLR   (*(volatile u8 *)0x003C80)
 
@@ -208,11 +219,68 @@ static void prepared_start(void) {
 
 static u32 rd24(volatile u8 *p) { return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16); }
 
+/* the file frame that stream frame f holds: the intro once, then the loop */
+static u32 file_frame(u32 f) {
+    if (f < SONG_FRAMES) return f;
+    f -= LOOP_FRAMES;
+    while (f >= SONG_FRAMES - LOOP_FRAMES) f -= SONG_FRAMES - LOOP_FRAMES;
+    return f + LOOP_FRAMES;
+}
+
+static volatile u8 *win;               /* $3F:6000, assigned in main (816-tcc) */
+static u8 win_byte(u32 a) {
+    SR2_PAGE = (u8)(a >> 13);
+    return win[(u16)(a & 0x1FFFUL)];
+}
+
+static void load2_to(u32 file_off, u32 dst, u32 len) {
+    put_path("g3song.bin");
+    put32(4, file_off);
+    put24(8, dst);
+    put24(11, len);
+    post(OP_LOAD2);
+    wait_ack();
+}
+
+/* Stop, then compare the ring's 16,384 frames (64 KB) with the file, 512
+ * frames at a time: each chunk is read again from the card into
+ * CHECK_BASE (split where the stream wrapped to the loop point). */
+static void verify_ring(void) {
+    u32 w, f, g, n, first_bad, checked, bad, k, ring_a;
+    u16 c;
+    keyoff(0x0003);
+    lane_cmd(OP_SPAUSE, 10000UL);         /* no refills while we look */
+    for (c = 0; c < 4; c++) hx_wait_vblank();
+    w = rd24(&LN_WR0);
+    blanked_print(1, 26, "VERIFY      BAD     FIRST");
+    checked = 0; bad = 0; first_bad = 0xFFFFFUL;
+    for (f = w - 16384UL; f != w; f += 512UL) {
+        g = file_frame(f);
+        n = 512UL;
+        if (g + n > SONG_FRAMES) n = SONG_FRAMES - g;
+        load2_to(g * 4UL, CHECK_BASE, n * 4UL);
+        if (n < 512UL) load2_to(LOOP_FRAMES * 4UL, CHECK_BASE + n * 4UL, (512UL - n) * 4UL);
+        ring_a = RING_BASE + ((f & 16383UL) * 4UL);
+        for (k = 0; k < 2048UL; k++) {
+            if (win_byte(ring_a + k) != win_byte(CHECK_BASE + k)) {
+                if (!bad) first_bad = f + (k >> 2);
+                bad++;
+            }
+        }
+        checked += 2048UL;
+        blanked_hex16(8, 26, (u16)(checked >> 8));
+    }
+    blanked_hex16(16, 26, (u16)(bad > 0xFFFFUL ? 0xFFFFUL : bad));
+    blanked_hex8(26, 26, (u16)(first_bad >> 16));
+    blanked_hex16(28, 26, (u16)first_bad);
+}
+
 int main(void) {
     u16 s, nw, frame;
     u32 wr, rd;
 
     blk = (volatile u8 *)0x002B00UL;
+    win = (volatile u8 *)0x3F6000UL;
 
     tm_setup();
     tm_print(1, 1, "G3 BUILD");
@@ -267,8 +335,9 @@ int main(void) {
         if (nw & K_X) last_status = lane_cmd(OP_SPAUSE, 300UL);
         if (nw & K_B) last_status = lane_cmd(OP_SPAUSE, 1000UL);
         if (nw & K_START) { keyoff(0x0003); last_status = lane_cmd(OP_SCLOSE, 0); }
+        if (nw & K_R) verify_ring();
         if (nw & K_SELECT) {
-            bus_len = (bus_len >= 8) ? 5 : bus_len + 1;
+            bus_len = (bus_len >= 6) ? 4 : bus_len + 1;
             SR2_LEN = (u8)bus_len;
             restart_stats();
         }
