@@ -222,17 +222,17 @@ try {
         Step "wrote g2sfx.bin ($n bytes)"
     }
 
-    # ---- G3's song: ~6 s of 44.1 kHz stereo, 16-bit. A ~2 s intro (a rising
-    # arpeggio on both sides), then a ~4 s loop: melody RIGHT, bass LEFT.
-    # Streams move whole SD sectors, so every boundary sits on 512 bytes (128
-    # frames): notes are 11,024 frames, the intro 88,192 (the loop point,
-    # byte 352,768), the loop 176,384, the file 1,058,304 bytes. Every note
-    # fades in over 5 ms and out over 30 ms, so the seam is silent. Made in
-    # C# because a PowerShell loop over 265,000 frames takes minutes.
+    # ---- G3's song, g3song.wav: a plain 44.1 kHz stereo 16-bit WAV with the
+    # usual 44-byte header, so nothing in it is sector-aligned -- streams
+    # read any offset. 6 s: a 2 s intro (a rising arpeggio on both sides),
+    # then a 4 s loop (melody RIGHT, bass LEFT), loop point at frame 88,200.
+    # Notes are 11,025 frames and fade in over 5 ms and out over 30 ms, so the
+    # seam is silent. Made in C# because a PowerShell loop over 265,000
+    # frames takes minutes.
     if ($Project -eq "g3_stream") {
-        if (-not ("HxG3Song2" -as [type])) {
+        if (-not ("HxG3Wav" -as [type])) {
             Add-Type -TypeDefinition @"
-public static class HxG3Song2 {
+public static class HxG3Wav {
     static void Note(double[] ch, int start, int n, double f, double amp, int sr) {
         double dur = (double)n / sr;
         for (int i = 0; i < n; i++) {
@@ -244,7 +244,7 @@ public static class HxG3Song2 {
         }
     }
     public static byte[] Make() {
-        int sr = 44100, note = 11024, intro = 8 * note, loop = 16 * note, n = intro + loop;
+        int sr = 44100, note = 11025, intro = 8 * note, loop = 16 * note, n = intro + loop;
         double[] L = new double[n], R = new double[n];
         double[] arp = { 261.63, 329.63, 392.00, 523.25, 659.26, 783.99, 1046.50, 783.99 };
         for (int k = 0; k < 8; k++) {
@@ -256,21 +256,34 @@ public static class HxG3Song2 {
         double[] bass = { 110.00, 87.31, 130.81, 98.00 };
         for (int k = 0; k < 16; k++) Note(R, intro + k * note, note, mel[k], 9000, sr);
         for (int k = 0; k < 4; k++)  Note(L, intro + k * 4 * note, 4 * note, bass[k], 11000, sr);
-        byte[] d = new byte[n * 4];
+        byte[] d = new byte[44 + n * 4];
+        int dl = n * 4;
+        System.Text.Encoding.ASCII.GetBytes("RIFF").CopyTo(d, 0);
+        System.BitConverter.GetBytes(36 + dl).CopyTo(d, 4);
+        System.Text.Encoding.ASCII.GetBytes("WAVEfmt ").CopyTo(d, 8);
+        System.BitConverter.GetBytes(16).CopyTo(d, 16);
+        System.BitConverter.GetBytes((short)1).CopyTo(d, 20);       // PCM
+        System.BitConverter.GetBytes((short)2).CopyTo(d, 22);       // stereo
+        System.BitConverter.GetBytes(sr).CopyTo(d, 24);
+        System.BitConverter.GetBytes(sr * 4).CopyTo(d, 28);
+        System.BitConverter.GetBytes((short)4).CopyTo(d, 32);
+        System.BitConverter.GetBytes((short)16).CopyTo(d, 34);
+        System.Text.Encoding.ASCII.GetBytes("data").CopyTo(d, 36);
+        System.BitConverter.GetBytes(dl).CopyTo(d, 40);
         for (int i = 0; i < n; i++) {
             int l = (int)System.Math.Round(System.Math.Max(-32768, System.Math.Min(32767, L[i])));
             int r = (int)System.Math.Round(System.Math.Max(-32768, System.Math.Min(32767, R[i])));
-            d[4 * i] = (byte)l; d[4 * i + 1] = (byte)(l >> 8);
-            d[4 * i + 2] = (byte)r; d[4 * i + 3] = (byte)(r >> 8);
+            d[44 + 4 * i] = (byte)l; d[44 + 4 * i + 1] = (byte)(l >> 8);
+            d[44 + 4 * i + 2] = (byte)r; d[44 + 4 * i + 3] = (byte)(r >> 8);
         }
         return d;
     }
 }
 "@
         }
-        $d = [HxG3Song2]::Make()
-        [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "g3song.bin")), $d)
-        Step ("wrote g3song.bin ({0} bytes)" -f $d.Length)
+        $d = [HxG3Wav]::Make()
+        [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "g3song.wav")), $d)
+        Step ("wrote g3song.wav ({0} bytes)" -f $d.Length)
     }
 
     # ---- check the header the firmware matches on ----

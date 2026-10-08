@@ -1,7 +1,9 @@
 /* ============================================================
  *  hx422_g3 -- G3 gate ROM: one stream, end to end.
  *
- *  g3song.bin: 6 s of 44.1 kHz stereo, 16-bit. A 2 s intro (a rising
+ *  g3song.wav: a plain 44.1 kHz stereo 16-bit WAV, nothing aligned. WAVINFO
+ *  (op 13) gives its data chunk; every position below is FRAMES into it.
+ *  6 s: a 2 s intro (a rising
  *  arpeggio, both sides), then a 4 s loop (melody RIGHT, bass LEFT). Every
  *  note fades to zero, so the loop seam should be inaudible.
  *
@@ -23,7 +25,7 @@
  *            bus or the audio itself, and the ring's data is innocent.
  *            Clean here: the pops are in the ring's data (see R).
  *    R       VERIFY THE RING: stop playback and refills, read the same part
- *            of g3song.bin again with LOAD2 into spare space ($40000), and
+ *            of g3song.wav again with LOAD2 into spare space ($40000), and
  *            compare it with the ring byte for byte through the window.
  *            Tells whether the skipping is wrong data in the ring. Use it
  *            within ~20 s of a restart (the frame index wraps at 2^20).
@@ -48,7 +50,8 @@
  *    BUFFERED      WR - RD in frames: how much music is in the ring
  *    ARM REFILLS   the ARM's refill count ($2B70)
  *    ARM WR / RD   the ARM's own view ($2B74 / $2B78)
- *    ARM FLAGS     1 open, 2 at end of file, 4 paused; then its FatFs error
+ *    ARM FLAGS     1 open, 2 at end of file, 4 paused; its FatFs error;
+ *                  the last refill's time (10 ms ticks) and size (KB)
  *    LAST OP       the status of the last stream command
  *    PASS / OVR    the mixer's pass length and overruns
  *
@@ -89,6 +92,7 @@
 #define OP_SOPEN      10
 #define OP_SCLOSE     11
 #define OP_SPAUSE     12
+#define OP_WAVINFO    13
 
 #define K_A      0x0080
 #define K_X      0x0040
@@ -99,8 +103,8 @@
 #define K_L      0x0020
 #define K_R      0x0010
 #define SR2_PAGE (*(volatile u8 *)0x003C73)
-#define SONG_FRAMES 264576UL          /* ~6 s, whole sectors */
-#define LOOP_FRAMES 88192UL           /* the loop starts ~2 s in */
+#define SONG_FRAMES 264600UL          /* 6 s */
+#define LOOP_FRAMES 88200UL           /* the loop starts 2 s in */
 #define CHECK_BASE  0x40000UL         /* spare second-bus space for the copy */
 #define SD_FIFO  (*(volatile u8 *)0x003C87)
 #define SD_CLR   (*(volatile u8 *)0x003C80)
@@ -110,12 +114,11 @@
 #define STREAM (1UL << 27)
 
 #define HEAD_BASE   0x00000UL
-#define HEAD_FRAMES 11008UL           /* ~250 ms, a multiple of 128 frames */
-#define HEAD_BYTES  44032UL           /* 86 sectors: streams move whole sectors */
+#define HEAD_FRAMES 11025UL           /* 250 ms */
+#define HEAD_BYTES  44100UL
 #define RING_BASE   0x10000UL
 #define RING_BYTES  65536UL           /* 16,384 frames = 371 ms */
 #define RING_LOG    14UL
-#define LOOP_BYTES  352768UL          /* the intro: 88,192 frames, 689 sectors */
 #define STEP_44K    61656UL
 
 static volatile u8 *blk;
@@ -161,23 +164,34 @@ static u16 wait_ack(void) {
     return blk[3];
 }
 
+u32 data_off;                          /* the WAV's data chunk, from WAVINFO */
+
+static u16 wavinfo(void) {
+    u16 st;
+    put_path("g3song.wav");
+    post(OP_WAVINFO);
+    st = wait_ack();
+    data_off = (u32)blk[4] | ((u32)blk[5] << 8) | ((u32)blk[6] << 16) | ((u32)blk[7] << 24);
+    return st;
+}
+
 static u16 load_head(void) {
-    put_path("g3song.bin");
-    put32(4, 0UL);
+    put_path("g3song.wav");
+    put32(4, data_off);
     put24(8, HEAD_BASE);
     put24(11, HEAD_BYTES);
     post(OP_LOAD2);
     return wait_ack();
 }
 
-static void sopen(u32 file_off) {
-    put_path("g3song.bin");
+static void sopen(u32 start_frame) {
+    put_path("g3song.wav");
     blk[19] = 0;                          /* lane 0 */
-    put32(4, file_off);
+    put32(4, start_frame);                /* frames into the data chunk */
     put24(8, RING_BASE);
     put24(11, RING_BYTES);
-    blk[20] = 4;                          /* frame bytes: stereo 16-bit */
-    put32(24, LOOP_BYTES);
+    blk[20] = 0;                          /* frame bytes: from the WAV header */
+    put32(24, LOOP_FRAMES);               /* the loop point, in frames */
     post(OP_SOPEN);
 }
 
@@ -210,7 +224,7 @@ static void cold_start(void) {
     keyoff(0x0003);
     lane_cmd(OP_SCLOSE, 0);
     voices(HEAD_FRAMES);
-    sopen(HEAD_BYTES);                    /* the ring starts where the head ends */
+    sopen(HEAD_FRAMES);                   /* the ring starts where the head ends */
     keyon(0x0003);                        /* at once: the head covers the open */
     last_status = wait_ack();
 }
@@ -243,7 +257,7 @@ static u8 win_byte(u32 a) {
 }
 
 static void load2_to(u32 file_off, u32 dst, u32 len) {
-    put_path("g3song.bin");
+    put_path("g3song.wav");
     put32(4, file_off);
     put24(8, dst);
     put24(11, len);
@@ -273,7 +287,7 @@ static u8 rbuf[32], fbuf[1056];
 static void shift_at(u32 f, u16 x, u16 y) {
     u32 g = file_frame(f), base, ring_a;
     u16 k, d, m, best = 0, best_d = 0;
-    base = g * 4UL - 512UL;
+    base = data_off + g * 4UL - 512UL;
     load2_to(base, CHECK_BASE, 1056UL);
     for (k = 0; k < 1056; k++) fbuf[k] = win_byte(CHECK_BASE + k);
     ring_a = RING_BASE + ((f & 16383UL) * 4UL);
@@ -301,8 +315,8 @@ static void verify_ring(void) {
         g = file_frame(f);
         n = 512UL;
         if (g + n > SONG_FRAMES) n = SONG_FRAMES - g;
-        load2_to(g * 4UL, CHECK_BASE, n * 4UL);
-        if (n < 512UL) load2_to(LOOP_FRAMES * 4UL, CHECK_BASE + n * 4UL, (512UL - n) * 4UL);
+        load2_to(data_off + g * 4UL, CHECK_BASE, n * 4UL);
+        if (n < 512UL) load2_to(data_off + LOOP_FRAMES * 4UL, CHECK_BASE + n * 4UL, (512UL - n) * 4UL);
         ring_a = RING_BASE + ((f & 16383UL) * 4UL);
         for (k = 0; k < 2048UL; k++) {
             if (win_byte(ring_a + k) != win_byte(CHECK_BASE + k)) {
@@ -371,6 +385,12 @@ int main(void) {
     bus_len = 5;
     SR2_LEN = (u8)bus_len;
 
+    s = wavinfo();
+    blanked_print(1, 5, "WAVINFO");
+    blanked_hex8(13, 5, s);
+    blanked_print(16, 5, "DATA AT");
+    blanked_hex16(24, 5, (u16)data_off);
+    if (s != 0) for (;;) hx_wait_vblank();
     s = load_head();
     blanked_print(13, 4, s == 0 ? "OK" : "NO");
     blanked_hex8(16, 4, s);
@@ -394,7 +414,7 @@ int main(void) {
         /* the traffic test: a 16 KB card read every 6 frames, never waited on */
         if (traffic && ++traffic_n >= 6 && blk[2] == cmd_seq) {
             traffic_n = 0;
-            put_path("g3song.bin");
+            put_path("g3song.wav");
             put32(4, 400000UL);
             put24(8, CHECK_BASE);
             put24(11, 16384UL);
@@ -416,6 +436,7 @@ int main(void) {
             blanked_hex8(13, 16, blk[0x76]); blanked_hex16(15, 16, (u16)blk[0x74] | ((u16)blk[0x75] << 8));
             blanked_hex8(13, 17, blk[0x7A]); blanked_hex16(15, 17, (u16)blk[0x78] | ((u16)blk[0x79] << 8));
             blanked_hex8(13, 18, blk[0x7C]); blanked_hex8(16, 18, blk[0x7D]);
+            blanked_hex8(19, 18, blk[0x7E]); blanked_hex8(22, 18, blk[0x7F]);
             blanked_hex8(13, 20, last_status);
             blanked_hex16(13, 21, (u16)MX_PASSLEN_LO | ((u16)MX_PASSLEN_HI << 8));
             blanked_hex8(18, 21, MX_OVERRUNS);

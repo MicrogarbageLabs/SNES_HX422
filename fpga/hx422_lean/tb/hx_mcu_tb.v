@@ -17,8 +17,17 @@ module hx_mcu_tb;
   wire [7:0]  spi_out;
   wire        we, lane;
   wire [19:0] val;
+  wire        mw_we;
+  wire [18:0] mw_addr;
+  wire [7:0]  mw_data;
+  integer     mw_n = 0, mw_bad = 0;
+  always @(posedge clk) if (mw_we) begin
+    if (mw_addr !== 19'h4FFFE + mw_n || mw_data !== (8'h90 + mw_n)) mw_bad = mw_bad + 1;
+    mw_n = mw_n + 1;
+  end
   integer     fails = 0;
   reg  [7:0]  b1, b2, b3;
+  integer     k;
 
   mcu_cmd dut (
     .clk(clk), .cmd_ready(cmd_ready), .param_ready(param_ready),
@@ -27,6 +36,7 @@ module hx_mcu_tb;
     .spi_byte_cnt(byte_cnt), .spi_bit_cnt(3'd0),
     .SD_DMA_STATUS(1'b0), .SD_DMA_NEXTADDR(1'b0), .SD_DMA_SRAM_DATA(8'd0), .SD_DMA_SRAM_WE(1'b1),
     .str_wr_we(we), .str_wr_lane(lane), .str_wr_val(val), .str_rd0(rd0), .str_rd1(rd1),
+    .mw_we(mw_we), .mw_addr(mw_addr), .mw_data(mw_data),
     .DAC_STATUS(1'b0), .MSU_STATUS(8'd0), .msu_addressrq(32'd0), .msu_trackrq(16'd0),
     .msu_volumerq(8'd0), .snes_sysclk(1'b0), .snescmd_data_in(8'd0));
 
@@ -84,7 +94,15 @@ module hx_mcu_tb;
     param(2, 8'hFF, b1); param(3, 8'hFF, b2); param(4, 8'hFF, b3);
     check("lane 1 read index", {b1, b2, b3}, 24'h06789A);
 
-    if (fails == 0) $display("PASS hx_mcu: stream lanes publish and read back over SPI, untorn");
+    // ---- $CC: a burst to the second bus, crossing a 64 KB line ----
+    cmd(8'hCC);
+    param(2, 8'h04, b1); param(3, 8'hFF, b1); param(4, 8'hFE, b1);
+    check("no write before the first data byte", mw_n, 0);
+    for (k = 0; k < 5; k = k + 1) param(5 + k, 8'h90 + k[7:0], b1);
+    check("five burst writes", mw_n, 5);
+    check("each at the next address, with its byte", mw_bad, 0);
+
+    if (fails == 0) $display("PASS hx_mcu: stream lanes publish and read back over SPI, untorn; \$CC bursts");
     else            $display("FAIL hx_mcu: %0d", fails);
     $finish;
   end

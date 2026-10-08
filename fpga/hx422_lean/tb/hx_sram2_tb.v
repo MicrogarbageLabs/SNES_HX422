@@ -25,6 +25,9 @@ module hx_sram2_tb;
   reg  [18:0] sd_addr = 19'd0;
   reg  [7:0]  sd_data = 8'h00;
   reg         mx_req = 0;
+  reg         mw_we = 0;
+  reg  [18:0] mw_addr = 19'd0;
+  reg  [7:0]  mw_data = 8'd0;
   reg  [18:0] mx_addr = 19'd0;
   wire        mx_ack;
   wire [7:0]  mx_rdata;
@@ -42,6 +45,7 @@ module hx_sram2_tb;
     .snes_write_n(snes_write_n), .snes_cpu_clk(snes_cpu_clk),
     .win_hit(win_hit), .reg_hit(reg_hit), .dout(dout),
     .sd_active(sd_active), .sd_addr(sd_addr), .sd_data(sd_data), .sd_we_n(sd_we_n),
+    .mw_we(mw_we), .mw_addr(mw_addr), .mw_data(mw_data),
     .mx_req(mx_req), .mx_addr(mx_addr), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
     .ram_addr(ram_addr), .ram_dout(ram_dout), .ram_drive(ram_drive),
     .ram_we_n(ram_we_n), .ram_oe_n(ram_oe_n), .ram_din(dq));
@@ -290,7 +294,31 @@ module hx_sram2_tb;
     if ((b & 8'h07) > 3) begin $display("FAIL SD FIFO reached %0d", b & 7); fails = fails + 1; end
     check("contention met the chip's timing", mem.violations, 0);
 
-    if (fails == 0) $display("PASS hx_sram2: registers, sweep, verify-only, stuck line, window, SD DMA, mixer contention");
+    // ---- 10. G3: MCU burst writes (SPI $CC) land byte-exact, mixer reading too ----
+    wr(24'h003C80, 8'h00);
+    fork
+      begin : burst
+        integer m;
+        for (m = 0; m < 80; m = m + 1) begin
+          @(negedge clk); mw_addr = 19'h61234 + m; mw_data = 8'h3C ^ m[7:0]; mw_we = 1;
+          @(negedge clk); mw_we = 0;
+          repeat (17) @(negedge clk);       // ~one SPI byte at 42 MHz
+        end
+      end
+      begin : mixer_reads2
+        integer m;
+        for (m = 0; m < 40; m = m + 1) begin
+          @(negedge clk); mx_addr = 19'h40000 + m; mx_req = 1;
+          @(posedge clk); while (!mx_ack) @(posedge clk);
+          #1 mx_req = 0;
+        end
+      end
+    join
+    repeat (20) @(negedge clk);
+    for (i = 0; i < 80; i = i + 1) check("an MCU burst byte lands at its address", mem.mem[19'h61234 + i], 8'h3C ^ i[7:0]);
+    rd(24'h003C80, lo); check("MCU burst bytes are counted", lo, 8'd80);
+
+    if (fails == 0) $display("PASS hx_sram2: registers, sweep, verify-only, stuck line, window, SD DMA, mixer contention, MCU bursts");
     else            $display("FAIL hx_sram2: %0d checks", fails);
     $finish;
   end

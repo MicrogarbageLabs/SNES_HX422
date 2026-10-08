@@ -55,6 +55,13 @@ module mcu_cmd(
   output reg [19:0] str_wr_val = 20'd0,
   input [19:0] str_rd0,
   input [19:0] str_rd1,
+  // ...and writes the second bus itself: $CC, a 3-byte address (bits 18:16
+  // first), then any number of data bytes, each written at the next address.
+  // The ARM reads a stream with plain f_read into its own buffer and sends
+  // it this way, so no stream ever uses the SD DMA's partial-sector path.
+  output reg mw_we = 1'b0,
+  output reg [18:0] mw_addr = 19'd0,
+  output reg [7:0] mw_data = 8'd0,
   output SD_DMA_PARTIAL,
   output [10:0] SD_DMA_PARTIAL_START,
   output [10:0] SD_DMA_PARTIAL_END,
@@ -169,6 +176,7 @@ reg [31:0] SNES_SYSCLK_FREQ_BUF;
 
 reg [7:0] MCU_DATA_OUT_BUF;
 reg [19:0] STR_RD_BUF = 20'd0;
+reg [18:0] MW_NEXT = 19'd0;
 reg [7:0] MCU_DATA_IN_BUF;
 reg [2:0] mcu_nextaddr_buf;
 
@@ -219,6 +227,7 @@ end
 always @(posedge clk) begin
   snescmd_we_out <= 1'b0;
   str_wr_we <= 1'b0;
+  mw_we <= 1'b0;
   cheat_pgm_we_out <= 1'b0;
   dac_reset_out <= 1'b0;
   MSU_RESET_OUT_BUF <= 1'b0;
@@ -277,6 +286,18 @@ always @(posedge clk) begin
         endcase
       8'h9x:
         MCU_DATA_OUT_BUF <= param_data;
+      8'hCC:                                // $CC: burst-write the second bus
+        case (spi_byte_cnt)
+          32'h2: MW_NEXT[18:16] <= param_data[2:0];
+          32'h3: MW_NEXT[15:8]  <= param_data;
+          32'h4: MW_NEXT[7:0]   <= param_data;
+          default: begin
+            mw_addr <= MW_NEXT;
+            mw_data <= param_data;
+            mw_we   <= 1'b1;
+            MW_NEXT <= MW_NEXT + 19'd1;
+          end
+        endcase
       8'b1100_010x:                         // $C4/$C5: publish a lane's write index
         case (spi_byte_cnt)
           32'h2: begin

@@ -6,9 +6,12 @@
 //  One access machine owns the pins, with the timing G0 measured (clean at
 //  4 clocks, run at 5). Three clients share it, in this order:
 //
-//    SD DMA target 3  (G1) the ARM's offloaded file reads. The stock SD
-//                     engine cannot wait, so each byte is caught when its
-//                     write strobe ends and queued in a 4-entry FIFO. A byte
+//    SD DMA target 3  (G1) the ARM's offloaded file reads (LOAD2). The stock
+//                     SD engine cannot wait, so each byte is caught when its
+//                     write strobe ends and queued in a 4-entry FIFO.
+//    MCU writes       (G3) SPI $CC bursts from mcu_cmd.v: the ARM's own
+//                     buffered stream reads. Same FIFO; a byte at most every
+//                     ~18 clocks. The ARM never does both at once. A byte
 //                     arrives every 8 clocks and a write takes L+1, so the
 //                     mixer still gets reads in between instead of losing
 //                     the bus for a whole 512-byte block (43 us -- longer than
@@ -46,7 +49,7 @@
 //    +E..F  R runs completed since configuration -- proves a run happened
 //
 //  SD DMA instruments, $3C80-$3C8F:
-//    +0..2  R bytes the SD DMA has written here (W to +0: clear the counts)
+//    +0..2  R bytes written here by SD DMA or MCU bursts (W to +0: clear)
 //    +3     R SD DMA blocks that targeted this bus
 //    +4..6  R the address of the last byte written
 //    +7     R bit 7 the FIFO has overflowed (sticky, cleared with +0),
@@ -78,6 +81,11 @@ module hx_sram2 #(
   input      [18:0] sd_addr,      // MCU address: the DMA advances it
   input       [7:0] sd_data,
   input             sd_we_n,      // SD_DMA_SRAM_WE
+
+  // ---- MCU burst writes (SPI $CC), one byte per pulse ----
+  input             mw_we,
+  input      [18:0] mw_addr,
+  input       [7:0] mw_data,
 
   // ---- the mixer: hold req until ack; ack is one clock, with the byte ----
   input             mx_req,
@@ -121,7 +129,9 @@ module hx_sram2 #(
   reg  [2:0] f_cnt = 3'd0, f_max = 3'd0;
   reg        f_ovf = 1'b0;
   reg        sd_we_q = 1'b1, sd_act_q = 1'b0;
-  wire       sd_push = sd_active & sd_we_n & ~sd_we_q;   // strobe just rose
+  wire       sd_byte = sd_active & sd_we_n & ~sd_we_q;   // strobe just rose
+  wire       sd_push = sd_byte | mw_we;
+  wire [26:0] push_word = sd_byte ? {sd_addr, sd_data} : {mw_addr, mw_data};
 
   // ---- the self-test, a client like any other ------------------------------
   localparam S_IDLE = 2'd0, S_WRITE = 2'd1, S_READ = 2'd2;
@@ -181,7 +191,7 @@ module hx_sram2 #(
 
     // SD FIFO in and out, and the counters that watch it
     if (sd_push) begin
-      fifo[f_wp] <= {sd_addr, sd_data};
+      fifo[f_wp] <= push_word;
       f_wp <= f_wp + 2'd1;
     end
     if (sd_push & ~g_sd) begin
@@ -198,7 +208,7 @@ module hx_sram2 #(
     end else begin
       if (sd_push) begin
         sd_bytes <= sd_bytes + 24'd1;
-        sd_last  <= sd_addr;
+        sd_last  <= push_word[26:8];
       end
       if (sd_active & ~sd_act_q) sd_blocks <= sd_blocks + 8'd1;
     end
