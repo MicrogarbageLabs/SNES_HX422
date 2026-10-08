@@ -454,8 +454,8 @@ int main(void) {
     /*  kb_prev is the KB-off-card figure at the last one-second mark. One
      *  counter now, not two: the ARM publishes what it moved in total, so
      *  there is nothing to add up per lane.  */
-    u32 kb_prev = 0, burst_t0 = 0, rp_prev = 0;
-    u16 drain_sps = 0;
+    u32 kb_prev = 0, burst_t0 = 0, rp_prev = 0, hk_prev = 0;
+    u16 drain_sps = 0, hook_sps = 0;
     u16 burst_done = 0;
     hx_arena arena;
 
@@ -536,7 +536,7 @@ int main(void) {
      *  raw fill position and climbs past f_depth, so the filler reads a full
      *  queue for ever. 0x09 would be it stuck set; 0x01 clear.  */
     tm_print(18, 19, "FSTATE");
-    tm_print(18, 20, "DRAIN/S");
+    tm_print(18, 20, "DRAIN");
     /*  Either side of the subtraction that decides whether stage 2 has
      *  anywhere to put a burst: room is 1024 - (LANEWR - LANERD). This row
      *  used to repeat KB MOVED, which is the same HX_PERF[4]/[5] that KB OFF
@@ -587,7 +587,7 @@ int main(void) {
      *  DRN gave up this row because POS == DRN is settled -- the queue is
      *  empty and the filler is starved, which is why f_hungry reads clear
      *  in FSTATE with a yield window that is plainly opening.  */
-    tm_print(18, 22, "HOOK");
+    tm_print(18, 22, "HOOK/S");
     tm_print(18, 21, "LANERD");
     tm_print(18, 23, "LANEWR");
 
@@ -865,8 +865,11 @@ int main(void) {
                      *  card correctly keeping up with a demand that should
                      *  never have been that high.  */
                     {   u32 rp = perf24(36);
+                        u32 hk = perf24(48);
                         drain_sps = (u16)(rp - rp_prev);
+                        hook_sps  = (u16)(hk - hk_prev);
                         rp_prev   = rp;
+                        hk_prev   = hk;
                     }
                     t_start = now;
                     secs++;
@@ -947,11 +950,11 @@ int main(void) {
                  *  visited (hx_audio.v:934). FSTATE's top nibble says which,
                  *  so read all three together or none of them.  */
                 blanked_dec6(23, 18, perf24(45));
-                blanked_dec6(25, 22, perf24(48));
+                blanked_dec6(25, 22, (u32)hook_sps);
             }
             /*  Stage 2's own counters, which say which END is broken.  */
             blanked_hex16(27, 19, (u16)HX_MIX_FSTATE);
-            blanked_dec6(23, 20, (u32)drain_sps);
+            blanked_dec6(24, 20, (u32)drain_sps);
         }
     }
     return 0;
