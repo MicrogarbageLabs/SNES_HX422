@@ -454,7 +454,8 @@ int main(void) {
     /*  kb_prev is the KB-off-card figure at the last one-second mark. One
      *  counter now, not two: the ARM publishes what it moved in total, so
      *  there is nothing to add up per lane.  */
-    u32 kb_prev = 0, burst_t0 = 0;
+    u32 kb_prev = 0, burst_t0 = 0, rp_prev = 0;
+    u16 drain_sps = 0;
     u16 burst_done = 0;
     hx_arena arena;
 
@@ -535,7 +536,7 @@ int main(void) {
      *  raw fill position and climbs past f_depth, so the filler reads a full
      *  queue for ever. 0x09 would be it stuck set; 0x01 clear.  */
     tm_print(18, 19, "FSTATE");
-    tm_print(18, 20, "DRAIN KB");
+    tm_print(18, 20, "DRAIN/S");
     /*  Either side of the subtraction that decides whether stage 2 has
      *  anywhere to put a burst: room is 1024 - (LANEWR - LANERD). This row
      *  used to repeat KB MOVED, which is the same HX_PERF[4]/[5] that KB OFF
@@ -855,6 +856,18 @@ int main(void) {
                     kbs = (u16)(kb - kb_prev);
                     if (secs > 2 && kbs < worst) worst = kbs;
                     kb_prev = kb;
+                    /*  Samples the FILLER consumed in the last second, as a
+                     *  difference of the lane read position. This is the
+                     *  mixer's demand, where SUSTAIN is the card's supply,
+                     *  and the two have to be told apart: ~44,100 means the
+                     *  step is right and the card is short, while ~64,000
+                     *  means the voice is playing fast and 128 KB/s is the
+                     *  card correctly keeping up with a demand that should
+                     *  never have been that high.  */
+                    {   u32 rp = perf24(36);
+                        drain_sps = (u16)(rp - rp_prev);
+                        rp_prev   = rp;
+                    }
                     t_start = now;
                     secs++;
                 }
@@ -938,7 +951,7 @@ int main(void) {
             }
             /*  Stage 2's own counters, which say which END is broken.  */
             blanked_hex16(27, 19, (u16)HX_MIX_FSTATE);
-            blanked_dec5(27, 20, (u16)perf24(33));
+            blanked_dec6(23, 20, (u32)drain_sps);
         }
     }
     return 0;
