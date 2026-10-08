@@ -28,7 +28,11 @@
  *            Tells whether the skipping is wrong data in the ring. Use it
  *            within ~20 s of a restart (the frame index wraps at 2^20).
  *            Row 9: VFY (bytes checked / 256), BAD (wrong bytes), AT (the
- *            first wrong frame). Press A to play again.
+ *            first wrong frame). Rows 14 and 19: SHIFT -- at four points
+ *            across the ring (chunks 0, 8, 16, 24), how many bytes the
+ *            ring's data sits from where its index says, found by sliding
+ *            32 ring bytes along the file +/-512 bytes, with how many of the
+ *            32 matched (20 hex = all). Press A to play again.
  *    L       hold: freeze the readouts (rule the display out)
  *
  *  Diagnostic rows (added after the first cart run: skipping and a
@@ -263,6 +267,26 @@ static void traffic_test(void) {
     traffic = 1; traffic_n = 0;
 }
 
+static u8 rbuf[32], fbuf[1056];
+
+/* where does stream frame f's data actually sit in the file? */
+static void shift_at(u32 f, u16 x, u16 y) {
+    u32 g = file_frame(f), base, ring_a;
+    u16 k, d, m, best = 0, best_d = 0;
+    base = g * 4UL - 512UL;
+    load2_to(base, CHECK_BASE, 1056UL);
+    for (k = 0; k < 1056; k++) fbuf[k] = win_byte(CHECK_BASE + k);
+    ring_a = RING_BASE + ((f & 16383UL) * 4UL);
+    for (k = 0; k < 32; k++) rbuf[k] = win_byte(ring_a + k);
+    for (d = 0; d <= 1024; d++) {
+        m = 0;
+        for (k = 0; k < 32; k++) if (rbuf[k] == fbuf[d + k]) m++;
+        if (m > best) { best = m; best_d = d; }
+    }
+    blanked_hex16(x, y, (u16)(best_d - 512));   /* signed: FFFC = -4 bytes */
+    blanked_hex8(x + 5, y, best);
+}
+
 static void verify_ring(void) {
     u32 w, f, g, n, first_bad, checked, bad, k, ring_a;
     u16 c;
@@ -292,6 +316,13 @@ static void verify_ring(void) {
     blanked_hex16(14, 9, (u16)(bad > 0xFFFFUL ? 0xFFFFUL : bad));
     blanked_hex8(22, 9, (u16)(first_bad >> 16));
     blanked_hex16(24, 9, (u16)first_bad);
+    /* the offset at four points: constant, growing, or nothing matches */
+    blanked_print(1, 14, "SHIFT                          ");
+    blanked_print(1, 19, "                               ");
+    shift_at(w - 16384UL,           7, 14);
+    shift_at(w - 16384UL + 4096UL, 17, 14);
+    shift_at(w - 16384UL + 8192UL,  7, 19);
+    shift_at(w - 16384UL + 12288UL, 17, 19);
 }
 
 int main(void) {
