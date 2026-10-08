@@ -26,7 +26,7 @@ srcs_for() {
 # the mixer's golden model makes its weight table and the co-sim scenes
 gcc -O2 -Wall -o mix_ref ../ref/mix_ref.c -lm
 ./mix_ref rom ../hx_mix_rom.hex.chk
-cmp -s ../hx_mix_rom.hex ../hx_mix_rom.hex.chk || { echo "TB FAIL: hx_mix_rom.hex is stale -- run: mix_ref rom ../hx_mix_rom.hex"; exit 1; }
+diff -q --strip-trailing-cr ../hx_mix_rom.hex ../hx_mix_rom.hex.chk > /dev/null || { echo "TB FAIL: hx_mix_rom.hex is stale -- run: mix_ref rom ../hx_mix_rom.hex"; exit 1; }
 rm -f ../hx_mix_rom.hex.chk
 mkdir -p mix_s1 mix_s2
 ./mix_ref scene 1 mix_s1
