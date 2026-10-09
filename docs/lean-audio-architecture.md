@@ -119,10 +119,26 @@ the open, the seek and the ring's pre-fill, a few tens of ms plus ~55 ms to read
 healthy card, so ~200 ms would do. A full ring's length also covers a card's occasional slow
 read at the one moment a dropout would be most noticeable. Many SFX can be 8 kHz.
 
-**Still to build:** 8-bit WAV samples (unsigned), the IMA ADPCM decoder (a step table in a spare
-M9K; per-voice predictor, step index and position in W13-W15; a state snapshot taken the first
-time a voice passes its loop start, so loops restore exactly), and the ARM's round-robin
-arbiter.
+**Built at rev 0.30:**
+- **8-bit samples are unsigned**, as WAV stores them (`{byte ^ $80, $00}`).
+- **IMA ADPCM voices** (W0 bit 29, mono), stored exactly as the WAV's data chunk, block headers
+  included. W5 is the block align. The decoder state is W13 (step index, predictor) and W14
+  (place in the block, block address); W12/W15 hold that state as it was at the loop start,
+  saved each time the voice is about to decode its loop-start sample and restored by the loop
+  jump, so a loop can start at any sample. A header's index is clamped to 88.
+  - Decode is three pipelined clocks (step-table M9K, its output register, the difference, then
+    the sum and clamp): the first fit with them in one clock missed 96 MHz by 3.5 ns.
+  - Scene 4 in the bench co-simulates it bit-exact: two block sizes, a loop from mid-block,
+    several blocks crossed in one pass, the index clamps at 0 and 88, a corrupt header. 12
+    controls; 61 of 61 caught.
+  - Pass time: 16 voices of mixed formats, 1,142 of 2,048 clocks at most.
+- **Firmware WAVINFO** reads IMA WAVs: `+23` the format (1 PCM, `$11` IMA), `+11` the block
+  align, `+28` the sample count (the fact chunk, or what the blocks hold). SOPEN refuses
+  anything but PCM.
+- 4,828 LE, setup slack +1.168 ns.
+
+**Still to build:** the ARM's round-robin arbiter for asset loads; stereo IMA (channels
+interleave in 4-byte groups) if it is ever wanted.
 
 ## How a stream plays
 

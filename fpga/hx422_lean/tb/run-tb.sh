@@ -40,6 +40,8 @@ mkdir -p mix_s1 mix_s2
 ./mix_ref scene 2 mix_s2
 mkdir -p mix_s3
 ./mix_ref scene 3 mix_s3
+mkdir -p mix_s4
+./mix_ref scene 4 mix_s4
 
 for m in sys sram2 mix dac mcu; do
   iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
@@ -50,6 +52,8 @@ vvp -n hx_mix_sim +dir=mix_s1 +frames=200 | grep -E "^(PASS|FAIL)"
 vvp -n hx_mix_sim +dir=mix_s1 +frames=200 | grep -q "^PASS" || { echo "TB FAIL: hx_mix scene 1"; exit 1; }
 vvp -n hx_mix_sim +dir=mix_s3 +frames=420 | grep -E "^(PASS|FAIL)"
 vvp -n hx_mix_sim +dir=mix_s3 +frames=420 | grep -q "^PASS" || { echo "TB FAIL: hx_mix scene 3"; exit 1; }
+vvp -n hx_mix_sim +dir=mix_s4 +frames=420 | grep -E "^(PASS|FAIL)"
+vvp -n hx_mix_sim +dir=mix_s4 +frames=420 | grep -q "^PASS" || { echo "TB FAIL: hx_mix scene 4"; exit 1; }
 
 # mktemp -d gives an MSYS path the native tools cannot open, so keep the
 # mutants in the working directory instead.
@@ -99,7 +103,7 @@ mutant sram2 "mixer ack carries a stale byte"                    "s#mx_ack <= 1'
 # G2: the serial mixer, co-simulated against ref/mix_ref.c (scene 2)
 mutant mix "mirror weights not zeroed at t = 0"        "s#tz <= (frac\[15:8\] == 8'd0);#tz <= 1'b0;#"
 mutant mix "a loop goes back to 0, not the loop start"  "s#nf <= {1'b0, lstart};#nf <= 20'd0;#"
-mutant mix "8-bit sample lands in the low byte"         "s#p3 <= {mx_rdata, 8'd0};#p3 <= {8'd0, mx_rdata};#"
+mutant mix "8-bit sample lands in the low byte"         "s#p3 <= {mx_rdata ^ 8'h80, 8'd0};#p3 <= {8'd0, mx_rdata ^ 8'h80};#"
 mutant mix "stereo frame stride ignored"                "s#wire \[1:0\] sh = {1'b0, w16} + {1'b0, st2};#wire [1:0] sh = {1'b0, w16};#"
 mutant mix "keyoff wins over keyon"                     "s#on_l     <= pend_on;#on_l     <= pend_on \& ~pend_off;#"
 mutant mix "left gain used for both sides"              "s#opb = {9'd0, gr}; tag_i = T_MR;#opb = {9'd0, gl}; tag_i = T_MR;#"
@@ -128,6 +132,20 @@ mutant mix "the guard reads lane 0 for every voice"      "s#(lane ? wr1 : wr0) -
 mutant mix "an SPI publish always lands on lane 0"       "s#if (mcu_wr_lane) wr1 <= mcu_wr_val; else wr0 <= mcu_wr_val;#wr0 <= mcu_wr_val;#"
 mutant mix "the read index is published to lane 0 only"  "s#if (lane) rd1 <= nf; else rd0 <= nf;#rd0 <= nf;#"
 mutant mix "lane 0 underruns are not counted"            "s#if (und0 != 8'hFF) und0 <= und0 + 8'd1;##"
+# lean-audio rev 0.30: IMA ADPCM and unsigned 8-bit, against scene 4
+MARGS="+dir=mix_s4 +frames=420"
+mutant mix "8-bit samples read as signed"                "s#{mx_rdata ^ 8'h80, 8'd0}#{mx_rdata, 8'd0}#"
+mutant mix "a header's index is not clamped"             "s#(mx_rdata > 8'd88) ? 7'd88 : mx_rdata\[6:0\]#mx_rdata[6:0]#"
+mutant mix "nibbles taken high one first"                "s#a_j\[0\] ? mx_rdata\[7:4\] : mx_rdata\[3:0\]#a_j[0] ? mx_rdata[3:0] : mx_rdata[7:4]#"
+mutant mix "the loop jump keeps the decoder state"       "s#pred <= spred; aidx <= sidx; apos <= spos; ablk <= sblk;##"
+mutant mix "the loop start is never remembered"          "s#spred <= pred; sidx <= aidx; spos <= apos; sblk <= ablk;##"
+mutant mix "the step index never clamps at 0"            "s#a_idx_sum\[7\] ? 7'd0 :#1'b0 ? 7'd0 :#"
+mutant mix "the step index never clamps at 88"           "s#(a_idx_sum > 8'd88) ? 7'd88 :#1'b0 ? 7'd88 :#"
+mutant mix "the predictor wraps instead of clamping"     "s#(a_sum > 18'sd32767) ? 16'sh7FFF#1'b0 ? 16'sh7FFF#"
+mutant mix "the block address never steps"               "s#if (a_wrap) ablk <= ablk + {6'd0, ab_len};##"
+mutant mix "keyon keeps the old decoder state"           "s#pred <= 16'sd0; aidx <= 7'd0; apos <= 13'd0; ablk <= base;##"
+mutant mix "the step/2 term is dropped"                  "s#(nib\[1\] ? {3'd0, stp_q\[14:1\]} : 17'd0)#17'd0#"
+mutant mix "a block is one sample short"                 "s#- 14'd7;#- 14'd8;#"
 MARGS=""
 
 # G3: the ARM's side of the lanes, the SPI commands in mcu_cmd.v

@@ -13,8 +13,8 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-09 14:36:24.485911100 -0400
-@@ -54,6 +54,850 @@
++++ b/src/main.c	2026-10-09 16:13:19.379719000 -0400
+@@ -54,6 +54,874 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -398,15 +398,19 @@ diff -ruN a/src/main.c b/src/main.c
 +  snescmd_writebyte(L->last_kb, a + 15);
 +}
 +
-+/* A PCM WAV's data chunk: its offset and size, and the format. Anything
-+ * that is not RIFF/WAVE returns -1 (the caller then treats the whole file
-+ * as raw frames). Chunks are walked, so extra ones (LIST, smpl...) are fine. */
++/* A WAV's data chunk: its offset and size, and the format -- PCM (tag 1)
++ * or IMA ADPCM (tag $11). Anything else, or anything that is not RIFF/WAVE,
++ * returns -1 (the caller then treats the whole file as raw frames). Chunks
++ * are walked, so extra ones (LIST, smpl...) are fine. *frames is the
++ * sample count: size / frame bytes for PCM; for IMA the fact chunk's, or,
++ * without one, what the blocks hold. */
 +static int hx_wav_parse(FIL *fp, uint32_t *off, uint32_t *size, uint32_t *rate,
-+                        uint32_t *ch, uint32_t *bits) {
++                        uint32_t *ch, uint32_t *bits, uint32_t *fmt,
++                        uint32_t *balign, uint32_t *frames) {
 +  uint8_t h[24];
 +  UINT br;
-+  uint32_t pos = 12, id, len;
-+  int have_fmt = 0;
++  uint32_t pos = 12, id, len, fact = 0;
++  int have_fmt = 0, have_fact = 0;
 +  if (f_lseek(fp, 0) != FR_OK || f_read(fp, h, 12, &br) != FR_OK || br != 12) return -1;
 +  if (memcmp(h, "RIFF", 4) || memcmp(h + 8, "WAVE", 4)) return -1;
 +  for (;;) {
@@ -415,15 +419,31 @@ diff -ruN a/src/main.c b/src/main.c
 +    len = h[4] | (h[5] << 8) | (h[6] << 16) | ((uint32_t)h[7] << 24);
 +    if (!memcmp(h, "fmt ", 4)) {
 +      if (f_read(fp, h, 16, &br) != FR_OK || br != 16) return -1;
-+      if ((h[0] | (h[1] << 8)) != 1) return -1;           /* PCM only */
++      *fmt  = h[0] | (h[1] << 8);
++      if (*fmt != 1 && *fmt != 0x11) return -1;           /* PCM or IMA ADPCM */
 +      *ch   = h[2] | (h[3] << 8);
 +      *rate = h[4] | (h[5] << 8) | (h[6] << 16) | ((uint32_t)h[7] << 24);
++      *balign = h[12] | (h[13] << 8);
 +      *bits = h[14] | (h[15] << 8);
 +      have_fmt = 1;
++    } else if (!memcmp(h, "fact", 4) && len >= 4) {
++      if (f_read(fp, h, 4, &br) != FR_OK || br != 4) return -1;
++      fact = h[0] | (h[1] << 8) | (h[2] << 16) | ((uint32_t)h[3] << 24);
++      have_fact = 1;
 +    } else if (!memcmp(h, "data", 4)) {
-+      if (!have_fmt) return -1;
++      if (!have_fmt || !*ch) return -1;
 +      *off  = pos + 8;
 +      *size = len;
++      if (*fmt == 1) {
++        *frames = (*ch * *bits / 8) ? len / (*ch * *bits / 8) : 0;
++      } else if (have_fact) {
++        *frames = fact;
++      } else {                                            /* whole blocks, then the rest */
++        uint32_t hdr = 4 * *ch, spb = *balign > hdr ? (*balign - hdr) * 2 / *ch + 1 : 0;
++        uint32_t rem = *balign ? len % *balign : 0;
++        *frames = (*balign ? len / *balign : 0) * spb
++                + (rem > hdr ? (rem - hdr) * 2 / *ch + 1 : 0);
++      }
 +      return 0;
 +    }
 +    (void)id;
@@ -500,11 +520,11 @@ diff -ruN a/src/main.c b/src/main.c
 +
 +static uint8_t hx_op_wavinfo(void) {
 +  static FIL fil;
-+  uint32_t off, size, rate, ch, bits;
++  uint32_t off, size, rate, ch, bits, fmt, balign, frames;
 +  int r;
 +  if (!hx_resolve()) return HX_ST_BADPATH;
 +  if (f_open(&fil, (TCHAR *)hx_path, FA_READ) != FR_OK) return HX_ST_FAT | FR_NO_FILE;
-+  r = hx_wav_parse(&fil, &off, &size, &rate, &ch, &bits);
++  r = hx_wav_parse(&fil, &off, &size, &rate, &ch, &bits, &fmt, &balign, &frames);
 +  f_close(&fil);
 +  if (r) return HX_ST_BADSTRM;
 +  hx_wr32(off, HX_B_OFF);
@@ -513,6 +533,9 @@ diff -ruN a/src/main.c b/src/main.c
 +  snescmd_writebyte((uint8_t)(ch * bits / 8), HX_B_MODE);
 +  snescmd_writebyte((uint8_t)ch, HX_B_MODE + 1);
 +  snescmd_writebyte((uint8_t)bits, HX_B_MODE + 2);
++  snescmd_writebyte((uint8_t)fmt, HX_B_MODE + 3);          /* +23: 1 PCM, $11 IMA ADPCM */
++  snescmd_writeshort((uint16_t)balign, HX_B_LEN);         /* +11: block align */
++  hx_wr32(frames, HX_CMD_BLOCK + 28);                     /* +28: samples (per channel) */
 +  return HX_ST_OK;
 +}
 +
@@ -521,7 +544,7 @@ diff -ruN a/src/main.c b/src/main.c
 +  struct hx_lane *L;
 +  uint32_t start = snescmd_readlong(HX_B_OFF);           /* frames */
 +  uint32_t loop  = snescmd_readlong(HX_B_SIZE);          /* frames, or none */
-+  uint32_t off, size, rate, ch, bits;
++  uint32_t off, size, rate, ch, bits, fmt = 0, balign, frames;
 +  FRESULT fr;
 +  if (ln >= HX_LANES) return HX_ST_BADSLOT;
 +  if (!hx_resolve()) return HX_ST_BADPATH;
@@ -532,7 +555,8 @@ diff -ruN a/src/main.c b/src/main.c
 +  L->fb         = snescmd_readbyte(HX_B_MODE);
 +  fr = f_open(&L->fil, (TCHAR *)hx_path, FA_READ);
 +  if (fr != FR_OK) return HX_ST_FAT | fr;
-+  if (!hx_wav_parse(&L->fil, &off, &size, &rate, &ch, &bits)) {
++  if (!hx_wav_parse(&L->fil, &off, &size, &rate, &ch, &bits, &fmt, &balign, &frames)) {
++    if (fmt != 1) { f_close(&L->fil); return HX_ST_BADSTRM; }   /* streams are PCM */
 +    if (!L->fb) L->fb = ch * bits / 8;
 +    L->data_off = off;
 +    L->data_end = off + size;
@@ -865,7 +889,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1325,20 @@
+@@ -481,12 +1349,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

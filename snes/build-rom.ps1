@@ -8,6 +8,7 @@
     .\snes\build-rom.ps1 -Project g0_sram2     # lean-audio G0: the second bus
     .\snes\build-rom.ps1 -Project g1_sdload    # lean-audio G1: SD -> the second bus (+ g1data.bin)
     .\snes\build-rom.ps1 -Project g2_mix       # lean-audio G2: the mixer sound board (+ g2sfx.bin)
+    .\snes\build-rom.ps1 -Project g2b_formats  # lean-audio: SFX from WAVs, IMA ADPCM + 8-bit (+ g2b*.wav)
     .\snes\build-rom.ps1 -Project g3_stream    # lean-audio G3: one stream end to end (+ g3song.bin)
 
   Produces build\sd\hx422\hx422_<project>.sfc (HiROM, map $31, carttype
@@ -26,7 +27,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "t5_copy", "t6_arbiter", "g0_sram2", "g1_sdload", "g2_mix", "g3_stream", "g3b_burst")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "t5_copy", "t6_arbiter", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
 )
@@ -123,7 +124,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "t5_copy" = "hx422_t5"; "t6_arbiter" = "hx422_t6"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "t5_copy" = "hx422_t5"; "t6_arbiter" = "hx422_t6"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"
@@ -177,7 +178,8 @@ try {
     }
 
     # ---- G2's sound bank, loaded onto the second bus with LOAD2. Offsets match
-    # snes/g2_mix/main.c. All samples signed; 16-bit little-endian.
+    # snes/g2_mix/main.c. 16-bit signed little-endian; 8-bit UNSIGNED, as a
+    # WAV stores it (the mixer reads 8-bit unsigned since core rev 0.30).
     if ($Project -eq "g2_mix") {
         $n = 0x23080
         $d = New-Object byte[] $n
@@ -187,7 +189,7 @@ try {
         }
         function Put8([int]$at, [double]$v) {
             $s = [int][Math]::Round([Math]::Max(-128, [Math]::Min(127, $v)))
-            $d[$at] = [byte]($s -band 0xFF)
+            $d[$at] = [byte](($s + 128) -band 0xFF)
         }
         # pluck: 16-bit 22,050 Hz, 1 s, 440 Hz, decaying
         for ($i = 0; $i -lt 22050; $i++) {
@@ -284,6 +286,134 @@ public static class HxG3Wav {
         $d = [HxG3Wav]::Make()
         [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "g3song.wav")), $d)
         Step ("wrote g3song.wav ({0} bytes)" -f $d.Length)
+    }
+
+    # ---- G2B's sound effects: real WAV files, as a game would ship them. IMA
+    # ADPCM (format $11, with the usual fmt extension and fact chunk) is
+    # encoded here the standard way; the 8-bit one is plain unsigned PCM.
+    #   g2bone.wav   IMA 22,050 Hz, block 512: a one-shot falling arpeggio
+    #   g2bloop.wav  IMA 22,050 Hz, block 512: a 220 Hz pluck over a 441 Hz
+    #                tone fading in, which loops from frame 3,333 (mid-block) to
+    #                the end, whole cycles, so the seam is silent if the
+    #                decoder's loop-start state is restored exactly
+    #   g2b8k.wav    IMA 8,000 Hz, block 256: a falling zap
+    #   g2bpcm8.wav  8-bit PCM 11,025 Hz: a decaying square blip
+    if ($Project -eq "g2b_formats") {
+        if (-not ("HxG2bWav" -as [type])) {
+            Add-Type -TypeDefinition @"
+public static class HxG2bWav {
+    static readonly int[] Step = { 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+        50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371,
+        408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+        2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+        10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767 };
+    static readonly int[] Idx = { -1, -1, -1, -1, 2, 4, 6, 8 };
+    static void Nib(ref int pred, ref int idx, int n) {
+        int st = Step[idx], diff = st >> 3;
+        if ((n & 4) != 0) diff += st;
+        if ((n & 2) != 0) diff += st >> 1;
+        if ((n & 1) != 0) diff += st >> 2;
+        pred += (n & 8) != 0 ? -diff : diff;
+        if (pred > 32767) pred = 32767; if (pred < -32768) pred = -32768;
+        idx += Idx[n & 7]; if (idx < 0) idx = 0; if (idx > 88) idx = 88;
+    }
+    static void Hdr(System.IO.BinaryWriter w, string id, int len) {
+        w.Write(System.Text.Encoding.ASCII.GetBytes(id)); w.Write(len);
+    }
+    public static byte[] Ima(short[] x, int rate, int ba) {
+        int spb = 2 * ba - 7, n = x.Length, blocks = (n + spb - 1) / spb;
+        byte[] data = new byte[blocks * ba];
+        int pred = 0, idx = 0;
+        for (int b = 0; b < blocks; b++) {
+            int s0 = b * spb, at = b * ba;
+            pred = x[s0];
+            data[at] = (byte)pred; data[at + 1] = (byte)(pred >> 8); data[at + 2] = (byte)idx; data[at + 3] = 0;
+            for (int j = 0; j < spb - 1; j++) {
+                int want = (s0 + 1 + j < n) ? x[s0 + 1 + j] : 0, d = want - pred, st = Step[idx], nib = 0;
+                if (d < 0) { nib = 8; d = -d; }
+                if (d >= st) { nib |= 4; d -= st; }
+                if (d >= st / 2) { nib |= 2; d -= st / 2; }
+                if (d >= st / 4) { nib |= 1; }
+                Nib(ref pred, ref idx, nib);
+                int k = at + 4 + (j >> 1);
+                data[k] = (j & 1) != 0 ? (byte)((data[k] & 0x0F) | (nib << 4)) : (byte)((data[k] & 0xF0) | nib);
+            }
+        }
+        var ms = new System.IO.MemoryStream(); var w = new System.IO.BinaryWriter(ms);
+        Hdr(w, "RIFF", 4 + 28 + 12 + 8 + data.Length); w.Write(System.Text.Encoding.ASCII.GetBytes("WAVE"));
+        Hdr(w, "fmt ", 20);
+        w.Write((short)0x11); w.Write((short)1); w.Write(rate); w.Write(rate * ba / spb);
+        w.Write((short)ba); w.Write((short)4); w.Write((short)2); w.Write((short)spb);
+        Hdr(w, "fact", 4); w.Write(n);
+        Hdr(w, "data", data.Length); w.Write(data);
+        return ms.ToArray();
+    }
+    public static byte[] Pcm8(short[] x, int rate) {
+        var ms = new System.IO.MemoryStream(); var w = new System.IO.BinaryWriter(ms);
+        Hdr(w, "RIFF", 36 + x.Length); w.Write(System.Text.Encoding.ASCII.GetBytes("WAVE"));
+        Hdr(w, "fmt ", 16);
+        w.Write((short)1); w.Write((short)1); w.Write(rate); w.Write(rate); w.Write((short)1); w.Write((short)8);
+        Hdr(w, "data", x.Length);
+        foreach (short v in x) w.Write((byte)((v >> 8) + 128));
+        if ((x.Length & 1) != 0) w.Write((byte)0);
+        return ms.ToArray();
+    }
+    static short S(double v) { return (short)System.Math.Max(-32768, System.Math.Min(32767, System.Math.Round(v))); }
+    public static short[] One() {
+        int sr = 22050, note = 5000; double[] f = { 1046.5, 783.99, 659.26, 523.25, 392.0, 329.63 };
+        short[] x = new short[f.Length * note];
+        for (int k = 0; k < f.Length; k++)
+            for (int i = 0; i < note; i++) {
+                double t = (double)i / sr;
+                x[k * note + i] = S(20000 * System.Math.Exp(-6 * t) * (System.Math.Sin(2 * System.Math.PI * f[k] * t)
+                                   + 0.25 * System.Math.Sin(6 * System.Math.PI * f[k] * t)));
+            }
+        return x;
+    }
+    public static short[] Loop() {            // 3,333 frames of intro, then 300 cycles of 50 frames
+        int n = 3333 + 50 * 300; short[] x = new short[n];
+        for (int i = 0; i < n; i++) {
+            // The tone fades in under the pluck and is already steady well
+            // before 3,333, so the encoder is tracking it there: a loop
+            // start where the encoder is still catching up would replay
+            // that catch-up as a click every lap, which is the content's
+            // fault, not the decoder's.
+            int p = ((i - 3333) % 50 + 50) % 50;
+            double tone = 9000 * System.Math.Sin(2 * System.Math.PI * p / 50.0) + 3000 * System.Math.Sin(6 * System.Math.PI * p / 50.0);
+            double v = tone * System.Math.Min(1.0, i / 2000.0);
+            if (i < 3333) v += 18000 * System.Math.Exp(-i / 300.0) * System.Math.Sin(2 * System.Math.PI * 220 * i / 22050.0);
+            x[i] = S(v);
+        }
+        return x;
+    }
+    public static short[] Zap() {
+        int sr = 8000, n = 4800; short[] x = new short[n]; double ph = 0;
+        for (int i = 0; i < n; i++) {
+            double t = (double)i / sr, f = 1800 * System.Math.Exp(-4 * t) + 80;
+            ph += 2 * System.Math.PI * f / sr;
+            x[i] = S(22000 * System.Math.Exp(-2.5 * t) * (System.Math.Sin(ph) > 0 ? 1 : -1) * 0.7);
+        }
+        return x;
+    }
+    public static short[] Blip() {
+        int n = 3300; short[] x = new short[n];       // 11,025 Hz
+        for (int i = 0; i < n; i++)
+            x[i] = S(((i / 9) % 2 == 0 ? 1 : -1) * 24000 * (1 - (double)i / n));
+        return x;
+    }
+}
+"@
+        }
+        $files = @{
+            "g2bone.wav"  = [HxG2bWav]::Ima([HxG2bWav]::One(), 22050, 512);
+            "g2bloop.wav" = [HxG2bWav]::Ima([HxG2bWav]::Loop(), 22050, 512);
+            "g2b8k.wav"   = [HxG2bWav]::Ima([HxG2bWav]::Zap(), 8000, 256);
+            "g2bpcm8.wav" = [HxG2bWav]::Pcm8([HxG2bWav]::Blip(), 11025)
+        }
+        foreach ($k in $files.Keys) {
+            [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd $k)), $files[$k])
+            Step ("wrote {0} ({1} bytes)" -f $k, $files[$k].Length)
+        }
     }
 
     # ---- check the header the firmware matches on ----

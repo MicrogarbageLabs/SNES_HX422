@@ -102,7 +102,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd29;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd30;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -113,6 +113,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd29;   // 0.9 cycle stealing (failed on har
                                             // 0.27 no SNES window on Bus 2 at all; a checksum engine instead
                                             // 0.28 the T5 copy engine, scratch and staging removed
                                             // 0.29 stream rings of any size (W6 size, W12 ring position)
+                                            // 0.30 IMA ADPCM voices (mono); 8-bit samples unsigned, as WAV
 
 wire CLK2;
 wire DCM_RST = 1'b0;

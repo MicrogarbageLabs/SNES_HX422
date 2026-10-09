@@ -33,7 +33,10 @@
 //    +F     R passes completed (wraps): proof the mixer is running
 //
 //  Voice words: see mix_ref.c. W0 base | 16-bit<<24 | stereo<<25 | loop<<26
-//  | stream<<27 | lane<<28, W1 length (a stream's head length), W2 loop
+//  | stream<<27 | lane<<28 | IMA ADPCM<<29 (rev 0.30, mono; W5[12:0] its
+//  block align, W13-W15 its decoder state, W12 the state at the loop
+//  start). 8-bit samples are UNSIGNED, as WAV stores them (rev 0.30).
+//  W1 length (a stream's head length), W2 loop
 //  start, W3 step 4.16, W4 gains, W5 ring base, W6 ring size in frames,
 //  any size (streams; rev 0.29, it was log2 of a power of two in W5); W8-11
 //  and W12 its state (W8 bit 16: past the head; W12 the ring position).
@@ -171,7 +174,14 @@ module hx_mix #(
   // ---- the voice being worked on -------------------------------------------
   reg  [3:0] v;
   reg [18:0] base, len, lstart, rbase, rsize, rp;
-  reg        w16, st2, loop, stream, lane, ph, is_head;
+  reg        w16, st2, loop, stream, lane, ph, is_head, adpcm;
+  // IMA ADPCM: the decoder (W13 {index, predictor}, W14 {position in the
+  // block, block address}) and its copy at the loop start (W12, W15)
+  reg signed [15:0] pred, spred;
+  reg  [6:0] aidx, sidx;
+  reg [12:0] apos, spos;
+  reg [18:0] ablk, sblk;
+  reg  [3:0] nib;
   reg        und = 1'b0;                 // set only by a refused fetch; X here skips an advance
   reg [19:0] step;
   reg  [8:0] gl, gr;
@@ -182,7 +192,7 @@ module hx_mix #(
   reg  [2:0] n;
   reg        kon;
   reg [15:0] on_l;
-  reg  [3:0] k;   // load steps 0..12, store steps 0..4
+  reg  [3:0] k;   // load steps 0..15, store steps 0..7
   reg        tz;                        // t == 0: the mirror weights are zero
 
   wire [4:0] t_sum = {1'b0, step[19:16]};
@@ -198,6 +208,58 @@ module hx_mix #(
   wire [18:0] ring_addr = rbase + (rp << sh);
   wire [18:0] rp_inc    = rp + 19'd1;
   wire [19:0] gdist  = (lane ? wr1 : wr0) - nf;
+
+  // ---- IMA ADPCM: step table (a registered ROM), one nibble per decode ----
+  reg [14:0] stp;
+  always @(posedge clk) begin
+    case (aidx)
+      7'd0: stp <= 15'd7;      7'd1: stp <= 15'd8;      7'd2: stp <= 15'd9;      7'd3: stp <= 15'd10;
+      7'd4: stp <= 15'd11;     7'd5: stp <= 15'd12;     7'd6: stp <= 15'd13;     7'd7: stp <= 15'd14;
+      7'd8: stp <= 15'd16;     7'd9: stp <= 15'd17;     7'd10: stp <= 15'd19;    7'd11: stp <= 15'd21;
+      7'd12: stp <= 15'd23;    7'd13: stp <= 15'd25;    7'd14: stp <= 15'd28;    7'd15: stp <= 15'd31;
+      7'd16: stp <= 15'd34;    7'd17: stp <= 15'd37;    7'd18: stp <= 15'd41;    7'd19: stp <= 15'd45;
+      7'd20: stp <= 15'd50;    7'd21: stp <= 15'd55;    7'd22: stp <= 15'd60;    7'd23: stp <= 15'd66;
+      7'd24: stp <= 15'd73;    7'd25: stp <= 15'd80;    7'd26: stp <= 15'd88;    7'd27: stp <= 15'd97;
+      7'd28: stp <= 15'd107;   7'd29: stp <= 15'd118;   7'd30: stp <= 15'd130;   7'd31: stp <= 15'd143;
+      7'd32: stp <= 15'd157;   7'd33: stp <= 15'd173;   7'd34: stp <= 15'd190;   7'd35: stp <= 15'd209;
+      7'd36: stp <= 15'd230;   7'd37: stp <= 15'd253;   7'd38: stp <= 15'd279;   7'd39: stp <= 15'd307;
+      7'd40: stp <= 15'd337;   7'd41: stp <= 15'd371;   7'd42: stp <= 15'd408;   7'd43: stp <= 15'd449;
+      7'd44: stp <= 15'd494;   7'd45: stp <= 15'd544;   7'd46: stp <= 15'd598;   7'd47: stp <= 15'd658;
+      7'd48: stp <= 15'd724;   7'd49: stp <= 15'd796;   7'd50: stp <= 15'd876;   7'd51: stp <= 15'd963;
+      7'd52: stp <= 15'd1060;  7'd53: stp <= 15'd1166;  7'd54: stp <= 15'd1282;  7'd55: stp <= 15'd1411;
+      7'd56: stp <= 15'd1552;  7'd57: stp <= 15'd1707;  7'd58: stp <= 15'd1878;  7'd59: stp <= 15'd2066;
+      7'd60: stp <= 15'd2272;  7'd61: stp <= 15'd2499;  7'd62: stp <= 15'd2749;  7'd63: stp <= 15'd3024;
+      7'd64: stp <= 15'd3327;  7'd65: stp <= 15'd3660;  7'd66: stp <= 15'd4026;  7'd67: stp <= 15'd4428;
+      7'd68: stp <= 15'd4871;  7'd69: stp <= 15'd5358;  7'd70: stp <= 15'd5894;  7'd71: stp <= 15'd6484;
+      7'd72: stp <= 15'd7132;  7'd73: stp <= 15'd7845;  7'd74: stp <= 15'd8630;  7'd75: stp <= 15'd9493;
+      7'd76: stp <= 15'd10442; 7'd77: stp <= 15'd11487; 7'd78: stp <= 15'd12635; 7'd79: stp <= 15'd13899;
+      7'd80: stp <= 15'd15289; 7'd81: stp <= 15'd16818; 7'd82: stp <= 15'd18500; 7'd83: stp <= 15'd20350;
+      7'd84: stp <= 15'd22385; 7'd85: stp <= 15'd24623; 7'd86: stp <= 15'd27086; 7'd87: stp <= 15'd29794;
+      default: stp <= 15'd32767;
+    endcase
+  end
+  // Three stages, a clock each (rev 0.30's first fit missed 96 MHz by 3.5 ns
+  // with the table read, the adders and the clamp in one): the table's
+  // output register, the difference, then the sum and its clamp. aidx only
+  // changes several clocks before the next decode, so stp_q is always ready.
+  reg [14:0] stp_q;
+  reg [16:0] diff_r;
+  always @(posedge clk) stp_q <= stp;
+  wire [16:0] a_diff = {5'd0, stp_q[14:3]} + (nib[2] ? {2'd0, stp_q} : 17'd0)
+                     + (nib[1] ? {3'd0, stp_q[14:1]} : 17'd0) + (nib[0] ? {4'd0, stp_q[14:2]} : 17'd0);
+  wire signed [17:0] a_sum = nib[3] ? ($signed({{2{pred[15]}}, pred}) - $signed({1'b0, diff_r}))
+                                    : ($signed({{2{pred[15]}}, pred}) + $signed({1'b0, diff_r}));
+  wire signed [15:0] a_pred = (a_sum > 18'sd32767) ? 16'sh7FFF
+                            : (a_sum < -18'sd32768) ? 16'sh8000 : a_sum[15:0];
+  wire  [7:0] a_idx_sum = {1'b0, aidx} + (nib[2] ? {4'd0, nib[1:0], 1'b0} + 8'd2 : 8'hFF);
+  wire  [6:0] a_idx = a_idx_sum[7] ? 7'd0 : (a_idx_sum > 8'd88) ? 7'd88 : a_idx_sum[6:0];
+  wire [12:0] ab_len   = rbase[12:0];                 // W5: the block align, in bytes
+  wire [13:0] a_spb    = {ab_len, 1'b0} - 14'd7;       // samples a block
+  wire [12:0] apos_inc = apos + 13'd1;
+  wire        a_wrap   = ({1'b0, apos_inc} == a_spb);
+  wire [12:0] a_j      = apos - 13'd1;                // the nibble's number
+  wire        a_hdr    = adpcm & (apos == 13'd0);
+  wire        two_b    = w16 | a_hdr;                 // two bytes: 16-bit, or a header's predictor
   wire        starve = (gdist == 20'd0) | (gdist > {1'b0, rsize});
 
   localparam S_IDLE = 5'd0,  S_VCHK = 5'd1,  S_LD = 5'd2,   S_PH = 5'd3,
@@ -206,7 +268,8 @@ module hx_mix #(
              S_IP2 = 5'd12,  S_IP3 = 5'd13,  S_IP4 = 5'd14, S_W1 = 5'd15,
              S_W2 = 5'd16,   S_GL = 5'd17,   S_GR = 5'd18,  S_ST = 5'd19,
              S_NEXT = 5'd20, S_M0 = 5'd21,   S_M1 = 5'd22,  S_M2 = 5'd23,
-             S_M3 = 5'd24,   S_M4 = 5'd25,   S_M5 = 5'd26;
+             S_M3 = 5'd24,   S_M4 = 5'd25,   S_M5 = 5'd26,  S_FIX = 5'd27,
+             S_AD = 5'd28,   S_AD2 = 5'd29;
   reg  [4:0] st = S_IDLE;
   reg  [8:0] master = 9'd0;
 
@@ -216,8 +279,9 @@ module hx_mix #(
       4'd0: ld_word = 4'd0;  4'd1: ld_word = 4'd1;  4'd2: ld_word = 4'd2;
       4'd3: ld_word = 4'd3;  4'd4: ld_word = 4'd4;  4'd5: ld_word = 4'd5;
       4'd6: ld_word = 4'd6;  4'd7: ld_word = 4'd8;  4'd8: ld_word = 4'd9;
-      4'd9: ld_word = 4'd10; 4'd10: ld_word = 4'd11;
-      default: ld_word = 4'd12;
+      4'd9: ld_word = 4'd10; 4'd10: ld_word = 4'd11; 4'd11: ld_word = 4'd12;
+      4'd12: ld_word = 4'd13; 4'd13: ld_word = 4'd14;
+      default: ld_word = 4'd15;
     endcase
   endfunction
 
@@ -239,7 +303,10 @@ module hx_mix #(
           3'd1: begin ab = {v, 4'd9};  wd_b = {12'd0, nf}; end
           3'd2: begin ab = {v, 4'd10}; wd_b = {p1, p0}; end
           3'd3: begin ab = {v, 4'd11}; wd_b = {p3, p2}; end
-          default: begin ab = {v, 4'd12}; wd_b = {13'd0, rp}; end
+          3'd4: begin ab = {v, 4'd12}; wd_b = stream ? {13'd0, rp} : {9'd0, sidx, spred}; end
+          3'd5: begin ab = {v, 4'd13}; wd_b = {9'd0, aidx, pred}; end
+          3'd6: begin ab = {v, 4'd14}; wd_b = {apos, ablk}; end
+          default: begin ab = {v, 4'd15}; wd_b = {spos, sblk}; end
         endcase
       end
       S_IP1: begin opa = p0; opb = $signed(rq[15:0]);  tag_i = T_ACC0; end
@@ -323,7 +390,7 @@ module hx_mix #(
         k <= k + 4'd1;
         case (k)
           4'd1: begin base <= qb[18:0]; w16 <= qb[24]; st2 <= qb[25]; loop <= qb[26];
-                      stream <= qb[27]; lane <= qb[28]; end
+                      stream <= qb[27]; lane <= qb[28]; adpcm <= qb[29]; end
           4'd2: len    <= qb[18:0];
           4'd3: lstart <= qb[18:0];
           4'd4: step   <= qb[19:0];
@@ -334,7 +401,10 @@ module hx_mix #(
           4'd9: nf     <= qb[19:0];
           4'd10: begin p0 <= qb[15:0]; p1 <= qb[31:16]; end
           4'd11: begin p2 <= qb[15:0]; p3 <= qb[31:16]; end
-          4'd12: begin rp <= qb[18:0]; st <= S_PH; end
+          4'd12: begin rp <= qb[18:0]; spred <= qb[15:0]; sidx <= qb[22:16]; end
+          4'd13: begin pred <= qb[15:0]; aidx <= qb[22:16]; end
+          4'd14: begin ablk <= qb[18:0]; apos <= qb[31:19]; end
+          4'd15: begin sblk <= qb[18:0]; spos <= qb[31:19]; st <= S_PH; end
           default: ;
         endcase
       end
@@ -343,6 +413,7 @@ module hx_mix #(
         if (kon) begin
           active[v] <= 1'b1;
           frac <= 16'd0; nf <= 20'd0; ph <= 1'b0; rp <= 19'd0;
+          pred <= 16'sd0; aidx <= 7'd0; apos <= 13'd0; ablk <= base;
           p0 <= 16'sd0; p1 <= 16'sd0; p2 <= 16'sd0; p3 <= 16'sd0;
           n  <= 3'd3;
           st <= S_FA;
@@ -357,7 +428,12 @@ module hx_mix #(
         if (stream) begin
           is_head <= ~ph & ~past_end;
           if (ph | past_end) ph <= 1'b1;
-        end else if (loop & past_end) nf <= {1'b0, lstart};
+        end else if (loop & past_end) begin
+          nf <= {1'b0, lstart};
+          if (adpcm) begin                  // back to the loop start's decoder state
+            pred <= spred; aidx <= sidx; apos <= spos; ablk <= sblk;
+          end
+        end
         st <= S_FB;
       end
 
@@ -378,27 +454,65 @@ module hx_mix #(
           p0 <= p1; p1 <= p2; p2 <= p3; p3 <= 16'sd0;
           st <= S_FSH;
         end else begin
-          mx_addr <= fetch_addr;
+          if (adpcm & loop & (nf == {1'b0, lstart})) begin   // remember the loop start
+            spred <= pred; sidx <= aidx; spos <= apos; sblk <= ablk;
+          end
+          mx_addr <= ~adpcm ? fetch_addr
+                   : a_hdr  ? ablk
+                   : ablk + 19'd4 + {7'd0, a_j[12:1]};
           mx_req  <= 1'b1;
           st      <= S_FLO;
         end
       end
 
       S_FLO: if (mx_ack) begin
-        if (w16) begin
+        if (two_b) begin
           lo      <= mx_rdata;
           mx_addr <= mx_addr + 19'd1;
           st      <= S_FHI;
-        end else begin
+        end else if (adpcm) begin           // a byte of nibbles, low one first
           mx_req <= 1'b0;
-          p0 <= p1; p1 <= p2; p2 <= p3; p3 <= {mx_rdata, 8'd0};
+          nib    <= a_j[0] ? mx_rdata[7:4] : mx_rdata[3:0];
+          st     <= S_AD;
+        end else begin                      // 8-bit: unsigned, as WAV stores it
+          mx_req <= 1'b0;
+          p0 <= p1; p1 <= p2; p2 <= p3; p3 <= {mx_rdata ^ 8'h80, 8'd0};
           st <= S_FSH;
         end
       end
 
       S_FHI: if (mx_ack) begin
+        if (adpcm) begin                    // a block header: predictor, then index
+          pred    <= {mx_rdata, lo};
+          mx_addr <= mx_addr + 19'd1;
+          st      <= S_FIX;
+        end else begin
+          mx_req <= 1'b0;
+          p0 <= p1; p1 <= p2; p2 <= p3; p3 <= {mx_rdata, lo};
+          st <= S_FSH;
+        end
+      end
+
+      S_FIX: if (mx_ack) begin              // the header's step index, clamped
         mx_req <= 1'b0;
-        p0 <= p1; p1 <= p2; p2 <= p3; p3 <= {mx_rdata, lo};
+        aidx   <= (mx_rdata > 8'd88) ? 7'd88 : mx_rdata[6:0];
+        p0 <= p1; p1 <= p2; p2 <= p3; p3 <= pred;
+        apos <= a_wrap ? 13'd0 : apos_inc;
+        if (a_wrap) ablk <= ablk + {6'd0, ab_len};
+        st <= S_FSH;
+      end
+
+      S_AD: begin                           // one nibble: the difference first
+        diff_r <= a_diff;
+        st     <= S_AD2;
+      end
+
+      S_AD2: begin                          // then the sum, clamped
+        pred <= a_pred;
+        aidx <= a_idx;
+        p0 <= p1; p1 <= p2; p2 <= p3; p3 <= a_pred;
+        apos <= a_wrap ? 13'd0 : apos_inc;
+        if (a_wrap) ablk <= ablk + {6'd0, ab_len};
         st <= S_FSH;
       end
 
@@ -430,7 +544,7 @@ module hx_mix #(
       S_GR:  begin k <= 4'd0; st <= S_ST; end
       S_ST: begin
         k <= k + 4'd1;
-        if (k[2:0] == 3'd4) begin
+        if (k[2:0] == 3'd7) begin
           st <= S_NEXT;
           if (stream) begin if (lane) rd1 <= nf; else rd0 <= nf; end
         end

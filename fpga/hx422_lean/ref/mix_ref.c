@@ -23,8 +23,26 @@
  *    else if active: {c, frac} = frac + step.frac; fetch step.int + c
  *    a fetch: if loop and nf >= len, nf = loop start. Sample = 0 if nf >= len,
  *      else the byte(s) at base + (nf << (w16 + stereo)): 16-bit is
- *      {byte+1, byte}, 8-bit is {byte, $00}, both signed. Shift it in at p3;
- *      nf++.
+ *      {byte+1, byte}, signed; 8-bit is {byte ^ $80, $00} -- UNSIGNED, as a
+ *      WAV stores it (rev 0.30; signed before). Shift it in at p3; nf++.
+ *
+ *  IMA ADPCM voices (rev 0.30): W0 bit 29, mono only (bits 24/25 clear),
+ *  stored exactly as a WAV (format $11) holds its data chunk. W5[12:0] is
+ *  the block align B in bytes; a block is a 4-byte header (predictor,
+ *  signed 16-bit LE; step index; a reserved byte) and B - 4 bytes of
+ *  nibbles, low nibble first: 2B - 7 samples, the header's predictor being
+ *  the first. State: W13 = {index[22:16], predictor[15:0]}, W14 = {position
+ *  in the block[31:19], the block's address[18:0]}; keyon sets them to
+ *  {0, 0} and {0, base}. A sample at position 0 loads the header (index
+ *  clamped to 88) and is the predictor; any other decodes nibble
+ *  (pos - 1) of byte 4 + (pos - 1) / 2 the standard way:
+ *      diff = step/8 (+ step if n&4) (+ step/2 if n&2) (+ step/4 if n&1)
+ *      pred -= diff if n&8, else += diff; clamp to 16 bits
+ *      index += {-1,-1,-1,-1,2,4,6,8}[n&7]; clamp to 0..88
+ *  then pos++, and at 2B - 7, pos = 0 and the block address steps by B.
+ *  A loop can start at any sample: a looping voice saves W13/W14 to W12/W15
+ *  each time it is about to decode sample `loop start` (the first time is
+ *  the one that matters), and its loop jump restores them.
  *    if not loop and nf >= len + 3: the voice has ended -- inactive, no mix.
  *    t = frac >> 8; wa = ROM[t], wb = (t == 0) ? 0 : ROM[256 - t]
  *    v = (p0*wa.w0 + p1*wa.w1 + p2*wb.w1 + p3*wb.w0) >> 14
@@ -96,7 +114,53 @@ static int16_t fetch(uint32_t *c, uint32_t nf) {
     if (nf >= len) return 0;
     uint32_t a = (base + (nf << (w16 + st2))) & 0x7FFFF;
     if (w16) return (int16_t)(sram[a] | (sram[(a + 1) & 0x7FFFF] << 8));
-    return (int16_t)(sram[a] << 8);
+    return (int16_t)((sram[a] ^ 0x80) << 8);
+}
+
+/* ---- IMA ADPCM --------------------------------------------------------- */
+static const int16_t ima_step[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230,
+    253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+    1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+    3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442,
+    11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+    32767 };
+static const int ima_idx[8] = { -1, -1, -1, -1, 2, 4, 6, 8 };
+
+static void ima_nib(int32_t *pred, int *idx, int n) {
+    int32_t step = ima_step[*idx], diff = step >> 3;
+    if (n & 4) diff += step;
+    if (n & 2) diff += step >> 1;
+    if (n & 1) diff += step >> 2;
+    *pred += (n & 8) ? -diff : diff;
+    if (*pred > 32767) *pred = 32767;
+    if (*pred < -32768) *pred = -32768;
+    *idx += ima_idx[n & 7];
+    if (*idx < 0) *idx = 0;
+    if (*idx > 88) *idx = 88;
+}
+
+/* one sample of an ADPCM voice; state in c[13] / c[14] */
+static int16_t fetch_adpcm(uint32_t *c) {
+    uint32_t B = c[5] & 0x1FFF, spb = 2 * B - 7;
+    int32_t pred = (int16_t)c[13];
+    int idx = (c[13] >> 16) & 0x7F;
+    uint32_t pos = c[14] >> 19, blk = c[14] & 0x7FFFF;
+    if (pos == 0) {
+        pred = (int16_t)(sram[blk] | (sram[(blk + 1) & 0x7FFFF] << 8));
+        idx = sram[(blk + 2) & 0x7FFFF];
+        if (idx > 88) idx = 88;
+    } else {
+        uint32_t j = pos - 1;
+        uint8_t b = sram[(blk + 4 + (j >> 1)) & 0x7FFFF];
+        ima_nib(&pred, &idx, (j & 1) ? (b >> 4) : (b & 15));
+    }
+    pos++;
+    if (pos == spb) { pos = 0; blk = (blk + B) & 0x7FFFF; }
+    c[13] = (uint16_t)pred | ((uint32_t)idx << 16);
+    c[14] = blk | (pos << 19);
+    return (int16_t)pred;
 }
 
 /* a stream fetch: the head, else the guarded ring. Returns 0 on underrun. */
@@ -128,7 +192,7 @@ static void pass(int16_t *outl, int16_t *outr) {
         int n, keyon = (on >> v) & 1;
         if (!keyon && !((active >> v) & 1)) continue;
         uint32_t len = c[1] & 0x7FFFF, ls = c[2] & 0x7FFFF, step = c[3] & 0xFFFFF;
-        int loop = (c[0] >> 26) & 1, stream = (c[0] >> 27) & 1;
+        int loop = (c[0] >> 26) & 1, stream = (c[0] >> 27) & 1, adpcm = (c[0] >> 29) & 1;
         uint32_t frac = c[8] & 0xFFFF, nf = c[9] & 0xFFFFF;
         int ph = (c[8] >> 16) & 1;
         uint32_t rp = c[12] & 0x7FFFF;
@@ -136,6 +200,7 @@ static void pass(int16_t *outl, int16_t *outr) {
         if (keyon) {
             active |= 1u << v;
             frac = 0; nf = 0; ph = 0; rp = 0; memset(p, 0, sizeof p);
+            c[13] = 0; c[14] = c[0] & 0x7FFFF;
             n = 3;
         } else {
             frac += step & 0xFFFF;
@@ -150,8 +215,15 @@ static void pass(int16_t *outl, int16_t *outr) {
                 p[3] = smp;
                 continue;
             }
-            if (loop && nf >= len) nf = ls;
-            p[3] = fetch(c, nf);
+            if (loop && nf >= len) {
+                nf = ls;
+                if (adpcm) { c[13] = c[12]; c[14] = c[15]; }   /* the loop start's decoder state */
+            }
+            if (adpcm) {
+                if (loop && nf == ls) { c[12] = c[13]; c[15] = c[14]; }
+                p[3] = (nf >= len) ? 0 : fetch_adpcm(c);
+            } else
+                p[3] = fetch(c, nf);
             nf = (nf + 1) & 0xFFFFF;
         }
         if (!stream && !loop && nf >= len + 3) { active &= ~(1u << v); continue; }
@@ -165,7 +237,7 @@ static void pass(int16_t *outl, int16_t *outr) {
         mixr += (vv * gr) >> 8;
         c[8] = frac | ((uint32_t)ph << 16);
         c[9] = nf;
-        c[12] = rp;
+        if (stream) c[12] = rp;
         if (stream) lane_rd[(c[0] >> 28) & 1] = nf;
         c[10] = (uint16_t)p[0] | ((uint32_t)(uint16_t)p[1] << 16);
         c[11] = (uint16_t)p[2] | ((uint32_t)(uint16_t)p[3] << 16);
@@ -224,6 +296,36 @@ static void voice(int v, uint32_t base, int w16, int st2, int loop, uint32_t len
 static uint32_t rng = 12345;
 static uint32_t rnd(void) { rng = rng * 1103515245u + 12345u; return rng >> 8; }
 
+static double test_wave(int kind, int i) {
+    if (kind == 0) return sin(i * 0.087) * 30000 * exp(-i / 2500.0) + sin(i * 0.31) * 2000;
+    if (kind == 2) return sin(i * 0.4) * 3;          /* near silence: the index sits at 0 */
+    if (i < 1200) return sin(i * 0.05) * 9000;
+    return ((i / 40) & 1) ? 32000 : -32000;          /* a square: big steps, then none */
+}
+
+static void ima_encode(uint32_t at, uint32_t B, int n, int kind) {
+    int spb = 2 * B - 7, idx = 0;
+    int32_t pred = 0;
+    for (int s0 = 0; s0 < n; s0 += spb) {
+        uint32_t blk = at + (uint32_t)(s0 / spb) * B;
+        pred = (int32_t)round(test_wave(kind, s0));
+        sram[blk] = (uint8_t)pred; sram[blk + 1] = (uint8_t)(pred >> 8);
+        sram[blk + 2] = (uint8_t)idx; sram[blk + 3] = 0;
+        for (int j = 0; j < spb - 1; j++) {
+            int32_t want = (int32_t)round(test_wave(kind, s0 + 1 + j)), d = want - pred;
+            int32_t step = ima_step[idx];
+            int nib = 0;
+            if (d < 0) { nib = 8; d = -d; }
+            if (d >= step) { nib |= 4; d -= step; }
+            if (d >= step / 2) { nib |= 2; d -= step / 2; }
+            if (d >= step / 4) { nib |= 1; }
+            ima_nib(&pred, &idx, nib);
+            uint8_t *b = &sram[blk + 4 + (j >> 1)];
+            *b = (j & 1) ? (uint8_t)((*b & 0x0F) | (nib << 4)) : (uint8_t)((*b & 0xF0) | nib);
+        }
+    }
+}
+
 static void fill_audio(void) {
     /* $00000: 16-bit sine-ish ramp table; $08000: 8-bit noise-ish;
      * $10000: 16-bit stereo interleaved; the rest pseudo-random */
@@ -252,6 +354,18 @@ static void fill_audio(void) {
     memcpy(&sram[0x15000], &sram[0x16000], 300 * 4);
     memset(&sram[0x14000], 0xA5, 512 * 4);           /* stale ring: must never be heard */
     memset(&sram[0x1C000], 0x5A, 1024 * 2);
+    /* scene 4: IMA ADPCM, encoded here the standard way. A: block align 256
+     * (505 samples), 3000 samples of a decaying 600-ish Hz tone at $1D000.
+     * B: block align 512 (1017 samples), 2100 samples that end in a square
+     * wave, to drive the step index to both of its clamps, at $1E000; its
+     * second block's header carries index 100, which must clamp to 88. */
+    ima_encode(0x1D000, 256, 3000, 0);
+    ima_encode(0x1E000, 512, 2100, 1);
+    sram[0x1E000 + 512 + 2] = 100;
+    sram[0x1E000 + 512 + 4] = 0x00;    /* its first four nibbles lower the index (87, 86, ... */
+    sram[0x1E000 + 512 + 5] = 0x00;    /* ... not 88, 87, ...) with small steps up, off the rails */
+    ima_encode(0x1F000, 256, 1000, 2);  /* C: near silence, to hold the index at its 0 clamp */
+    for (int i = 0; i < 300; i++) sram[0x1F800 + i] = (uint8_t)(128 + 100 * sin(i * 0.21));   /* 8-bit unsigned */
     /* the extremes, so saturation and the interpolator's overshoot get exercised */
     for (int i = 0; i < 64; i++) {
         int16_t s = (i & 1) ? 32767 : -32768;
@@ -334,6 +448,34 @@ static void scene_writes(int scene, int f) {
         if (f == 150) arm[0].stalled = 1;                  /* the card stalls ... */
         if (f == 330) arm[0].stalled = 0;                  /* ... and comes back */
         arm_service();
+        return;
+    }
+    if (scene == 4) {                 /* IMA ADPCM and unsigned 8-bit */
+        if (f == 0) {
+            reg(0xA, 0x00); reg(0xB, 0x01);
+            /* A: 3.0x, 900 samples looping from 700 (mid-block 1): loops at
+             * about frame 300, then every ~67 frames, restoring the snapshot */
+            voice(0, 0x1D000, 0, 0, 1, 900, 700, 0x30000, 200, 200);
+            cfgw(0, 0, 0x1D000 | (1u << 26) | (1u << 29)); cfgw(0, 5, 256);
+            /* A again at 3.6x, 1400 samples looping from 1: blocks crossed
+             * mid-pass, and a loop near frame 389 */
+            voice(1, 0x1D000, 0, 0, 1, 1400, 1, 0x39999, 120, 40);
+            cfgw(1, 0, 0x1D000 | (1u << 26) | (1u << 29)); cfgw(1, 5, 256);
+            /* B: 4.0x, 1500 samples, plays once and ends near frame 376: the
+             * corrupt header at 1017 (index 100 -> 88) and the square's clamps */
+            voice(2, 0x1E000, 0, 0, 0, 1500, 0, 0x40000, 60, 180);
+            cfgw(2, 0, 0x1E000 | (1u << 29)); cfgw(2, 5, 512);
+            /* 8-bit unsigned, looping */
+            voice(3, 0x1F800, 0, 0, 1, 300, 30, 0x0C000, 150, 150);
+            /* C: near silence at 2.5x, looping whole */
+            voice(4, 0x1F000, 0, 0, 1, 1000, 0, 0x28000, 511, 511);
+            cfgw(4, 0, 0x1F000 | (1u << 26) | (1u << 29)); cfgw(4, 5, 256);
+            /* stale decoder state that keyon must clear */
+            cfgw(0, 13, 0x0050ABCD); cfgw(0, 14, 0x12345678);
+            keyon(0x001F);
+        }
+        if (f == 250) keyon(0x0002);                       /* retrigger mid-decode */
+        if (f == 300) cfgw(1, 3, 0x14000);                 /* bend */
         return;
     }
     if (scene == 1) {                 /* one voice, step 1.0: output is the samples */
