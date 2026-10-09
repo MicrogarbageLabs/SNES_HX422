@@ -102,7 +102,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd27;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd28;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -111,6 +111,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd27;   // 0.9 cycle stealing (failed on har
                                             // 0.25 SNES window writes go through the write FIFO, not the pins
                                             // 0.26 window writes captured mid-strobe, not at SNES_WR_end
                                             // 0.27 no SNES window on Bus 2 at all; a checksum engine instead
+                                            // 0.28 the T5 copy engine, scratch and staging removed
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -338,13 +339,9 @@ wire MCU_HIT    = MCU_WR_HIT | MCU_RD_HIT;
 
 // PSRAM address mux (stock MK3 wiring): SD DMA > MCU slot > SNES. The two
 // chips interleave on address bit 1 (ROM_ADDR22 picks the chip).
-// Priority: SD DMA, then the copy engine, then an MCU slot, then the SNES.
-wire ROM_ADDR0  = SD_DMA_TO_ROM ? MCU_ADDR[0]    : ENG_ACTIVE ? 1'b0
-                : MCU_HIT ? ROM_ADDRr[0]    : MAPPED_ADDR[0];
-wire ROM_ADDR22 = SD_DMA_TO_ROM ? MCU_ADDR[1]    : ENG_ACTIVE ? ENG_ADDR[1]
-                : MCU_HIT ? ROM_ADDRr[1]    : MAPPED_ADDR[1];
-assign ROM_ADDR = SD_DMA_TO_ROM ? MCU_ADDR[23:2] : ENG_ACTIVE ? ENG_ADDR[23:2]
-                : MCU_HIT ? ROM_ADDRr[23:2] : MAPPED_ADDR[23:2];
+wire ROM_ADDR0  = SD_DMA_TO_ROM ? MCU_ADDR[0]    : MCU_HIT ? ROM_ADDRr[0]    : MAPPED_ADDR[0];
+wire ROM_ADDR22 = SD_DMA_TO_ROM ? MCU_ADDR[1]    : MCU_HIT ? ROM_ADDRr[1]    : MAPPED_ADDR[1];
+assign ROM_ADDR = SD_DMA_TO_ROM ? MCU_ADDR[23:2] : MCU_HIT ? ROM_ADDRr[23:2] : MAPPED_ADDR[23:2];
 
 reg free_strobe = 0;
 always @(posedge CLK2) begin
@@ -352,14 +349,6 @@ always @(posedge CLK2) begin
   if (SNES_cycle_start) free_strobe <= ~ROM_HIT;
 end
 wire free_slot = (SNES_cycle_end | free_strobe) & ~SD_DMA_TO_ROM;
-
-// Declared here because the MCU slot machine below has to see the engine:
-// the two share the same free slots, and the MCU keeps priority (T6).
-wire ENG_ACTIVE;
-wire ENG_ABORTS;
-reg  ENG_ABORTS_d = 1'b0;
-always @(posedge CLK2) ENG_ABORTS_d <= ENG_ABORTS;
-wire ENG_ABORT_PULSE = ENG_ABORTS ^ ENG_ABORTS_d;
 
 // SNES "dead" (held in reset, no CPU clock): let the MCU use every slot
 reg [17:0] SNES_DEAD_CNTr = 0;
@@ -395,7 +384,7 @@ always @(posedge CLK2) begin
   case (STATE)
     ST_IDLE: begin
       STATE <= ST_IDLE;
-      if ((free_slot | SNES_DEADr) & ~ENG_ACTIVE) begin
+      if (free_slot | SNES_DEADr) begin
         if (MCU_RD_PENDr) begin
           STATE <= ST_MCU_RD_ADDR;
           ST_MEM_DELAYr <= ROM_CYCLE_LEN;
@@ -427,10 +416,7 @@ end
 assign ROM_1CE  = ROM_ADDR22;
 assign ROM_2CE  = ~ROM_ADDR22;
 assign ROM_ZZ   = 1'b1;
-// Always on, as stock has it, except while the engine drives the bus for
-// a write: otherwise the chip drives its output into the FPGA's data for
-// the setup and hold cycles either side of the write strobe.
-assign ROM_OE   = ENG_DRIVE;
+assign ROM_OE   = 1'b0;          // always on, as stock has it
 
 reg MCU_WRITE_1; always @(posedge CLK2) MCU_WRITE_1 <= MCU_WRITE;
 
@@ -443,91 +429,21 @@ wire [7:0] ROM_DOUT = SD_DMA_TO_ROM ? MCU_DOUT
 wire ROM_DRIVE = SD_DMA_TO_ROM ? ~MCU_WRITE_1
                : (SNES_WR_ROM | MCU_WR_HIT);
 
-// The engine writes whole 16-bit words, so it drives both lanes at once.
-// Gated on the SD DMA too: the engine takes a cycle to abort, and without
-// this it would drive the data bus against the DMA for that cycle.
-wire ENG_DRIVE = ENG_ACTIVE & ENG_WE & ~SD_DMA_TO_ROM;
-assign ROM_DATA[7:0]  = ENG_DRIVE ? ENG_ROM_DOUT[7:0]
-                      : (ROM_ADDR0 & ROM_DRIVE)  ? ROM_DOUT : 8'bZ;
-assign ROM_DATA[15:8] = ENG_DRIVE ? ENG_ROM_DOUT[15:8]
-                      : (~ROM_ADDR0 & ROM_DRIVE) ? ROM_DOUT : 8'bZ;
+assign ROM_DATA[7:0]  = (ROM_ADDR0 & ROM_DRIVE)  ? ROM_DOUT : 8'bZ;
+assign ROM_DATA[15:8] = (~ROM_ADDR0 & ROM_DRIVE) ? ROM_DOUT : 8'bZ;
 
 assign ROM_WE = SD_DMA_TO_ROM ? MCU_WRITE
-              : ENG_ACTIVE ? ENG_ROM_WE_N
               : (ROM_HIT & IS_WRITABLE & SNES_CPU_CLK) ? SNES_WRITE
               : MCU_WE_HIT ? 1'b0
               : 1'b1;
 
-// Byte lanes: one for a byte access, both for the engine's words.
-assign ROM_BHE = ENG_ACTIVE ? 1'b0 : ROM_ADDR0;
-assign ROM_BLE = ENG_ACTIVE ? 1'b0 : ~ROM_ADDR0;
+// Byte lanes: one for a byte access.
+assign ROM_BHE = ROM_ADDR0;
+assign ROM_BLE = ~ROM_ADDR0;
 
-// ---- copy engine, scratch and staging (T5) ---------------------------------
-wire        SCRATCH_HIT, STAGE_HIT, EREG_HIT, ENG_BUSY;
-wire  [7:0] eng_dout;
-wire        ENG_REQ, ENG_WE;
-wire [23:0] ENG_ADDR;
-wire [15:0] ENG_WDATA;
-wire [15:0] ENG_RDATA_W;
-wire        ENG_ACK_W;
-wire        ENG_HIT = SCRATCH_HIT | STAGE_HIT | EREG_HIT;
-
-hx_engine eng (
-  .clk(CLK2),
-  .addr_q(ADDR_q),
-  .addr_low(SNES_ADDR[15:0]),
-  .rd_start(SNES_RD_start),
-  .wr_end(SNES_WR_end),
-  .din(SNES_DATA),
-  .scratch_hit(SCRATCH_HIT),
-  .stage_hit(STAGE_HIT),
-  .ereg_hit(EREG_HIT),
-  .dout(eng_dout),
-  .psram_req(ENG_REQ),
-  .psram_we(ENG_WE),
-  .psram_addr(ENG_ADDR),
-  .psram_wdata(ENG_WDATA),
-  .psram_rdata(ENG_RDATA_W),
-  .psram_ack(ENG_ACK_W),
-  .psram_abort(ENG_ABORT_PULSE),
-  .busy(ENG_BUSY)
-);
-
-// The engine's PSRAM accesses: its own module, so the handshake, the byte
-// lanes and the cycle timing can be simulated (tb/hx_eng_psram_tb.v).
-wire [15:0] ENG_ROM_DOUT;
-wire        ENG_ROM_WE_N;
-
-// T6, as the plan has it: the engine is RELEASE-gated. It takes the bus
-// whenever it has work, exactly as the SD DMA does, and the game only
-// starts a job with the 65816 parked off PSRAM (the release stub can now
-// start one itself, so a copy and a card read overlap). What it must not
-// do is corrupt the SNES, and that is handled by abort-and-retry against
-// SD_DMA_TO_ROM rather than by cycle stealing.
-//
-// Cycle stealing was tried and does not work on this cart: at rev 0.7
-// (cycle ends plus whole free cycles), 0.8 (whole free cycles only) and
-// 0.9 (cycle ends only, the window stock uses for MSU streaming), a
-// SINGLE engine access while the 65816 executed from PSRAM killed it --
-// measured with the access counters, which had not moved when the CPU
-// died. Left out rather than left half-working.
-wire ENG_SLOT = 1'b1;
-
-hx_eng_psram #(.CYCLE_LEN(ROM_CYCLE_LEN)) eng_psram (
-  .clk(CLK2),
-  .slot(ENG_SLOT),
-  .blocked(SD_DMA_TO_ROM),
-  .aborts_o(ENG_ABORTS),
-  .req(ENG_REQ),
-  .we(ENG_WE),
-  .wdata(ENG_WDATA),
-  .rdata(ENG_RDATA_W),
-  .ack(ENG_ACK_W),
-  .active(ENG_ACTIVE),
-  .rom_data_in(ROM_DATA),
-  .rom_data_out(ENG_ROM_DOUT),
-  .rom_we_n(ENG_ROM_WE_N)
-);
+// ---- (the T5 copy engine, scratch and staging were removed at rev 0.28: a
+// traditional game DMAs from PSRAM in vblank, and the second bus does the
+// audio. hx_engine.v / hx_eng_psram.v are in git history, tag leancore-base.)
 
 // ---- system block (T4): ISR/vector BRAM, armed intercept, tick counter ------
 wire       SYS_HIT, VEC_HIT, SYS_ARMED;
@@ -628,7 +544,6 @@ hx_dac dac (
 assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
                                : CMD_HIT ? snescmd_dout
                                : (SYS_HIT | VEC_HIT) ? sys_dout
-                               : ENG_HIT ? eng_dout
                                : SR2_REG_HIT ? sr2_dout
                                : MIX_HIT ? mix_dout
                                : (ROM_ADDR0 ? ROM_DATA[7:0] : ROM_DATA[15:8]))
@@ -636,7 +551,7 @@ assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
 
 // transceiver enable (active low): on for cartridge accesses and our
 // register windows, off otherwise so we never fight WRAM or the PPU
-assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | ENG_HIT | SR2_REG_HIT | MIX_HIT) & ReadOrWrite_r) ? 1'b0
+assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | SR2_REG_HIT | MIX_HIT) & ReadOrWrite_r) ? 1'b0
                        : (SNES_ROMSEL | (SNES_READ & SNES_WRITE));
 // direction: 1 = FPGA -> SNES, only while the SNES reads
 assign SNES_DATABUS_DIR = ~SNES_READ;

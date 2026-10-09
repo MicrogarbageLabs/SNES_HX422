@@ -338,12 +338,14 @@ engine/staging (371 LE, 10 M9K) and the G0 self-test.
 Trim candidates if a Spartan fit needs them:
 - the pass-length/overrun instruments (~50 LE);
 - the keyon latch `on_l` (~20);
-- the self-test (~250);
-- the T5 engine (371 LE, 10 M9K).
+- the self-test (~250).
 
-- **The T5 copy engine, scratch and 8 KB staging** (~400 LE, 10 M9K) aren't needed by this core.
-  A traditional game DMAs from PSRAM in vblank like any other cart. They stay in the tree as an
-  accelerator-tier option.
+**Removed at rev 0.28: the T5 copy engine, its 2 KB scratch and 8 KB staging.** A traditional game
+DMAs from PSRAM in vblank like any other cart, so this core never needed them. The core went from
+4,612 to **4,194 LE** and from 114,688 to **32,768 memory bits** (10 M9K freed), setup slack
++1.62 ns. `hx_engine.v` and `hx_eng_psram.v` are in git history (tag `leancore-base`) if an
+accelerator tier wants them back. The runtime's `hx_copy`/`hx_fill`/`hx_engine_*` calls stay in
+`hxrt` but do nothing useful on 0.28; the T5 and T6 test ROMs refuse to run on it.
 - **On the Spartan, that leaves ~13 RAMB16 and ~4,500 LUTs** for accelerators. Timing at 96 MHz on
   -4 is the real risk: register every RAM output, and never put one in a one-cycle decision
   (T8's lessons, which matter twice as much there).

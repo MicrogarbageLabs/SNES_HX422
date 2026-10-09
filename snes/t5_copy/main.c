@@ -130,8 +130,8 @@ int main(void) {
     tm_setup();
     tm_print(1, 1, "T5 BUILD");
     tm_print(10, 1, HX_BUILD);
-    if (!hx_sig_ok || hx_core_rev < 6) {
-        tm_print(1, 3, "NEEDS LEAN CORE 0 6 STOPPED");
+    if (!hx_sig_ok || hx_core_rev < 6 || hx_core_rev >= 28) {
+        tm_print(1, 3, "NEEDS CORE 0 6-0 27 COPY ENGINE");
         tm_print(1, 4, "CORE REV");
         tm_dec2(10, 4, hx_core_rev);
         tm_screen_on();

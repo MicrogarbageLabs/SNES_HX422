@@ -23,7 +23,6 @@ file_for() {
 
 srcs_for() {
   case $1 in
-    eng_psram) echo "../hx_engine.v ../hx_eng_psram.v" ;;
     sram2)     echo "../hx_sram2.v sram_model.v" ;;
     mix)       echo "../hx_mix.v ../hx_sram2.v sram_model.v" ;;
     mcu)       echo "../mcu_cmd.v ../clk_test.v" ;;
@@ -42,7 +41,7 @@ mkdir -p mix_s1 mix_s2
 mkdir -p mix_s3
 ./mix_ref scene 3 mix_s3
 
-for m in sys engine eng_psram sram2 mix dac mcu; do
+for m in sys sram2 mix dac mcu; do
   iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
   vvp -n "hx_${m}_sim" | grep -E "^(PASS|FAIL)"
   vvp -n "hx_${m}_sim" | grep -q "^PASS" || { echo "TB FAIL: hx_$m"; exit 1; }
@@ -80,18 +79,7 @@ mutant sys "prescaler off by one"       "s/presc == 7'd95/presc == 7'd94/"
 mutant sys "tick bytes read live"       's/dout = snap\[/dout = ticks[/'
 mutant sys "reset does not disarm"      "s/      armed <= 1'b0;\$/      armed <= armed;/"
 mutant sys "flag lost if the clock died first (the rev 0.3 cart bug)" "s/if (armed) armed_at_reset <= 1'b1;/armed_at_reset <= armed;/"
-mutant engine "engine steps one byte, not two"  "s#cur_src <= cur_src + 24.d2;#cur_src <= cur_src + 24'd1;#"
-mutant engine "engine stops one word early"     "s#if (rem <= 17.d2)#if (rem <= 17'd4)#"
-mutant engine "scratch offset ignores the half" "s#{~addr_low\[10\], addr_low\[9:0\]}#{addr_low\[10\], addr_low\[9:0\]}#"
-mutant engine "fill writes only the low byte"   "s#word    <= {r_fill, r_fill};#word    <= {8'd0, r_fill};#"
-mutant engine "staging decode ignores the bank" "s#(addr_q\[21:16\] == 6.h30) & ##"
-mutant eng_psram "write strobe covers the whole access (the T5 cart bug)" "s#(delay != CYCLE_LEN) & (delay != 4.d0)#1'b1#"
-mutant eng_psram "write lanes not swapped" "s#assign rom_data_out = {wdata\[7:0\], wdata\[15:8\]};#assign rom_data_out = wdata;#"
-mutant eng_psram "read lanes not swapped"  "s#{rom_data_in\[7:0\], rom_data_in\[15:8\]}#rom_data_in#"
 # T6: the arbiter
-mutant eng_psram "starts without waiting for a free slot"  "s#req & slot & ~blocked#req \& ~blocked#"
-mutant eng_psram "ignores the SD DMA seizing the bus"      "s#E_RUN:  if (blocked)#E_RUN:  if (1'b0)#"
-mutant eng_psram "acks an access the SD DMA interrupted"   "s#aborts_o <= ~aborts_o;#ack <= 1'b1;#"
 # G0: the second bus
 mutant sram2 "hash ignores A15-A8, so a stuck A9 aliases unseen"  's#a19\[7:0\] ^ a19\[15:8\] ^#a19[7:0] ^#'
 mutant sram2 "WE falls with the address (no setup)"               "s#we_n_r <= 1'b1;                       // clock 0#we_n_r <= 1'b0;                       // clock 0#"

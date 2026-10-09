@@ -106,7 +106,8 @@ extern u32 hx_vblank_ticks;           /* the count at the latest vblank */
 
 u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for ms */
 
-/* ---- copy engine, scratch and staging (T5, core rev 0.5+) ----
+/* ---- copy engine, scratch and staging (T5, core rev 0.5 to 0.27; the
+ *      lean-audio core removed them at 0.28, where these calls do nothing) ----
  *  Spaces: PSRAM, the 2 KB scratch, and the 8 KB staging window. PSRAM
  *  addresses and lengths round down to even; the two blocks are byte
  *  addressed. Both calls block until the engine is done, and a job that
