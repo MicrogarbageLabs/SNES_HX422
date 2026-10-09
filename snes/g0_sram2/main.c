@@ -137,8 +137,8 @@ int main(void) {
     tm_setup();
     tm_print(1, 1, "G0 BUILD");
     tm_print(10, 1, HX_BUILD);
-    if (!hx_sig_ok || hx_core_rev < 20) {
-        tm_print(1, 3, "NEEDS LEAN CORE 0 20 STOPPED");
+    if (!hx_sig_ok || hx_core_rev < 20 || hx_core_rev > 26) {
+        tm_print(1, 3, "NEEDS CORE 0 20-0 26 WINDOW");
         tm_print(1, 4, "CORE REV");
         tm_dec2(10, 4, hx_core_rev);
         tm_screen_on();

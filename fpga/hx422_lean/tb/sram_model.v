@@ -7,7 +7,8 @@
 // Timing (assumed, a typical 45 ns async SRAM plus ~8 ns of pads and board):
 //   read: data valid TAA after the address reaches the pins and TOE after OE
 //   write: WE low >= TWP; address settled TAS before WE falls and unchanged
-//          until after it rises; data settled TDW before WE rises
+//          until after it rises; data settled TDW before WE rises and still
+//          driven after it (releasing it on the same edge is a race)
 // With those, L = 6 is the shortest access that works. The cart measured 4
 // (G0), so this model is deliberately pessimistic.
 
@@ -44,7 +45,7 @@ module sram_model (
     ok = (t_rise - t_wf >= TWP)           // pulse wide enough
        & (t_addr <= t_wf - TAS)           // address settled before the fall, unchanged since
        & (t_data <= t_rise - TDW)         // data settled before the rise, unchanged since
-       & (d_drive | (t_und >= t_rise));   // the FPGA drove the data up to the rise
+       & (d_drive | (t_und > t_rise));    // the FPGA still drove the data after the rise
     if (!ok) begin
       violations = violations + 1;
       if (violations <= 3) $display("model: write violation at %0t: pulse %0t addr-settle %0t data-settle %0t drive %b und %0t", $realtime, t_rise - t_wf, t_wf - t_addr, t_rise - t_data, d_drive, t_und);

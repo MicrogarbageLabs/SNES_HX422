@@ -26,7 +26,9 @@
  *            Clean here: the pops are in the ring's data (see R).
  *    R       VERIFY THE RING: stop playback and refills, read the same part
  *            of g3song.wav again with LOAD2 into spare space ($40000), and
- *            compare it with the ring byte for byte through the window.
+ *            compare it with the ring: the core's checksum engine sums each
+ *            2 KB chunk of both, and a chunk that differs is compared
+ *            byte by byte (core 0.27: the 65816 has no window).
  *            Tells whether the skipping is wrong data in the ring. Use it
  *            within ~20 s of a restart (the frame index wraps at 2^20).
  *            Rows 9, 14 and 19: see verify_ring(). It also checks
@@ -58,6 +60,7 @@
 
 #include "hx422.h"
 #include "build_id.h"
+#include "b2sum.h"
 
 #define REG_INIDISP   (*(volatile u8 *)0x002100)
 #define SR2_LEN       (*(volatile u8 *)0x003C72)
@@ -100,7 +103,6 @@
 #define K_SELECT 0x2000
 #define K_L      0x0020
 #define K_R      0x0010
-#define SR2_PAGE (*(volatile u8 *)0x003C73)
 #define SONG_FRAMES 264600UL          /* 6 s */
 #define LOOP_FRAMES 88200UL           /* the loop starts 2 s in */
 #define CHECK_BASE  0x40000UL         /* spare second-bus space for the copy */
@@ -251,11 +253,8 @@ static u32 file_frame(u32 f) {
     return f + LOOP_FRAMES;
 }
 
-static volatile u8 *win;               /* $3F:6000, assigned in main (816-tcc) */
-static u8 win_byte(u32 a) {
-    SR2_PAGE = (u8)(a >> 13);
-    return win[(u16)(a & 0x1FFFUL)];
-}
+/* core 0.27: no window -- single bytes come from the checksum engine */
+static u8 win_byte(u32 a) { return b2_byte(a); }
 
 /* the check's reference reads: LOAD2's BUFFERED mode (+20 bit 0), the same
  * f_read + SPI burst the streams use, so the reference never goes through
@@ -304,6 +303,7 @@ static u16 chunk_bad(u32 f) {
     load2_to(data_off + g * 4UL, CHECK_BASE, n * 4UL);
     if (n < 512UL) load2_to(data_off + LOOP_FRAMES * 4UL, CHECK_BASE + n * 4UL, (512UL - n) * 4UL);
     ring_a = RING_BASE + ((f & 16383UL) * 4UL);
+    if (b2_same(ring_a, CHECK_BASE, 2048UL)) return 0;   /* sums agree: skip */
     for (k = 0; k < 2048UL; k++) {
         if (win_byte(ring_a + k) != win_byte(CHECK_BASE + k)) {
             if (!first_k_set) {
@@ -383,13 +383,12 @@ int main(void) {
     u32 wr, rd;
 
     blk = (volatile u8 *)0x002B00UL;
-    win = (volatile u8 *)0x3F6000UL;
 
     tm_setup();
     tm_print(1, 1, "G3 BUILD");
     tm_print(10, 1, HX_BUILD);
-    if (!hx_sig_ok || hx_core_rev < 23) {
-        tm_print(1, 3, "NEEDS LEAN CORE 0 23 STOPPED");
+    if (!hx_sig_ok || hx_core_rev < 27) {
+        tm_print(1, 3, "NEEDS LEAN CORE 0 27 STOPPED");
         tm_print(1, 4, "CORE REV");
         tm_dec2(10, 4, hx_core_rev);
         tm_screen_on();

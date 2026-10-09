@@ -27,9 +27,10 @@
 //  Writes: allowed for P >= 0x080000. The low 512 KB is the code region and
 //  read-only from the SNES (the MCU can still load it).
 //
-//  Bus 2 (rev 0.20, lean-audio G0): the 512 KB 8-bit SRAM, through
-//  hx_sram2.v -- an 8 KB paged window at $3F:6000-7FFF and a self-test at
-//  $3C70-$3C7F. Stock left these pins undriven.
+//  Bus 2 (lean-audio): the 512 KB 8-bit SRAM, through hx_sram2.v. The 65816
+//  never sees it (rev 0.27 removed the window); the SD DMA, the ARM's SPI
+//  bursts, the mixer, a self-test and a checksum engine share it. Stock left
+//  these pins undriven.
 //
 //  Signature: $2800-$2807 (banks $00-$3F/$80-$BF) read
 //      'H' 'X' '4' '2' '2' <rev major> <rev minor> $A5
@@ -101,13 +102,15 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd25;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd27;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
                                             // 0.23 stream voices: head -> guarded ring, two lanes, SPI $C4/$C8 (G3)
                                             // 0.24 SPI $CC burst writes to Bus 2: streams no longer use SD DMA
                                             // 0.25 SNES window writes go through the write FIFO, not the pins
+                                            // 0.26 window writes captured mid-strobe, not at SNES_WR_end
+                                            // 0.27 no SNES window on Bus 2 at all; a checksum engine instead
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -545,7 +548,7 @@ hx_sys sys (
 );
 
 // ---- Bus 2 SRAM (G0): window + self-test --------------------------------------
-wire       SR2_WIN_HIT, SR2_REG_HIT;
+wire       SR2_REG_HIT;
 wire [7:0] sr2_dout;
 wire [7:0] SR2_DOUT;
 wire       SR2_DRIVE;
@@ -558,9 +561,6 @@ hx_sram2 sram2 (
   .addr_q(ADDR_q),
   .wr_end(SNES_WR_end),
   .din(SNES_DATA),
-  .snes_write_n(SNES_WRITE),
-  .snes_cpu_clk(SNES_CPU_CLK),
-  .win_hit(SR2_WIN_HIT),
   .reg_hit(SR2_REG_HIT),
   .dout(sr2_dout),
   .sd_active(SD_DMA_TO_SR2),
@@ -629,7 +629,6 @@ assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
                                : CMD_HIT ? snescmd_dout
                                : (SYS_HIT | VEC_HIT) ? sys_dout
                                : ENG_HIT ? eng_dout
-                               : SR2_WIN_HIT ? RAM_DATA
                                : SR2_REG_HIT ? sr2_dout
                                : MIX_HIT ? mix_dout
                                : (ROM_ADDR0 ? ROM_DATA[7:0] : ROM_DATA[15:8]))
@@ -637,7 +636,7 @@ assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
 
 // transceiver enable (active low): on for cartridge accesses and our
 // register windows, off otherwise so we never fight WRAM or the PPU
-assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | ENG_HIT | SR2_WIN_HIT | SR2_REG_HIT | MIX_HIT) & ReadOrWrite_r) ? 1'b0
+assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | ENG_HIT | SR2_REG_HIT | MIX_HIT) & ReadOrWrite_r) ? 1'b0
                        : (SNES_ROMSEL | (SNES_READ & SNES_WRITE));
 // direction: 1 = FPGA -> SNES, only while the SNES reads
 assign SNES_DATABUS_DIR = ~SNES_READ;

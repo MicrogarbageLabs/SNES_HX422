@@ -100,12 +100,12 @@ mutant sram2 "every access one clock short"                       "s#wire       
 mutant sram2 "later mismatches overwrite the first"              "s#if (!f_fail) begin#if (1'b1) begin#"
 mutant sram2 "verify-only still writes"                           "s#st   <= r_mode\[3\] ? S_READ : S_WRITE;#st   <= S_WRITE;#"
 mutant sram2 "LFSR not restarted for the read pass"               "/st   <= S_READ;/{n;s#lfsr <= seed_ok;#lfsr <= lfsr;#}"
-mutant sram2 "window ignores the page register"                   "s#{r_page, addr_q\[12:0\]}#{6'd0, addr_q[12:0]}#"
-mutant sram2 "window decode ignores the bank"                     "s#(addr_q\[21:16\] == 6'h3F) \& ##"
-mutant sram2 "SD FIFO stores the window address"                  "s#push_word = sd_byte ? {sd_addr, sd_data}#push_word = sd_byte ? {r_page, addr_q[12:0], sd_data}#"
+mutant sram2 "SD bytes queued with the MCU burst address"      "s#push_word = sd_byte ? {sd_addr, sd_data}#push_word = sd_byte ? {mw_addr, sd_data}#"
+mutant sram2 "checksum s2 adds the old s1"                      "s#ck_s2   <= ck_s2 + ck_s1n;#ck_s2   <= ck_s2 + ck_s1;#"
+mutant sram2 "checksum stops one byte early"                    "s#if (ck_left == 24'd1) ck_run <= 1'b0;#if (ck_left == 24'd2) ck_run <= 1'b0;#"
+mutant sram2 "checksum reads one address over and over"         "s#ck_a    <= ck_a + 19'd1;##"
 mutant sram2 "an SD grant reads instead of writing"               "s#x_we   <= 1'b1;#x_we   <= 1'b0;#"
 mutant sram2 "SD byte caught as the strobe falls, before its low nibble" "s#sd_active \& sd_we_n \& ~sd_we_q#sd_active \& ~sd_we_n \& sd_we_q#"
-mutant sram2 "a window write is never queued"                     "s#wire       sw_push = sw_pend \& ~(sd_byte | mw_we);#wire       sw_push = 1'b0;#"
 mutant sram2 "mixer ack carries a stale byte"                    "s#mx_ack <= 1'b1; mx_rdata <= ram_din;#mx_ack <= 1'b1;#"
 
 # G2: the serial mixer, co-simulated against ref/mix_ref.c (scene 2)
@@ -145,7 +145,7 @@ mutant mcu "the read-back tears: middle byte read live"  "s#MCU_DATA_IN_BUF <= S
 
 # G3: SPI $CC bursts -- the ARM's buffered stream writes
 mutant mcu   "a burst writes every byte to the same address"   "s#MW_NEXT <= MW_NEXT + 19'd1;##"
-mutant sram2 "an MCU burst byte is never queued"               "s#wire       sd_push = sd_byte | mw_we | sw_push;#wire       sd_push = sd_byte | sw_push;#"
+mutant sram2 "an MCU burst byte is never queued"               "s#wire       sd_push = sd_byte | mw_we;#wire       sd_push = sd_byte;#"
 
 rm -rf "$T"
 [ "$bad" -eq 0 ] && echo "TB PASS: directed tests + negative controls" || { echo "TB FAIL"; exit 1; }

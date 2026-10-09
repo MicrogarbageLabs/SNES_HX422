@@ -48,8 +48,7 @@ module hx_mix_tb;
 
   hx_sram2 bus (
     .clk(clk), .addr_q(addr), .wr_end(wr_end), .din(din),
-    .snes_write_n(1'b1), .snes_cpu_clk(1'b0),
-    .win_hit(w_hit), .reg_hit(s_hit), .dout(s_dout),
+    .reg_hit(s_hit), .dout(s_dout),
     .sd_active(1'b0), .sd_addr(19'd0), .sd_data(8'd0), .sd_we_n(1'b1),
     .mw_we(1'b0), .mw_addr(19'd0), .mw_data(8'd0),
     .mx_req(mx_req), .mx_addr(mx_addr), .mx_ack(mx_ack), .mx_rdata(mx_rdata),

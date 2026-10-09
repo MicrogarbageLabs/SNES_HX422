@@ -20,7 +20,6 @@ module hx_sram2_tb;
   reg  [23:0] addr = 24'h000000;
   reg         wr_end = 0;
   reg  [7:0]  din = 8'h00;
-  reg         snes_write_n = 1, snes_cpu_clk = 0;
   reg         sd_active = 0, sd_we_n = 1;
   reg  [18:0] sd_addr = 19'd0;
   reg  [7:0]  sd_data = 8'h00;
@@ -31,7 +30,7 @@ module hx_sram2_tb;
   reg  [18:0] mx_addr = 19'd0;
   wire        mx_ack;
   wire [7:0]  mx_rdata;
-  wire        win_hit, reg_hit;
+  wire        reg_hit;
   wire [7:0]  dout;
   wire [18:0] ram_addr;
   wire [7:0]  ram_dout, dq;
@@ -42,8 +41,7 @@ module hx_sram2_tb;
 
   hx_sram2 #(.AW(12)) dut (
     .clk(clk), .addr_q(addr), .wr_end(wr_end), .din(din),
-    .snes_write_n(snes_write_n), .snes_cpu_clk(snes_cpu_clk),
-    .win_hit(win_hit), .reg_hit(reg_hit), .dout(dout),
+    .reg_hit(reg_hit), .dout(dout),
     .sd_active(sd_active), .sd_addr(sd_addr), .sd_data(sd_data), .sd_we_n(sd_we_n),
     .mw_we(mw_we), .mw_addr(mw_addr), .mw_data(mw_data),
     .mx_req(mx_req), .mx_addr(mx_addr), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
@@ -104,29 +102,27 @@ module hx_sram2_tb;
   integer    mx_errs, mx_done;
   integer    i;
 
-  // a CPU write through the window, with the strobes the core sees
-  task snes_write(input [23:0] a, input [7:0] d);
+  // the checksum engine over [a, a+n), and the same sum computed here
+  reg [15:0] cs1, cs2, es1, es2;
+  task cks(input [18:0] a, input [23:0] n);
+    reg [7:0] t;
+    integer k;
     begin
-      @(negedge clk); addr = a; din = d;
-      repeat (3) @(negedge clk);
-      snes_cpu_clk = 1;
-      repeat (2) @(negedge clk);
-      snes_write_n = 0;                  // /WR falls after the address is out
-      repeat (8) @(negedge clk);
-      snes_write_n = 1;
-      @(negedge clk); wr_end = 1;        // the core's SNES_WR_end, as /WR rises
-      @(negedge clk); wr_end = 0;
-      snes_cpu_clk = 0;
-      repeat (3) @(negedge clk);
+      wr(24'h003CB0, a[7:0]); wr(24'h003CB1, a[15:8]); wr(24'h003CB2, {5'd0, a[18:16]});
+      wr(24'h003CB3, n[7:0]); wr(24'h003CB4, n[15:8]); wr(24'h003CB5, n[23:16]);
+      wr(24'h003CB6, 8'h01);
+      t = 8'h01; k = 0;
+      while (t[0] && k < 4000) begin repeat (32) @(negedge clk); rd(24'h003CB6, t); k = k + 1; end
+      check("the checksum finishes", {31'd0, t[0]}, 0);
+      rd(24'h003CB8, t); cs1[7:0] = t; rd(24'h003CB9, t); cs1[15:8] = t;
+      rd(24'h003CBA, t); cs2[7:0] = t; rd(24'h003CBB, t); cs2[15:8] = t;
     end
   endtask
-
-  // a CPU read through the window: the byte on the pins after an access time
-  task snes_read(input [23:0] a, output [7:0] d);
+  task expect_cks(input [18:0] a, input [23:0] n);
+    integer k;
     begin
-      @(negedge clk); addr = a;
-      repeat (12) @(negedge clk);        // ~125 ns: inside a 279 ns FastROM cycle
-      d = dq;
+      es1 = 0; es2 = 0;
+      for (k = 0; k < n; k = k + 1) begin es1 = es1 + mem.mem[a + k]; es2 = es2 + es1; end
     end
   endtask
 
@@ -213,42 +209,26 @@ module hx_sram2_tb;
     rd(24'h003C78, b); check("stuck A9: address 0 read back the alias's byte", b, hash(19'h200));
     mem.stuck_mask = 19'd0;
 
-    // ---- 6. the SNES window: page register, write, read, aliasing across pages ----
-    for (i = 0; i < 64; i = i + 9) begin
-      wr(24'h003C73, i[7:0]);
-      snes_write(24'h3F6123, 8'h40 + i[7:0]);
-    end
-    repeat (30) @(negedge clk);                        // a CPU's next access is >= ~27 clocks away
-    for (i = 0; i < 64; i = i + 9)
-      check("window write lands at {page, offset}", mem.mem[{i[5:0], 13'h0123}], 8'h40 + i[7:0]);
-    wr(24'h003C73, 8'd27);
-    snes_read(24'h3F6123, b); check("window read from page 27", b, 8'h40 + 8'd27);
-    snes_read(24'hBF6123, b); check("window mirrors into $BF", b, 8'h40 + 8'd27);
-    addr = 24'h3F5FFF; #1;
-    check("window decode: $3F:5FFF is outside", {31'd0, win_hit}, 0);
-    addr = 24'h3E6000; #1;
-    check("window decode: bank $3E is outside", {31'd0, win_hit}, 0);
-    addr = 24'h7F6000; #1;
-    check("window decode: A22 banks are outside", {31'd0, win_hit}, 0);
-
-    // ---- 7. a window write during a run does not reach the chip. It lands
-    //         in the READ pass, after the self-test wrote that cell and before
-    //         it reads it back, so a leak would corrupt a byte the test checks.
-    wr(24'h003C73, 8'd0);
-    wr(24'h003C71, 8'd0); wr(24'h003C72, 8'd15); wr(24'h003C70, 8'h01);
-    b = 0;                                            // wait for the read pass
-    while ((b & 8'h03) != 8'h02) begin repeat (64) @(negedge clk); rd(24'h003C7D, b); end
-    repeat (2000) @(negedge clk);                      // a little way into it
-    rd(24'h003C7D, b); check("the run is in its read pass", b & 8'h03, 8'h02);
-    snes_write(24'h3F6FFF, 8'hEE);                    // offset $FFF: written, not yet read
-    rd(24'h003C70, b);
-    while (b[0]) begin repeat (64) @(negedge clk); rd(24'h003C70, b); end
-    // window writes are queued like any other write now, so this one lands
-    // mid-run, and the read pass must find exactly it
-    check("a window write mid-run lands", mem.mem[13'h0FFF], 8'hEE);
-    check("the read pass reports the byte the CPU changed", b, 8'h06);
-    rd(24'h003C76, x); rd(24'h003C75, hi); rd(24'h003C74, lo);
-    check("...at the address the CPU wrote", {x, hi, lo}, 24'h000FFF);
+    // ---- 6. the checksum engine (rev 0.27: the 65816 no longer sees this bus) ----
+    wr(24'h003C72, 8'd6);
+    for (i = 0; i < 300; i = i + 1) mem.mem[19'h50100 + i] = (i * 29 + 7) ^ (i >> 4);
+    cks(19'h50100, 300); expect_cks(19'h50100, 300);
+    check("checksum s1 over 300 bytes", cs1, es1);
+    check("checksum s2 over 300 bytes", cs2, es2);
+    cks(19'h50105, 1);
+    check("a one-byte checksum is the byte (s1)", cs1, {8'd0, mem.mem[19'h50105]});
+    check("a one-byte checksum is the byte (s2)", cs2, {8'd0, mem.mem[19'h50105]});
+    cks(19'h50100, 0);
+    check("a zero-length checksum is 0", {cs1, cs2}, 32'd0);
+    // ---- 7. a checksum while an SD block streams elsewhere: both right ----
+    fork
+      sd_block(19'h60000, 64);
+      begin repeat (40) @(negedge clk); cks(19'h50100, 300); end
+    join
+    repeat (20) @(negedge clk);
+    expect_cks(19'h50100, 300);
+    check("checksum right while SD traffic has priority", {cs1, cs2}, {es1, es2});
+    for (i = 0; i < 64; i = i + 1) check("SD block right under a checksum", mem.mem[19'h60000 + i], sdbyte(i));
 
     // ---- 8. G1: an SD DMA block lands at the MCU address, byte-exact ----
     mem.violations = 0;
@@ -268,8 +248,8 @@ module hx_sram2_tb;
     rd(24'h003C83, b); check("SD block counter", b, 8'd1);
     rd(24'h003C86, x); rd(24'h003C85, hi); rd(24'h003C84, lo);
     check("SD last address", {x, hi, lo}, 24'h23456 + 24'd39);
-    wr(24'h003C73, 8'h11);                                            // $23456 = page $11, $1456
-    snes_read(24'h3F7456, b); check("the window reads what the SD DMA wrote", b, sdbyte(0));
+    cks(19'h23456, 40); expect_cks(19'h23456, 40);
+    check("the checksum sees what the SD DMA wrote", {cs1, cs2}, {es1, es2});
     wr(24'h003C80, 8'h00);
     rd(24'h003C80, b); check("writing $3C80 clears the counts", b, 8'h00);
     rd(24'h003C70, b); check("an SD block is not a self-test run", b & 8'h01, 8'h00);
