@@ -31,7 +31,7 @@
  *            byte by byte (core 0.27: the 65816 has no window).
  *            Tells whether the skipping is wrong data in the ring. Use it
  *            within ~20 s of a restart (the frame index wraps at 2^20).
- *            Rows 9, 14 and 19: see verify_ring(). It also checks
+ *            Rows 6-9, 14 and 19: see verify_ring(). It also checks
  *            itself: chunk 0 compared twice, and the bytes at the first
  *            mismatch printed.
  *            Press A to play again.
@@ -347,9 +347,12 @@ static void verify_ring(void) {
         blanked_print(1, 14, "R");
         blanked_print(14, 14, "F");
         load2_to(data_off + file_frame(first_frame) * 4UL, CHECK_BASE, 4UL);
+        /* u32 variables, not "CHECK_BASE + b": 816-tcc truncated those
+         * constant sums to 16 bits, so these rows read address 0..3 */
         for (b = 0; b < 4; b++) {
+            u32 ca = CHECK_BASE;
             blanked_hex8(3 + b * 2, 14, win_byte(first_ring + b));
-            blanked_hex8(16 + b * 2, 14, win_byte(CHECK_BASE + b));
+            blanked_hex8(16 + b * 2, 14, win_byte(ca + b));
         }
     }
     blanked_print(1, 19, "MAP");
@@ -366,15 +369,27 @@ static void verify_ring(void) {
     {
         u32 pos = (u32)blk[0x84] | ((u32)blk[0x85] << 8) | ((u32)blk[0x86] << 16)
                 | ((u32)blk[0x87] << 24);
+        u32 s0f = (u32)blk[0x8C] | ((u32)blk[0x8D] << 8) | ((u32)blk[0x8E] << 16);
+        u32 ra = RING_BASE, ca = CHECK_BASE;
         blanked_print(1, 6, "S0 SENT          AT          ");
         blanked_print(1, 7, "S0 RING          FILE        ");
         for (b = 0; b < 4; b++) {
             blanked_hex8(9 + b * 2, 6, blk[0x80 + b]);
-            blanked_hex8(9 + b * 2, 7, win_byte(RING_BASE + b));
+            blanked_hex8(9 + b * 2, 7, win_byte(ra + b));
         }
         blanked_hex8(21, 6, (u16)(pos >> 16)); blanked_hex16(23, 6, (u16)pos);
         load2_to(pos, CHECK_BASE, 4UL);
-        for (b = 0; b < 4; b++) blanked_hex8(22 + b * 2, 7, win_byte(CHECK_BASE + b));
+        for (b = 0; b < 4; b++) blanked_hex8(22 + b * 2, 7, win_byte(ca + b));
+        /* row 8: which run and lap that record is from. F = the stream
+         * frame of that slot-0 burst (firmware $2B8C), W = the lane's write
+         * index now, N = the refill it was in ($2B88) and C = the lane's
+         * refill count now ($2B70). N > C: the record is from an earlier
+         * run, so this run never sent a burst to slot 0. */
+        blanked_print(1, 8, "F       W       N     C     ");
+        blanked_hex8(3, 8, (u16)(s0f >> 16)); blanked_hex16(5, 8, (u16)s0f);
+        blanked_hex8(11, 8, (u16)(w >> 16)); blanked_hex16(13, 8, (u16)w);
+        blanked_hex16(19, 8, (u16)blk[0x88] | ((u16)blk[0x89] << 8));
+        blanked_hex16(25, 8, (u16)blk[0x70] | ((u16)blk[0x71] << 8));
     }
 }
 

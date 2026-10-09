@@ -13,8 +13,8 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-08 19:28:27.489134000 -0400
-@@ -54,6 +54,839 @@
++++ b/src/main.c	2026-10-09 10:44:56.111717500 -0400
+@@ -54,6 +54,840 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -472,6 +472,7 @@ diff -ruN a/src/main.c b/src/main.c
 +              | ((uint32_t)hx_sbuf[2] << 16) | ((uint32_t)hx_sbuf[3] << 24), 0x2b80);
 +      hx_wr32(L->pos, 0x2b84);
 +      hx_wr32(L->refills, 0x2b88);
++      hx_wr32(L->wr_u, 0x2b8c);           /* the stream frame: which lap */
 +    }
 +    L->pos += n;
 +    L->wr_u += n / L->fb;
@@ -854,7 +855,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1314,20 @@
+@@ -481,12 +1315,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
