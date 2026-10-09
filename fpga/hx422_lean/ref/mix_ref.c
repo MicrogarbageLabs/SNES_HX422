@@ -34,14 +34,19 @@
  *  master) >> 8). Keyon/keyoff masks written during a pass apply to the next.
  *
  *  STREAM voices (G3): W0 bit 27 stream, bit 28 lane (0/1); W0 base is the
- *  resident HEAD and W1 its length in frames; W5 = ring base[18:0] |
- *  log2(ring frames)[28:24]. Frame i comes from the head while i < head_len
- *  and the head has not been left (W8 bit 16, "past head", set the first
- *  time it is), else from ring_base + ((i & mask) << sh). The ring is
- *  guarded by the lane's write index wr (20-bit, published by the ARM or the
- *  65816): d = (wr - i) mod 2^20; d == 0 or d > ring frames is an UNDERRUN:
- *  shift in 0, do NOT advance i (the voice holds its place), count it
- *  (8-bit, saturating, per lane). Streams never end and never loop: the ARM
+ *  resident HEAD and W1 its length in frames; W5 = ring base[18:0], W6 =
+ *  ring size in frames[18:0], ANY size (lean-audio rev 0.29; it was a power
+ *  of two). Frame i comes from the head while i < head_len and the head has
+ *  not been left (W8 bit 16, "past head", set the first time it is), else
+ *  from ring_base + (rp << sh), where rp (W12, state) is the voice's ring
+ *  position: 0 at keyon, +1 after each frame read from the ring, back to 0
+ *  at the ring's size. So the ring's slot 0 holds the first frame after the
+ *  head (frame 0 for a stream with no head), and the ARM writes frame i at
+ *  slot (i - head_len) mod size. The ring is guarded by the lane's write
+ *  index wr (20-bit, published by the ARM or the 65816): d = (wr - i) mod
+ *  2^20; d == 0 or d > ring size is an UNDERRUN: shift in 0, do NOT advance
+ *  i or rp (the voice holds its place), count it (8-bit, saturating, per
+ *  lane). Streams never end and never loop: the ARM
  *  writes the loop into the ring. Each lane's read index rd is the stored i
  *  of the last stream voice on that lane.
  *
@@ -95,20 +100,21 @@ static int16_t fetch(uint32_t *c, uint32_t nf) {
 }
 
 /* a stream fetch: the head, else the guarded ring. Returns 0 on underrun. */
-static int fetch_stream(uint32_t *c, uint32_t *nf, int *ph, int16_t *smp) {
+static int fetch_stream(uint32_t *c, uint32_t *nf, int *ph, uint32_t *rp, int16_t *smp) {
     uint32_t head_len = c[1] & 0x7FFFF;
     int w16 = (c[0] >> 24) & 1, st2 = (c[0] >> 25) & 1, lane = (c[0] >> 28) & 1;
     if (!*ph && *nf < head_len) { *smp = fetch(c, *nf); return 1; }
     *ph = 1;
-    uint32_t rlog = (c[5] >> 24) & 0x1F, ring = 1u << rlog;
+    uint32_t ring = c[6] & 0x7FFFF;
     uint32_t d = (lane_wr[lane] - *nf) & 0xFFFFF;
     if (d == 0 || d > ring) {
         if (lane_under[lane] < 255) lane_under[lane]++;
         *smp = 0;
         return 0;
     }
-    uint32_t a = ((c[5] & 0x7FFFF) + ((*nf & (ring - 1)) << (w16 + st2))) & 0x7FFFF;
+    uint32_t a = ((c[5] & 0x7FFFF) + (*rp << (w16 + st2))) & 0x7FFFF;
     *smp = w16 ? (int16_t)(sram[a] | (sram[(a + 1) & 0x7FFFF] << 8)) : (int16_t)(sram[a] << 8);
+    *rp = (*rp + 1 == ring) ? 0 : ((*rp + 1) & 0x7FFFF);
     return 1;
 }
 
@@ -125,10 +131,11 @@ static void pass(int16_t *outl, int16_t *outr) {
         int loop = (c[0] >> 26) & 1, stream = (c[0] >> 27) & 1;
         uint32_t frac = c[8] & 0xFFFF, nf = c[9] & 0xFFFFF;
         int ph = (c[8] >> 16) & 1;
+        uint32_t rp = c[12] & 0x7FFFF;
         int16_t p[4] = { (int16_t)c[10], (int16_t)(c[10] >> 16), (int16_t)c[11], (int16_t)(c[11] >> 16) };
         if (keyon) {
             active |= 1u << v;
-            frac = 0; nf = 0; ph = 0; memset(p, 0, sizeof p);
+            frac = 0; nf = 0; ph = 0; rp = 0; memset(p, 0, sizeof p);
             n = 3;
         } else {
             frac += step & 0xFFFF;
@@ -139,7 +146,7 @@ static void pass(int16_t *outl, int16_t *outr) {
             int16_t smp;
             p[0] = p[1]; p[1] = p[2]; p[2] = p[3];
             if (stream) {
-                if (fetch_stream(c, &nf, &ph, &smp)) nf = (nf + 1) & 0xFFFFF;
+                if (fetch_stream(c, &nf, &ph, &rp, &smp)) nf = (nf + 1) & 0xFFFFF;
                 p[3] = smp;
                 continue;
             }
@@ -158,6 +165,7 @@ static void pass(int16_t *outl, int16_t *outr) {
         mixr += (vv * gr) >> 8;
         c[8] = frac | ((uint32_t)ph << 16);
         c[9] = nf;
+        c[12] = rp;
         if (stream) lane_rd[(c[0] >> 28) & 1] = nf;
         c[10] = (uint16_t)p[0] | ((uint32_t)(uint16_t)p[1] << 16);
         c[11] = (uint16_t)p[2] | ((uint32_t)(uint16_t)p[3] << 16);
@@ -233,7 +241,8 @@ static void fill_audio(void) {
     /* scene 3: lane 0's file at $16000, 800 stereo frames: a 220 Hz sine left,
      * a sawtooth right. Its first 300 frames are also the resident head at
      * $15000. Lane 1's file is the sine table at $00000. Rings: lane 0 at
-     * $14000 (512 frames), lane 1 at $1C000 (1024 frames). */
+     * $14000 (500 frames), lane 1 at $1C000 (300 frames) -- not powers of
+     * two, so the wrap at the ring's size is exercised. */
     for (int i = 0; i < 800; i++) {
         int16_t l = (int16_t)(sin(i * 2 * M_PI / 213.0) * 22000);
         int16_t r = (int16_t)((i % 61) * 900 - 27000);
@@ -252,10 +261,11 @@ static void fill_audio(void) {
 
 /* ---- scene 3's ARM: what the firmware's stream service does, frame by frame.
  * It reads the lane's rd, and while a chunk fits it copies file frames into
- * the ring at (wr & mask), wrapping at the file's end to its loop point,
+ * the ring at slot (wr - start) mod size, wrapping at the file's end to its
+ * loop point,
  * then publishes the new wr: lane 0 through the 65816's registers, lane 1
  * through the MCU port, so both paths are covered. */
-struct lane_arm { int open, stalled; uint32_t file, frames, loop, fb, ring_base, rlog, wr, fpos, chunk; };
+struct lane_arm { int open, stalled; uint32_t file, frames, loop, fb, ring_base, ring, wr, fpos, chunk, start; };
 static struct lane_arm arm[2];
 
 static void blkcopy(uint32_t src, uint32_t dst, uint32_t len) {
@@ -276,13 +286,13 @@ static void arm_service(void) {
     for (int ln = 0; ln < 2; ln++) {
         struct lane_arm *a = &arm[ln];
         if (!a->open || a->stalled) continue;
-        uint32_t ring = 1u << a->rlog;
+        uint32_t ring = a->ring;
         for (;;) {
             uint32_t used = (a->wr - lane_rd[ln]) & 0xFFFFF;
             if (ring - used < a->chunk) break;
             uint32_t left = a->chunk;
             while (left) {
-                uint32_t slot = a->wr & (ring - 1);
+                uint32_t slot = ((a->wr - a->start) & 0xFFFFF) % ring;
                 uint32_t n = left;
                 if (n > ring - slot) n = ring - slot;          /* split at the ring's end */
                 if (n > a->frames - a->fpos) n = a->frames - a->fpos;   /* and at the file's */
@@ -302,21 +312,22 @@ static void scene_writes(int scene, int f) {
     if (scene == 3) {
         if (f == 0) {
             reg(0xA, 0x00); reg(0xB, 0x01);
-            /* lane 0: stereo pair, head 300 frames at $15000, ring $14000 (2^9) */
-            arm[0] = (struct lane_arm){ 1, 0, 0x16000, 800, 500, 4, 0x14000, 9, 300, 300, 128 };
-            arm[1] = (struct lane_arm){ 1, 0, 0x00000, 200, 50, 2, 0x1C000, 10, 0, 0, 256 };
+            /* lane 0: stereo pair, head 300 frames at $15000, ring $14000 (500) */
+            arm[0] = (struct lane_arm){ 1, 0, 0x16000, 800, 500, 4, 0x14000, 500, 300, 300, 128, 300 };
+            arm[1] = (struct lane_arm){ 1, 0, 0x00000, 200, 50, 2, 0x1C000, 300, 0, 0, 100, 0 };
             publish(0, 300);                                /* the head is "written" */
             publish(1, 0);
             voice(0, 0x15000, 1, 1, 0, 300, 0, 0x30000, 150, 0);
             cfgw(0, 0, 0x15000 | (1u << 24) | (1u << 25) | (1u << 27));
-            cfgw(0, 5, 0x14000 | (9u << 24));
+            cfgw(0, 5, 0x14000); cfgw(0, 6, 500);
             voice(1, 0x15002, 1, 1, 0, 300, 0, 0x30000, 0, 150);
             cfgw(1, 0, 0x15002 | (1u << 24) | (1u << 25) | (1u << 27));
-            cfgw(1, 5, 0x14002 | (9u << 24));
+            cfgw(1, 5, 0x14002); cfgw(1, 6, 500);
             /* lane 1: mono, no head (a prepared stream), 0.75x */
             voice(2, 0x00000, 1, 0, 0, 0, 0, 0x0C000, 110, 110);
             cfgw(2, 0, 0x00000 | (1u << 24) | (1u << 27) | (1u << 28));
-            cfgw(2, 5, 0x1C000 | (10u << 24));
+            cfgw(2, 5, 0x1C000); cfgw(2, 6, 300);
+            cfgw(2, 12, 123);                               /* stale ring position: keyon must clear it */
             keyon(0x0003);
         }
         if (f == 6) keyon(0x0004);

@@ -80,6 +80,45 @@ Runtime data, written by the game through the API, not fixed in RTL:
 - **371 ms vs the SD card.** The SD spec's worst-case read is 100 ms. The ARM keeps each ring
   topped up (below), so ~220 ms of cover is normal.
 
+## Decided 2026-10-09: formats and the 512 KB layout
+
+**Everything the audio plays is a WAV file on the card.** Nothing is packed or converted by a
+tool.
+
+- **SFX:** any rate from 8 kHz to 44.1 kHz (the step is rate ÷ 44,100, and pitch bend scales it),
+  as **IMA ADPCM** (WAV format `0x11`, stored as the file has it, block headers included), **8-bit**
+  (unsigned, as WAV stores it) or **16-bit**. Mono or stereo.
+- **Music stream (lane 0):** 44.1 kHz stereo 16-bit, enforced.
+- **Voice stream (lane 1):** 22.05 kHz mono 16-bit, enforced. 44.1 kHz mono would need twice the
+  ring for the same cover, and 22 kHz is plenty for speech.
+- **Heads:** only the first music track has one (its intro + loop start). Voice acting has none: a
+  line is prepared (opened and pre-filled) when its dialogue box appears, and the game can queue an
+  action to start with it.
+- **Asset loads and saves** (SD ↔ PSRAM) need no second-bus space. The ARM round-robins them in
+  chunks of about 32 KB between ring refills, so the music keeps playing through load screens.
+- **A later cart stall mechanism** may buffer SFX from PSRAM into the second bus. The SFX region
+  is then a cache, and nothing above changes.
+
+**Rings can be any size (core rev 0.29).** A stream voice keeps its own ring position (W12): 0
+where the ring takes over from the head, +1 per frame read, back to 0 at the ring's size (W6, in
+frames). The ARM writes frame `i` at slot `(i − start) mod size`. The guard compares against the
+size. Each lane refills in fifths of its ring, at most 16 KB.
+
+**The default layout** (a runtime convention: every base and size is a command or voice-word
+field, not wired into the core):
+
+| Region | Size | Covers |
+|---|---:|---|
+| Music head (first track only) | 36 KB | ~205 ms |
+| Music ring, lane 0 | 80 KB | 464 ms |
+| Voice ring, lane 1 | 20 KB | 464 ms of 22 kHz mono |
+| SFX bank | 376 KB | about 34 s of 22 kHz mono IMA ADPCM, or 8.7 s of 16-bit |
+
+**Still to build:** 8-bit WAV samples (unsigned), the IMA ADPCM decoder (a step table in a spare
+M9K; per-voice predictor, step index and position in W13-W15; a state snapshot taken the first
+time a voice passes its loop start, so loops restore exactly), and the ARM's round-robin
+arbiter.
+
 ## How a stream plays
 
     SD card --f_read--> ARM buffer --SPI $CC burst--> ring ---\
@@ -88,10 +127,11 @@ Runtime data, written by the game through the API, not fixed in RTL:
 **A voice reads sample `i` of its file from one of two places:**
 
     i <  head_len :  head_base + i
-    i >= head_len :  ring_base + (i & ring_mask)
+    i >= head_len :  ring_base + ring position   (0 at head_len, wraps at the ring's size)
 
-The ARM writes file sample `i` into the ring at `i & ring_mask` too, so the ring and the file
-stay in step through the head and past it. The head covers the open+seek latency at a cold start.
+The ARM writes file sample `i` into the ring at slot `(i − head_len) mod size`, so the ring and
+the file stay in step through the head and past it. (Before rev 0.29 the slot was `i & mask`,
+which forced power-of-2 rings.) The head covers the open+seek latency at a cold start.
 After that the ring takes over, with no handoff state: it's one compare and a mux in the shared
 datapath. This replaces T9's segment chains and its `f_pos`/`f_off` split.
 

@@ -118,7 +118,10 @@ mutant dac "the DAC's clocks run before audio is enabled" "s#always @(posedge cl
 # G3: stream voices, against scene 3 (head -> ring, a stall, both publish paths)
 MARGS="+dir=mix_s3 +frames=420"
 mutant mix "an underrun still advances the index"       "s#if (!und) nf <= nf + 20'd1;#nf <= nf + 20'd1;#"
-mutant mix "the ring offset ignores the mask"            "s#(nf\[18:0\] \& rmask\[18:0\])#nf[18:0]#"
+mutant mix "the ring position never wraps"                  "s#rp <= (rp_inc == rsize) ? 19'd0 : rp_inc;#rp <= rp_inc;#"
+mutant mix "the ring position moves on an underrun"         "s#if (stream \& ~is_head \& ~und) rp#if (stream \& ~is_head) rp#"
+mutant mix "the ring position moves on head frames"         "s#if (stream \& ~is_head \& ~und) rp#if (stream \& ~und) rp#"
+mutant mix "keyon leaves the ring position"                 "s#ph <= 1'b0; rp <= 19'd0;#ph <= 1'b0;#"
 mutant mix "the past-head bit is never set"              "s#if (ph | past_end) ph <= 1'b1;#ph <= 1'b0;#"
 mutant mix "a stream ends like a one-shot"               "s#wire        ended = ~stream \& ~loop \&#wire        ended = ~loop \&#"
 mutant mix "the guard reads lane 0 for every voice"      "s#(lane ? wr1 : wr0) - nf;#wr0 - nf;#"

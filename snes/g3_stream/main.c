@@ -8,7 +8,8 @@
  *  note fades to zero, so the loop seam should be inaudible.
  *
  *  The first 250 ms is the HEAD, loaded onto the second bus with LOAD2. The
- *  rest streams into a 64 KB ring (371 ms) that the ARM keeps topped up from
+ *  rest streams into an 80 KB ring (464 ms; core 0.29+, any ring size -- this
+ *  is the planned music ring, not a power of two) that the ARM keeps topped up from
  *  the card; at the end of the file it seeks back to the loop point. The
  *  mixer reads the head, then the ring, guarded by the lane's write index.
  *
@@ -117,14 +118,16 @@
 #define HEAD_FRAMES 11025UL           /* 250 ms */
 #define HEAD_BYTES  44100UL
 #define RING_BASE   0x10000UL
-#define RING_BYTES  65536UL           /* 16,384 frames = 371 ms */
-#define RING_LOG    14UL
+#define RING_BYTES  81920UL           /* 20,480 frames = 464 ms */
+#define RING_FRAMES 20480UL
+#define CHUNKS      40                /* the ring check's 2 KB chunks */
 #define STEP_44K    61656UL
 
 static volatile u8 *blk;
 u16 last_status, bus_len, buf_min, traffic, traffic_n;
 u16 first_k_set;
 u32 first_ring, first_frame;
+u32 ring_start;                       /* the frame in ring slot 0: HEAD_FRAMES, or 0 when prepared */
 
 static void blanked_print(u16 x, u16 y, const char *t) {
     REG_INIDISP = 0x8F; tm_print(x, y, t); REG_INIDISP = 0x0F;
@@ -211,12 +214,14 @@ static void voices(u32 head_frames) {
     vw(0, 1, head_frames);
     vw(0, 3, STEP_44K);
     vw(0, 4, 256UL);                      /* left */
-    vw(0, 5, RING_BASE | (RING_LOG << 24));
+    vw(0, 5, RING_BASE);
+    vw(0, 6, RING_FRAMES);
     vw(1, 0, (HEAD_BASE + 2) | W16 | STEREO | STREAM);
     vw(1, 1, head_frames);
     vw(1, 3, STEP_44K);
     vw(1, 4, 256UL << 16);                /* right */
-    vw(1, 5, (RING_BASE + 2) | (RING_LOG << 24));
+    vw(1, 5, RING_BASE + 2);
+    vw(1, 6, RING_FRAMES);
 }
 
 static void restart_stats(void) { buf_min = 0xFFFF; SD_CLR = 0; }
@@ -227,6 +232,7 @@ static void cold_start(void) {
     keyoff(0x0003);
     lane_cmd(OP_SCLOSE, 0);
     voices(HEAD_FRAMES);
+    ring_start = HEAD_FRAMES;
     sopen(HEAD_FRAMES);                   /* the ring starts where the head ends */
     keyon(0x0003);                        /* at once: the head covers the open */
     last_status = wait_ack();
@@ -238,6 +244,7 @@ static void prepared_start(void) {
     keyoff(0x0003);
     lane_cmd(OP_SCLOSE, 0);
     voices(0);
+    ring_start = 0;
     sopen(0UL);                           /* no head: the ring holds frame 0 on */
     last_status = wait_ack();             /* returns with the ring full */
     keyon(0x0003);
@@ -269,7 +276,7 @@ static void load2_to(u32 file_off, u32 dst, u32 len) {
     wait_ack();
 }
 
-/* Stop, then compare the ring's 16,384 frames (64 KB) with the file, 512
+/* Stop, then compare the ring's 20,480 frames (80 KB) with the file, 512
  * frames at a time: each chunk is read again from the card into
  * CHECK_BASE (split where the stream wrapped to the loop point). */
 static void traffic_test(void) {
@@ -290,7 +297,7 @@ static void traffic_test(void) {
  * cannot both describe the same ring -- so this prints what it compares:
  *   row 9   VFY / BAD / AT     bytes checked, wrong, the first wrong frame
  *   row 14  R xxxxxxxx F xxxxxxxx   the ring's and the file's 4 bytes there
- *   row 19  MAP xxxx xxxx      one bit per 2 KB chunk with any wrong byte
+ *   row 19  M xx xxxx xxxx     one bit per 2 KB chunk with any wrong byte (40 chunks)
  *                              (chunk 0 = bit 0 of the right-hand word)
  *           AGAIN xxxx         chunk 0 compared a second time: a different
  *                              count means the window reads are not stable */
@@ -306,7 +313,9 @@ static u16 chunk_bad(u32 f) {
      * start. (Until 1009 this read straight on past $1FFFF into whatever
      * lay beyond the ring, and reported those ~1,088 bytes as stale ring
      * data at slot 0 after every wrap.) */
-    ring_a = RING_BASE + ((f & 16383UL) * 4UL);
+    k = f - ring_start;                   /* the ring slot: (f - start) mod size */
+    while (k >= RING_FRAMES) k -= RING_FRAMES;
+    ring_a = RING_BASE + k * 4UL;
     n = RING_BASE + RING_BYTES - ring_a;
     if (n >= 2048UL) {
         if (b2_same(ring_a, CHECK_BASE, 2048UL)) return 0;   /* sums agree: skip */
@@ -330,7 +339,7 @@ static u16 chunk_bad(u32 f) {
 }
 
 static void verify_ring(void) {
-    u32 w, f, checked, bad, map_lo, map_hi;
+    u32 w, f, checked, bad, map_lo, map_hi, map_x;
     u16 c, i, cb, again, b;
     keyoff(0x0003);
     lane_cmd(OP_SPAUSE, 10000UL);         /* no refills while we look */
@@ -340,18 +349,22 @@ static void verify_ring(void) {
     blanked_print(1, 9,  "VFY      BAD      AT        ");
     blanked_print(1, 14, "                               ");
     blanked_print(1, 19, "                               ");
-    checked = 0; bad = 0; map_lo = 0; map_hi = 0; first_k_set = 0; first_frame = 0xFFFFFUL;
-    for (i = 0; i < 32; i++) {
-        f = w - 16384UL + (u32)i * 512UL;
+    checked = 0; bad = 0; map_lo = 0; map_hi = 0; map_x = 0; first_k_set = 0; first_frame = 0xFFFFFUL;
+    for (i = 0; i < CHUNKS; i++) {
+        f = w - RING_FRAMES + (u32)i * 512UL;
         cb = chunk_bad(f);
-        if (cb) { if (i < 16) map_lo |= 1UL << i; else map_hi |= 1UL << (i - 16); }
+        if (cb) {
+            if (i < 16) map_lo |= 1UL << i;
+            else if (i < 32) map_hi |= 1UL << (i - 16);
+            else map_x |= 1UL << (i - 32);
+        }
         bad += cb;
         checked += 2048UL;
         blanked_hex16(5, 9, (u16)(checked >> 8));
         if ((i & 7) == 7) lane_cmd(OP_SPAUSE, 10000UL);   /* keep refills off */
     }
     first_k_set = 1;                      /* the second look must not move AT */
-    again = chunk_bad(w - 16384UL);
+    again = chunk_bad(w - RING_FRAMES);
     blanked_hex16(14, 9, (u16)(bad > 0xFFFFUL ? 0xFFFFUL : bad));
     blanked_hex8(22, 9, (u16)(first_frame >> 16));
     blanked_hex16(24, 9, (u16)first_frame);
@@ -367,9 +380,10 @@ static void verify_ring(void) {
             blanked_hex8(16 + b * 2, 14, win_byte(ca + b));
         }
     }
-    blanked_print(1, 19, "MAP");
-    blanked_hex16(5, 19, (u16)map_hi);
-    blanked_hex16(10, 19, (u16)map_lo);
+    blanked_print(1, 19, "M");
+    blanked_hex8(3, 19, (u16)map_x);
+    blanked_hex16(6, 19, (u16)map_hi);
+    blanked_hex16(11, 19, (u16)map_lo);
     blanked_print(16, 19, "AGAIN");
     blanked_hex16(22, 19, again);
 
@@ -414,8 +428,8 @@ int main(void) {
     tm_setup();
     tm_print(1, 1, "G3 BUILD");
     tm_print(10, 1, HX_BUILD);
-    if (!hx_sig_ok || hx_core_rev < 27) {
-        tm_print(1, 3, "NEEDS LEAN CORE 0 27 STOPPED");
+    if (!hx_sig_ok || hx_core_rev < 29) {
+        tm_print(1, 3, "NEEDS LEAN CORE 0 29 STOPPED");
         tm_print(1, 4, "CORE REV");
         tm_dec2(10, 4, hx_core_rev);
         tm_screen_on();

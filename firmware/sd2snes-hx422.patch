@@ -13,8 +13,8 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-09 10:44:56.111717500 -0400
-@@ -54,6 +54,840 @@
++++ b/src/main.c	2026-10-09 14:36:24.485911100 -0400
+@@ -54,6 +54,850 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -336,7 +336,7 @@ diff -ruN a/src/main.c b/src/main.c
 + *   +14 the last refill's time in 10 ms ticks  +15 its size in KB  */
 +#define HX_LANES        2
 +#define HX_LANE_STAT(l) (0x2b70 + 0x10 * (l))
-+#define HX_REFILL_MAX   16384u          /* bytes per lane per service pass */
++#define HX_REFILL_MAX   16384u          /* the most a lane refills per service pass */
 +#define HX_SBUF         4096u           /* the ARM's own stream buffer */
 +#define HX_NO_LOOP      0xffffffffu
 +
@@ -345,6 +345,8 @@ diff -ruN a/src/main.c b/src/main.c
 +  uint8_t open, eof, err, rd_live, last_ticks, last_kb;
 +  uint32_t rd_stale;
 +  uint32_t ring_base, ring_bytes, ring_frames, fb;
++  uint32_t start;      /* the frame in ring slot 0: the first after the head */
++  uint32_t refill;     /* bytes: a fifth of the ring, at most HX_REFILL_MAX */
 +  uint32_t data_off, data_end, loop_pos, pos;   /* file byte positions */
 +  uint32_t wr_u, rd_u, refills;
 +  tick_t pause_until;
@@ -446,7 +448,9 @@ diff -ruN a/src/main.c b/src/main.c
 +  if (space > max) space = max;
 +  space -= space % L->fb;
 +  while (space && !L->eof) {
-+    uint32_t slot = (L->wr_u & (L->ring_frames - 1)) * L->fb;
++    /* any ring size (core rev 0.29): the mixer's ring position starts at 0
++     * where the ring takes over from the head, and wraps at the size */
++    uint32_t slot = ((L->wr_u - L->start) % L->ring_frames) * L->fb;
 +    uint32_t n = space, left = L->data_end - L->pos;
 +    if (!left) {                                               /* end of the audio */
 +      if (L->loop_pos == HX_NO_LOOP) { L->eof = 1; break; }
@@ -538,13 +542,19 @@ diff -ruN a/src/main.c b/src/main.c
 +  }
 +  if (L->data_end > f_size(&L->fil)) L->data_end = f_size(&L->fil);
 +  if ((L->fb != 1 && L->fb != 2 && L->fb != 4)
-+      || L->ring_bytes < 4096 || (L->ring_bytes & (L->ring_bytes - 1))
++      || L->ring_bytes < 4096 || (L->ring_bytes % L->fb)
 +      || L->ring_base + L->ring_bytes > 0x80000) {
 +    f_close(&L->fil);
 +    return HX_ST_BADSTRM;
 +  }
 +  L->data_end -= (L->data_end - L->data_off) % L->fb;    /* whole frames */
 +  L->ring_frames = L->ring_bytes / L->fb;
++  L->start = start;
++  /* Refill in fifths of the ring: a 16 KB refill is 93 ms of 44.1 kHz
++   * stereo but 371 ms of 22 kHz mono, most of a voice ring. */
++  L->refill = L->ring_bytes / 5;
++  if (L->refill > HX_REFILL_MAX) L->refill = HX_REFILL_MAX;
++  L->refill -= L->refill % L->fb;
 +  L->pos = L->data_off + start * L->fb;
 +  L->loop_pos = (loop == HX_NO_LOOP) ? HX_NO_LOOP : L->data_off + loop * L->fb;
 +  if (L->pos >= L->data_end || (loop != HX_NO_LOOP && L->loop_pos >= L->data_end)) {
@@ -573,7 +583,7 @@ diff -ruN a/src/main.c b/src/main.c
 +    if (!L->eof && getticks() >= L->pause_until) {
 +      uint32_t used = L->wr_u - L->rd_u;
 +      /* refill once a run's worth is free; read rd first so that's current */
-+      hx_lane_fill(ln, (L->ring_frames - used) * L->fb >= HX_REFILL_MAX ? HX_REFILL_MAX : 0);
++      hx_lane_fill(ln, (L->ring_frames - used) * L->fb >= L->refill ? L->refill : 0);
 +    }
 +    hx_lane_mirror(ln);
 +  }
@@ -855,7 +865,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1315,20 @@
+@@ -481,12 +1325,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
