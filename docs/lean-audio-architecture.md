@@ -54,6 +54,7 @@ Both carts have it. The shared port list in `third_party/sd2snes/verilog/sd2snes
   is free for it (G1).
 - **Proven at G0** (core rev 0.20, `hx_sram2.v`): the chip holds data across all 512 KB, through a
   paged SNES window and through an in-fabric self-test that agree on every address.
+- **The 65816 does not see it** (rev 0.27). The G0 window was removed; see "No SNES window" below.
 
 | | |
 |---|---|
@@ -81,8 +82,8 @@ Runtime data, written by the game through the API, not fixed in RTL:
 
 ## How a stream plays
 
-    SD card --SD DMA, target 3 (any time)--> ring ---\
-    head (loaded earlier, resident) ------------------+--> mixer
+    SD card --f_read--> ARM buffer --SPI $CC burst--> ring ---\
+    head (LOAD2, resident) -----------------------------------+--> mixer
 
 **A voice reads sample `i` of its file from one of two places:**
 
@@ -113,14 +114,21 @@ datapath. This replaces T9's segment chains and its `f_pos`/`f_off` split.
    of its own: the ARM crosses the seam while the ring still holds ~220 ms.
 
 **The ARM's whole job per open stream:**
-- read the voice's index from an FPGA register;
-- when at least ~16 KB of ring is free, read the next sector run with offload target 3, split at
-  the ring's wrap;
-- publish the new `wr` over SPI.
+- read the voice's index from an FPGA register (`$C8|lane`);
+- when at least 16 KB of ring is free, `f_read` the next span of the file into its 4 KB buffer
+  (any offset, any length: FatFs's normal path) and send it as one SPI burst (`$CC` + 3-byte
+  address + bytes) into the second bus's write FIFO, split at the ring's wrap and at the end of
+  the audio, where it seeks back to the loop point;
+- publish the new `wr` over SPI (`$C4|lane`).
 
-Small, frequent refills keep the ring near full, which is where the ~220 ms of cover comes from.
-They also keep any one read short, so a file command arriving mid-refill waits only a few ms. This
-all runs in the firmware's main loop: no ISR, no ARM ring, no SPI data copies.
+**Streams read plain WAV files.** WAVINFO (op 13) finds the data chunk; nothing about the file is
+aligned or packed. The first G3 build refilled with SD DMA target 3, whose partial-sector path
+corrupted the ring at unaligned offsets; the SPI burst path replaced it (core rev 0.24). LOAD2 has
+the same buffered mode (`+20` bit 0).
+
+Small, frequent refills keep the ring near full, which is where the cover comes from. They also
+keep any one read short, so a file command arriving mid-refill waits only a few ms. This all runs
+in the firmware's main loop: no ISR, no ARM ring.
 
 ## How SFX play
 
@@ -169,22 +177,35 @@ Roles are runtime data. A mono stream frees a voice.
 Spartan RAMB16 (16 Kbit) or one Cyclone M9K (256 × 36). In a serial mixer the extra voices cost
 **mix time** (below), not LUTs and not BRAM.
 
-## The SNES window, once the mixer runs
+## No SNES window (rev 0.27)
 
-At G0 the `$3F:6000` window is wired straight to the pins. Once the mixer and the SD DMA share the
-bus, the window goes through the second bus's arbiter. Priority, from highest:
+**The 65816 never sees the second bus.** Games refer to it only by number: addresses in LOAD2 and
+SOPEN commands and in mixer voice words. The game manages its arena from the sizes the ARM reports
+(LOAD2's byte count, WAVINFO's data size), so it never needs to read the memory itself.
 
-1. **SD DMA writes**, through a 2-byte buffer, because the stock SD engine has no backpressure.
-2. **The SNES**, which has a hard cycle deadline.
-3. **The mixer**, which has ~770 clocks of slack per output sample.
+G0 had an 8 KB paged window at `$3F:6000`, wired straight to the pins. It was the only client that
+touched them outside the access machine, and both attempts to keep it once the mixer ran failed
+on the cart:
+- **Rev 0.22** let a window write through only when no other client was using or waiting for the
+  bus. On the cart every write was dropped, even with the bus idle.
+- **Rev 0.25** queued window writes in the write FIFO, latched at `SNES_WR_end`. By then the CPU
+  had stopped driving the data, so every byte landed wrong.
 
-The numbers fit. A FastROM cycle is ~27 FPGA clocks, an access is 5, and SD DMA takes at most 5 of
-every 8.
+Rev 0.27 removed it. Now only the access machine drives the pins: the address always comes from
+it, OE is on only for its reads, and nothing is enabled while it is idle. Clients, highest
+priority first:
 
-**The window is also a release-free path for small in-game loads:** SD → second bus → SNES DMA
-from the window into VRAM or WRAM. The window sits on the SNES's main bus, so ordinary DMA can
-read it. Bulk loads into PSRAM still use the T2/T3 release: a one-off pause at a load screen, not
-a per-frame cost.
+1. **The write FIFO** (SD DMA target 3 bytes and the ARM's SPI bursts), because the SD engine has
+   no backpressure.
+2. **The mixer**, which has ~770 clocks of slack per output sample.
+3. **The self-test** (G0; optional in a shipping core).
+4. **The checksum engine**, the test view: it sums any range (Fletcher-16x2 from 0: `s1 += byte`,
+   `s2 += s1`, both mod 65,536; registers `$3CB0`-`$3CBB`, wrapped by `snes/hxrt/b2sum.h`). A
+   one-byte sum is the byte itself, so a test ROM can still read single bytes, slowly. G3's ring
+   check and G3B use it.
+
+Small in-game loads that must reach VRAM or WRAM go to PSRAM instead (the T2/T3 release at a load
+screen), or, if one is ever needed, through a latched read client added to this list.
 
 ## Accelerators and FMV, on the same rule
 
@@ -193,8 +214,8 @@ a per-frame cost.
   load from SD onto the second bus, and the actor table would go into block RAM scratch. Only an
   accelerator that reads PSRAM brings releases back.
 - **FMV could also go release-free**, worth its own look later:
-  - Video streams SD → second bus, and the vblank handler DMAs it through the window. The 8 KB
-    window means two DMAs per vblank with a page switch between them.
+  - Video would stream SD → second bus, but with no window (rev 0.27) the SNES can't DMA from it.
+    This needs a latched read client on the second bus, or a different path.
   - The second bus is split differently for this mode: a large video ring plus one audio ring.
   - The 65816 keeps running C from PSRAM, which is the interactive-FMV case that used to need
     in-game streaming.
@@ -297,7 +318,7 @@ MULT18X18; a LUT4+FF is roughly one Cyclone LE.
 | Block | LE | BRAM: Spartan / Cyclone | Mult |
 |---|---:|---:|---:|
 | Base: bus, SPI, mcu_cmd, SD DMA, snescmd, ISR/vectors, µs timer (`leancore-base` without T5) | ~1,150 | 1–2 / 2 | 0 |
-| Second-bus arbiter + controller + SD target 3 + SNES window | 250–400 | 0 | 0 |
+| Second-bus arbiter + controller + write FIFO + checksum engine | 250–400 | 0 | 0 |
 | G0 self-test (bring-up; optional in a shipping core) | ~250 | 0 | 0 |
 | Serial mixer: config path, heads, guard, positions, 8/16-bit, step slew | 600–900 | 1 / 1 | 1 |
 | `hx_dac` (from `main`) | ~150 | 0 | 0 |
@@ -310,6 +331,9 @@ engine/staging (371 LE, 10 M9K) and the G0 self-test.
 - The mixer is **1,210 LE**, above the 600-900 estimate, the usual ~1.5x on a first fit.
 - The DAC is 270 and the second-bus controller 564.
 - One 18x18 multiplier for everything.
+
+**At G3 (core rev 0.27):** 4,612 LE whole core, 1 multiplier, setup slack +1.83 ns. The mixer is
+~1,700 LE (stream lanes and guard added since G2).
 
 Trim candidates if a Spartan fit needs them:
 - the pass-length/overrun instruments (~50 LE);
@@ -332,9 +356,9 @@ Each gate closes with a test ROM, or with co-sim plus mutants, as T0–T9 did.
 |---|---|---|
 | **G0 — PASSED 2026-10-08** | Second bus: paged SNES window + in-fabric self-test, cross-checked, sweep 7→3 clocks (`hx_sram2.v`, rev 0.20, `hx422_g0.sfc`). Fastest clean = 4 clocks | The bus exists, holds data, and runs at 5 clocks with margin |
 | **G1 — PASSED 2026-10-08** | SD offload target 3 into the second bus while the test ROM runs FastROM from PSRAM and checks a PSRAM pattern throughout; firmware op 9 `LOAD2` (no release, exact length); core rev 0.21; `hx422_g1.sfc` + `g1data.bin`. How to run: `bringup.md` | Assets and streams reach the second bus with no release, the SNES never notices, and the card's real rate |
-| **G2 — built** | Serial mixer `hx_mix.v` (16 voices, 1 multiplier, Catmull-Rom table MACs), bit-exact to `ref/mix_ref.c` through the real bus controller; lean `hx_dac.v` (0 multipliers); `hx_sram2` becomes one access machine for SD (FIFO), mixer and self-test. Core rev 0.22: 3,703 LE, 1 multiplier (mixer 1,210 LE, DAC 270). ROM `hx422_g2.sfc` + `g2sfx.bin` sound board | The ALU, sequencer, arbitration and DAC path |
-| **G3 — built** | One stream end to end: resident head → guarded ring on lane 0, ARM refills via SD target 3 (firmware ops 10-12, SPI `$C4/$C8`), intro→loop seam crossed by the ARM, forced 300 ms / 1 s stalls, both ends' indices on screen. Core rev 0.23 (4,331 LE, mixer 1,704), firmware `20261008163109`, `hx422_g3.sfc` + `g3song.bin`. Co-sim scene 3 bit-exact incl. a stall | The guard, the hold-in-place, the seam, and the ARM's refill loop |
-| G4 | Full load: 2 streams + 12 SFX + a voice line driving a lip-sync readout, the SNES window active through the arbiter, the APU playing alongside | The whole core |
+| **G2 — PASSED 2026-10-08** | Serial mixer `hx_mix.v` (16 voices, 1 multiplier, Catmull-Rom table MACs), bit-exact to `ref/mix_ref.c` through the real bus controller; lean `hx_dac.v` (0 multipliers); `hx_sram2` becomes one access machine for SD (FIFO), mixer and self-test. Core rev 0.22: 3,703 LE, 1 multiplier (mixer 1,210 LE, DAC 270). ROM `hx422_g2.sfc` + `g2sfx.bin` sound board. On the cart: peak pass 993 clocks against the sim's 992; the bend works | The ALU, sequencer, arbitration and DAC path |
+| **G3 — PASSED 2026-10-09** | One stream end to end from a plain WAV (`g3song.wav`, 44-byte header, nothing aligned): resident head (LOAD2) → guarded ring on lane 0, ARM refills by `f_read` + SPI `$CC` burst (firmware ops 10-13, SPI `$C4/$C8/$CC`), intro→loop seam crossed by the ARM, forced 300 ms / 1 s stalls, SD traffic test, and the R ring check: all 64 KB of the ring against a fresh copy of the file, **BAD 0000**. Core rev 0.27 (4,612 LE), `hx422_g3.sfc` build `1009 1111`. G3B (`hx422_g3b.sfc`) checks the burst path alone: T0-T5 clean. How to run: `bringup.md` | The guard, the hold-in-place, the seam, the ARM's refill loop, and that the ring holds exactly the file |
+| G4 | Full load: 2 streams + 12 SFX + a voice line driving a lip-sync readout, the APU playing alongside, checksum sums taken under load | The whole core |
 | G5 | Spartan port: DCM for the PLL, RAMB16 for M9K, ucf for qsf, ISE 14.7 (**not installed here**); plus the LPC175x side of the firmware patch (MK2's MCU is not the STM32) | The later goal |
 
 **Cherry-picked from `main`:**

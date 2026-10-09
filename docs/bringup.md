@@ -443,6 +443,10 @@ loud rather than banking.
 
 ## Running G0, the second bus (lean core rev 0.20, `lean-audio` branch)
 
+> **Core rev 0.27 removed the SNES window** (see `lean-audio-architecture.md`, "No SNES window").
+> `hx422_g0.sfc` reads through it, so it now stops with `NEEDS CORE 0 20-0 26 WINDOW` on 0.27 and
+> later. Rerun it only on a 0.20-0.26 core.
+
 The lean-audio design (`lean-audio-architecture.md`) puts the music rings on the cart's second
 memory bus: a 512 KB, 8-bit, 45 ns SRAM on `RAM_ADDR/RAM_DATA/RAM_WE/RAM_OE`, which stock's base
 core never drives and the GSU core uses for save RAM. G0 proves it is there, holds data, and
@@ -506,6 +510,10 @@ a hot room disagrees, the fix is a write, not a rebuild.
 
 
 ## Running G1, SD to the second bus (lean core rev 0.21 + firmware `20261008145343`)
+
+> `hx422_g1.sfc` checks through the SNES window, so like G0 it refuses to run on core 0.27 and
+> later (`NEEDS CORE 0 21-0 26 WINDOW`). G3's ring check now covers the same ground with the
+> checksum engine.
 
 G1 proves the path every audio byte will take. The ARM reads a file with the stock SD offload,
 aimed at a new target, 3, which lands on the second bus and never touches PSRAM. So there is no
@@ -689,11 +697,48 @@ and adds a BEND row:
 If the two agree and move while L or R is held but the pitch doesn't, the fault is in the
 mixer. If they don't move, it's the ROM.
 
-## Running G3, one stream end to end (lean core rev 0.23, firmware `20261008163109`)
+## Running G3, one stream end to end (lean core rev 0.27, firmware `20261009104502`)
 
-G3 plays a song from the card: a resident head, then a ring the ARM keeps topped up through SD
-target 3, with the intro→loop seam crossed by the ARM. The mixer reads the head, then the ring,
-guarded by the lane's write index.
+**G3 PASSED 2026-10-09** (core rev 0.27, firmware `20261009104502`, `hx422_g3.sfc` build
+`1009 1111`): the song plays through the seam, and the R ring check compares all 64 KB of the ring
+with a fresh copy of the file and finds **BAD 0000, MAP 0000 0000**.
+
+G3 plays a plain WAV from the card: a resident head, then a ring the ARM keeps topped up, with
+the intro→loop seam crossed by the ARM. The mixer reads the head, then the ring, guarded by the
+lane's write index.
+
+**How it got there** (the sections below describe the first build, rev 0.23; these changed it):
+- **Refills moved off SD DMA** (core rev 0.24). The first build refilled with SD target 3. Its
+  partial-sector path corrupted the ring at unaligned offsets, and the goal is plain WAV files
+  with nothing aligned. Now each refill is an `f_read` into the ARM's 4 KB buffer and one SPI
+  burst: `$CC`, a 3-byte second-bus address, then the bytes, into the same write FIFO as SD DMA.
+  LOAD2 has the same buffered mode (`+20` bit 0 = 1).
+- **Op 13 WAVINFO** returns a WAV's data chunk (`+4` offset, `+24` size) and format (`+8` rate,
+  `+20` frame bytes, `+21` channels, `+22` bits). SOPEN's `+4` and `+24` are now **frames** into
+  the data chunk, and `+20` = 0 takes the frame size from the WAV.
+- **A new ROM starts clean.** The firmware's `hx422_game_start()` (from `memory.c` `init()`)
+  closes lanes and files and forgets the command sequence, and `hx_init` keys all voices off.
+  Without that, the last ROM's stream kept refilling under the next one.
+- **No SNES window** (core rev 0.27). The ring check reads the second bus through the checksum
+  engine (`snes/hxrt/b2sum.h`): it sums each 2 KB chunk of the ring and of the reference copy, and
+  compares bytes only where the sums differ.
+- **The "stale bytes at slot 0" were the check's own bug.** For several runs R reported ~1,088
+  bad bytes starting at ring slot 0 after every wrap. The chunks start at W − 16,384, so one of
+  them always straddles the ring's end, and the check read straight on past `$1FFFF` instead of
+  wrapping to the ring's start. The giveaway was ring bytes `50 57 5E 65`, which appear nowhere in
+  the song: they are G3B's test pattern, which G3B had written at `$20000`, just past the ring.
+  The ring was right all along. Fixed in build `1009 1111`.
+- **An 816-tcc trap found on the way:** `CONSTANT_U32 + u16_variable` (e.g. `CHECK_BASE + b`) is
+  truncated to 16 bits, with the warning "large integer implicitly truncated". The R check's byte
+  rows read address 0 because of it. Put the constant in a `u32` variable first, and treat that
+  warning as an error.
+
+**G3B** (`hx422_g3b.sfc`, `snes/g3b_burst`) tests the burst path alone, with no FatFs and no
+stream. Firmware op 14 SBURST sends a known pattern (byte `i` = seed + 7i + (i >> 8)) to any
+address, and the ROM checks every byte with the checksum engine. Rows: T0 sums against the ROM's
+own, T1 one 4 KB burst at the ring's start, T2 956 bytes to the ring's end then 4 KB at its
+start, T3 a 4-byte burst, T4 sixteen 4 KB bursts back to back, T5 a burst while a mixer voice
+plays. Every row must read BAD `0000`. **Passed** on core 0.27.
 
 **What changed:**
 
@@ -751,7 +796,9 @@ guarded by the lane's write index.
 
 **Card:**
 - `firmware.stm` and `fpga_hx422.bi3` go in `/sd2snes/`. **This is a reflash.**
-- `hx422_g3.sfc` and `g3song.bin` (1,058,400 bytes) go in one folder.
+- `hx422_g3.sfc` and `g3song.wav` (1,058,444 bytes: a 44-byte header, then 6 s of 44.1 kHz
+  16-bit stereo) go in one folder. **Use the `g3song.wav` from this build:** the ring check
+  compares against the card's copy, but row 6's numbers are only meaningful against this one.
 
 **What you should hear:**
 - **The intro:** a rising arpeggio for 2 s.
@@ -765,6 +812,19 @@ guarded by the lane's write index.
 | X | the card stalls 300 ms | **no audible change**; MIX UND unchanged. The ring (371 ms) covers it |
 | B | the card stalls 1 s | ~0.6 s of silence after ~0.37 s; MIX UND climbs; then the music **resumes where it stopped**, not skipped ahead |
 | START | stop | silence; ARM FLAGS `00` |
+| SELECT | SD traffic test: the head loops as an ordinary sound while the ROM fires a 16 KB card read every 6 frames | clean audio: card activity doesn't disturb the bus or the mixer |
+| R | ring check (within ~20 s of a restart; the frame index wraps at 2^20) | row 9 **BAD `0000`**, AT `0FFFFF`; row 19 MAP `0000 0000`, AGAIN `0000`. Press A to play again |
+| L | hold the readouts | the screen freezes |
+
+**R's rows** (only meaningful if BAD isn't `0000`):
+- **9:** bytes checked (`0100` = 64 KB), bad bytes, the first bad stream frame.
+- **14:** the ring's and the file's 4 bytes at that frame.
+- **19:** one bit per 2 KB chunk with a bad byte; AGAIN re-checks chunk 0 (a different count means
+  the reads aren't stable).
+- **6-8:** the last burst the ARM sent to ring slot 0 (`$2B80`): its first 4 bytes and file
+  offset, what the ring and the file hold there now, its stream frame F, the lane's write index W,
+  the refill it was in N, and the lane's refill count now C. N > C means the record is from an
+  earlier run.
 
 **Readouts:** MIX WR/RD/UND and BUFFERED (WR-RD frames, near `4000` when full) are the mixer's
 side; ARM REFILLS/WR/RD/FLAGS are the ARM's. In steady play:
