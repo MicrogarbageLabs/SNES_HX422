@@ -109,10 +109,15 @@ field, not wired into the core):
 
 | Region | Size | Covers |
 |---|---:|---|
-| Music head (first track only) | 36 KB | ~205 ms |
-| Music ring, lane 0 | 80 KB | 464 ms |
-| Voice ring, lane 1 | 20 KB | 464 ms of 22 kHz mono |
-| SFX bank | 376 KB | about 34 s of 22 kHz mono IMA ADPCM, or 8.7 s of 16-bit |
+| Music head (first track only), `$00000` | 80 KB | 464 ms, as long as the ring |
+| Music ring, lane 0, `$14000` | 80 KB | 464 ms |
+| Voice ring, lane 1, `$28000` | 20 KB | 464 ms of 22 kHz mono |
+| SFX bank, `$2D000` | 332 KB | about 83 s of 8 kHz mono IMA ADPCM, 30 s at 22 kHz, or 7.7 s of 22 kHz 16-bit |
+
+The head is as long as the ring (John, 2026-10-09). A cold start needs the head to last through
+the open, the seek and the ring's pre-fill, a few tens of ms plus ~55 ms to read 80 KB on a
+healthy card, so ~200 ms would do. A full ring's length also covers a card's occasional slow
+read at the one moment a dropout would be most noticeable. Many SFX can be 8 kHz.
 
 **Still to build:** 8-bit WAV samples (unsigned), the IMA ADPCM decoder (a step table in a spare
 M9K; per-voice predictor, step index and position in W13-W15; a state snapshot taken the first

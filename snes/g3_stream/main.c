@@ -7,7 +7,8 @@
  *  arpeggio, both sides), then a 4 s loop (melody RIGHT, bass LEFT). Every
  *  note fades to zero, so the loop seam should be inaudible.
  *
- *  The first 250 ms is the HEAD, loaded onto the second bus with LOAD2. The
+ *  The first 464 ms is the HEAD (as long as the ring: the default layout's
+ *  80 KB at $00000), loaded onto the second bus with LOAD2. The
  *  rest streams into an 80 KB ring (464 ms; core 0.29+, any ring size -- this
  *  is the planned music ring, not a power of two) that the ARM keeps topped up from
  *  the card; at the end of the file it seeks back to the loop point. The
@@ -19,7 +20,7 @@
  *    B       the card stalls 1 s: longer than the ring. UND climbs, the
  *            music stops, then resumes WHERE IT STOPPED (it held its place)
  *    START   stop
- *    SELECT  SD TRAFFIC TEST: the 250 ms head loops as an ordinary resident
+ *    SELECT  SD TRAFFIC TEST: the 464 ms head loops as an ordinary resident
  *            sound (the ring is never read), while the ROM fires a 16 KB
  *            card read into spare space every 6 frames -- the same rhythm
  *            as the refills. Pops here: the card's activity disturbs the
@@ -115,9 +116,9 @@
 #define STREAM (1UL << 27)
 
 #define HEAD_BASE   0x00000UL
-#define HEAD_FRAMES 11025UL           /* 250 ms */
-#define HEAD_BYTES  44100UL
-#define RING_BASE   0x10000UL
+#define HEAD_FRAMES 20480UL           /* 464 ms, as long as the ring */
+#define HEAD_BYTES  81920UL
+#define RING_BASE   0x14000UL         /* the default layout: head $00000, ring $14000 */
 #define RING_BYTES  81920UL           /* 20,480 frames = 464 ms */
 #define RING_FRAMES 20480UL
 #define CHUNKS      40                /* the ring check's 2 KB chunks */
