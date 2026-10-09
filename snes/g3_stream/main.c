@@ -302,13 +302,25 @@ static u16 chunk_bad(u32 f) {
     if (g + n > SONG_FRAMES) n = SONG_FRAMES - g;
     load2_to(data_off + g * 4UL, CHECK_BASE, n * 4UL);
     if (n < 512UL) load2_to(data_off + LOOP_FRAMES * 4UL, CHECK_BASE + n * 4UL, (512UL - n) * 4UL);
+    /* A chunk can run past the ring's end: the rest of it is at the ring's
+     * start. (Until 1009 this read straight on past $1FFFF into whatever
+     * lay beyond the ring, and reported those ~1,088 bytes as stale ring
+     * data at slot 0 after every wrap.) */
     ring_a = RING_BASE + ((f & 16383UL) * 4UL);
-    if (b2_same(ring_a, CHECK_BASE, 2048UL)) return 0;   /* sums agree: skip */
+    n = RING_BASE + RING_BYTES - ring_a;
+    if (n >= 2048UL) {
+        if (b2_same(ring_a, CHECK_BASE, 2048UL)) return 0;   /* sums agree: skip */
+    } else {
+        u32 cb = CHECK_BASE + n;
+        if (b2_same(ring_a, CHECK_BASE, n) && b2_same(RING_BASE, cb, 2048UL - n)) return 0;
+    }
     for (k = 0; k < 2048UL; k++) {
-        if (win_byte(ring_a + k) != win_byte(CHECK_BASE + k)) {
+        u32 ra = ring_a + k;
+        if (ra >= RING_BASE + RING_BYTES) ra -= RING_BYTES;
+        if (win_byte(ra) != win_byte(CHECK_BASE + k)) {
             if (!first_k_set) {
                 first_k_set = 1;
-                first_ring = ring_a + (k & ~3UL);
+                first_ring = ra & ~3UL;
                 first_frame = f + (k >> 2);
             }
             bad++;
