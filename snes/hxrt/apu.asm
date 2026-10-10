@@ -135,7 +135,24 @@ hx_apu_send:
 ;   +26  8F 7F F3    MOV $F3,#$7F
 ;   +29  8F 1C F2    MOV $F2,#$1C       MVOL_R
 ;   +2C  8F 7F F3    MOV $F3,#$7F
-;   +2F  2F FE       BRA *              stay running
+;  G4 (lean-audio): voice 0 is set up to loop a 220 Hz sine, but NOT keyed
+;  on -- every ROM that only wants the APU awake hears nothing. The
+;  program then waits for the 65816 to write $77 to $2140 (hx_apu_tone)
+;  and keys it on.
+;   +2F  8F 5D F2 / 8F 03 F3   DIR = $03: the sample directory at $0300
+;   +35  8F 00 F2 / 8F 30 F3   V0 VOL L
+;   +3B  8F 01 F2 / 8F 30 F3   V0 VOL R
+;   +41  8F 02 F2 / 8F 85 F3   V0 PITCH L  } $0385: 32 samples a cycle at
+;   +47  8F 03 F2 / 8F 03 F3   V0 PITCH H  } 32 kHz x 901/4096 = 220 Hz
+;   +4D  8F 04 F2 / 8F 00 F3   V0 SRCN = 0 (ADSR1 = 0 from the sweep: GAIN)
+;   +53  8F 07 F2 / 8F 7F F3   V0 GAIN = $7F, direct
+;   +59  E4 F4       MOV A,$F4    wait  port 0 from the 65816
+;   +5B  68 77       CMP A,#$77
+;   +5D  D0 FA       BNE wait
+;   +5F  8F 4C F2 / 8F 01 F3   KON = voice 0
+;   +65  2F FE       BRA *              stay running
+;  $0300: the directory (start $0304, loop $0304); $0304: two BRR blocks,
+;  one 32-sample sine cycle, range 12, the second marked loop + end.
 ;
 ;  The sweep runs upward, so every voice's volume is already zero by the
 ;  time it reaches KOFF at $5C and releases the key-off. Echo writes stay
@@ -161,7 +178,34 @@ hx_apu_prog:
         .db $8F,$7F,$F3
         .db $8F,$1C,$F2
         .db $8F,$7F,$F3
+        .db $8F,$5D,$F2, $8F,$03,$F3
+        .db $8F,$00,$F2, $8F,$30,$F3
+        .db $8F,$01,$F2, $8F,$30,$F3
+        .db $8F,$02,$F2, $8F,$85,$F3
+        .db $8F,$03,$F2, $8F,$03,$F3
+        .db $8F,$04,$F2, $8F,$00,$F3
+        .db $8F,$07,$F2, $8F,$7F,$F3
+        .db $E4,$F4
+        .db $68,$77
+        .db $D0,$FA
+        .db $8F,$4C,$F2, $8F,$01,$F3
         .db $2F,$FE
+        .dsb 153, $00                    ; to $0300
+        .db $04,$03, $04,$03             ; directory: sample 0 starts and loops at $0304
+        .db $C0,$01,$34,$56,$67,$77,$66,$54,$31
+        .db $C3,$0F,$DC,$BA,$A9,$99,$AA,$BC,$DF
 hx_apu_prog_end:
+
+; ---------------------------------------------------------------
+;  void hx_apu_tone(void)   key on the APU's 220 Hz test tone (G4)
+; ---------------------------------------------------------------
+hx_apu_tone:
+        php
+        sep #$20
+.accu 8
+        lda #$77
+        sta.l APUIO0
+        plp
+        rtl
 
 .ENDS

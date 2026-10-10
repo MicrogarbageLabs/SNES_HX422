@@ -9,6 +9,7 @@
     .\snes\build-rom.ps1 -Project g1_sdload    # lean-audio G1: SD -> the second bus (+ g1data.bin)
     .\snes\build-rom.ps1 -Project g2_mix       # lean-audio G2: the mixer sound board (+ g2sfx.bin)
     .\snes\build-rom.ps1 -Project g2b_formats  # lean-audio: SFX from WAVs, IMA ADPCM + 8-bit (+ g2b*.wav)
+    .\snes\build-rom.ps1 -Project g4_full      # lean-audio G4: everything at once (+ g3song, g2b*, g4voice.wav, g4asset.bin)
     .\snes\build-rom.ps1 -Project g3_stream    # lean-audio G3: one stream end to end (+ g3song.bin)
 
   Produces build\sd\hx422\hx422_<project>.sfc (HiROM, map $31, carttype
@@ -27,7 +28,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "t5_copy", "t6_arbiter", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "t5_copy", "t6_arbiter", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
 )
@@ -124,7 +125,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "t5_copy" = "hx422_t5"; "t6_arbiter" = "hx422_t6"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "t5_copy" = "hx422_t5"; "t6_arbiter" = "hx422_t6"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"
@@ -231,7 +232,7 @@ try {
     # Notes are 11,025 frames and fade in over 5 ms and out over 30 ms, so the
     # seam is silent. Made in C# because a PowerShell loop over 265,000
     # frames takes minutes.
-    if ($Project -eq "g3_stream") {
+    if ($Project -eq "g3_stream" -or $Project -eq "g4_full") {
         if (-not ("HxG3Wav" -as [type])) {
             Add-Type -TypeDefinition @"
 public static class HxG3Wav {
@@ -298,7 +299,7 @@ public static class HxG3Wav {
     #                decoder's loop-start state is restored exactly
     #   g2b8k.wav    IMA 8,000 Hz, block 256: a falling zap
     #   g2bpcm8.wav  8-bit PCM 11,025 Hz: a decaying square blip
-    if ($Project -eq "g2b_formats") {
+    if ($Project -eq "g2b_formats" -or $Project -eq "g4_full") {
         if (-not ("HxG2bWav" -as [type])) {
             Add-Type -TypeDefinition @"
 public static class HxG2bWav {
@@ -414,6 +415,73 @@ public static class HxG2bWav {
             [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd $k)), $files[$k])
             Step ("wrote {0} ({1} bytes)" -f $k, $files[$k].Length)
         }
+    }
+
+    # ---- G4's own files.
+    #   g4voice.wav  22,050 Hz mono 16-bit PCM, the voice line: 16 "syllables",
+    #                each 3,308 frames voiced (150 ms) then 2,205 silent
+    #                (100 ms), so the ROM's mouth -- driven only by the
+    #                voice's position in the stream -- must open exactly
+    #                when a syllable is heard. A 140 Hz buzz with vibrato
+    #                through two formant-ish resonances, 10 ms edges.
+    #   g4asset.bin  256 KB that G4 loads into PSRAM while everything plays,
+    #                byte i = (i * 13 + (i >> 9)) & $FF, spot-checked after.
+    if ($Project -eq "g4_full") {
+        if (-not ("HxG4Files" -as [type])) {
+            Add-Type -TypeDefinition @"
+public static class HxG4Files {
+    public static byte[] Voice() {
+        int sr = 22050, on = 3308, period = 5513, syl = 16, n = syl * period;
+        byte[] d = new byte[44 + n * 2];
+        double ph = 0;
+        for (int i = 0; i < n; i++) {
+            int k = i / period, p = i % period;
+            double v = 0;
+            if (p < on) {
+                double t = (double)i / sr, env = 1.0;
+                if (p < 220) env = p / 220.0;
+                if (p > on - 220) env = (on - p) / 220.0;
+                double f0 = 140 + 12 * System.Math.Sin(2 * System.Math.PI * 5 * t) + (k % 4) * 9;
+                ph += 2 * System.Math.PI * f0 / sr;
+                double a1 = 600 + (k % 3) * 150, a2 = 1700 - (k % 5) * 120;
+                for (int h = 1; h <= 20; h++) {
+                    double fh = h * f0, g = 1.0 / h;
+                    g *= 1.0 / (1 + System.Math.Pow((fh - a1) / 180, 2)) + 0.6 / (1 + System.Math.Pow((fh - a2) / 250, 2));
+                    v += g * System.Math.Sin(h * ph);
+                }
+                v *= 9000 * env;
+            }
+            int s = (int)System.Math.Round(System.Math.Max(-32768, System.Math.Min(32767, v)));
+            d[44 + 2 * i] = (byte)s; d[45 + 2 * i] = (byte)(s >> 8);
+        }
+        System.Text.Encoding.ASCII.GetBytes("RIFF").CopyTo(d, 0);
+        System.BitConverter.GetBytes(36 + n * 2).CopyTo(d, 4);
+        System.Text.Encoding.ASCII.GetBytes("WAVEfmt ").CopyTo(d, 8);
+        System.BitConverter.GetBytes(16).CopyTo(d, 16);
+        System.BitConverter.GetBytes((short)1).CopyTo(d, 20);
+        System.BitConverter.GetBytes((short)1).CopyTo(d, 22);
+        System.BitConverter.GetBytes(sr).CopyTo(d, 24);
+        System.BitConverter.GetBytes(sr * 2).CopyTo(d, 28);
+        System.BitConverter.GetBytes((short)2).CopyTo(d, 32);
+        System.BitConverter.GetBytes((short)16).CopyTo(d, 34);
+        System.Text.Encoding.ASCII.GetBytes("data").CopyTo(d, 36);
+        System.BitConverter.GetBytes(n * 2).CopyTo(d, 40);
+        return d;
+    }
+    public static byte[] Asset() {
+        byte[] d = new byte[262144];
+        for (int i = 0; i < d.Length; i++) d[i] = (byte)(i * 13 + (i >> 9));
+        return d;
+    }
+}
+"@
+        }
+        $v = [HxG4Files]::Voice()
+        [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "g4voice.wav")), $v)
+        Step ("wrote g4voice.wav ({0} bytes)" -f $v.Length)
+        $a = [HxG4Files]::Asset()
+        [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "g4asset.bin")), $a)
+        Step ("wrote g4asset.bin ({0} bytes)" -f $a.Length)
     }
 
     # ---- check the header the firmware matches on ----

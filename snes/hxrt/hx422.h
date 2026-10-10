@@ -185,5 +185,6 @@ void tm_shadow_on(void);
  *  APU answers, so call it once at start-up.
  */
 void hx_apu_init(void);
+void hx_apu_tone(void);     /* G4: key on the APU's own 220 Hz test tone (after hx_apu_init) */
 
 #endif /* HX422_H */

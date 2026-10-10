@@ -137,8 +137,13 @@ read at the one moment a dropout would be most noticeable. Many SFX can be 8 kHz
   anything but PCM.
 - 4,828 LE, setup slack +1.168 ns.
 
-**Still to build:** the ARM's round-robin arbiter for asset loads; stereo IMA (channels
-interleave in 4-byte groups) if it is ever wanted.
+**Round-robin (firmware `20261010075335`):** LOAD, LOAD2 and file READ/WRITE stop every 32 KB
+to top up the open stream lanes (`hx_rr_yield`), a refill chance every ~25 ms against a 464 ms
+music ring. Safe mid-transfer: the lanes read through FatFs's plain path on their own FILs and
+write through the SPI burst's own address, never the MCU address the SD DMA streams through, and
+every load loop re-arms its offload before each read.
+
+**Still to build:** stereo IMA (channels interleave in 4-byte groups) if it is ever wanted.
 
 ## How a stream plays
 
@@ -422,7 +427,7 @@ Each gate closes with a test ROM, or with co-sim plus mutants, as T0–T9 did.
 | **G1 — PASSED 2026-10-08** | SD offload target 3 into the second bus while the test ROM runs FastROM from PSRAM and checks a PSRAM pattern throughout; firmware op 9 `LOAD2` (no release, exact length); core rev 0.21; `hx422_g1.sfc` + `g1data.bin`. How to run: `bringup.md` | Assets and streams reach the second bus with no release, the SNES never notices, and the card's real rate |
 | **G2 — PASSED 2026-10-08** | Serial mixer `hx_mix.v` (16 voices, 1 multiplier, Catmull-Rom table MACs), bit-exact to `ref/mix_ref.c` through the real bus controller; lean `hx_dac.v` (0 multipliers); `hx_sram2` becomes one access machine for SD (FIFO), mixer and self-test. Core rev 0.22: 3,703 LE, 1 multiplier (mixer 1,210 LE, DAC 270). ROM `hx422_g2.sfc` + `g2sfx.bin` sound board. On the cart: peak pass 993 clocks against the sim's 992; the bend works | The ALU, sequencer, arbitration and DAC path |
 | **G3 — PASSED 2026-10-09** | One stream end to end from a plain WAV (`g3song.wav`, 44-byte header, nothing aligned): resident head (LOAD2) → guarded ring on lane 0, ARM refills by `f_read` + SPI `$CC` burst (firmware ops 10-13, SPI `$C4/$C8/$CC`), intro→loop seam crossed by the ARM, forced 300 ms / 1 s stalls, SD traffic test, and the R ring check: all 64 KB of the ring against a fresh copy of the file, **BAD 0000**. Core rev 0.27 (4,612 LE), `hx422_g3.sfc` build `1009 1111`. G3B (`hx422_g3b.sfc`) checks the burst path alone: T0-T5 clean. How to run: `bringup.md` | The guard, the hold-in-place, the seam, the ARM's refill loop, and that the ring holds exactly the file |
-| G4 | Full load: 2 streams + 12 SFX + a voice line driving a lip-sync readout, the APU playing alongside, checksum sums taken under load | The whole core |
+| **G4 — built** | Full load (`hx422_g4.sfc`, `snes/g4_full`), the default layout, all from plain files: music (`g3song.wav`, 80 KB head + 80 KB ring, lane 0), a prepared voice line (`g4voice.wav`, 22 kHz mono, lane 1) whose MOUTH readout is driven only by its stream position, 12 SFX voices from the G2B WAVs (single shots or a storm), the APU's own 220 Hz tone (`hx_apu_tone`), a 256 KB asset LOAD into PSRAM through a release while it all plays (spot-checked; music underruns during it must be 0: firmware `20261010075335` round-robins every 32 KB), and the SFX bank re-summed every second by the checksum engine. Text via the shadow tilemap | The whole core |
 | G5 | Spartan port: DCM for the PLL, RAMB16 for M9K, ucf for qsf, ISE 14.7 (**not installed here**); plus the LPC175x side of the firmware patch (MK2's MCU is not the STM32) | The later goal |
 
 **Cherry-picked from `main`:**

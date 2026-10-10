@@ -13,8 +13,8 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-09 16:13:19.379719000 -0400
-@@ -54,6 +54,874 @@
++++ b/src/main.c	2026-10-10 07:53:23.971343700 -0400
+@@ -54,6 +54,897 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -196,6 +196,24 @@ diff -ruN a/src/main.c b/src/main.c
 +/* LOAD: copy a span of a file into PSRAM with the bus-seizing SD DMA,
 + * the same path load_rom uses. That is only safe because the 65816 has
 + * parked itself in WRAM first, which is what the BUSY sentinel tells us. */
++/* Round-robin (lean-audio, John 2026-10-09): a long load must not starve
++ * the stream rings, so every 32 KB a load or file transfer stops and tops
++ * up the open lanes, then carries on. At ~1.5 MB/s that is a refill chance
++ * every ~25 ms against a 464 ms music ring. Safe mid-transfer: the lanes
++ * use FatFs's plain path on their own FILs and the SPI burst's own address
++ * ($CC), never the MCU address the SD DMA is streaming through, and every
++ * loop below re-arms its offload before each read. */
++#define HX_RR_CHUNK 32768u
++static void hx_stream_service(void);
++static uint32_t hx_rr_bytes;
++static void hx_rr_yield(uint32_t n) {
++  hx_rr_bytes += n;
++  if (hx_rr_bytes < HX_RR_CHUNK) return;
++  hx_rr_bytes = 0;
++  hx_offload_off();
++  hx_stream_service();
++}
++
 +static uint8_t hx422_load(void) {
 +  uint32_t off, dst, len, done = 0;
 +  UINT bytes;
@@ -222,6 +240,7 @@ diff -ruN a/src/main.c b/src/main.c
 +    if (file_res || !bytes) break;
 +    done += bytes;
 +    hx_wr24(done, HX_B_DONE);
++    hx_rr_yield(bytes);
 +  }
 +  hx_offload_off();
 +  snescmd_writebyte(4, HX_B_STAGE);
@@ -271,6 +290,7 @@ diff -ruN a/src/main.c b/src/main.c
 +      hx_sram2_write(dst + done, hx_sbuf, br);
 +      done += br;
 +      hx_wr24(done, HX_B_DONE);
++      hx_rr_yield(br);
 +      if (br < want) break;
 +    }
 +  } else if (fr == FR_OK) {
@@ -286,6 +306,7 @@ diff -ruN a/src/main.c b/src/main.c
 +      if (fr != FR_OK) break;
 +      done += br;
 +      hx_wr24(done, HX_B_DONE);
++      hx_rr_yield(br);
 +      if (br < n) break;                   /* end of file */
 +    }
 +  }
@@ -688,6 +709,7 @@ diff -ruN a/src/main.c b/src/main.c
 +    done += br;
 +    hx_wr24(done, HX_B_DONE);
 +    if (br < n) break;                     /* end of file */
++    hx_rr_yield(br);
 +  }
 +  hx_offload_off();
 +  fp->dsect = 0;
@@ -717,6 +739,7 @@ diff -ruN a/src/main.c b/src/main.c
 +    done += bw;
 +    hx_wr24(done, HX_B_DONE);
 +    if (bw < n) break;                     /* disk full */
++    hx_rr_yield(bw);
 +  }
 +  return (done >= len) ? HX_ST_OK : HX_ST_SHORT;
 +}
@@ -889,7 +912,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1349,20 @@
+@@ -481,12 +1372,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
