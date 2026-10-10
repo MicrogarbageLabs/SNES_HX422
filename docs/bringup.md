@@ -833,3 +833,19 @@ side; ARM REFILLS/WR/RD/FLAGS are the ARM's. In steady play:
 - **ARM RD** tracks MIX RD within a refill;
 - **LAST OP** is `00`;
 - **OVR** stays `00`.
+
+## Running G4, everything at once (lean core rev 0.30, firmware `20261010103122`)
+
+**G4 PASSED 2026-10-10** (core rev 0.30, firmware `20261010103122`, `hx422_g4.sfc`): music
+(lane 0, head + ring), the voice line (lane 1), the SFX storm over twelve voices, the APU tone,
+and 256 KB asset loads into PSRAM repeated every 2 s, all together:
+- **No underruns:** music, voice and SFX all at `00`.
+- **LOAD:** OK counts every load, BAD `0000`.
+- **BANK:** BAD `0000`, so the stream refills never wrote outside their rings.
+- **OVR:** `00` through the storm.
+- **MOUTH:** in step with the syllables, from the stream position alone.
+
+One fix on the way: the first G4 run showed the voice's UND at FF after each line. At the end of
+a line with no loop, the ARM stopped writing and the mixer counted every fetch from the empty ring
+until the key-off; the counter saturates and never clears. Firmware `20261010103122` drains a
+finished line into silence instead (see the architecture doc, "End of a line").
