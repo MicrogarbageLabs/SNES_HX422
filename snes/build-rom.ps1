@@ -11,6 +11,10 @@
     .\snes\build-rom.ps1 -Project g2b_formats  # lean-audio: SFX from WAVs, IMA ADPCM + 8-bit (+ g2b*.wav)
     .\snes\build-rom.ps1 -Project g4_full      # lean-audio G4: everything at once (+ g3song, g2b*, g4voice.wav, g4asset.bin)
     .\snes\build-rom.ps1 -Project g3_stream    # lean-audio G3: one stream end to end (+ g3song.bin)
+    .\snes\build-rom.ps1 -Project ex_sfx       # hxaudio example: sound effects, the bank, pan, pitch, loops
+    .\snes\build-rom.ps1 -Project ex_music     # hxaudio example: music, volume, fades, asset loads under it
+    .\snes\build-rom.ps1 -Project ex_voice     # hxaudio example: voice lines from any frame, a mouth
+    .\snes\build-rom.ps1 -Project game_skeleton  # hxaudio: a game's frame loop with all of it
 
   Produces build\sd\hx422\hx422_<project>.sfc (HiROM, map $31, carttype
   $E3), plus the known files the tests use: t2data.bin for t2_load;
@@ -28,7 +32,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "t5_copy", "t6_arbiter", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "t5_copy", "t6_arbiter", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "game_skeleton")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
 )
@@ -96,19 +100,30 @@ try {
     Step "build stamp $stamp"
 
     # ---- C sources: tcc -> 816-opt -> constify -> wla ----
-    foreach ($name in @("main")) {
-        $c   = "$src\$name.c"
+    # The examples and the game skeleton also build the hxaudio library
+    # (snes\hxaudio). Its files assemble against asmhdr\hdr.asm, the memory
+    # map alone: the project's hdr.asm, with the ROM header, goes in once.
+    $lib = "snes\hxaudio"
+    $cfiles = @(@{ c = "$src\main.c"; name = "main"; hdr = $src })
+    if ($Project -like "ex_*" -or $Project -eq "game_skeleton") {
+        foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream")) {
+            $cfiles += @{ c = "$lib\$l.c"; name = $l; hdr = "$lib\asmhdr" }
+        }
+    }
+    foreach ($f in $cfiles) {
+        $name = $f.name
+        $c   = $f.c
         $ps  = "$obj\$name.ps"
         $asp = "$obj\$name.asp"
         $asm = "$obj\$name.asm"
         $o   = "$obj\$name.obj"
-        Step "compiling $Project\$name.c"
-        Invoke-Tool $tcc @("-Wall", "-I", $rt, "-I", $pvinc, "-c", $c, "-H", "-F", "-o", $ps) "816-tcc"
+        Step "compiling $c"
+        Invoke-Tool $tcc @("-Wall", "-I", $rt, "-I", $lib, "-I", $pvinc, "-c", $c, "-H", "-F", "-o", $ps) "816-tcc"
         Invoke-ToolToFile $opt @($ps) "816-opt" $asp
         Invoke-Tool $ctf @($c, $asp, $asm) "constify"
-        # -I both: the generated assembly includes hdr.asm (project), which
-        # includes memmap.asm (runtime).
-        Invoke-Tool $wla @("-d", "-s", "-x", "-I", $src, "-I", $rt, "-o", $o, $asm) "wla-65816"
+        # -I both: the generated assembly includes hdr.asm (project, or the
+        # library's), which includes memmap.asm (runtime).
+        Invoke-Tool $wla @("-d", "-s", "-x", "-I", $f.hdr, "-I", $rt, "-o", $o, $asm) "wla-65816"
         $objs += $o
     }
 
@@ -125,7 +140,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "t5_copy" = "hx422_t5"; "t6_arbiter" = "hx422_t6"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "t5_copy" = "hx422_t5"; "t6_arbiter" = "hx422_t6"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "game_skeleton" = "hx422_game" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"
@@ -232,7 +247,7 @@ try {
     # Notes are 11,025 frames and fade in over 5 ms and out over 30 ms, so the
     # seam is silent. Made in C# because a PowerShell loop over 265,000
     # frames takes minutes.
-    if ($Project -eq "g3_stream" -or $Project -eq "g4_full") {
+    if ($Project -eq "g3_stream" -or $Project -eq "g4_full" -or $Project -eq "ex_music" -or $Project -eq "game_skeleton") {
         if (-not ("HxG3Wav" -as [type])) {
             Add-Type -TypeDefinition @"
 public static class HxG3Wav {
@@ -299,7 +314,7 @@ public static class HxG3Wav {
     #                decoder's loop-start state is restored exactly
     #   g2b8k.wav    IMA 8,000 Hz, block 256: a falling zap
     #   g2bpcm8.wav  8-bit PCM 11,025 Hz: a decaying square blip
-    if ($Project -eq "g2b_formats" -or $Project -eq "g4_full") {
+    if ($Project -eq "g2b_formats" -or $Project -eq "g4_full" -or $Project -eq "ex_sfx" -or $Project -eq "game_skeleton") {
         if (-not ("HxG2bWav" -as [type])) {
             Add-Type -TypeDefinition @"
 public static class HxG2bWav {
@@ -426,7 +441,7 @@ public static class HxG2bWav {
     #                through two formant-ish resonances, 10 ms edges.
     #   g4asset.bin  256 KB that G4 loads into PSRAM while everything plays,
     #                byte i = (i * 13 + (i >> 9)) & $FF, spot-checked after.
-    if ($Project -eq "g4_full") {
+    if ($Project -eq "g4_full" -or $Project -eq "ex_music" -or $Project -eq "ex_voice" -or $Project -eq "game_skeleton") {
         if (-not ("HxG4Files" -as [type])) {
             Add-Type -TypeDefinition @"
 public static class HxG4Files {

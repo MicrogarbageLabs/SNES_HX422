@@ -13,8 +13,8 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-10 10:31:15.752687400 -0400
-@@ -54,6 +54,918 @@
++++ b/src/main.c	2026-10-10 10:44:42.316672700 -0400
+@@ -54,6 +54,927 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -60,6 +60,7 @@ diff -ruN a/src/main.c b/src/main.c
 +#define HX_OP_SPAUSE  12   /* bring-up: hold a lane's refills for <length> ms */
 +#define HX_OP_WAVINFO 13   /* a WAV's data chunk and format */
 +#define HX_OP_SBURST  14   /* bring-up: one $CC burst of a known pattern */
++#define HX_OP_SOPENAT 15   /* SOPEN, starting at a frame into the audio (+28..31) */
 +
 +#define HX_B_OFF       (HX_CMD_BLOCK + 4)
 +#define HX_B_ADDR      (HX_CMD_BLOCK + 8)
@@ -580,8 +581,14 @@ diff -ruN a/src/main.c b/src/main.c
 +  return HX_ST_OK;
 +}
 +
-+static uint8_t hx_op_sopen(void) {
++/* SOPENAT (at = 1) adds a seek: +28..31, a frame into the audio. The
++ * stream then plays from there, and its frames are numbered from there --
++ * the mixer's read index starts at 0 at key-on whatever the seek, so the
++ * lane's indices are seek-relative and the loop frame stays a frame of
++ * the file. Seek with a head means the head was loaded from the seek too. */
++static uint8_t hx_op_sopen(int at) {
 +  int ln = snescmd_readbyte(HX_B_SLOT);
++  uint32_t seek  = at ? snescmd_readlong(HX_CMD_BLOCK + 28) : 0;
 +  struct hx_lane *L;
 +  uint32_t start = snescmd_readlong(HX_B_OFF);           /* frames */
 +  uint32_t loop  = snescmd_readlong(HX_B_SIZE);          /* frames, or none */
@@ -621,9 +628,10 @@ diff -ruN a/src/main.c b/src/main.c
 +  L->refill = L->ring_bytes / 5;
 +  if (L->refill > HX_REFILL_MAX) L->refill = HX_REFILL_MAX;
 +  L->refill -= L->refill % L->fb;
-+  L->pos = L->data_off + start * L->fb;
++  L->pos = L->data_off + (seek + start) * L->fb;
 +  L->loop_pos = (loop == HX_NO_LOOP) ? HX_NO_LOOP : L->data_off + loop * L->fb;
-+  if (L->pos >= L->data_end || (loop != HX_NO_LOOP && L->loop_pos >= L->data_end)) {
++  if (seek >= (L->data_end - L->data_off) / L->fb
++      || L->pos >= L->data_end || (loop != HX_NO_LOOP && L->loop_pos >= L->data_end)) {
 +    f_close(&L->fil);
 +    return HX_ST_BADSTRM;
 +  }
@@ -807,7 +815,7 @@ diff -ruN a/src/main.c b/src/main.c
 +  op = snescmd_readbyte(HX_CMD_BLOCK + 1);
 +  by_seq = (op == HX_OP_PING || op == HX_OP_LOAD2
 +            || op == HX_OP_SOPEN || op == HX_OP_SCLOSE || op == HX_OP_SPAUSE
-+            || op == HX_OP_WAVINFO || op == HX_OP_SBURST);
++            || op == HX_OP_WAVINFO || op == HX_OP_SBURST || op == HX_OP_SOPENAT);
 +
 +  /* Everything but PING runs in a release, and BUSY is its doorbell: the
 +   * 65816 writes it from the WRAM stub, and we answer with DONE, so it is
@@ -840,7 +848,8 @@ diff -ruN a/src/main.c b/src/main.c
 +        status = hx422_load2();
 +        break;
 +      case HX_OP_SOPEN:
-+        status = hx_op_sopen();
++      case HX_OP_SOPENAT:
++        status = hx_op_sopen(op == HX_OP_SOPENAT);
 +        break;
 +      case HX_OP_WAVINFO:
 +        status = hx_op_wavinfo();
@@ -933,7 +942,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1393,20 @@
+@@ -481,12 +1402,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
