@@ -9,6 +9,12 @@
 ;  BG1 tilemap at VRAM word $0000, CHR at word $1000, palette 0.
 ;  Call tm_setup in forced blank, print, then tm_screen_on.
 ;
+;  SHADOW MODE (tm_shadow_on, lean-audio cores): printing goes to a 2 KB
+;  copy of the tilemap in FastROM PSRAM at $FF:0000 (writable: P >= 512 KB,
+;  shown by the memtest), and each print arms the vblank handler to DMA
+;  the whole copy into VRAM. Nothing touches VRAM mid-frame, so the screen
+;  never has to be blanked to print -- the old way, which flickered.
+;
 ;  Two 65816 details this file has to respect:
 ;    - stz has no long-addressing form, so every zero store through a
 ;      bank is lda #0 + sta.l
@@ -23,12 +29,14 @@
 .DEFINE TM_MAP_W $0000
 .DEFINE TM_CHR_W $1000
 .DEFINE TM_GLYPHS 37
+.DEFINE TM_SHADOW $FF0000                ; the shadow tilemap, 2 KB of PSRAM
 
 .BASE $00
 .RAMSECTION ".text_vars" BANK 0 SLOT 1
 tm_col      dsb 1
 tm_row      dsb 1
 tm_tmp      dsb 2
+tm_shadow   dsb 1                       ; 1 = print to the shadow tilemap
 .ENDS
 
 .BASE $C0
@@ -94,8 +102,51 @@ tm_setup:
         lda #0
         sta.l tm_col
         sta.l tm_row
+        sta.l tm_shadow                 ; direct to VRAM until tm_shadow_on
         plp
         rtl
+
+; ---------------------------------------------------------------
+;  void tm_shadow_on(void)   clears the shadow; prints go there from now
+; ---------------------------------------------------------------
+tm_shadow_on:
+        php
+        rep #$30
+.accu 16
+.index 16
+        ldx #0
+        lda #0
+-       sta.l TM_SHADOW,x
+        inx
+        inx
+        cpx #2048
+        bne -
+        sep #$20
+.accu 8
+        lda #1
+        sta.l tm_shadow
+        jsr tm_arm
+        plp
+        rtl
+
+; arm the vblank handler to copy the whole shadow into VRAM
+.accu 8
+tm_arm:
+        rep #$20
+.accu 16
+        lda #TM_MAP_W
+        sta.l hx_stage_vram
+        lda #(TM_SHADOW & $FFFF)
+        sta.l hx_stage_src
+        lda #2048
+        sta.l hx_stage_len
+        sep #$20
+.accu 8
+        lda #(TM_SHADOW >> 16)
+        sta.l hx_stage_bank
+        lda #1
+        sta.l hx_stage_ready
+        rts
 
 ; ---------------------------------------------------------------
 ;  void tm_screen_on(void)
@@ -264,6 +315,40 @@ tm_putc:
         jsr tm_char_to_tile             ; A = tile index
         pha
 
+        lda.l tm_shadow
+        beq tm_putc_vram
+        phx                             ; shadow: tile index at (row*32+col)*2
+        rep #$20
+.accu 16
+        lda.l tm_row
+        and #$00FF
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        sta.l tm_tmp
+        lda.l tm_col
+        and #$00FF
+        clc
+        adc.l tm_tmp
+        asl a
+        tax
+        lda #0
+        sep #$20
+.accu 8
+        pla
+        sta.l TM_SHADOW,x               ; tile index; the high byte stays 0
+        jsr tm_arm
+        plx
+        lda.l tm_col
+        inc a
+        sta.l tm_col
+        pla
+        rts
+
+.accu 8
+tm_putc_vram:
         lda #$80
         sta.l $2115
         rep #$20

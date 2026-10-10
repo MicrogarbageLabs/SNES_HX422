@@ -131,13 +131,13 @@ u32 first_ring, first_frame;
 u32 ring_start;                       /* the frame in ring slot 0: HEAD_FRAMES, or 0 when prepared */
 
 static void blanked_print(u16 x, u16 y, const char *t) {
-    REG_INIDISP = 0x8F; tm_print(x, y, t); REG_INIDISP = 0x0F;
+    tm_print(x, y, t);        /* shadow mode: the vblank handler uploads it */
 }
 static void blanked_hex8(u16 x, u16 y, u16 v) {
-    REG_INIDISP = 0x8F; tm_hex8(x, y, v); REG_INIDISP = 0x0F;
+    tm_hex8(x, y, v);
 }
 static void blanked_hex16(u16 x, u16 y, u16 v) {
-    REG_INIDISP = 0x8F; tm_hex16(x, y, v); REG_INIDISP = 0x0F;
+    tm_hex16(x, y, v);
 }
 
 static void vw(u16 v, u16 w, u32 val) {
@@ -427,6 +427,7 @@ int main(void) {
     blk = (volatile u8 *)0x002B00UL;
 
     tm_setup();
+    if (hx_sig_ok) tm_shadow_on();        /* print to PSRAM, uploaded in vblank: no flicker */
     tm_print(1, 1, "G3 BUILD");
     tm_print(10, 1, HX_BUILD);
     if (!hx_sig_ok || hx_core_rev < 29) {

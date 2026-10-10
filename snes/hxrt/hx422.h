@@ -172,6 +172,10 @@ void tm_print(u16 x, u16 y, const char *s);
 void tm_hex8(u16 x, u16 y, u16 value);        /* two hex digits */
 void tm_hex16(u16 x, u16 y, u16 value);       /* four hex digits */
 void tm_dec2(u16 x, u16 y, u16 value);        /* two decimal digits, zero padded */
+/* Print to a shadow tilemap in PSRAM ($FF:0000), DMA'd to VRAM by the vblank
+ * handler: no forced blank needed to print with the screen on. Call after
+ * tm_setup; needs hx_init (the handler) and a lean core. */
+void tm_shadow_on(void);
 
 /* ---- the APU wake (from main's T7) ----
  *  The console keeps its audio output muted, cartridge audio included,

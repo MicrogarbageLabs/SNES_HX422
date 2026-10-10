@@ -56,7 +56,8 @@ hx_isr_tmp        dsw 1
 hx_tick_gen       dsw 1                  ; bumped each time the handler latches the ticks
 hx_stage_ready    dsb 1                  ; 1 = upload the staged block at the next vblank
 hx_stage_vram     dsw 1                  ; VRAM word address
-hx_stage_src      dsw 1                  ; offset in the staging window
+hx_stage_src      dsw 1                  ; source address, low word
+hx_stage_bank     dsb 1                  ; source bank (PSRAM or WRAM; was the staging window)
 hx_stage_len      dsw 1                  ; bytes
 hx_nmi_dp         dsb 64                 ; the callback's direct page (tcc__r* live here)
 .ENDS
@@ -91,12 +92,16 @@ hx_isr_src:
         sta.l hx_tick_gen
 
         ; ---- the staged upload, if the game armed one ----
-        ; Source is the staging window in fabric, never PSRAM, so this
-        ; works in the middle of a release. DMA channel 0.
+        ; Any 24-bit source: since the lean-audio core dropped the staging
+        ; window (rev 0.28), that is usually PSRAM -- e.g. the text layer's
+        ; shadow tilemap -- so it waits while a release has PSRAM (it stays
+        ; armed and goes at the first vblank after). DMA channel 0.
         sep #$20
 .accu 8
         lda.l hx_stage_ready
         beq hx_isr_nostage
+        lda.l hx_in_release
+        bne hx_isr_nostage
         lda #$80
         sta.l $002115                    ; VRAM address increments after $2119
         rep #$20
@@ -106,14 +111,12 @@ hx_isr_src:
         lda #$1801                       ; A -> B, two registers, to $2118
         sta.l $004300
         lda.l hx_stage_src
-        clc
-        adc #$6000                       ; the staging window's base in bank $30
         sta.l $004302
         lda.l hx_stage_len
         sta.l $004305
         sep #$20
 .accu 8
-        lda #$30                         ; the staging window's bank
+        lda.l hx_stage_bank
         sta.l $004304
         lda #$01
         sta.l $00420B                    ; run channel 0
@@ -414,9 +417,10 @@ hx_wait_vblank:
 ; ---------------------------------------------------------------
 ;  void hx_stage_upload(u16 vram_word, u16 stage_off, u16 len)
 ;
-;  Arms the next vblank to DMA len bytes from the staging window into
-;  VRAM. The handler does it whether or not the game is waiting, and
-;  whether or not a release is running.
+;  Arms the next vblank to DMA len bytes from the staging window
+;  ($30:6000 + stage_off; T5 cores, 0.5-0.27) into VRAM. The handler does
+;  it whether or not the game is waiting, but not during a release. The
+;  text layer's shadow mode arms the same upload from PSRAM directly.
 ;    after php: 5,s vram word  7,s staging offset  9,s length
 ; ---------------------------------------------------------------
 hx_stage_upload:
@@ -427,11 +431,15 @@ hx_stage_upload:
         lda 5,s
         sta.l hx_stage_vram
         lda 7,s
+        clc
+        adc #$6000
         sta.l hx_stage_src
         lda 9,s
         sta.l hx_stage_len
         sep #$20
 .accu 8
+        lda #$30
+        sta.l hx_stage_bank
         lda #1
         sta.l hx_stage_ready             ; last: arms it
         plp
