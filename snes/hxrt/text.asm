@@ -37,6 +37,7 @@ tm_col      dsb 1
 tm_row      dsb 1
 tm_tmp      dsb 2
 tm_shadow   dsb 1                       ; 1 = print to the shadow tilemap
+tm_tile     dsb 1                       ; shadow mode: the tile being put
 .ENDS
 
 .BASE $C0
@@ -317,7 +318,9 @@ tm_putc:
 
         lda.l tm_shadow
         beq tm_putc_vram
-        phx                             ; shadow: tile index at (row*32+col)*2
+        pla                             ; shadow: the tile off the stack FIRST
+        sta.l tm_tile                   ; (it was under the saved X: mangled text)
+        phx                             ; tile index at (row*32+col)*2
         rep #$20
 .accu 16
         lda.l tm_row
@@ -334,10 +337,9 @@ tm_putc:
         adc.l tm_tmp
         asl a
         tax
-        lda #0
         sep #$20
 .accu 8
-        pla
+        lda.l tm_tile
         sta.l TM_SHADOW,x               ; tile index; the high byte stays 0
         jsr tm_arm
         plx
