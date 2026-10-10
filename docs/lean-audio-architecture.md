@@ -137,6 +137,11 @@ read at the one moment a dropout would be most noticeable. Many SFX can be 8 kHz
   anything but PCM.
 - 4,828 LE, setup slack +1.168 ns.
 
+**End of a line (firmware `20261010103122`):** a stream with no loop drains into silence the ARM
+keeps writing, never into an empty ring, so the lane underrun counter counts only real starves (it
+saturates at FF and never clears, and an empty ring counts every fetch). The game sees the end by
+the read position passing the line's length, then keys the voice off.
+
 **Round-robin (firmware `20261010075335`):** LOAD, LOAD2 and file READ/WRITE stop every 32 KB
 to top up the open stream lanes (`hx_rr_yield`), a refill chance every ~25 ms against a 464 ms
 music ring. Safe mid-transfer: the lanes read through FatFs's plain path on their own FILs and

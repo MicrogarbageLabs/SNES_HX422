@@ -13,8 +13,8 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
 --- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-10 07:53:23.971343700 -0400
-@@ -54,6 +54,897 @@
++++ b/src/main.c	2026-10-10 10:31:15.752687400 -0400
+@@ -54,6 +54,918 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -364,6 +364,8 @@ diff -ruN a/src/main.c b/src/main.c
 +struct hx_lane {
 +  FIL fil;
 +  uint8_t open, eof, err, rd_live, last_ticks, last_kb;
++  uint8_t ended;       /* no loop and the audio is done: the ring gets silence */
++  uint8_t silence;     /* the silent byte: $80 for 8-bit PCM, else 0 */
 +  uint32_t rd_stale;
 +  uint32_t ring_base, ring_bytes, ring_frames, fb;
 +  uint32_t start;      /* the frame in ring slot 0: the first after the head */
@@ -413,6 +415,7 @@ diff -ruN a/src/main.c b/src/main.c
 +  hx_wr32(L->wr_u & 0xfffff, a + 4);
 +  hx_wr32(L->rd_u & 0xfffff, a + 8);
 +  snescmd_writebyte((L->open ? 1 : 0) | (L->eof ? 2 : 0)
++                    | (L->ended ? 2 : 0)
 +                    | (getticks() < L->pause_until ? 4 : 0), a + 12);
 +  snescmd_writebyte(L->err, a + 13);
 +  snescmd_writebyte(L->last_ticks, a + 14);
@@ -493,8 +496,25 @@ diff -ruN a/src/main.c b/src/main.c
 +     * where the ring takes over from the head, and wraps at the size */
 +    uint32_t slot = ((L->wr_u - L->start) % L->ring_frames) * L->fb;
 +    uint32_t n = space, left = L->data_end - L->pos;
-+    if (!left) {                                               /* end of the audio */
-+      if (L->loop_pos == HX_NO_LOOP) { L->eof = 1; break; }
++    if (!left && L->loop_pos == HX_NO_LOOP) {
++      /* A line that ends drains into silence we write, not into an empty
++       * ring: an empty ring counts an underrun at every fetch until the
++       * game keys the voice off (G4's voice read UND FF after each line,
++       * hiding any real starve after it). The read position still runs
++       * past the end, which is how the game sees the line is over. */
++      L->ended = 1;
++      if (n > L->ring_bytes - slot) n = L->ring_bytes - slot;
++      if (n > HX_SBUF) n = HX_SBUF;
++      n -= n % L->fb;
++      if (!n) break;
++      memset(hx_sbuf, L->silence, n);
++      hx_sram2_write(L->ring_base + slot, hx_sbuf, n);
++      L->wr_u += n / L->fb;
++      space -= n;
++      total += n;
++      continue;
++    }
++    if (!left) {                                               /* the loop's seam */
 +      L->pos = L->loop_pos;                                    /* the seam */
 +      if (f_lseek(&L->fil, L->pos) != FR_OK) { L->err = 0xfd; L->eof = 1; break; }
 +      continue;
@@ -578,6 +598,7 @@ diff -ruN a/src/main.c b/src/main.c
 +  if (fr != FR_OK) return HX_ST_FAT | fr;
 +  if (!hx_wav_parse(&L->fil, &off, &size, &rate, &ch, &bits, &fmt, &balign, &frames)) {
 +    if (fmt != 1) { f_close(&L->fil); return HX_ST_BADSTRM; }   /* streams are PCM */
++    if (bits == 8) L->silence = 0x80;                           /* unsigned */
 +    if (!L->fb) L->fb = ch * bits / 8;
 +    L->data_off = off;
 +    L->data_end = off + size;
@@ -912,7 +933,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1372,20 @@
+@@ -481,12 +1393,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

@@ -1,6 +1,7 @@
 /* ============================================================
  *  hx422_g4 -- G4 gate ROM: the whole lean-audio core at once.
- *  Core rev 0.30+, firmware 20261010075335+ (round-robin loads).
+ *  Core rev 0.30+, firmware 20261010103122+ (round-robin loads; a line
+ *  that ends drains into silence, so VOI UND counts only real starves).
  *
  *  The default second-bus layout, everything from plain files:
  *    $00000  music head, 80 KB   g3song.wav's first 464 ms
