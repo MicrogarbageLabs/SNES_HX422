@@ -1370,6 +1370,7 @@ chain_check:
         ; the first two tile words as read, for the screen
         lda #$2000
         sta $2116
+        lda $2139               ; dummy: the first read after VMADD repeats
         lda $2139               ; a 16-bit read: $2139 then $213A
         sta TG
         lda $2139
@@ -1378,6 +1379,7 @@ chain_check:
         ; tiles: VRAM $2000.. against ROM $8000..
         lda #$2000
         sta $2116
+        lda $2139               ; dummy read (see above)
         ldx #$0000
         sep #$20
 .a8
@@ -1400,12 +1402,14 @@ chain_check:
 .a16
         lda #$1800
         sta $2116
+        lda $2139               ; dummy read
         lda $2139
         sta MG
         lda $2139
         sta MG+2
         lda #$1800
         sta $2116
+        lda $2139               ; dummy read
         ldx #$0000
         sep #$20
 .a8
@@ -1453,12 +1457,14 @@ chain_check:
         bne @rbw
         lda #$7000
         sta $2116
+        lda $2139               ; dummy read
         lda $2139
         sta RBG
         lda $2139
         sta RBG+2
         lda #$7000
         sta $2116
+        lda $2139               ; dummy read
         stz RBRES
         ldx #$0000
 @rbr:   jsr rb_word
