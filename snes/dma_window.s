@@ -29,6 +29,26 @@
 ;                   palette address, 256 B palette, BG1SC, BG12NBA. BYTES is
 ;                   the tile part; the rest adds 521.
 ;
+;    FMV20 FLIP     the 20 fps flip vblank (240x200, a third of a frame per
+;                   vblank): VRAM address, tiles, VRAM address, 267 tilemap
+;                   high bytes, palette address, palette, OAM address, 544 B
+;                   OAM. BYTES is the tile part (8000 for a third); the rest
+;                   adds 1074. The CPU writes BG1SC, BG12NBA and the OAM
+;                   address after the DMA: eight channels, one trigger.
+;
+;  Unblank (A):
+;    TIMER   the top IRQ unblanks at (V = L, H = 280), as above.
+;    DONE    no top IRQ: the bottom handler unblanks as soon as the DMA is
+;            done. The top band is black tiles, so the unblank may land
+;            anywhere in it; the deadline is the START of line L, which
+;            leaves line L (black) to take the first line's glitch and the
+;            sprite evaluation for the first picture line. MARGIN is
+;            measured to that deadline.
+;
+;  BG1 V scroll is -(L+1), so tilemap row 0 is the first picture line and
+;  the bands show the empty rows 30-31 (black). Row 0 is a solid bar: its
+;  top line shows whether the unblank landed clean.
+;
 ;  D2, the chain check, runs once at boot in forced blank: the FMV chain
 ;  with 1 KB of tiles, then a read-back of the tiles, the tilemap bytes and
 ;  the palette. The two registers can't be read back, so boot sets them
@@ -103,11 +123,12 @@ RBRES   = $68           ; word: CPU-written pattern read back, 0 = OK
 RBG     = $6A           ; 4 bytes: its first two words as read
 MW      = $6E           ; 4 bytes: the tilemap words expected
 RW      = $72           ; 4 bytes: the pattern words expected
+DONEM   = $76           ; word: 1 = unblank when the DMA is done, 0 = top IRQ
+HTGT    = $78           ; word: the deadline's H (HTIME, or 0 in DONE)
 
 SHADOW  = $0800         ; 2 KB WRAM copy of the tilemap
 HTIME   = 280           ; both IRQs fire in hblank (picture dots end ~277)
-FMV_EXTRA = 521         ; 2 + 260 + 1 + 256 + 1 + 1
-FONT_GLYPHS = 38        ; space, 0-9, A-Z, period
+FONT_GLYPHS = 39        ; space, 0-9, A-Z, period, solid
 
 .segment "CODE"
 
@@ -187,12 +208,16 @@ reset:
         rep #$30
 .a16
 .i16
-        lda #8192
-        sta SIZE
-        stz MODE
-        lda #1
+        lda #8000               ; boot into the 20 fps case: a third of
+        sta SIZE                ; 240x200, 12/12, unblank when done
+        lda #3
+        sta MODE
+        lda #2
         sta LBI
         jsr set_letterbox
+        lda #1
+        sta DONEM
+        stz HTGT
         jsr reset_stats
         stz FCOUNT
         stz PADOLD
@@ -244,14 +269,9 @@ main:
         jsr arm_text
         bra @armed
 @meas:  lda MODE
-        bne :+
-        jsr arm_one
-        bra @armed
-:       cmp #1
-        bne :+
-        jsr arm_eight
-        bra @armed
-:       jsr arm_fmv
+        asl
+        tax
+        jsr (arm_tbl,x)
 @armed: lda FCOUNT              ; draw once per four frames, the pass before
         and #$0003              ; the text window is armed: it has a whole
         cmp #3                  ; frame of slack if it runs long
@@ -260,8 +280,10 @@ main:
 :       inc FCOUNT
         jmp main
 
+arm_tbl: .word arm_one, arm_eight, arm_fmv, arm_fmv20
+
 ; ============================================================
-;  IRQ: the two halves of the window.
+;  IRQ: the two halves of the window (one, in DONE).
 ; ============================================================
 irq:
         rep #$30
@@ -271,33 +293,13 @@ irq:
         sep #$20
 .a8
         lda $4211               ; acknowledge the timer
+        lda DONEM
+        bne @bottom             ; DONE: every IRQ is the bottom one
         lda PHASE
-        bne @top
+        beq @bottom
 
-        ; ---- bottom: blank, arm the top, fire, measure ----
-        ; The top IRQ is armed BEFORE the trigger, so nothing has to run
-        ; after the DMA. If the DMA overruns the top's moment, the timer
-        ; flag is set while it runs and the top IRQ fires as soon as this
-        ; one returns: the unblank is late, nothing else goes wrong. The
-        ; latches and the bookkeeping below are the test's own cost.
-        lda #$80
-        sta $2100
-        lda TOPV
-        sta $4209
-        stz $420A
-        inc PHASE
-        LATCH SV, SH
-        lda TRIG
-        sta $420B               ; the CPU halts until the DMA is done
-        LATCH EV, EH
-        lda KIND
-        sta LASTK
-        stz KIND                ; a window nobody re-armed fires nothing: a
-        stz TRIG                ; finished channel's count is 0, i.e. 64 KB
-        bra @out
-
-        ; ---- top: unblank, arm the bottom ----
-@top:   lda #$0F
+        ; ---- top (TIMER only): unblank, arm the bottom ----
+        lda #$0F
         sta $2100
         lda BOTV
         sta $4209
@@ -312,6 +314,47 @@ irq:
         plx
         pla
         rti
+
+        ; ---- bottom: blank, (arm the top), fire, measure ----
+        ; In TIMER the top IRQ is armed BEFORE the trigger, so nothing has
+        ; to run after the DMA: if the DMA overruns the top's moment, the
+        ; top IRQ fires as soon as this one returns and the unblank is just
+        ; late. In DONE the line register is never touched: the same
+        ; bottom IRQ comes round every frame. The latches and the
+        ; bookkeeping are the test's own cost.
+.a8
+@bottom:
+        lda #$80
+        sta $2100
+        lda DONEM
+        bne :+
+        lda TOPV
+        sta $4209
+        stz $420A
+        inc PHASE
+:       LATCH SV, SH
+        lda TRIG
+        sta $420B               ; the CPU halts until the DMA is done
+        LATCH EV, EH
+        lda MODE                ; FMV20: the registers the chain left out
+        cmp #3
+        bne :+
+        stz $2107               ; BG1SC: the tilemap flip
+        lda #$01
+        sta $210B               ; BG12NBA: the tile base flip
+        stz $2102               ; OAM address back to 0: the PPU only
+        stz $2103               ; reloads it at vblank when not blanked
+:       lda DONEM
+        beq :+
+        lda #$0F
+        sta $2100               ; DONE: unblank now, inside the black band
+        lda #1
+        sta FFLAG
+:       lda KIND
+        sta LASTK
+        stz KIND                ; a window nobody re-armed fires nothing: a
+        stz TRIG                ; finished channel's count is 0, i.e. 64 KB
+        jmp @out
 
 nmi:    rti
 
@@ -415,25 +458,33 @@ arm_eight:
 .a16
         rts
 
-; The FMV sub-frame: eight channels from a table, then the tile count.
+; An FMV vblank: eight channels from a table, then the tile count.
 arm_fmv:
+        lda #.loword(fmv_tbl)
+        bra arm_chain
+arm_fmv20:
+        lda #.loword(fmv20_tbl)
+arm_chain:
+        sta SRC
         ldx #$0000
         ldy #$0000
-@ch:    lda fmv_tbl,y           ; DMAP + BBAD
+@ch:    lda (SRC),y             ; DMAP + BBAD
         sta $4300,x
-        lda fmv_tbl+2,y         ; source
+        iny
+        iny
+        lda (SRC),y             ; source
         sta $4302,x
         sep #$20
 .a8
         stz $4304,x             ; bank 0
         rep #$20
 .a16
-        lda fmv_tbl+4,y         ; count
+        iny
+        iny
+        lda (SRC),y             ; count
         sta $4305,x
-        tya
-        clc
-        adc #6
-        tay
+        iny
+        iny
         txa
         clc
         adc #$0010
@@ -471,17 +522,49 @@ fmv_tbl:
         .byte $00, $0B          ; 7: BG12NBA (the tile base flip)
         .word t_nba, 1
 
+; The 20 fps flip vblank: a third of 240x200 (250 tiles) and a third of the
+; hidden tilemap's high bytes (25 rows x 32 / 3), the palette, OAM. BG1SC
+; and BG12NBA are CPU writes after the DMA, which frees two channels.
+fmv20_tbl:
+        .byte $01, $16          ; 0: VRAM address for the tiles
+        .word t_vm_chr, 2
+        .byte $01, $18          ; 1: tiles (count patched)
+        .word $8000, 0
+        .byte $01, $16          ; 2: VRAM address for the tilemap
+        .word t_vm_tm, 2
+        .byte $00, $19          ; 3: tilemap high bytes
+        .word t_tmhi, 267
+        .byte $00, $21          ; 4: palette address
+        .word t_zero, 1
+        .byte $00, $22          ; 5: palette
+        .word t_pal, 256
+        .byte $01, $02          ; 6: OAM address ($2102, $2103)
+        .word t_oamadd, 2
+        .byte $00, $04          ; 7: OAM, 544 B
+        .word t_oam, 544
+
+extra_tbl: .word 0, 0, 521, 1074   ; bytes beyond the tiles, per mode
+
 t_vm_chr:  .word $2000
 t_vm_tm:   .word $1800          ; scratch: the text tilemap is at 0
 t_zero:    .byte 0
 t_bg1sc:   .byte $00            ; tilemap at word 0, 32x32
 t_nba:     .byte $01            ; BG1 tiles at word $1000
+t_oamadd:  .word 0
+t_oam:                          ; every sprite off screen (Y = $F0)
+.repeat 128
+        .byte 0, $F0, 0, 0
+.endrep
+.repeat 32
+        .byte 0
+.endrep
 t_tmhi:
-.repeat 260, I
+.repeat 267, I
         .byte <(I * 37 + 11)
 .endrep
-; colours 0 and 1 are the display's own, so the text survives the FMV mode
-t_pal:  .byte $00, $14, $FF, $7F
+; colours 0 and 1 are the display's own, so the text survives the FMV mode.
+; Colour 0 is black: the bands must look like the real letterbox.
+t_pal:  .byte $00, $00, $FF, $7F
 .repeat 126, I
         .byte <(I * 29 + 7), <(I * 13 + 5) & $7F
 .endrep
@@ -534,7 +617,7 @@ stats:
         jsr clamp90
         jsr x340
         clc
-        adc #HTIME
+        adc HTGT                ; TIMER: the top IRQ; DONE: line L's start
         sec
         sbc EH
         sta MARG
@@ -553,13 +636,13 @@ stats:
         sta WORST
 :
         ; total bytes moved
+        lda MODE
+        asl
+        tax
         lda SIZE
-        ldx MODE
-        cpx #2
-        bne :+
         clc
-        adc #FMV_EXTRA
-:       sta TOTAL
+        adc extra_tbl,x
+        sta TOTAL
 
         ; rate x10 = total * 3400 / dots
         stz RATE10
@@ -741,6 +824,29 @@ set_letterbox:
         stz $420A
         rep #$20
 .a16
+        lda TOPV                ; BG1 V scroll -(L+1): tilemap row 0 is the
+        eor #$FFFF              ; first picture line
+        and #$03FF
+        sep #$20
+.a8
+        sta $210E
+        xba
+        sta $210E
+        rep #$20
+.a16
+        rts
+
+; A: TIMER <-> DONE. Both modes leave PHASE 0 and the bottom line armed by
+; the time the main loop runs, so the switch is just the flag.
+set_unblank:
+        lda DONEM
+        eor #$0001
+        sta DONEM
+        lda #HTIME
+        ldx DONEM
+        beq :+
+        lda #0
+:       sta HTGT
         rts
 
 lb_tbl: .word 0, 8, 12, 16
@@ -749,6 +855,9 @@ lb_tbl: .word 0, 8, 12, 16
 ;  Input
 ; ============================================================
 input:
+:       lda $4212               ; in DONE a short window ends before the
+        and #$0001              ; auto-read does: wait for it
+        bne :-
         lda $4218
         sta PAD
         lda PADOLD
@@ -824,13 +933,22 @@ input:
         jsr reset_stats
 @b:     lda PNEW
         and #$8000              ; B
-        beq @x
+        beq @a
         inc MODE
         lda MODE
-        cmp #3
+        cmp #4
         bcc :+
         stz MODE
+:       cmp #3
+        bne :+
+        lda #8000               ; FMV20: a third of 240x200
+        sta SIZE
 :       jsr min_fmv
+        jsr reset_stats
+@a:     lda PNEW
+        and #$0080              ; A
+        beq @x
+        jsr set_unblank
         jsr reset_stats
 @x:     lda PNEW
         and #$0040              ; X
@@ -841,7 +959,7 @@ input:
 min_fmv:
         lda MODE
         cmp #2
-        bne :+
+        bcc :+
         lda SIZE
         cmp #32
         bcs :+
@@ -853,6 +971,19 @@ min_fmv:
 ;  The screen (all into the WRAM shadow)
 ; ============================================================
 draw:
+        lda #.loword(s_bar)     ; the first picture line: shows the unblank
+        ldx #(0 | (0 << 8))
+        jsr print_str_at
+        lda #.loword(s_unb)
+        ldx #(2 | (16 << 8))
+        jsr print_str_at
+        lda #.loword(s_timer)
+        ldx DONEM
+        beq :+
+        lda #.loword(s_done)
+:       ldx #(10 | (16 << 8))
+        jsr print_str_at
+
         lda #.loword(s_title)
         ldx #(2 | (3 << 8))
         jsr print_str_at
@@ -1077,7 +1208,13 @@ hexch:
         rts
 .a16
 
-mode_names: .word s_m0, s_m1, s_m2
+mode_names: .word s_m0, s_m1, s_m2, s_m3
+
+s_bar:    .byte "################################", 0
+s_unb:    .byte "UNBLANK", 0
+s_timer:  .byte "AT TIMER", 0
+s_done:   .byte "DMA DONE", 0
+s_m3:     .byte "FMV20 FLIP   ", 0
 
 s_title:  .byte "DMA WINDOW TEST", 0
 s_lb:     .byte "LETTERBOX", 0
@@ -1108,7 +1245,7 @@ s_want:   .byte "WANT", 0
 s_rb:     .byte "READBACK", 0
 s_help1:  .byte "UP DOWN SIZE   Y FASTER", 0
 s_help2:  .byte "LEFT RIGHT LETTERBOX", 0
-s_help3:  .byte "B MODE   X RESET", 0
+s_help3:  .byte "B MODE  A UNBLANK  X RESET", 0
 
 ; ---- print_str_at: A = string, X low = column, X high = row ----
 print_str_at:
@@ -1258,10 +1395,14 @@ put_char:
         plx
         rts
 
-; space 0, '0'-'9' 1..10, 'A'-'Z' 11..36, '.' 37, anything else 0
+; space 0, '0'-'9' 1..10, 'A'-'Z' 11..36, '.' 37, '#' 38 (solid), else 0
 char_to_tile:
 .a8
-        cmp #'.'
+        cmp #'#'
+        bne :+
+        lda #38
+        rts
+:       cmp #'.'
         bne :+
         lda #37
         rts
@@ -1534,6 +1675,7 @@ font:
     .byte $66,$66,$3C,$18,$18,$18,$18,$00   ; Y
     .byte $7E,$06,$0C,$18,$30,$60,$7E,$00   ; Z
     .byte $00,$00,$00,$00,$00,$18,$18,$00   ; .
+    .byte $FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF   ; solid (#)
 
 stop:   bra stop
 
