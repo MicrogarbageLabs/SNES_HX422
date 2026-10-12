@@ -70,7 +70,11 @@ u16 hx_music_load(const char *path, u32 loop_frame) {
     return HX_OK;
 }
 
-u16 hx_music_play(void) {
+/* Everything hx_music_play does but the key-on: the voices are set up and
+ * the stream opened, so a caller that has to start the sound on an exact
+ * frame (the FMV player, at the flip of frame 0) keys hx_music_keys() on
+ * itself. */
+u16 hx_music_cue(void) {
     u32 flags, step, ring_frames;
     u16 stereo;
     if (!hx_mus_loaded) return HX_ST_NOTREADY;
@@ -103,8 +107,16 @@ u16 hx_music_play(void) {
     HX_BLK(20) = 0;                               /* frame size from the WAV */
     hx_cmd_put32(24, hx_mus_loop);
     hx_cmd_submit(HX_OP_SOPEN);
-    hx_keyon(stereo ? 0x0003 : 0x0001);           /* now: the head covers the open */
     hx_mus_playing = 1;
+    return HX_OK;
+}
+
+u16 hx_music_keys(void) { return hx_mus.channels == 2 ? 0x0003 : 0x0001; }
+
+u16 hx_music_play(void) {
+    u16 st = hx_music_cue();
+    if (st) return st;
+    hx_keyon(hx_music_keys());                    /* now: the head covers the open */
     return HX_OK;
 }
 

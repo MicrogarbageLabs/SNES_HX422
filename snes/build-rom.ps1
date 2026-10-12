@@ -33,7 +33,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "f1_stage", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "game_skeleton")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "f1_stage", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
 )
@@ -107,7 +107,7 @@ try {
     $lib = "snes\hxaudio"
     $cfiles = @(@{ c = "$src\main.c"; name = "main"; hdr = $src })
     if ($Project -like "ex_*" -or $Project -eq "game_skeleton") {
-        foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream")) {
+        foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_fmv")) {
             $cfiles += @{ c = "$lib\$l.c"; name = $l; hdr = "$lib\asmhdr" }
         }
     }
@@ -129,7 +129,7 @@ try {
     }
 
     # ---- runtime assembly ----
-    foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "engine", "apu")) {
+    foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "engine", "apu", "fmv")) {
         $o = "$obj\$a.obj"
         Step "assembling $a.asm"
         Invoke-Tool $wla @("-d", "-s", "-x", "-I", $rt, "-o", $o, "$rt\$a.asm") "wla-65816"
@@ -141,7 +141,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "f1_stage" = "hx422_f1"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "game_skeleton" = "hx422_game" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "f1_stage" = "hx422_f1"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "ex_fmv" = "hx422_exfmv"; "game_skeleton" = "hx422_game" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"

@@ -30,6 +30,8 @@
 /* ---- music ---- */
 u16  hx_music_load(const char *path, u32 loop_frame);   /* the head; blocks */
 u16  hx_music_play(void);       /* from the head, at once; the open runs on */
+u16  hx_music_cue(void);        /* hx_music_play without the key-on */
+u16  hx_music_keys(void);       /* the voices to key on after hx_music_cue */
 void hx_music_stop(void);
 void hx_music_volume(u16 vol);  /* 0-511 */
 u16  hx_music_playing(void);

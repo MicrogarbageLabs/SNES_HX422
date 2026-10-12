@@ -1,0 +1,652 @@
+; ============================================================
+;  fmv.asm — the FMV player's frame loop (F2): 240x200 at 20 fps.
+;
+;  The whole clip is one long release. The loop runs from WRAM ($7F), so
+;  PSRAM belongs to the ARM and the staging copier for as long as it
+;  plays:
+;
+;    ARM      keeps a ring of whole records in PSRAM filled from the card
+;             (op 16, FMV), and the soundtrack's stream ring topped up
+;    copier   moves one part (8,704 B) of a record into the DMA window
+;    65816    DMAs the window into VRAM in each extended vblank, then
+;             starts the copy of the next part
+;
+;  A record is one frame in three parts, one per vblank. Parts 0 and 1
+;  fill the hidden buffer's own slots; part 2 is the shared slot, the
+;  palette, and the flip. The soundtrack is the clock: frame n flips once
+;  the music voice has played n * spf frames, and it is keyed on at the
+;  flip of frame 0, so picture and sound start together. A frame is
+;  never shown early; if the picture falls two frames behind, two whole
+;  records are skipped (two, so the buffers keep alternating).
+;
+;  The window: the picture is lines 12-211. An H+V timer at line 212 (in
+;  hblank) marks the start of the force-blanked window, which runs
+;  through vblank to line 12. Nothing vectors: I is set and the loop polls
+;  TIMEUP, since it has nothing else to do. NMI is off while it plays.
+;
+;  DMA channels, all from one trigger:
+;    0  VRAM address for the tiles (2 B from fv_vm)
+;    1  the third's tiles, $30:6000, 8,000 B to $2118/9
+;    2  VRAM address for the hidden map's high bytes (fv_vm+2)
+;    3  the high bytes, $31:6000, to $2119 (VMAIN $80)
+;    4  CGRAM address 0                       part 2 only
+;    5  the palette, 256 B after the high bytes  part 2 only
+;  Channels 6-7 are free: OAM, for subtitles.
+;
+;  The command block while it plays (see the firmware's hx_op_fmv):
+;    +15..17  ARM -> SNES: records written
+;    +28..29  SNES -> ARM: records consumed
+;    +30      SNES -> ARM: stop
+;
+;  Public domain (CC0). No warranty.
+; ============================================================
+
+.include "memmap.asm"
+
+.DEFINE HX_OP_FMV     16
+.DEFINE HX_BUSY       $A5
+.DEFINE HX_DONE       $5A
+.DEFINE FV_REC_BYTES  26112
+.DEFINE FV_PART_BYTES 8704
+.DEFINE FV_TILE_BYTES 8000
+.DEFINE FV_BOTTOM     212                ; first line below the picture
+.DEFINE FV_HTIME      280                ; in hblank
+.DEFINE FV_K_START    $1000
+
+.BASE $00
+.RAMSECTION ".hx_fmv_vars" BANK 0 SLOT 1
+; ---- set by C (hx_fmv.c) before hx_fmv_run ----
+hx_fmv_frames  dsw 1                     ; records in the clip
+hx_fmv_spf     dsw 1                     ; audio frames per video frame
+hx_fmv_ring    dsb 4                     ; ring base in PSRAM
+hx_fmv_nring   dsw 1                     ; ring size, records
+hx_fmv_prefill dsw 1                     ; records in the ring before frame 0
+hx_fmv_vmt     dsw 6                     ; [parity*3 + part] VRAM word, tiles
+hx_fmv_vmm     dsw 6                     ; [parity*3 + part] VRAM word, map bytes
+hx_fmv_mlen    dsw 3                     ; [part] map bytes
+hx_fmv_flip    dsw 2                     ; [parity] BG1SC low, BG12NBA high
+hx_fmv_keys    dsw 1                     ; voices to key on with frame 0
+; ---- results ----
+hx_fmv_shown   dsw 1                     ; frames flipped
+hx_fmv_skipped dsw 1                     ; records skipped to catch up
+hx_fmv_stalls  dsw 1                     ; windows with no part ready
+hx_fmv_waits   dsw 1                     ; flip windows held for the audio
+hx_fmv_quit    dsw 1                     ; 1 = START ended it
+hx_fmv_timeout dsw 1                     ; 1 = the ARM never posted DONE
+; ---- the loop's own ----
+fv_n       dsw 1                         ; record being uploaded
+fv_part    dsw 1                         ; its next part, 0-2
+fv_slot    dsw 1                         ; its ring slot
+fv_rec     dsb 4                         ; its PSRAM address
+fv_staged  dsw 1                         ; 1 = its part's copy has been started
+fv_arm     dsw 1                         ; channel mask for the next window
+fv_fired   dsw 1                         ; 1 = this window's DMA ran
+fv_used    dsw 1                         ; records consumed
+fv_wr      dsw 1                         ; records the ARM has written
+fv_due     dsb 4                         ; audio frame at which fv_n flips
+fv_heard   dsb 4                         ; audio frames since key-on
+fv_rd      dsb 4                         ; the lane's last 20-bit index
+fv_tmp     dsb 4
+fv_on      dsw 1                         ; 1 = the soundtrack is keyed on
+fv_pad     dsw 1                         ; last pad state
+fv_vm      dsw 2                         ; DMA sources: the two VRAM addresses
+fv_zero    dsw 1                         ; DMA source: CGRAM address 0
+.ENDS
+
+.RAMSECTION ".hx_fmv_wram" BANK $7F SLOT 3
+hx_fmv_code    dsb 1536                  ; the loop, copied here by hx_fmv_run (~1,170 B)
+.ENDS
+
+.BASE $C0
+.SECTION "hx_fmv_rt" SEMIFREE ORG ORG_0
+
+; ---------------------------------------------------------------
+;  u16 hx_fmv_run(void)
+;
+;  C has filled hx_fmv_* and the command block (path, offset, ring,
+;  record size, ring size, record count). Runs the clip as one release
+;  and returns the ARM's status (1 = it never answered).
+; ---------------------------------------------------------------
+hx_fmv_run:
+        php
+        sep #$20
+.accu 8
+        rep #$10
+.index 16
+        ldx #0
+-       lda.l fv_src,x
+        sta.l hx_fmv_code,x
+        inx
+        cpx #(fv_src_end - fv_src)
+        bne -
+
+        lda #HX_OP_FMV
+        sta.l $002B01
+        lda #0
+        sta.l $002B03                    ; status: the ARM sets it
+        sta.l $002B0E                    ; sentinel: neither BUSY nor DONE
+        sta.l $002B12                    ; progress
+        sta.l $002B0F                    ; records written
+        sta.l $002B10
+        sta.l $002B11
+        sta.l $002B1C                    ; records consumed
+        sta.l $002B1D
+        sta.l $002B1E                    ; stop
+
+        sei
+        lda #1
+        sta.l hx_in_release              ; no game callback: it's ROM code
+        lda.l hx_seq
+        inc a
+        sta.l hx_seq
+        sta.l $002B00
+
+        jsl hx_fmv_code                  ; plays the clip from WRAM
+
+        lda #0
+        sta.l hx_in_release
+        lda.l hx_fmv_timeout
+        beq +
+        lda #1
+        bra ++
++       lda.l $002B03
+++      sta.l hx_cmd_status
+        rep #$30
+.accu 16
+        and #$00FF
+        sta.b tcc__r0
+        plp
+        rtl
+
+; ---- advance to the next record (A 16 bit, DB 0): count it consumed
+;      and tell the ARM, move the ring slot, and the due time ----
+.MACRO FV_ADVANCE
+        inc.w fv_n
+        inc.w fv_used
+        lda.w fv_used
+        sta.w $2B1C
+        lda.w fv_due
+        clc
+        adc.w hx_fmv_spf
+        sta.w fv_due
+        lda.w fv_due+2
+        adc #0
+        sta.w fv_due+2
+        inc.w fv_slot
+        lda.w fv_slot
+        cmp.w hx_fmv_nring
+        bcc _fv_nowrap\@
+        stz.w fv_slot
+        lda.w hx_fmv_ring
+        sta.w fv_rec
+        lda.w hx_fmv_ring+2
+        sta.w fv_rec+2
+        bra _fv_adv\@
+_fv_nowrap\@:
+        lda.w fv_rec
+        clc
+        adc #FV_REC_BYTES
+        sta.w fv_rec
+        lda.w fv_rec+2
+        adc #0
+        sta.w fv_rec+2
+_fv_adv\@:
+.ENDM
+
+; ---------------------------------------------------------------
+;  The loop. Position-independent: relative branches and fixed
+;  variables only, since it runs from the WRAM copy. DB = 0 inside, so
+;  the registers, the command block and the variables are absolute.
+; ---------------------------------------------------------------
+.accu 8
+.index 16
+fv_src:
+        phb
+        lda #0
+        pha
+        plb
+        lda #HX_BUSY
+        sta.w $2B0E                      ; parked: the ARM may take the bus
+
+        rep #$20
+.accu 16
+        stz.w fv_n
+        stz.w fv_part
+        stz.w fv_slot
+        stz.w fv_staged
+        stz.w fv_arm
+        stz.w fv_fired
+        stz.w fv_used
+        stz.w fv_wr
+        stz.w fv_on
+        stz.w fv_due
+        stz.w fv_due+2
+        stz.w fv_heard
+        stz.w fv_heard+2
+        stz.w fv_rd
+        stz.w fv_rd+2
+        stz.w fv_zero
+        stz.w hx_fmv_shown
+        stz.w hx_fmv_skipped
+        stz.w hx_fmv_stalls
+        stz.w hx_fmv_waits
+        stz.w hx_fmv_quit
+        stz.w hx_fmv_timeout
+        lda.w hx_fmv_ring
+        sta.w fv_rec
+        lda.w hx_fmv_ring+2
+        sta.w fv_rec+2
+        lda #$FFFF
+        sta.w fv_pad                     ; a button held at the start isn't a press
+        sep #$20
+.accu 8
+
+        ; the channels' fixed fields
+        lda #$01                         ; 0: two registers, $2116/7
+        sta.w $4300
+        lda #$16
+        sta.w $4301
+        stz.w $4304
+        lda #$01                         ; 1: tiles to $2118/9
+        sta.w $4310
+        lda #$18
+        sta.w $4311
+        lda #$30
+        sta.w $4314
+        lda #$01                         ; 2: $2116/7
+        sta.w $4320
+        lda #$16
+        sta.w $4321
+        stz.w $4324
+        stz.w $4330                      ; 3: one register, $2119
+        lda #$19
+        sta.w $4331
+        lda #$31
+        sta.w $4334
+        stz.w $4340                      ; 4: $2121
+        lda #$21
+        sta.w $4341
+        stz.w $4344
+        stz.w $4350                      ; 5: $2122
+        lda #$22
+        sta.w $4351
+        lda #$31
+        sta.w $4354
+        lda #$80
+        sta.w $2115                      ; VRAM +1 after $2119
+        stz.w $420C                      ; no HDMA
+
+        lda #<FV_HTIME
+        sta.w $4207
+        lda #>FV_HTIME
+        sta.w $4208
+        lda #FV_BOTTOM
+        sta.w $4209
+        stz.w $420A
+        lda #$31                         ; H+V timer, auto-joypad, no NMI
+        sta.w $4200
+        lda.w $4211                      ; drop anything pending
+
+; ===================== one pass per frame =====================
+fv_loop:
+-       lda.w $4211                      ; line 212, in hblank
+        bpl -
+        lda #$80
+        sta.w $2100                      ; the window opens: force blank
+        lda.w fv_arm
+        beq fv_unblank
+        lda.w $3C13                      ; the copy must be done (it takes
+        lsr a                            ; ~0.5 ms, a frame ago); if not,
+        bcs fv_late                      ; this part waits a window
+        lda.w fv_arm
+        sta.w $420B                      ; the CPU halts for the DMA
+        lda #1
+        sta.w fv_fired
+        lda.w fv_part
+        cmp #2
+        bne fv_unblank
+        rep #$30                         ; part 2: the flip
+.accu 16
+        lda.w fv_n
+        and #$0001
+        asl a
+        tax
+        sep #$20
+.accu 8
+        lda.w hx_fmv_flip,x
+        sta.w $2107                      ; BG1SC: the hidden map
+        lda.w hx_fmv_flip+1,x
+        sta.w $210B                      ; BG12NBA: the hidden tiles
+        bra fv_unblank
+fv_late:
+        rep #$20
+.accu 16
+        inc.w hx_fmv_stalls
+        sep #$20
+.accu 8
+fv_unblank:
+-       bit.w $4212                      ; wait for hblank, or the rest of
+        bvc -                            ; the line shows garbage
+        lda #$0F
+        sta.w $2100                      ; unblank, inside the black band
+
+        ; ---- the window's part is in VRAM: move on ----
+        rep #$20
+.accu 16
+        lda.w fv_fired
+        bne +
+        brl fv_after
++
+        stz.w fv_fired
+        stz.w fv_arm
+        stz.w fv_staged
+        lda.w fv_part
+        cmp #2
+        beq fv_flipped
+        inc.w fv_part
+        bra fv_after
+fv_flipped:
+        stz.w fv_part
+        inc.w hx_fmv_shown
+        lda.w fv_on
+        bne +
+        sep #$20                         ; frame 0 is up: the sound starts
+.accu 8                                  ; with it, and its index from 0
+        lda.w hx_fmv_keys
+        sta.w $3C95
+        lda.w hx_fmv_keys+1
+        sta.w $3C96
+        rep #$20
+.accu 16
+        lda #2                           ; 2: keyed on this pass
+        sta.w fv_on
++       FV_ADVANCE
+fv_after:
+
+        ; ---- the clock: frames the music voice has played ----
+        lda.w fv_on
+        bne +
+        brl fv_noclock
++       cmp #2                           ; the key-on pass: leave the index
+        bne fv_clock                     ; until the mixer has restarted it
+        lda #1
+        sta.w fv_on
+        brl fv_noclock
+fv_clock:
+        sep #$20
+.accu 8
+        lda.w $3CA3                      ; low byte first: it latches
+        sta.w fv_tmp
+        lda.w $3CA4
+        sta.w fv_tmp+1
+        lda.w $3CA5
+        and #$0F
+        sta.w fv_tmp+2
+        stz.w fv_tmp+3
+        rep #$20
+.accu 16
+        lda.w fv_tmp                     ; heard += (index - last) mod 2^20
+        sec
+        sbc.w fv_rd
+        tax
+        lda.w fv_tmp+2
+        sbc.w fv_rd+2
+        and #$000F
+        tay
+        txa
+        clc
+        adc.w fv_heard
+        sta.w fv_heard
+        tya
+        adc.w fv_heard+2
+        sta.w fv_heard+2
+        lda.w fv_tmp
+        sta.w fv_rd
+        lda.w fv_tmp+2
+        sta.w fv_rd+2
+
+        ; ---- two frames behind at the start of a record: skip two ----
+        lda.w fv_part
+        ora.w fv_staged
+        bne fv_noskip
+        lda.w hx_fmv_spf
+        asl a
+        clc
+        adc.w fv_due
+        sta.w fv_tmp
+        lda.w fv_due+2
+        adc #0
+        sta.w fv_tmp+2                   ; tmp = due + 2 frames
+        lda.w fv_heard+2
+        cmp.w fv_tmp+2
+        bcc fv_noskip
+        bne fv_skip
+        lda.w fv_heard
+        cmp.w fv_tmp
+        bcs fv_skip
+fv_noskip:
+        brl fv_noclock
+fv_skip:
+        FV_ADVANCE
+        FV_ADVANCE
+        inc.w hx_fmv_skipped
+        inc.w hx_fmv_skipped
+fv_noclock:
+
+        ; ---- finished, or the ARM gave up ----
+        lda.w fv_n
+        cmp.w hx_fmv_frames
+        bcc +
+        brl fv_end
++       sep #$20
+.accu 8
+        lda.w $2B0E
+        cmp #HX_DONE
+        bne +
+        brl fv_end
++       rep #$20
+.accu 16
+
+        ; ---- records written: two equal reads (the ARM writes bytes) ----
+-       lda.w $2B0F
+        cmp.w $2B0F
+        bne -
+        sta.w fv_wr
+
+        ; ---- stage the next part ----
+        lda.w fv_staged
+        bne fv_arming
+        lda.w fv_wr
+        sec
+        sbc.w fv_n
+        beq fv_nodata                    ; not in the ring yet
+        bmi fv_nodata
+        lda.w fv_rec                     ; source = record + part * 8,704
+        sta.w fv_tmp
+        lda.w fv_rec+2
+        sta.w fv_tmp+2
+        ldx.w fv_part
+        beq +
+-       lda.w fv_tmp
+        clc
+        adc #FV_PART_BYTES
+        sta.w fv_tmp
+        lda.w fv_tmp+2
+        adc #0
+        sta.w fv_tmp+2
+        dex
+        bne -
++       lda.w fv_tmp
+        sta.w $3C10                      ; source low, middle
+        sep #$20
+.accu 8
+        lda.w fv_tmp+2
+        sta.w $3C12                      ; high: the copy starts
+        rep #$20
+.accu 16
+        lda #1
+        sta.w fv_staged
+        bra fv_arming
+fv_nodata:
+        inc.w hx_fmv_stalls
+        brl fv_pad_read
+
+        ; ---- arm the next window ----
+fv_arming:
+        lda.w fv_arm
+        beq +
+        brl fv_pad_read                  ; already armed (a late copy)
++       lda.w fv_part
+        cmp #2
+        bne fv_go
+        lda.w fv_on                      ; the flip: is its frame due?
+        bne fv_due_chk
+        lda.w fv_wr                      ; frame 0: wait for the ring to fill
+        cmp.w hx_fmv_prefill
+        bcs fv_go
+        bra fv_hold
+fv_due_chk:
+        lda.w fv_heard+2
+        cmp.w fv_due+2
+        bcc fv_hold
+        bne fv_go
+        lda.w fv_heard
+        cmp.w fv_due
+        bcs fv_go
+fv_hold:
+        inc.w hx_fmv_waits
+        brl fv_pad_read
+fv_go:
+        lda.w fv_n                       ; X = (parity * 3 + part) * 2
+        and #$0001
+        sta.w fv_tmp
+        asl a
+        clc
+        adc.w fv_tmp
+        clc
+        adc.w fv_part
+        asl a
+        tax
+        lda.w hx_fmv_vmt,x
+        sta.w fv_vm
+        lda.w hx_fmv_vmm,x
+        sta.w fv_vm+2
+        lda.w fv_part
+        asl a
+        tay                              ; Y = part * 2
+        lda #fv_vm
+        sta.w $4302
+        lda #2
+        sta.w $4305
+        lda #$6000
+        sta.w $4312
+        lda #FV_TILE_BYTES
+        sta.w $4315
+        lda #fv_vm+2
+        sta.w $4322
+        lda #2
+        sta.w $4325
+        lda #$6000
+        sta.w $4332
+        lda.w hx_fmv_mlen,y
+        sta.w $4335
+        lda.w fv_part
+        cmp #2
+        beq +
+        lda #$0F
+        sta.w fv_arm
+        bra fv_pad_read
++       lda #fv_zero
+        sta.w $4342
+        lda #1
+        sta.w $4345
+        lda.w hx_fmv_mlen+4              ; the palette follows the map bytes
+        clc
+        adc #$6000
+        sta.w $4352
+        lda #256
+        sta.w $4355
+        lda #$3F
+        sta.w fv_arm
+
+        ; ---- START ends it ----
+fv_pad_read:
+        sep #$20
+.accu 8
+-       lda.w $4212                      ; auto-read finished long ago; to be sure
+        lsr a
+        bcs -
+        rep #$20
+.accu 16
+        lda.w $4218
+        tax
+        lda.w fv_pad
+        eor #$FFFF
+        stx.w fv_pad
+        and.w fv_pad                     ; newly pressed
+        and #FV_K_START
+        bne +
+        sep #$20
+.accu 8
+        brl fv_loop
+.accu 16
++       lda #1
+        sta.w hx_fmv_quit
+
+; ===================== the end =====================
+fv_end:
+        sep #$20
+.accu 8
+        lda #1
+        sta.w $2B1E                      ; stop: the ARM finishes its record
+-       lda.w $3C13                      ; a copy running holds the bus
+        lsr a
+        bcs -
+        ldy #40                          ; ~15 s for DONE
+fv_d_outer:
+        ldx #0
+fv_d_inner:
+        lda.w $2B0E
+        cmp #HX_DONE
+        beq fv_d_done
+        dex
+        bne fv_d_inner
+        dey
+        bne fv_d_outer
+        lda #1
+        sta.w hx_fmv_timeout
+fv_d_done:
+        lda.w hx_nmitimen                ; interrupts as they were
+        sta.w $4200
+        lda.w $4211
+
+        ldy #8                           ; PSRAM must read back before we
+fv_b_outer:                              ; return into it
+        ldx #0
+fv_b_inner:
+        rep #$20
+.accu 16
+        lda.l hx_rom_mark
+        cmp #$5848                       ; "HX"
+        bne fv_b_not
+        lda.l hx_rom_mark+2
+        cmp #$4B4F                       ; "OK"
+        beq fv_b_back
+fv_b_not:
+        sep #$20
+.accu 8
+        dex
+        bne fv_b_inner
+        dey
+        bne fv_b_outer
+fv_b_halt:
+        bra fv_b_halt                    ; returning would run garbage
+.accu 16
+fv_b_back:
+        sep #$20
+.accu 8
+        plb
+        rtl
+fv_src_end:
+
+.ENDS

@@ -893,3 +893,52 @@ VRAM, orange with the card, cyan verdict, black done):
 PSRAM reads, all retried cleanly. The first runs failed only on the test ROM: a `?:` choosing
 between two 24-bit sources compiled to 16 bits (816-tcc), so phase 3 copied from bank `$00`; and
 the VRAM readback discarded half a word, so it read one word late.
+
+## Running F2, the FMV player (lean core rev 0.31, firmware 20261012173032+)
+
+**Status: built, not yet run on the cart.** `hx_fmv_play("fmv.hxv")` (snes/hxaudio/hx_fmv.c) sets the PPU up
+from the clip's header, cues its soundtrack on the music lane, and hands over to the frame loop in
+`snes/hxrt/fmv.asm`, which runs from WRAM ($7F:0000) for the whole clip as one long release. The ARM's new
+op 16 (FMV) keeps a 40-record ring (2 s, $40:0000) filled from the card and tops the music lane up between
+records. Each SNES frame the loop:
+
+1. polls the H+V timer at line 212 (I is set, NMI off), force-blanks, and if a part is armed and its copy
+   has finished, fires one DMA: tiles, map high bytes, and for part 2 the palette, then the flip
+   (BG1SC, BG12NBA);
+2. unblanks in hblank, inside the black band;
+3. starts the copy of the next part, once its record is in the ring;
+4. arms the next window. Part 2 waits until the music voice has played the frame's due time (frame 0
+   waits for a full ring, then keys the music on with the flip). A record that falls two frames behind
+   the sound is skipped, two at a time so the buffers keep alternating;
+5. reads START, which ends the clip.
+
+**Test clip:** `tools/hx422_fmvsync.c` makes a 30 s FMV2 clip (frame counter, a moving bar through all
+three thirds, a palette per tile row, and a white flash with a 1 kHz beep every second), packed with
+`hx422_fmvpack`. 30 s also crosses the mixer's 20-bit index wrap (23.8 s).
+
+```powershell
+gcc -std=c11 -O2 tools/hx422_fmvsync.c -o build/hx422_fmvsync.exe -lm
+gcc -std=c11 -O2 tools/hx422_fmvpack.c -o build/hx422_fmvpack.exe
+build\hx422_fmvsync.exe build\fmvsync.fmv 600
+build\hx422_fmvpack.exe build\fmvsync.fmv build\sd\hx422\fmv.hxv
+.\snes\build-rom.ps1 -Project ex_fmv           # -> hx422_exfmv.sfc
+```
+
+Copy `firmware.stm` + `firmware.img` + `fpga_hx422.bi3` to `/sd2snes/` (the firmware is new: op 16), and
+`hx422_exfmv.sfc` + `fmv.hxv` to `/hx422/`. A real movie: encode it with the HX-421 encoder at 240x200 20 fps
+(`encode-fmv.ps1 movie.mp4 -Fps 20 -Height 200`, branch `fmv-height-option`), pack it, name it `fmv.hxv`.
+
+**What to watch:** the counter runs 0000-0599 with no jumps or repeats, the bar moves smoothly and never
+shows a step between thirds, its colour changes every 8 lines, and each flash lands on the beep.
+
+**What it shows after:**
+
+| Row | Means | Pass |
+|---|---|---|
+| `ST` | why it couldn't play: `44` no `fmv.hxv`, `10` not a 240x200 v2 clip, `02` old firmware | `00` |
+| `FRAMES`, `SHOWN` | frames in the clip, frames flipped | equal (`0258`) |
+| `SKIPPED` | frames dropped to catch up with the sound | `0000` |
+| `STALLS` | windows with no part ready; the ring's first fill counts here | small, and not growing with clip length |
+| `WAITS` | flip windows held for the sound (60.1 Hz vs 20.00 fps: about 1 in 600) | a few |
+| `UND` | music underruns | `00` |
+| `QUIT` | 1 if START ended it | `00` |

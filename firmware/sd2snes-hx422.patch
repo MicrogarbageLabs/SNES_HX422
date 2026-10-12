@@ -1,6 +1,6 @@
 diff -ruN a/src/fpga.h b/src/fpga.h
---- a/src/fpga.h	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/fpga.h	2026-10-08 14:52:48.902615100 -0400
+--- a/src/fpga.h	2026-10-12 17:30:26.386262700 -0400
++++ b/src/fpga.h	2026-10-12 17:30:26.414876600 -0400
 @@ -45,6 +45,9 @@
  
  #define FPGA_CX4 ((const uint8_t*)"/sd2snes/fpga_cx4." FPGA_CONF_EXT)
@@ -12,9 +12,9 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SA1 ((const uint8_t*)"/sd2snes/fpga_sa1." FPGA_CONF_EXT)
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
---- a/src/main.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/main.c	2026-10-10 10:44:42.316672700 -0400
-@@ -54,6 +54,927 @@
+--- a/src/main.c	2026-10-12 17:30:26.443963400 -0400
++++ b/src/main.c	2026-10-12 17:30:26.473104400 -0400
+@@ -54,6 +54,1008 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -61,6 +61,7 @@ diff -ruN a/src/main.c b/src/main.c
 +#define HX_OP_WAVINFO 13   /* a WAV's data chunk and format */
 +#define HX_OP_SBURST  14   /* bring-up: one $CC burst of a known pattern */
 +#define HX_OP_SOPENAT 15   /* SOPEN, starting at a frame into the audio (+28..31) */
++#define HX_OP_FMV     16   /* one long release: keep the FMV's PSRAM video ring full */
 +
 +#define HX_B_OFF       (HX_CMD_BLOCK + 4)
 +#define HX_B_ADDR      (HX_CMD_BLOCK + 8)
@@ -796,6 +797,83 @@ diff -ruN a/src/main.c b/src/main.c
 +  return status;
 +}
 +
++/* FMV: the video ring (lean-audio, F2). One long release: the player runs
++ * from WRAM for the whole clip, so the bus-seizing SD DMA may write PSRAM
++ * at any time, and we keep a ring of whole records filled ahead of it.
++ *
++ *   +4..7    file offset of record 0 (sector aligned)
++ *   +8..10   ring base in PSRAM
++ *   +11..13  record bytes (a whole number of sectors)
++ *   +19      ring size, in records
++ *   +24..27  records in the clip
++ *   +28..29  SNES -> ARM: records consumed (every part copied out)
++ *   +30      SNES -> ARM: non-zero = stop
++ *   +15..17  ARM -> SNES: records written
++ *
++ * Record n goes to slot n mod size; it is written only once the player has
++ * consumed record n - size. Between records the stream lanes are topped
++ * up, so the soundtrack (lane 0, the same file's data chunk) keeps playing.
++ * If the player stops moving for 10 s (it crashed, or the console was
++ * reset) we give up, so the firmware can't hang here. */
++#define HX_B_FMV_USED  (HX_CMD_BLOCK + 28)
++#define HX_B_FMV_STOP  (HX_CMD_BLOCK + 30)
++static FIL hx_fmv_fil;
++
++static uint8_t hx_op_fmv(void) {
++  uint32_t off  = snescmd_readlong(HX_B_OFF);
++  uint32_t ring = hx_rd24(HX_B_ADDR);
++  uint32_t rec  = hx_rd24(HX_B_LEN);
++  uint32_t nring = snescmd_readbyte(HX_B_SLOT);
++  uint32_t total = snescmd_readlong(HX_B_SIZE);
++  uint32_t written = 0, used, last_used = 0, done;
++  tick_t moved = getticks();
++  uint8_t status = HX_ST_OK;
++  FRESULT fr;
++  UINT br;
++
++  if (!hx_resolve()) return HX_ST_BADPATH;
++  if (!nring || !rec || rec % 512 || off % 512 || !total) return HX_ST_BADSTRM;
++  fr = f_open(&hx_fmv_fil, (TCHAR *)hx_path, FA_READ);
++  if (fr != FR_OK) return HX_ST_FAT | fr;
++  fr = f_lseek(&hx_fmv_fil, off);
++  if (fr != FR_OK) { f_close(&hx_fmv_fil); return HX_ST_FAT | fr; }
++  printf("hx422 fmv %s rec@%lu x%lu, ring %06lx x%lu of %lu B\n",
++         hx_path, off, total, ring, nring, rec);
++  hx_wr24(0, HX_B_DONE);
++  snescmd_writebyte(3, HX_B_STAGE);
++
++  while (!snescmd_readbyte(HX_B_FMV_STOP)) {
++    /* two bytes the 65816 may be writing: read until two reads agree, or
++     * a torn count could free slots the player hasn't copied yet */
++    do used = snescmd_readshort(HX_B_FMV_USED);
++    while (used != snescmd_readshort(HX_B_FMV_USED));
++    if (used != last_used) { last_used = used; moved = getticks(); }
++    else if (getticks() - moved > 10 * HZ) { status = HX_ST_SHORT; break; }
++
++    if (used > written) used = written;    /* a stale count: clips stay under 65,536 frames */
++
++    if (written < total && written - used < nring) {
++      set_mcu_addr(ring + (written % nring) * rec);
++      for (done = 0; done < rec; done += br) {
++        ff_sd_offload = 1;                 /* re-armed every block */
++        sd_offload_tgt = 0;
++        fr = f_read(&hx_fmv_fil, hx_buf, 512, &br);
++        if (fr != FR_OK || br != 512) break;
++      }
++      hx_offload_off();
++      hx_fmv_fil.dsect = 0;
++      if (done < rec) { status = fr != FR_OK ? (HX_ST_FAT | fr) : HX_ST_SHORT; break; }
++      written++;
++      hx_wr24(written, HX_B_DONE);         /* only once the whole record is in */
++    }
++    hx_stream_service();                   /* the soundtrack, between records */
++  }
++  hx_offload_off();
++  f_close(&hx_fmv_fil);
++  snescmd_writebyte(4, HX_B_STAGE);
++  return status;
++}
++
 +static void hx422_service(void) {
 +  uint8_t seq, op, status, by_seq;
 +  uint16_t payload, reply;
@@ -879,6 +957,9 @@ diff -ruN a/src/main.c b/src/main.c
 +        status = HX_ST_OK;
 +        break;
 +      }
++      case HX_OP_FMV:
++        status = hx_op_fmv();
++        break;
 +      case HX_OP_RELEASE:
 +        status = HX_ST_OK;
 +        break;
@@ -942,7 +1023,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1402,20 @@
+@@ -481,12 +1483,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
@@ -965,8 +1046,8 @@ diff -ruN a/src/main.c b/src/main.c
        // loop if we are in the middle of a reset
        if (usbint_server_reset()) continue;
 diff -ruN a/src/memory.c b/src/memory.c
---- a/src/memory.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/memory.c	2026-10-08 19:28:27.489134000 -0400
+--- a/src/memory.c	2026-10-12 17:30:26.504322100 -0400
++++ b/src/memory.c	2026-10-12 17:30:26.532497600 -0400
 @@ -548,12 +548,21 @@
    }
  }
@@ -994,8 +1075,8 @@ diff -ruN a/src/memory.c b/src/memory.c
    fpga_set_features(romprops.fpga_features);
    fpga_reset_srtc_state();
 diff -ruN a/src/smc.c b/src/smc.c
---- a/src/smc.c	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/smc.c	2026-10-08 14:52:48.904592700 -0400
+--- a/src/smc.c	2026-10-12 17:30:26.561046500 -0400
++++ b/src/smc.c	2026-10-12 17:30:26.588161800 -0400
 @@ -78,6 +78,7 @@
    props->has_sa1 = 0;
    props->has_sdd1 = 0;
@@ -1034,8 +1115,8 @@ diff -ruN a/src/smc.c b/src/smc.c
          props->dsp_fw = DSPFW_1B;
          props->fpga_conf = FPGA_DSP;
 diff -ruN a/src/smc.h b/src/smc.h
---- a/src/smc.h	2026-06-19 08:15:24.000000000 -0400
-+++ b/src/smc.h	2026-10-08 14:52:48.904592700 -0400
+--- a/src/smc.h	2026-10-12 17:30:26.616360600 -0400
++++ b/src/smc.h	2026-10-12 17:30:26.643463800 -0400
 @@ -88,6 +88,7 @@
    uint8_t has_sdd1;           /* S-DD1 presence flag */
    uint8_t has_spc7110;        /* SPC7110 presence flag */
