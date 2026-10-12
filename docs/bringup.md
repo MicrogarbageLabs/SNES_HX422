@@ -852,7 +852,7 @@ finished line into silence instead (see the architecture doc, "End of a line").
 
 ## Running F1, the staging copier (lean core rev 0.31)
 
-**Status: built, simulated, not yet run on the cart.** F1 is the FMV player's data path: the
+**Status: PASSED on the cart 2026-10-12** (ROM build 1012 1712, core rev 0.31). F1 is the FMV player's data path: the
 copier (`fpga/hx422_lean/hx_stage.v`) reads one fixed 8,704-byte block from PSRAM into a DMA
 window, `$30:6000-7FFF` + `$31:6000-61FF`. The 65816 writes the next part's source address
 (`$3C10-$3C12`; the high byte starts it) after its DMA has used the window. The copier never
@@ -878,10 +878,18 @@ VRAM, orange with the card, cyan verdict, black done):
 |---|---|---|
 | `COPY US` | one copy, in microseconds (hex), parked in WRAM | about `01F4` (500 us) or less |
 | `COPY A / B / A AGAIN ERRS` | every window byte after each copy; A sits at `$40:FE00` (the ring's banks) and crosses a 64 KB step | `0000`, OK |
-| `ROUNDS`, `DATA ROM ERRS`, `STUCK` | 600 copies alternating A/B, sampled, with a ROM checksum between | `0258`, `0000 0000`, `0000` |
+| `ROUNDS`, `DATA ROM ERRS`, `STUCK` | 600 copies alternating A/B, every 8th byte checked twice, with a ROM checksum between (the error count is 16-bit and can wrap) | `0258`, `0000 0000`, `0000` |
+| `VBL BAD`, `FREE BAD` (rows 20, 21) | bad A rounds, bad B rounds, rounds whose two checks disagreed; first 300 copies wait for vblank, the rest don't | `0000 0000 0000` |
+| row 14 (no label) | only on a failure: round, offset, got, want, two re-reads, source (0 = A), the other source's byte there | blank |
 | `VRAM ERRS` | the window DMA'd into VRAM (8,192 B from bank `$30`, 512 B from `$31`) and read back | `0000`; on a mismatch row 13 shows word, got, want |
 | `LOAD` | a 256 KB `f1data.bin` read into PSRAM while the release stub copies over and over | `0000` |
 | `COPIES RETRIES` | how many copies ran during the read, and how many PSRAM reads the SD DMA interrupted | copies well above 1, retries non-zero |
 | `WINDOW ERRS`, `FILE ERRS` | the window after all that, and the file spot-checked | `0000`, `0000` |
 
 `F1 PASS` at the bottom means every row passed.
+
+**Cart results (2026-10-12):** `COPY US 01D7` (471 us for 8,704 B), every error row `0000`, and
+`COPIES RETRIES 0021 E1`: 33 copies ran during the 256 KB read and the SD DMA interrupted 225
+PSRAM reads, all retried cleanly. The first runs failed only on the test ROM: a `?:` choosing
+between two 24-bit sources compiled to 16 bits (816-tcc), so phase 3 copied from bank `$00`; and
+the VRAM readback discarded half a word, so it read one word late.

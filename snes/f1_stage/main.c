@@ -105,13 +105,27 @@ static u16 window_errs(u16 which) {
     return e;
 }
 
-/* a quicker sample: every 8th byte, plus both ends of each bank */
-static u16 window_sample_errs(u16 which) {
+
+/* diag: the first bad sample anywhere in phase 3, read twice more */
+u16 fb_set, fb_round, fb_idx, fb_which, cur_round;
+u8  fb_got, fb_want, fb_re1, fb_re2;
+
+static u8 win_byte(u16 i) { return i < 8192 ? w0[i] : w1[i - 8192]; }
+
+static u16 window_sample_diag(u16 which) {
     u16 i, e = 0;
-    for (i = 0; i < 8192; i += 8) if (w0[i] != pat(which, i)) e++;
-    for (i = 1; i < 512; i += 8)  if (w1[i] != pat(which, 8192 + i)) e++;
-    if (w0[8191] != pat(which, 8191)) e++;
-    if (w1[511]  != pat(which, 8703)) e++;
+    u8 g;
+    for (i = 0; i < 8704; i += 8) {
+        g = win_byte(i);
+        if (g != pat(which, i)) {
+            e++;
+            if (!fb_set) {
+                fb_set = 1; fb_round = cur_round; fb_idx = i; fb_which = which;
+                fb_got = g; fb_want = pat(which, i);
+                fb_re1 = win_byte(i); fb_re2 = win_byte(i);
+            }
+        }
+    }
     return e;
 }
 
@@ -144,7 +158,8 @@ static u16 vram_errs(u16 which) {
     REG_MDMAEN = 0x04;
 
     REG_VMADD = VRAM_AT;
-    lo = REG_VMDATARDL;                  /* discard: the prefetch's low byte */
+    lo = REG_VMDATARDL;                  /* discard a whole word: the first */
+    hi = REG_VMDATARDH;                  /* pair repeats the prefetch */
     for (i = 0; i < 4352; i++) {
         lo = REG_VMDATARDL;
         hi = REG_VMDATARDH;
@@ -163,7 +178,8 @@ static u16 vram_errs(u16 which) {
 }
 
 int main(void) {
-    u16 i, b, e, want_sum, round, data_errs, rom_errs, stuck, us;
+    u16 i, b, e, e2, want_sum, round, data_errs, rom_errs, stuck, us;
+    u16 bad_a, bad_b, reread;
     u32 t0, t1;
 
     a_lo  = (u8 *)0x40FE00UL;
@@ -202,6 +218,8 @@ int main(void) {
     tm_print(1, 17, "COPIES RETRIES");
     tm_print(1, 18, "WINDOW ERRS");
     tm_print(1, 19, "FILE ERRS");
+    tm_print(1, 20, "VBL  BAD");
+    tm_print(1, 21, "FREE BAD");
     tm_screen_on();
 
     /* ---- 1. seed both sources; learn the ROM slab's sum ---- */
@@ -229,20 +247,43 @@ int main(void) {
 
     /* ---- 3. a minute of copies, alternating, the ROM checked between ---- */
     phase(3);
-    data_errs = 0; rom_errs = 0; stuck = 0;
-    for (round = 0; round < ROUNDS; round++) {
-        hx_wait_vblank();
-        frame_count++;
-        hx_stage_fetch((round & 1) ? P_B : P_A);
-        if (hx_stage_stuck) stuck++;
-        data_errs += window_sample_errs(round & 1);
-        if (rom_sum() != want_sum) rom_errs++;
-        if ((round & 15) == 15) {
-            blanked_hex16(21, 9, round + 1);
-            blanked_hex16(16, 10, data_errs);
-            blanked_hex16(21, 10, rom_errs);
-            blanked_hex16(21, 11, stuck);
+    /* diag: the first half waits for vblank before each copy, the second
+     * doesn't; each window is sampled twice (a different count means the
+     * reads are flaky, not the copy) */
+    data_errs = 0; rom_errs = 0; stuck = 0; fb_set = 0;
+    for (b = 0; b < 2; b++) {
+        bad_a = 0; bad_b = 0; reread = 0;
+        for (round = 0; round < ROUNDS / 2; round++) {
+            cur_round = round + b * (ROUNDS / 2);
+            if (b == 0) hx_wait_vblank();
+            frame_count++;
+            /* not a ?: -- 816-tcc types that as 16 bits and drops the bank */
+            if (round & 1) hx_stage_fetch(P_B); else hx_stage_fetch(P_A);
+            if (hx_stage_stuck) stuck++;
+            e = window_sample_diag(round & 1);
+            e2 = window_sample_diag(round & 1);
+            if (e != e2) reread++;
+            if (e) { if (round & 1) bad_b++; else bad_a++; }
+            data_errs += e;
+            if (rom_sum() != want_sum) rom_errs++;
+            if ((round & 15) == 15) {
+                blanked_hex16(21, 9, cur_round + 1);
+                blanked_hex16(16, 10, data_errs);
+                blanked_hex16(21, 10, rom_errs);
+                blanked_hex16(21, 11, stuck);
+            }
         }
+        blanked_hex16(11, 20 + b, bad_a);
+        blanked_hex16(16, 20 + b, bad_b);
+        blanked_hex16(21, 20 + b, reread);
+    }
+    if (fb_set) {
+        REG_INIDISP = 0x8F;
+        tm_hex16(1, 14, fb_round); tm_hex16(6, 14, fb_idx);
+        tm_hex8(11, 14, fb_got);   tm_hex8(14, 14, fb_want);
+        tm_hex8(17, 14, fb_re1);   tm_hex8(20, 14, fb_re2);
+        tm_hex8(23, 14, fb_which); tm_hex8(26, 14, pat(fb_which ^ 1, fb_idx));
+        REG_INIDISP = 0x0F;
     }
     blanked_hex16(21, 9, ROUNDS);
     blanked_hex16(16, 10, data_errs);
