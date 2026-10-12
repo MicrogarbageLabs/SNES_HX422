@@ -345,9 +345,11 @@ irq:
         stz $2102               ; OAM address back to 0: the PPU only
         stz $2103               ; reloads it at vblank when not blanked
 :       lda DONEM
-        beq :+
-        lda #$0F
-        sta $2100               ; DONE: unblank now, inside the black band
+        beq :++
+:       bit $4212               ; DONE: wait for hblank. The rest of the
+        bvc :-                  ; line where force blank ends is garbage on
+        lda #$0F                ; hardware (no BG fetches), black band or not
+        sta $2100               ; unblank, inside the black band
         lda #1
         sta FFLAG
 :       lda KIND
