@@ -849,3 +849,39 @@ One fix on the way: the first G4 run showed the voice's UND at FF after each lin
 a line with no loop, the ARM stopped writing and the mixer counted every fetch from the empty ring
 until the key-off; the counter saturates and never clears. Firmware `20261010103122` drains a
 finished line into silence instead (see the architecture doc, "End of a line").
+
+## Running F1, the staging copier (lean core rev 0.31)
+
+**Status: built, simulated, not yet run on the cart.** F1 is the FMV player's data path: the
+copier (`fpga/hx422_lean/hx_stage.v`) reads one fixed 8,704-byte block from PSRAM into a DMA
+window, `$30:6000-7FFF` + `$31:6000-61FF`. The 65816 writes the next part's source address
+(`$3C10-$3C12`; the high byte starts it) after its DMA has used the window. The copier never
+writes PSRAM and the window is read-only from the SNES. It takes the PSRAM bus for each access
+(as the T5 engine did), so the 65816 must be off PSRAM while it runs: the player runs from WRAM.
+
+Core rev 0.31: 5,127 LE (copier ~300, of which ~190 is the window's read mux), 15 of 56 M9K (the
+window is 9), setup slack +1.23 ns. Bench: `hx_stage` directed test plus 14 negative controls.
+
+**Build:**
+
+```powershell
+.\tools\build-fpga.ps1                        # -> build\sd\sd2snes\fpga_hx422.bi3 (rev 0.31)
+.\snes\build-rom.ps1 -Project f1_stage        # -> hx422_f1.sfc + f1data.bin (256 KB)
+```
+
+Copy `fpga_hx422.bi3` to `/sd2snes/` and `hx422_f1.sfc` + `f1data.bin` to `/hx422/`.
+
+**What it shows** (phase colours: red seed, green single copies, yellow the long loop, magenta
+VRAM, orange with the card, cyan verdict, black done):
+
+| Row | Means | Pass |
+|---|---|---|
+| `COPY US` | one copy, in microseconds (hex), parked in WRAM | about `01F4` (500 us) or less |
+| `COPY A / B / A AGAIN ERRS` | every window byte after each copy; A sits at `$40:FE00` (the ring's banks) and crosses a 64 KB step | `0000`, OK |
+| `ROUNDS`, `DATA ROM ERRS`, `STUCK` | 600 copies alternating A/B, sampled, with a ROM checksum between | `0258`, `0000 0000`, `0000` |
+| `VRAM ERRS` | the window DMA'd into VRAM (8,192 B from bank `$30`, 512 B from `$31`) and read back | `0000`; on a mismatch row 13 shows word, got, want |
+| `LOAD` | a 256 KB `f1data.bin` read into PSRAM while the release stub copies over and over | `0000` |
+| `COPIES RETRIES` | how many copies ran during the read, and how many PSRAM reads the SD DMA interrupted | copies well above 1, retries non-zero |
+| `WINDOW ERRS`, `FILE ERRS` | the window after all that, and the file spot-checked | `0000`, `0000` |
+
+`F1 PASS` at the bottom means every row passed.

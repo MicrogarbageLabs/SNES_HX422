@@ -55,7 +55,8 @@
 hx_stub        dsb 384                  ; the spin stub, copied here at init
 hx_rel_timeout dsb 1                     ; 1 = the watchdog fired
 hx_nmitimen    dsb 1                     ; $4200 shadow ($4200 is write-only)
-hx_rel_copy    dsb 1                     ; 1 = the stub starts an engine job too (T6)
+hx_rel_copy    dsb 1                     ; 1 = the stub runs staging copies too (F1)
+hx_rel_copies  dsw 1                     ; how many it ran (hx_stage_setup zeroes it)
 hx_file_done   dsb 4                     ; bytes the last file op moved
 hx_file_size   dsb 4                     ; file size the ARM reported after it
 .ENDS
@@ -122,16 +123,16 @@ hx_stub_src:
         lda #HX_BUSY
         sta.l HX_SENTINEL                ; parked: the ARM may take the bus now
 
-        ; T6: with the 65816 parked, it is safe to set the copy engine
-        ; going as well, so a copy and the ARM's card read run at the same
-        ; time. The engine yields the bus to the SD DMA and retries what
-        ; it interrupts; the registers were filled before the release.
+        ; F1: with the 65816 parked, it is safe to run the staging copier
+        ; as well, so copies and the ARM's card read share the bus. The
+        ; copier yields to the SD DMA and repeats what it interrupts;
+        ; hx_stage_setup loaded the source before the release.
         ;
-        ; Wait for the ARM to reach stage 3 (seeked, DMA starting) first.
-        ; Starting the copy at once instead means it is finished -- about
-        ; 5 ms for a full 64 KB -- long before the ARM has even opened the
-        ; file, so the two never overlap and the retry path is never
-        ; exercised. Measured on the cart: 65,534 accesses, 0 aborts.
+        ; Wait for the ARM to reach stage 3 (seeked, DMA starting), then
+        ; copy over and over until it posts DONE. One copy is ~0.5 ms, far
+        ; shorter than the read, so a single one would mostly miss the
+        ; DMA; repeating it makes the overlap certain. hx_rel_copies counts
+        ; them (it stops at $FFFF, which also bounds the loop).
         lda.l hx_rel_copy
         beq hx_stub_nocopy
         ldy #24                          ; bounded, ~8 s
@@ -146,8 +147,24 @@ hx_stub_cinner:
         dey
         bne hx_stub_cwait
 hx_stub_gocopy:
-        lda #1
-        sta.l $003C1A                    ; engine: copy, with the DMA running
+        lda.l hx_rel_src_hi
+        sta.l $003C12                    ; copier: start
+hx_stub_cbusy:
+        lda.l $003C13
+        and #$01
+        bne hx_stub_cbusy                ; ~0.5 ms; the copier can't stall
+        rep #$20
+.accu 16
+        lda.l hx_rel_copies
+        inc a
+        sta.l hx_rel_copies
+        cmp #$FFFF
+        sep #$20
+.accu 8
+        beq hx_stub_nocopy
+        lda.l HX_SENTINEL
+        cmp #HX_DONE
+        bne hx_stub_gocopy
 hx_stub_nocopy:
         ldx #COL_PARKED
         STUB_COLOUR
@@ -170,23 +187,8 @@ hx_st_done:
 hx_st_result:
         sta.l hx_rel_timeout
 
-        ; If the stub started a copy, wait for it here, still parked.
-        lda.l hx_rel_copy
-        beq hx_st_nowait
         lda #0
-        sta.l hx_rel_copy
-        ldy #8
-hx_st_ewait:
-        ldx #0
-hx_st_einner:
-        lda.l $003C1B
-        and #$01
-        beq hx_st_nowait
-        dex
-        bne hx_st_einner
-        dey
-        bne hx_st_ewait
-hx_st_nowait:
+        sta.l hx_rel_copy                ; the copies all finished above
 
         ldy #8                           ; now wait for ROM to read back, ~3 s
 hx_st_bouter:

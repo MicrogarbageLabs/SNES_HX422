@@ -43,7 +43,7 @@ mkdir -p mix_s3
 mkdir -p mix_s4
 ./mix_ref scene 4 mix_s4
 
-for m in sys sram2 mix dac mcu; do
+for m in sys stage sram2 mix dac mcu; do
   iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
   vvp -n "hx_${m}_sim" | grep -E "^(PASS|FAIL)"
   vvp -n "hx_${m}_sim" | grep -q "^PASS" || { echo "TB FAIL: hx_$m"; exit 1; }
@@ -84,6 +84,21 @@ mutant sys "tick bytes read live"       's/dout = snap\[/dout = ticks[/'
 mutant sys "reset does not disarm"      "s/      armed <= 1'b0;\$/      armed <= armed;/"
 mutant sys "flag lost if the clock died first (the rev 0.3 cart bug)" "s/if (armed) armed_at_reset <= 1'b1;/armed_at_reset <= armed;/"
 # T6: the arbiter
+# F1: the staging copier
+mutant stage "copy stops one word early"                "s#if (cnt == WORDS - 13'd1) busy_r#if (cnt == WORDS - 13'd2) busy_r#"
+mutant stage "copy runs one word long"                  "s#if (cnt == WORDS - 13'd1) busy_r#if (cnt == WORDS) busy_r#"
+mutant stage "PSRAM byte lanes swapped"                 "s#wd_e   <= rom_data_in;#wd_e   <= {rom_data_in[7:0], rom_data_in[15:8]};#"
+mutant stage "SNES byte select swapped"                 "s#dout = addr_lo\[0\] ? win_q\[7:0\] : win_q\[15:8\];#dout = addr_lo[0] ? win_q[15:8] : win_q[7:0];#"
+mutant stage "source high byte ignored"                 "s#cur    <= {din, r_mid, r_lo\[7:1\]};#cur    <= {8'd0, r_mid, r_lo[7:1]};#"
+mutant stage "source not stepped"                       "s#cur    <= cur + 23'd1;##"
+mutant stage "second bank's window never decodes"       "s#assign stage_hit = win0 | win1;#assign stage_hit = win0;#"
+mutant stage "second bank's window not limited to 512 B" "s#(addr_q\[15:9\]  == 7'b0110000)#(addr_q[15:13] == 3'b011)#"
+mutant stage "bank bit dropped from the window address" "s#wire \[12:0\] wa_s = {addr_lo\[16\], addr_lo\[12:1\]};#wire [12:0] wa_s = {1'b0, addr_lo[12:1]};#"
+mutant stage "window ignores the bank number"           "s#(addr_q\[21:16\] == 6'h30) \& ##"
+mutant stage "ignores the SD DMA seizing the bus"       "s#end else if (blocked) begin#end else if (1'b0) begin#"
+mutant stage "starts outside a slot"                    "s#if (slot \& ~blocked) begin#if (~blocked) begin#"
+mutant stage "a start while busy restarts"              "s#if (~busy_r) begin#if (1'b1) begin#"
+mutant stage "retries not counted"                      "s#retries <= retries + 8'd1;##"
 # G0: the second bus
 mutant sram2 "hash ignores A15-A8, so a stuck A9 aliases unseen"  's#a19\[7:0\] ^ a19\[15:8\] ^#a19[7:0] ^#'
 mutant sram2 "WE falls with the address (no setup)"               "s#we_n_r <= 1'b1;                       // clock 0#we_n_r <= 1'b0;                       // clock 0#"

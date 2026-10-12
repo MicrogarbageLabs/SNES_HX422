@@ -106,55 +106,41 @@ extern u32 hx_vblank_ticks;           /* the count at the latest vblank */
 
 u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for ms */
 
-/* ---- copy engine, scratch and staging (T5, core rev 0.5 to 0.27; the
- *      lean-audio core removed them at 0.28, where these calls do nothing) ----
- *  Spaces: PSRAM, the 2 KB scratch, and the 8 KB staging window. PSRAM
- *  addresses and lengths round down to even; the two blocks are byte
- *  addressed. Both calls block until the engine is done, and a job that
- *  touches PSRAM used to run with the 65816 parked; since rev 0.7 it
- *  shares the bus instead.
- */
-#define HX_PSRAM    0
-#define HX_SCRATCH  1
-#define HX_STAGE    2
-
-void hx_copy(u16 dst_space, u32 dst, u16 src_space, u32 src, u16 len);
-void hx_fill(u16 dst_space, u32 dst, u16 value, u16 len);
-
-/* Since core rev 0.7 (T6) the engine takes only PSRAM cycles the SNES is
- * not using, so these can be called at any time, with the 65816 running
- * from PSRAM: no release, no parking. It yields to the ARM's SD DMA and
- * retries whatever that interrupts.
+/* ---- staging copier (F1, core rev 0.31) ----
+ *  Copies one fixed 8,704-byte block from PSRAM into the DMA window:
+ *  window bytes 0-8191 at $30:6000-7FFF, 8192-8703 at $31:6000-61FF (a DMA
+ *  can't cross a bank). The source's bit 0 is ignored. The SNES side of
+ *  the window is read-only; the copier never writes PSRAM.
  *
- * The _start forms return as soon as the job is running, so a frame can
- * set a copy going and do something else until hx_engine_busy() clears. */
-/* hx_copy and hx_fill park the 65816 off PSRAM while the engine works,
- * since the engine takes the bus as the SD DMA does. Cycle stealing --
- * running the engine while the 65816 executes from PSRAM -- was tried at
- * core rev 0.7-0.9 and kills the CPU on this cart (docs/bringup.md).
+ *  It takes the PSRAM bus for each access, so the 65816 must be off PSRAM
+ *  while it runs: hx_stage_fetch parks it in WRAM until the copy is done
+ *  (~0.5 ms). A player running from WRAM can drive the registers itself:
+ *  write the source low/mid, then the high byte to start, and poll busy.
  *
- * To overlap a copy with a card read: fill the registers with
- * hx_engine_setup, set hx_rel_copy, then call a file operation. The
- * release stub starts the copy once the CPU is parked and waits for both.
+ *  To overlap copies with a card read: hx_stage_setup, then any file
+ *  operation. The release stub copies over and over until the read is
+ *  done; hx_rel_copies says how many ran.
+ *
+ *  Replaces the T5 copy engine (hx_copy, hx_fill, the scratch; cores
+ *  0.5-0.27, git tag leancore-base).
  */
-void hx_engine_setup(u16 dst_space, u32 dst, u16 src_space, u32 src, u16 len);
-extern u8 hx_rel_copy;
-u16  hx_engine_busy(void);
+void hx_stage_fetch(u32 src);
+void hx_stage_setup(u32 src);
+extern u8  hx_rel_copy;
+extern u16 hx_rel_copies;
+extern u8  hx_stage_stuck;     /* 1 = a copy never reported finished */
 
-/* Bring-up counters in the core: PSRAM accesses the engine has completed,
- * and accesses the SD DMA interrupted (both wrap at 16 bits). */
-#define HX_ENG_ACCESSES (*(volatile u16 *)0x003C1C)
-#define HX_ENG_ABORTS   (*(volatile u16 *)0x003C1E)
-extern u8 hx_eng_stuck;        /* 1 = a job never reported finished */
+#define HX_STAGE_SRC     ((volatile u8 *)0x003C10)    /* low, mid, high (starts) */
+#define HX_STAGE_BUSY    (*(volatile u8 *)0x003C13)   /* bit 0 */
+#define HX_STAGE_RETRIES (*(volatile u8 *)0x003C14)   /* SD DMA interruptions, wraps */
+#define HX_STAGE_MEM     ((volatile u8 *)0x306000)    /* window bytes 0-8191 */
+#define HX_STAGE_MEM2    ((volatile u8 *)0x316000)    /* window bytes 8192-8703 */
+#define HX_STAGE_BYTES   8704
 
-/* The 65816 can read and write both blocks directly, at any time,
- * including during a release: they are fabric, not PSRAM. */
-#define HX_SCRATCH_MEM  ((volatile u8 *)0x003400)   /* 2 KB */
-#define HX_STAGE_MEM    ((volatile u8 *)0x306000)   /* 8 KB */
-
-/* DMAs len bytes from the staging window into VRAM at the next vblank,
- * release or no release. Uses DMA channel 0 (the handler's OAM upload
- * uses channel 7); a game's own HDMA must leave both alone. */
+/* DMAs len bytes from the window's first bank ($30:6000 + stage_off) into
+ * VRAM at the next vblank, release or no release. Uses DMA channel 0 (the
+ * handler's OAM upload uses channel 7); a game's own HDMA must leave both
+ * alone. */
 void hx_stage_upload(u16 vram_word, u16 stage_off, u16 len);
 
 /* ---- clock, published once a second ---- */

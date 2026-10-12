@@ -418,7 +418,7 @@ hx_wait_vblank:
 ;  void hx_stage_upload(u16 vram_word, u16 stage_off, u16 len)
 ;
 ;  Arms the next vblank to DMA len bytes from the staging window
-;  ($30:6000 + stage_off; T5 cores, 0.5-0.27) into VRAM. The handler does
+;  ($30:6000 + stage_off; cores 0.5-0.27 and 0.31 on) into VRAM. The handler does
 ;  it whether or not the game is waiting, but not during a release. The
 ;  text layer's shadow mode arms the same upload from PSRAM directly.
 ;    after php: 5,s vram word  7,s staging offset  9,s length

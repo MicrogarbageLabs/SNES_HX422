@@ -37,13 +37,17 @@
  *  Slot 2 is shared: it always holds the bottom third, and is written in the
  *  flip vblank, after the frame on screen has stopped needing it.
  *
- *  ---- Each frame's record: 25,088 B (49 sectors), three vblanks ----
+ *  ---- Each frame's record: 26,112 B (51 sectors), three parts ----
  *
- *    vblank 0   third 0 tiles (8000)  + map high bytes rows 0-8   (288)
- *    vblank 1   third 1 tiles (8000)  + map high bytes rows 9-16  (256)
- *    vblank 2   third 2 tiles (8000)  + map high bytes rows 17-24 (256)
- *               + CGRAM 0-255 (256), then the flip (BG1SC, BG12NBA)
- *    pad        32
+ *  One part per vblank, 8,704 B each: exactly one copy of the staging
+ *  copier (core rev 0.31), which fills the DMA window $30:6000-7FFF +
+ *  $31:6000-61FF. A DMA can't cross a bank, so the tiles take the first
+ *  bank's run and everything else starts the second bank:
+ *
+ *    +0      third v tiles (8000), pad to 8192
+ *    +8192   map high bytes: rows 0-8 (288) / 9-16 (256) / 17-24 (256)
+ *            and, in part 2 only, CGRAM 0-255 (256); then the flip
+ *            (BG1SC, BG12NBA). Zero-padded to 8704.
  *
  *  The high bytes (palette << 2 | tile bits 8-9) go to the HIDDEN map, the
  *  one frame n will show: one byte per entry, written to $2119 with VMAIN
@@ -102,15 +106,16 @@
 #define ROWS_V0     9
 #define ROWS_V1     8
 #define ROWS_V2     8
-#define V0_BYTES    (THIRD * 32 + ROWS_V0 * 32)              /* 8288 */
-#define V1_BYTES    (THIRD * 32 + ROWS_V1 * 32)              /* 8256 */
-#define V2_BYTES    (THIRD * 32 + ROWS_V2 * 32 + 256)        /* 8512 */
-#define REC_USED    (V0_BYTES + V1_BYTES + V2_BYTES)         /* 25,056 */
-#define REC_BYTES   ((REC_USED + SECTOR - 1) / SECTOR * SECTOR) /* 25,088 */
+#define PART_BYTES  8704u                    /* the staging copier's block */
+#define EXTRA_AT    8192u                    /* window $31:6000 */
+#define REC_BYTES   (3u * PART_BYTES)        /* 26,112 */
 
 _Static_assert(ROWS_V0 + ROWS_V1 + ROWS_V2 == TH, "the vblanks cover the rows");
 _Static_assert(NTILES % 3 == 0, "three equal thirds");
-_Static_assert(REC_BYTES == 25088, "49 sectors");
+_Static_assert(THIRD * 32 <= EXTRA_AT, "a third's tiles fit the first bank");
+_Static_assert(ROWS_V0 * 32 <= PART_BYTES - EXTRA_AT && ROWS_V2 * 32 + 256 <= PART_BYTES - EXTRA_AT,
+               "each part's extras fit the second bank's 512 B");
+_Static_assert(REC_BYTES % SECTOR == 0 && REC_BYTES / SECTOR == 51, "51 sectors");
 
 /* FMV2 header (hx421_fmv_encode.c) */
 #define FMV2_HDR 32
@@ -195,30 +200,40 @@ static const int rows[3] = { ROWS_V0, ROWS_V1, ROWS_V2 };
 
 static void build_record(uint32_t n, uint8_t *rec) {
     int p = (int)(n & 1);
-    uint8_t *o = rec;
     memset(rec, 0, REC_BYTES);
     for (int v = 0; v < 3; v++) {
-        memcpy(o, chr_of(n) + (size_t)v * THIRD * 32, THIRD * 32);
-        o += THIRD * 32;
+        uint8_t *part = rec + (size_t)v * PART_BYTES;
+        memcpy(part, chr_of(n) + (size_t)v * THIRD * 32, THIRD * 32);
+        uint8_t *o = part + EXTRA_AT;
         for (int r = row0[v]; r < row0[v] + rows[v]; r++)
             for (int c = 0; c < 32; c++) *o++ = hi_byte(n, p, r, c);
         if (v == 2) { memcpy(o, cgram_of(n), 256); o += 256; }
+        if (o - part > (long)PART_BYTES) die("internal: part overflow");
     }
-    if (o - rec != REC_USED) die("internal: record size");
 }
 
 /* ---- self-check: replay the records through a VRAM/CGRAM model ---- */
 static uint16_t vram[32768];
 static uint8_t cgram[256];
+static uint8_t window[PART_BYTES];             /* the copier's DMA window */
+
+/* One DMA channel's run from the window: it must stay inside one bank. */
+static const uint8_t *dma_src(unsigned off, unsigned len) {
+    unsigned bank_end = off < EXTRA_AT ? EXTRA_AT : PART_BYTES;
+    if (off + len > bank_end) die("internal: a DMA run crosses the window's bank");
+    return window + off;
+}
 
 static void apply_vblank(const uint8_t *rec, uint32_t n, int v) {
     int p = (int)(n & 1);
-    const uint8_t *s = rec + (v == 0 ? 0 : v == 1 ? V0_BYTES : V0_BYTES + V1_BYTES);
+    memcpy(window, rec + (size_t)v * PART_BYTES, PART_BYTES);  /* the copier */
+    const uint8_t *s = dma_src(0, THIRD * 32);
     unsigned w = SLOT_W0 + SLOT_WORDS * slot_of(p, v);          /* tiles: mode 1 to $2118 */
     for (int i = 0; i < THIRD * 16; i++, s += 2) vram[w + i] = rd16(s);
+    s = dma_src(EXTRA_AT, (unsigned)rows[v] * 32);
     w = map_of(p) + (unsigned)row0[v] * 32;                      /* $2119 only, VMAIN $80 */
     for (int i = 0; i < rows[v] * 32; i++, s++) vram[w + i] = (uint16_t)((vram[w + i] & 0xFF) | (*s << 8));
-    if (v == 2) memcpy(cgram, s, 256);
+    if (v == 2) memcpy(cgram, dma_src(EXTRA_AT + (unsigned)rows[v] * 32, 256), 256);
 }
 
 /* is frame n correct on screen, shown from parity p's map? */
@@ -294,7 +309,7 @@ int main(int argc, char **argv) {
 
     uint8_t hd[128]; memset(hd, 0, sizeof hd);
     memcpy(hd, "HXFV", 4);
-    put16(hd + 4, 1);                      /* version */
+    put16(hd + 4, 2);                      /* version: 2 = parts sized for the staging copier */
     put16(hd + 6, 128);                    /* header bytes */
     put16(hd + 8, W); put16(hd + 10, H); put16(hd + 12, FPS);
     put32(hd + 16, nframes);
@@ -305,15 +320,19 @@ int main(int argc, char **argv) {
     put32(hd + 36, rate / FPS);            /* audio frames per video frame */
     put32(hd + 40, data_off + 8);          /* audio data, file offset */
     put32(hd + 44, alen);
-    /* per vblank v: record offset, tile bytes, map-row start, map bytes */
+    /* per vblank v: part offset in the record, tile bytes, map-row start,
+     * map bytes. In the window, the tiles are at 0 and the map bytes at
+     * EXTRA_AT (+76), the palette right after them. */
     for (int v = 0; v < 3; v++) {
         uint8_t *e = hd + 48 + v * 8;
-        put16(e + 0, v == 0 ? 0 : v == 1 ? V0_BYTES : V0_BYTES + V1_BYTES);
+        put16(e + 0, (uint32_t)v * PART_BYTES);
         put16(e + 2, THIRD * 32);
         put16(e + 4, (uint32_t)row0[v] * 32);
         put16(e + 6, (uint32_t)rows[v] * 32);
     }
-    put16(hd + 72, V0_BYTES + V1_BYTES + THIRD * 32 + ROWS_V2 * 32);   /* palette, in the record */
+    put16(hd + 72, 2 * PART_BYTES + EXTRA_AT + ROWS_V2 * 32);   /* palette, in the record */
+    put16(hd + 74, PART_BYTES);            /* one copier block per part */
+    put16(hd + 76, EXTRA_AT);              /* map bytes' offset in the part / window */
     /* per parity p (even, odd): VMADD of slots for thirds 0..2, map base, BG1SC, BG12NBA */
     for (int p = 0; p < 2; p++) {
         uint8_t *e = hd + 80 + p * 16;
@@ -343,10 +362,11 @@ int main(int argc, char **argv) {
     fclose(o);
 
     printf("hx422_fmvpack: %u frames (%.2f s), self-check OK\n", nframes, (double)nframes / FPS);
-    printf("  video  %u B/frame (49 sectors) at file %u; %u KB/s at %d fps\n",
+    printf("  video  %u B/frame (51 sectors, 3 copier parts) at file %u; %u KB/s at %d fps\n",
            REC_BYTES, rec_off, REC_BYTES * FPS / 1024, FPS);
     printf("  audio  %u Hz stereo s16, %u frames per video frame, data at file %u\n",
            rate, rate / FPS, data_off + 8);
-    printf("  vblank bytes: %u / %u / %u (+ OAM in the player)\n", V0_BYTES, V1_BYTES, V2_BYTES);
+    printf("  vblank DMA bytes: %u / %u / %u (+ OAM in the player)\n", THIRD * 32 + ROWS_V0 * 32,
+           THIRD * 32 + ROWS_V1 * 32, THIRD * 32 + ROWS_V2 * 32 + 256);
     return 0;
 }

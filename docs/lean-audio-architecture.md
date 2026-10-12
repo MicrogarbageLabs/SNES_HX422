@@ -422,6 +422,16 @@ accelerator tier wants them back. The runtime's `hx_copy`/`hx_fill`/`hx_engine_*
   -4 is the real risk: register every RAM output, and never put one in a one-cycle decision
   (T8's lessons, which matter twice as much there).
 
+**Added at rev 0.31: the F1 staging copier** (`hx_stage.v`), for the 20 fps FMV (John,
+2026-10-12). It is the T5 engine cut to the one job the FMV needs: copy a fixed 8,704-byte block
+from PSRAM (the FMV ring, banks `$40-$7D`) into a DMA window at `$30:6000-7FFF` + `$31:6000-61FF`.
+No scratch, fill, destination, length or PSRAM writes. Core 5,127 LE (the copier ~300, ~190 of it
+the window's read mux), 15 M9K (the window 9; left alone Quartus sliced it into 16), setup slack
++1.23 ns. On the Spartan the window is 5 RAMB16 (1K x 16). The FMV packer lays each vblank's part
+out to match: tiles at 0-7,999, the map bytes and palette at 8,192, so record = 3 x 8,704 = 51
+sectors. Runtime: `hx_stage_fetch`, `hx_stage_setup`; the old `hx_copy`/`hx_fill`/`hx_engine_*`
+calls and the T5/T6 ROMs are gone (history, tag `leancore-base`). Cart test: F1 in `bringup.md`.
+
 ## Gates
 
 Each gate closes with a test ROM, or with co-sim plus mutants, as T0–T9 did.

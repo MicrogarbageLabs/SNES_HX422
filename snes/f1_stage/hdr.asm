@@ -1,5 +1,5 @@
 ; ============================================================
-;  hdr.asm — ROM header and vectors for the T6 arbiter ROM.
+;  hdr.asm — ROM header and vectors for the F1 staging copier ROM.
 ;
 ;  Same shape as the T1 header: the compiler emits `.include "hdr.asm"`
 ;  into every C file's assembly, so this is the one object carrying the
@@ -15,7 +15,7 @@
   ID "SNES"
 
   ;    "123456789012345678901"  ; exactly 21 bytes
-  NAME "HX422 T6 ARBITER     "
+  NAME "HX422 F1 STAGE       "
 
   HIROM
   FASTROM
