@@ -854,11 +854,29 @@ lb_tbl: .word 0, 8, 12, 16
 ; ============================================================
 ;  Input
 ; ============================================================
+; In DONE this runs wherever the DMA ended. A short window (the text one,
+; 2 KB) ends right about where the auto-read starts (line 225), and a read
+; of $4218 during it returns half-shifted garbage: phantom presses. So:
+; near or in vblank, wait for vblank to end, by which time the auto-read
+; is long done.
 input:
-:       lda $4212               ; in DONE a short window ends before the
-        and #$0001              ; auto-read does: wait for it
-        bne :-
-        lda $4218
+        sep #$20
+.a8
+        LATCH T1, T2            ; T1 = V now
+        rep #$20
+.a16
+        lda T1
+        cmp #218
+        bcc @read               ; the picture: last vblank's read is complete
+        sep #$20
+.a8
+:       bit $4212               ; wait for vblank to start (if not yet)...
+        bpl :-
+:       bit $4212               ; ...and to end
+        bmi :-
+        rep #$20
+.a16
+@read:  lda $4218
         sta PAD
         lda PADOLD
         eor #$FFFF
@@ -1161,6 +1179,13 @@ draw:
         ldx #(17 | (20 << 8))
         jsr print_hex4b
 
+        lda #.loword(s_pad)     ; raw pad, this frame and last (PAD, PADOLD)
+        ldx #(2 | (21 << 8))
+        jsr print_str_at
+        lda #PAD
+        ldx #(7 | (21 << 8))
+        jsr print_hex4b
+
         lda #.loword(s_help1)
         ldx #(2 | (22 << 8))
         jsr print_str_at
@@ -1212,6 +1237,7 @@ mode_names: .word s_m0, s_m1, s_m2, s_m3
 
 s_bar:    .byte "################################", 0
 s_unb:    .byte "UNBLANK", 0
+s_pad:    .byte "PAD", 0
 s_timer:  .byte "AT TIMER", 0
 s_done:   .byte "DMA DONE", 0
 s_m3:     .byte "FMV20 FLIP   ", 0
