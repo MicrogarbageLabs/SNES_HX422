@@ -35,3 +35,7 @@ desktop.ini
 fpga/hx422_lean/tb/*_sim
 fpga/hx422_lean/tb/mix_s*/
 fpga/hx422_lean/tb/mix_ref
+
+# Source videos and encoder previews (tools/encode-fmv.ps1 input, fmv_preview.ppm)
+*.mov
+*.ppm
