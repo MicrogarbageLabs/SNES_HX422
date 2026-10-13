@@ -275,15 +275,17 @@ module hx_stage_tb;
     check_window("copy A again", 0);
 
     // ---- rev 0.32: the second bus as the source ----
-    wr(24'h003C15, 8'h01);
-    rd(24'h003C15, b); check("source select reads back", b, 8'h01);
+    wr(24'h003C15, 8'h03);                  // bus 2, into window 1 (rev 0.33)
+    rd(24'h003C15, b); check("source select reads back", b, 8'h03);
     reads = 0; b2_reads = 0; mx_acks = 0; mx_worst = 0;
     start({5'd0, S2_C});
-    wr(24'h003C15, 8'h00);                  // too late: the copy took bus 2 at its start
+    wr(24'h003C15, 8'h00);                  // too late: source and window were taken at its start
     wait_idle;
+    wr(24'h003C16, 8'h01);                  // read window 1
     check("PSRAM reads in a bus-2 copy", reads, 0);
     check("bus-2 reads per copy", b2_reads, 8704);
     check_window("bus-2 copy to the chip's last byte", 2);
+    wr(24'h003C16, 8'h00);
     if (mx_acks < 100) begin $display("FAIL the mixer starved: %0d acks", mx_acks); fails = fails + 1; end
     // at most one copier access in flight, then its own: 2 x (L+1), L = 7
     if (mx_worst > 17) begin $display("FAIL the mixer waited %0d clocks behind the copier", mx_worst); fails = fails + 1; end
