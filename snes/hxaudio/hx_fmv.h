@@ -39,5 +39,6 @@ extern u16 hx_fmv_quit;               /* 1 = START ended it */
 extern u16 hx_fmv_endv;               /* latest line a window's DMA ended on (0 = all in vblank) */
 extern u16 hx_fmv_late;               /* windows whose DMA ran past line 12: top lines lost */
 extern u16 hx_fmv_cbusy;              /* unblanks with the copy still running: its burst may show */
+extern u16 hx_fmv_tell_v;             /* test: the consumed count reaches the ARM no earlier than this line */
 
 #endif
