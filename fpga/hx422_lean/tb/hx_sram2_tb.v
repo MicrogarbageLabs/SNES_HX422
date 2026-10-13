@@ -45,6 +45,7 @@ module hx_sram2_tb;
     .sd_active(sd_active), .sd_addr(sd_addr), .sd_data(sd_data), .sd_we_n(sd_we_n),
     .mw_we(mw_we), .mw_addr(mw_addr), .mw_data(mw_data),
     .mx_req(mx_req), .mx_addr(mx_addr), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
+    .st_req(1'b0), .st_addr(19'd0), .st_ack(), .st_rdata(),
     .ram_addr(ram_addr), .ram_dout(ram_dout), .ram_drive(ram_drive),
     .ram_we_n(ram_we_n), .ram_oe_n(ram_oe_n), .ram_din(dq));
 

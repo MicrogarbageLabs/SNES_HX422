@@ -1,6 +1,6 @@
 diff -ruN a/src/fpga.h b/src/fpga.h
---- a/src/fpga.h	2026-10-13 11:38:01.466558900 -0400
-+++ b/src/fpga.h	2026-10-13 11:38:01.503843500 -0400
+--- a/src/fpga.h	2026-10-13 12:03:50.511091600 -0400
++++ b/src/fpga.h	2026-10-13 12:03:50.538032600 -0400
 @@ -45,6 +45,9 @@
  
  #define FPGA_CX4 ((const uint8_t*)"/sd2snes/fpga_cx4." FPGA_CONF_EXT)
@@ -12,9 +12,9 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SA1 ((const uint8_t*)"/sd2snes/fpga_sa1." FPGA_CONF_EXT)
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
---- a/src/main.c	2026-10-13 11:38:01.542052300 -0400
-+++ b/src/main.c	2026-10-13 11:38:01.572688900 -0400
-@@ -54,6 +54,1011 @@
+--- a/src/main.c	2026-10-13 12:03:50.566233900 -0400
++++ b/src/main.c	2026-10-13 12:03:50.594340200 -0400
+@@ -54,6 +54,1017 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -798,11 +798,15 @@ diff -ruN a/src/main.c b/src/main.c
 +}
 +
 +/* FMV: the video ring (lean-audio, F2). One long release: the player runs
-+ * from WRAM for the whole clip, so the bus-seizing SD DMA may write PSRAM
-+ * at any time, and we keep a ring of whole records filled ahead of it.
++ * from WRAM for the whole clip, and we keep a ring of whole records filled
++ * ahead of it on the SECOND BUS (core rev 0.32), by SD DMA target 3, which
++ * the staging copier reads back. Not PSRAM: full-rate PSRAM traffic -- an
++ * SD DMA record or the copier's reads -- shows on the SNES's video as faint
++ * bands wherever it falls in the frame, and the same SD DMA into the second
++ * bus doesn't (seen on the cart, 2026-10-13).
 + *
 + *   +4..7    file offset of record 0 (sector aligned)
-+ *   +8..10   ring base in PSRAM
++ *   +8..10   ring base on the second bus (it must end by $80000)
 + *   +11..13  record bytes (a whole number of sectors)
 + *   +19      ring size, in records
 + *   +24..27  records in the clip
@@ -833,6 +837,7 @@ diff -ruN a/src/main.c b/src/main.c
 +
 +  if (!hx_resolve()) return HX_ST_BADPATH;
 +  if (!nring || !rec || rec % 512 || off % 512 || !total) return HX_ST_BADSTRM;
++  if (ring >= 0x80000 || nring * rec > 0x80000 - ring) return HX_ST_RANGE;
 +  fr = f_open(&hx_fmv_fil, (TCHAR *)hx_path, FA_READ);
 +  if (fr != FR_OK) return HX_ST_FAT | fr;
 +  fr = f_lseek(&hx_fmv_fil, off);
@@ -859,7 +864,7 @@ diff -ruN a/src/main.c b/src/main.c
 +      set_mcu_addr(ring + (written % nring) * rec);
 +      for (done = 0; done < rec; done += br) {
 +        ff_sd_offload = 1;                 /* re-armed every block */
-+        sd_offload_tgt = 0;
++        sd_offload_tgt = 3;                /* the second bus */
 +        fr = f_read(&hx_fmv_fil, hx_buf, 512, &br);
 +        if (fr != FR_OK || br != 512) break;
 +      }
@@ -872,6 +877,7 @@ diff -ruN a/src/main.c b/src/main.c
 +    hx_stream_service();                   /* the soundtrack, between records */
 +  }
 +  hx_offload_off();
++  flush_write();                           /* never leave the card mid-block */
 +  f_close(&hx_fmv_fil);
 +  snescmd_writebyte(4, HX_B_STAGE);
 +  return status;
@@ -1026,7 +1032,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1486,20 @@
+@@ -481,12 +1492,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
@@ -1049,8 +1055,8 @@ diff -ruN a/src/main.c b/src/main.c
        // loop if we are in the middle of a reset
        if (usbint_server_reset()) continue;
 diff -ruN a/src/memory.c b/src/memory.c
---- a/src/memory.c	2026-10-13 11:38:01.612876700 -0400
-+++ b/src/memory.c	2026-10-13 11:38:01.650246100 -0400
+--- a/src/memory.c	2026-10-13 12:03:50.623132200 -0400
++++ b/src/memory.c	2026-10-13 12:03:50.652310500 -0400
 @@ -548,12 +548,21 @@
    }
  }
@@ -1078,8 +1084,8 @@ diff -ruN a/src/memory.c b/src/memory.c
    fpga_set_features(romprops.fpga_features);
    fpga_reset_srtc_state();
 diff -ruN a/src/smc.c b/src/smc.c
---- a/src/smc.c	2026-10-13 11:38:01.688940800 -0400
-+++ b/src/smc.c	2026-10-13 11:38:01.719117800 -0400
+--- a/src/smc.c	2026-10-13 12:03:50.680150800 -0400
++++ b/src/smc.c	2026-10-13 12:03:50.708780300 -0400
 @@ -78,6 +78,7 @@
    props->has_sa1 = 0;
    props->has_sdd1 = 0;
@@ -1118,8 +1124,8 @@ diff -ruN a/src/smc.c b/src/smc.c
          props->dsp_fw = DSPFW_1B;
          props->fpga_conf = FPGA_DSP;
 diff -ruN a/src/smc.h b/src/smc.h
---- a/src/smc.h	2026-10-13 11:38:01.756704100 -0400
-+++ b/src/smc.h	2026-10-13 11:38:01.793377200 -0400
+--- a/src/smc.h	2026-10-13 12:03:50.739670300 -0400
++++ b/src/smc.h	2026-10-13 12:03:50.771227900 -0400
 @@ -88,6 +88,7 @@
    uint8_t has_sdd1;           /* S-DD1 presence flag */
    uint8_t has_spc7110;        /* SPC7110 presence flag */

@@ -894,23 +894,40 @@ PSRAM reads, all retried cleanly. The first runs failed only on the test ROM: a 
 between two 24-bit sources compiled to 16 bits (816-tcc), so phase 3 copied from bank `$00`; and
 the VRAM readback discarded half a word, so it read one word late.
 
-## Running F2, the FMV player (lean core rev 0.31, firmware 20261012173032+)
+## Running F2, the FMV player (lean core rev 0.32, firmware 20261013120358+)
 
-**Status: built, not yet run on the cart.** `hx_fmv_play("fmv.hxv")` (snes/hxaudio/hx_fmv.c) sets the PPU up
-from the clip's header, cues its soundtrack on the music lane, and hands over to the frame loop in
-`snes/hxrt/fmv.asm`, which runs from WRAM ($7F:0000) for the whole clip as one long release. The ARM's new
-op 16 (FMV) keeps a 40-record ring (2 s, $40:0000) filled from the card and tops the music lane up between
-records. Each SNES frame the loop:
+**Status: plays on the cart** (2026-10-13: all 600 frames, SKIPPED 0, UND 0, sound in sync) **with the ring
+in PSRAM; the second-bus ring (rev 0.32) is built and not yet run.** `hx_fmv_play("fmv.hxv")`
+(snes/hxaudio/hx_fmv.c) reads the clip's header and maps into PSRAM ($40:0000), sets the PPU up, cues the
+soundtrack on the music lane, and hands over to the frame loop in `snes/hxrt/fmv.asm`, which runs from WRAM
+($7F:0000) for the whole clip as one long release. The ARM's op 16 (FMV) keeps a 13-record ring (0.65 s) on
+the **second bus** at $28000 filled by SD DMA (target 3), and tops the music lane up between records. The
+ring covers the voice ring and the SFX bank: the player stops the voice line and every effect and empties
+the bank, and the game reloads its sounds after the clip. Each SNES frame the loop:
 
-1. polls the H+V timer at line 212 (I is set, NMI off), force-blanks, and if a part is armed and its copy
-   has finished, fires one DMA: tiles, map high bytes, and for part 2 the palette, then the flip
-   (BG1SC, BG12NBA);
-2. unblanks in hblank, inside the black band;
-3. starts the copy of the next part, once its record is in the ring;
+1. polls the H+V timer at line 212 (I is set, NMI off), force-blanks, tells the ARM how many records it has
+   consumed, and if a part is armed and its copy has finished, fires one DMA: tiles, map high bytes, and
+   for part 2 the palette, then the flip (BG1SC, BG12NBA);
+2. starts the copy of the next part ($3C15 = 1: the copier reads the second bus), once its record is in
+   the ring;
+3. unblanks in line 12's hblank, whenever the DMA ended, since the lines above the picture are black-tile
+   rows that would show the frame's colour 0;
 4. arms the next window. Part 2 waits until the music voice has played the frame's due time (frame 0
    waits for a full ring, then keys the music on with the flip). A record that falls two frames behind
    the sound is skipped, two at a time so the buffers keep alternating;
 5. reads START, which ends the clip.
+
+The side columns (x 0-7, 248-255) are forced black by the colour window: a black tile is colour 0, which
+shows the backdrop, the frame's own CGRAM 0.
+
+**What the cart taught (2026-10-13).** With the ring in PSRAM, full-rate PSRAM traffic showed on the video
+as faint flickering bands wherever it fell in the frame: the copier's reads (a line that followed the copy
+when it was moved to line 120) and the ARM's SD DMA of each record (the top quarter after the flip; the
+bottom lines when it was held to line 200). `ex_music` with Y held (SD DMA into PSRAM) shows the same; with X
+held (the same SD DMA into the second bus) it's clean, and so is ordinary 65816 execution from PSRAM. So
+the ring moved to the second bus, and the copier reads it there (rev 0.32). Two 816-tcc traps also bit:
+`loop != HX_NO_LOOP && ...` compiled inverted (every no-loop music load failed with `06`), and
+`u32 = 0x400000UL + u16` dropped the bank (the static maps came from bank $00). Both are now two statements.
 
 **Test clip:** `tools/hx422_fmvsync.c` makes a 30 s FMV2 clip (frame counter, a moving bar through all
 three thirds, a palette per tile row, and a white flash with a 1 kHz beep every second), packed with
@@ -924,7 +941,8 @@ build\hx422_fmvpack.exe build\fmvsync.fmv build\sd\hx422\fmv.hxv
 .\snes\build-rom.ps1 -Project ex_fmv           # -> hx422_exfmv.sfc
 ```
 
-Copy `firmware.stm` + `firmware.img` + `fpga_hx422.bi3` to `/sd2snes/` (the firmware is new: op 16), and
+Copy `firmware.stm` + `firmware.img` + `fpga_hx422.bi3` to `/sd2snes/` (both new: op 16 writing the second
+bus, core rev 0.32), and
 `hx422_exfmv.sfc` + `fmv.hxv` to `/hx422/`. A real movie: encode it with the HX-421 encoder at 240x200 20 fps
 (`encode-fmv.ps1 movie.mp4 -Fps 20 -Height 200`, branch `fmv-height-option`), pack it, name it `fmv.hxv`.
 
@@ -935,10 +953,13 @@ shows a step between thirds, its colour changes every 8 lines, and each flash la
 
 | Row | Means | Pass |
 |---|---|---|
-| `ST` | why it couldn't play: `44` no `fmv.hxv`, `10` not a 240x200 v2 clip, `02` old firmware | `00` |
+| `ST` | why it couldn't play: `44` no `fmv.hxv`, `10` not a 240x200 v2 clip, `02` old firmware, `13` core before 0.32, `06` the ring past the second bus | `00` |
 | `FRAMES`, `SHOWN` | frames in the clip, frames flipped | equal (`0258`) |
 | `SKIPPED` | frames dropped to catch up with the sound | `0000` |
 | `STALLS` | windows with no part ready; the ring's first fill counts here | small, and not growing with clip length |
 | `WAITS` | flip windows held for the sound (60.1 Hz vs 20.00 fps: about 1 in 600) | a few |
 | `UND` | music underruns | `00` |
 | `QUIT` | 1 if START ended it | `00` |
+| `ENDV` | the latest line a window's DMA ended on (`0000`: always in vblank) | up to `000C` |
+| `LATE` | windows whose DMA ran past line 12 (the top lines black) | `0000` |
+| `CBUSY` | unblanks with the next copy still running (harmless on the second bus) | any |

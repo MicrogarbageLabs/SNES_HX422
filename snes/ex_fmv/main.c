@@ -67,8 +67,8 @@ int main(void) {
     tm_setup();
     tm_print(1, 1, "EX FMV");
     tm_print(8, 1, HX_BUILD);
-    if (!hx_sig_ok || hx_core_rev < 31) {
-        tm_print(1, 3, "NEEDS CORE 0 31");
+    if (!hx_sig_ok || hx_core_rev < 32) {
+        tm_print(1, 3, "NEEDS CORE 0 32");
         tm_screen_on();
         for (;;) ;
     }

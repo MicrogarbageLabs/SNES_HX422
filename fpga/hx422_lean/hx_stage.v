@@ -22,6 +22,17 @@
 //    $3C14        R    retries: accesses the SD DMA interrupted (wraps).
 //                      Bring-up only: non-zero proves a copy overlapped an
 //                      SD read and survived it.
+//    $3C15        R/W  bit 0: the source is the second bus (the 512 KB SRAM,
+//                      hx_sram2.v), not PSRAM. Rev 0.32. Taken at the start:
+//                      $3C10-$3C12 are then a 19-bit byte address there, bit
+//                      0 included.
+//
+//  Why the second bus (F2 on the cart, 2026-10-13): full-rate PSRAM traffic
+//  -- this copier's reads and the SD DMA's record writes -- shows on the
+//  SNES's video as faint bands wherever it lands in the frame; the same SD
+//  DMA into the second bus doesn't. So the FMV ring lives there, and the
+//  copier reads it a byte at a time as one more client of hx_sram2, below
+//  the SD DMA and the mixer.
 //
 //  What it does not do, against T5: no scratch, no fill, no destination
 //  or length, no other spaces, and NO PSRAM WRITES, so it can never touch
@@ -55,7 +66,13 @@ module hx_stage #(
   output reg        active,       // drive the PSRAM address from psram_addr
   output     [23:0] psram_addr,   // byte address, bit 0 always 0
   input      [15:0] rom_data_in,  // [15:8] the even byte, [7:0] the odd one
-  output            busy
+  output            busy,
+
+  // ---- the second bus (hx_sram2): hold req until ack; ack is one clock ----
+  output            b2_req,
+  output     [18:0] b2_addr,
+  input             b2_ack,
+  input       [7:0] b2_rdata
 );
 
   // ---- decode ----------------------------------------------------------------
@@ -72,6 +89,13 @@ module hx_stage #(
   reg        busy_r = 1'b0;
   reg  [3:0] delay = 4'd0;
   reg  [7:0] retries = 8'd0;
+  reg        r_src2 = 1'b0;             // $3C15 bit 0
+  reg        src2 = 1'b0;               // this copy's source: the second bus
+  reg [18:0] cur2 = 19'd0;              // its byte address
+  reg        half = 1'b0;               // the even byte is waiting in hold
+  reg  [7:0] hold = 8'd0;
+  assign b2_req  = busy_r & src2;
+  assign b2_addr = cur2;
   assign busy       = busy_r;
   assign psram_addr = {cur, 1'b0};
 
@@ -107,15 +131,35 @@ module hx_stage #(
                 r_hi <= din;
                 if (~busy_r) begin
                   cur    <= {din, r_mid, r_lo[7:1]};
+                  cur2   <= {din[2:0], r_mid, r_lo};
+                  src2   <= r_src2;
+                  half   <= 1'b0;
                   cnt    <= 13'd0;
                   busy_r <= 1'b1;
                 end
               end
+        4'h5: r_src2 <= din[0];
         default: ;
       endcase
     end
 
-    if (busy_r) begin
+    if (busy_r & src2) begin
+      // the second bus: a byte per ack, two to a window word
+      if (b2_ack) begin
+        cur2 <= cur2 + 19'd1;
+        if (~half) begin
+          hold <= b2_rdata;
+          half <= 1'b1;
+        end else begin
+          half <= 1'b0;
+          we_e <= 1'b1;
+          wa_e <= cnt;
+          wd_e <= {hold, b2_rdata};
+          cnt  <= cnt + 13'd1;
+          if (cnt == WORDS - 13'd1) busy_r <= 1'b0;
+        end
+      end
+    end else if (busy_r) begin
       if (~active) begin
         if (slot & ~blocked) begin
           active <= 1'b1;
@@ -149,6 +193,7 @@ module hx_stage #(
         4'h2: dout = r_hi;
         4'h3: dout = {7'd0, busy_r};
         4'h4: dout = retries;
+        4'h5: dout = {7'd0, r_src2};
         default: dout = 8'h00;
       endcase
     end else begin

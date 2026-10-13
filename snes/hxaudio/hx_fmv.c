@@ -53,8 +53,8 @@ static void ppu_setup(u16 maps) {
     u32 zsrc, msrc;
     zero = 0;
     zsrc = (u32)&zero;                   /* bank 0 low RAM: 816-tcc keeps it */
-    /* 816-tcc drops the bank of HX_FMV_RING + maps in one expression */
-    msrc = HX_FMV_RING;
+    /* 816-tcc drops the bank of HX_FMV_HDR + maps in one expression */
+    msrc = HX_FMV_HDR;
     msrc += maps;
 
     REG(0x002100) = 0x80;
@@ -102,11 +102,12 @@ u16 hx_fmv_play(const char *path) {
 
     hx_fmv_frames = 0; hx_fmv_shown = 0; hx_fmv_skipped = 0;
     hx_fmv_stalls = 0; hx_fmv_waits = 0; hx_fmv_quit = 0;
-    hd = (u8 *)0x400000UL;               /* = HX_FMV_RING; assigned here, not in a static */
+    hd = (u8 *)0x400000UL;               /* = HX_FMV_HDR; assigned here, not in a static */
 
+    if (!hx_sig_ok || hx_core_rev < 32) return HX_ST_CORE;
     hx_music_stop();                     /* waits for anything still running */
     hx_cmd_wait();
-    if (hx_load(path, HX_FMV_RING, HD_LOAD)) return hx_cmd_status;
+    if (hx_load(path, HX_FMV_HDR, HD_LOAD)) return hx_cmd_status;
 
     if (hd[36] != 'h' || hd[37] != 'x' || hd[38] != 'f' || hd[39] != 'v'
         || hd[HD] != 'H' || hd[HD + 1] != 'X' || hd[HD + 2] != 'F' || hd[HD + 3] != 'V'
@@ -130,6 +131,12 @@ u16 hx_fmv_play(const char *path) {
     for (v = 0; v < 3; v++) hx_fmv_mlen[v] = rd16(HD + 48 + v * 8 + 6);
 
     ppu_setup(maps);                     /* uses the header: before the ring overwrites it */
+
+    /* the ring goes over the voice ring and the SFX bank: everything but the
+     * music stops, and the bank's sounds are gone */
+    hx_line_stop();
+    hx_keyoff(0xFFFC);
+    hx_bank_reset();
 
     /* the soundtrack: the same file's data chunk, through the music lane */
     st = hx_music_load(path, HX_NO_LOOP);

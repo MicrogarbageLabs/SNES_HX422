@@ -17,13 +17,23 @@ cd "$(cd "$(dirname "$0")" && pwd)"
 file_for() {
   case $1 in
     mcu) echo "mcu_cmd.v" ;;
+    stage2) echo "hx_sram2.v" ;;   # the arbiter, under the copier's bench
     *)   echo "hx_$1.v" ;;
+  esac
+}
+
+tb_for() {
+  case $1 in
+    stage2) echo "hx_stage_tb.v" ;;
+    *)      echo "hx_$1_tb.v" ;;
   esac
 }
 
 srcs_for() {
   case $1 in
     sram2)     echo "../hx_sram2.v sram_model.v" ;;
+    stage)     echo "../hx_stage.v ../hx_sram2.v sram_model.v" ;;
+    stage2)    echo "../hx_stage.v ../hx_sram2.v sram_model.v" ;;
     mix)       echo "../hx_mix.v ../hx_sram2.v sram_model.v" ;;
     mcu)       echo "../mcu_cmd.v ../clk_test.v" ;;
     *)         echo "../hx_$1.v" ;;
@@ -68,7 +78,7 @@ mutant() {
     echo "MUTANT DID NOT APPLY: $what"; bad=1; return
   fi
   others=$(srcs_for "$mod" | tr ' ' '\n' | grep -v "/$mf" | tr '\n' ' ')
-  if ! iverilog -g2012 -o "$T/sim" "hx_${mod}_tb.v" "$T/$mf" $others 2>"$T/log"; then
+  if ! iverilog -g2012 -o "$T/sim" "$(tb_for $mod)" "$T/$mf" $others 2>"$T/log"; then
     echo "MUTANT DID NOT BUILD: $what"; sed -n 1,3p "$T/log"; bad=1; return
   fi
   if vvp -n "$T/sim" $MARGS | grep -q "^PASS"; then
@@ -99,6 +109,18 @@ mutant stage "ignores the SD DMA seizing the bus"       "s#end else if (blocked)
 mutant stage "starts outside a slot"                    "s#if (slot \& ~blocked) begin#if (~blocked) begin#"
 mutant stage "a start while busy restarts"              "s#if (~busy_r) begin#if (1'b1) begin#"
 mutant stage "retries not counted"                      "s#retries <= retries + 8'd1;##"
+# F2 (rev 0.32): the copier reading the second bus
+mutant stage "bus-2 byte pair swapped"                  "s#wd_e <= {hold, b2_rdata};#wd_e <= {b2_rdata, hold};#"
+mutant stage "source select ignored"                    "s#src2   <= r_src2;#src2   <= 1'b0;#"
+mutant stage "source followed live, not taken at the start" "s#assign b2_req  = busy_r \& src2;#assign b2_req  = busy_r \& r_src2;#"
+mutant stage "bus-2 address not stepped"                "s#cur2 <= cur2 + 19'd1;##"
+mutant stage "bus-2 start loses bit 0"                  "s#cur2   <= {din\[2:0\], r_mid, r_lo};#cur2   <= {din[2:0], r_mid, r_lo[7:1], 1'b0};#"
+mutant stage "bus-2 copy stops one word early"          "s#          if (cnt == WORDS - 13'd1) busy_r <= 1'b0;\$#          if (cnt == WORDS - 13'd2) busy_r <= 1'b0;#"
+# (inverting copier/mixer priority is an equivalent mutant: the copier's want
+# drops on its ack clock, where the mixer is granted, so either way the mixer
+# waits at most one copier access)
+mutant stage2 "copier granted over an access in flight"  "s#wire g_st = ~x_busy \& #wire g_st = #"
+mutant stage2 "copier ack carries a stale byte"         "s#st_ack <= 1'b1; st_rdata <= ram_din;#st_ack <= 1'b1;#"
 # G0: the second bus
 mutant sram2 "hash ignores A15-A8, so a stuck A9 aliases unseen"  's#a19\[7:0\] ^ a19\[15:8\] ^#a19[7:0] ^#'
 mutant sram2 "WE falls with the address (no setup)"               "s#we_n_r <= 1'b1;                       // clock 0#we_n_r <= 1'b0;                       // clock 0#"

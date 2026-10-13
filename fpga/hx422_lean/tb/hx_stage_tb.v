@@ -23,10 +23,60 @@ module hx_stage_tb;
   reg slot = 0, sd_dma = 0;
   wire [15:0] ROM_DATA;
 
+  wire        b2_req, b2_ack;
+  wire [18:0] b2_addr;
+  wire  [7:0] b2_rdata;
+
   hx_stage dut (.clk(clk), .addr_q(addr), .addr_lo(addr[16:0]), .wr_end(wr_end),
                 .din(din), .stage_hit(stage_hit), .reg_hit(reg_hit), .dout(dout),
                 .slot(slot), .blocked(sd_dma), .active(active),
-                .psram_addr(e_addr), .rom_data_in(ROM_DATA), .busy(busy));
+                .psram_addr(e_addr), .rom_data_in(ROM_DATA), .busy(busy),
+                .b2_req(b2_req), .b2_addr(b2_addr), .b2_ack(b2_ack), .b2_rdata(b2_rdata));
+
+  // ---- the second bus (rev 0.32): the real arbiter and a timed SRAM, with a
+  // mixer that keeps asking, so the copier only ever gets what is left ----
+  reg         mx_req = 0;
+  reg  [18:0] mx_addr = 19'd0;
+  wire        mx_ack;
+  wire  [7:0] mx_rdata;
+  wire [18:0] ram_addr;
+  wire  [7:0] ram_dout, dq;
+  wire        ram_drive, ram_we_n, ram_oe_n;
+  wire        s_hit;
+  wire  [7:0] s_dout;
+
+  hx_sram2 bus (.clk(clk), .addr_q(addr), .wr_end(wr_end), .din(din),
+    .reg_hit(s_hit), .dout(s_dout),
+    .sd_active(1'b0), .sd_addr(19'd0), .sd_data(8'd0), .sd_we_n(1'b1),
+    .mw_we(1'b0), .mw_addr(19'd0), .mw_data(8'd0),
+    .mx_req(mx_req), .mx_addr(mx_addr), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
+    .st_req(b2_req), .st_addr(b2_addr), .st_ack(b2_ack), .st_rdata(b2_rdata),
+    .ram_addr(ram_addr), .ram_dout(ram_dout), .ram_drive(ram_drive),
+    .ram_we_n(ram_we_n), .ram_oe_n(ram_oe_n), .ram_din(dq));
+
+  sram_model mem (.addr(ram_addr), .we_n(ram_we_n), .oe_n(ram_oe_n),
+                  .d_in(ram_dout), .d_drive(ram_drive), .dq(dq));
+
+  // the mixer: a request every so often, held until its ack
+  integer mx_acks = 0, mx_wait = 0, mx_worst = 0;
+  reg [15:0] mxc = 16'h1234;
+  always @(posedge clk) begin
+    mxc <= mxc * 16'd25173 + 16'd13849;
+    if (mx_ack) begin
+      mx_req  <= 1'b0;
+      mx_acks <= mx_acks + 1;
+      if (mx_wait > mx_worst) mx_worst <= mx_wait;
+    end else if (~mx_req && mxc[9:7] == 3'd3) begin
+      mx_req  <= 1'b1;
+      mx_addr <= {mxc[14:0], 4'd0};
+      mx_wait <= 0;
+    end
+    if (mx_req & ~mx_ack) mx_wait <= mx_wait + 1;
+  end
+
+  // copier reads on the second bus, counted at each ack
+  integer b2_reads = 0;
+  always @(posedge clk) if (b2_ack) b2_reads = b2_reads + 1;
 
   // ---- slots: main.v hands the engine every cycle no MCU access wants;
   // here they come and go pseudo-randomly so "only in a slot" is tested ----
@@ -135,6 +185,8 @@ module hx_stage_tb;
   function [7:0] patA(input integer k); patA = (k * 5 + 1) & 8'hFF;              endfunction
   function [7:0] patB(input integer k); patB = ((k * 7) ^ (k >> 8) ^ 8'h3C) & 8'hFF; endfunction
   function [7:0] patX(input integer k); patX = (k * 3 + 8'h91) & 8'hFF;           endfunction
+  function [7:0] patC(input integer k); patC = (k * 11 + (k >> 9) + 8'h27) & 8'hFF; endfunction
+  function [7:0] patD(input integer k); patD = ((k * 13) ^ (k >> 7) ^ 8'h5A) & 8'hFF; endfunction
 
   task check_window(input [255:0] what, input integer which);
     integer i, bad;
@@ -143,7 +195,7 @@ module hx_stage_tb;
       bad = 0;
       for (i = 0; i < 8704; i = i + 1) begin
         rd(win(i), b);
-        w = which ? patB(i) : patA(i);
+        w = (which == 0) ? patA(i) : (which == 1) ? patB(i) : (which == 2) ? patC(i) : patD(i);
         if (b !== w) begin
           if (bad == 0) $display("FAIL %0s: window byte %0d got %h want %h", what, i, b, w);
           bad = bad + 1;
@@ -162,6 +214,8 @@ module hx_stage_tb;
   localparam [23:0] SRC_A = 24'h40FE00;   // the ring's banks, across a 64 KB step
   localparam [23:0] SRC_X = 24'h00FE00;   // the same cells with bit 22 dropped
   localparam [23:0] SRC_B = 24'h523402;   // somewhere else entirely
+  localparam [18:0] S2_C  = 19'h7DE00;  // bus 2: ends on the chip's last byte
+  localparam [18:0] S2_D  = 19'h12345;  // bus 2: an odd start
 
   reg [7:0] b;
   integer   i, r0;
@@ -172,6 +226,8 @@ module hx_stage_tb;
       psram_set(SRC_A + i, patA(i));
       psram_set(SRC_X + i, patX(i));
       psram_set(SRC_B + i, patB(i));
+      mem.mem[S2_C + i] = patC(i);
+      mem.mem[S2_D + i] = patD(i);
     end
     repeat (4) @(negedge clk);
 
@@ -217,6 +273,36 @@ module hx_stage_tb;
     start(SRC_A);
     wait_idle;
     check_window("copy A again", 0);
+
+    // ---- rev 0.32: the second bus as the source ----
+    wr(24'h003C15, 8'h01);
+    rd(24'h003C15, b); check("source select reads back", b, 8'h01);
+    reads = 0; b2_reads = 0; mx_acks = 0; mx_worst = 0;
+    start({5'd0, S2_C});
+    wr(24'h003C15, 8'h00);                  // too late: the copy took bus 2 at its start
+    wait_idle;
+    check("PSRAM reads in a bus-2 copy", reads, 0);
+    check("bus-2 reads per copy", b2_reads, 8704);
+    check_window("bus-2 copy to the chip's last byte", 2);
+    if (mx_acks < 100) begin $display("FAIL the mixer starved: %0d acks", mx_acks); fails = fails + 1; end
+    // at most one copier access in flight, then its own: 2 x (L+1), L = 7
+    if (mx_worst > 17) begin $display("FAIL the mixer waited %0d clocks behind the copier", mx_worst); fails = fails + 1; end
+
+    wr(24'h003C15, 8'h01);
+    b2_reads = 0;
+    start({5'd0, S2_D});                    // an odd byte address
+    wait_idle;
+    check("bus-2 reads, odd start", b2_reads, 8704);
+    check_window("bus-2 copy from an odd address", 3);
+
+    // ---- and back to PSRAM: the source is chosen per copy ----
+    wr(24'h003C15, 8'h00);
+    reads = 0; b2_reads = 0;
+    start(SRC_B);
+    wait_idle;
+    check("no bus-2 reads in a PSRAM copy", b2_reads, 0);
+    check("PSRAM reads after bus 2", reads, 4352);
+    check_window("PSRAM copy after bus 2", 1);
 
     // ---- the SD DMA did interrupt copies, and the retries counted it ----
     rd(24'h003C14, b);

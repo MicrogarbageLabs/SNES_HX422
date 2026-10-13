@@ -102,7 +102,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd31;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd32;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -115,6 +115,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd31;   // 0.9 cycle stealing (failed on har
                                             // 0.29 stream rings of any size (W6 size, W12 ring position)
                                             // 0.30 IMA ADPCM voices (mono); 8-bit samples unsigned, as WAV
                                             // 0.31 F1 staging copier: PSRAM -> an 8.5 KB DMA window, read-only
+                                            // 0.32 the copier can read Bus 2 ($3C15): the FMV ring moves there
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -467,6 +468,10 @@ assign ROM_BLE = STG_ACTIVE ? 1'b0 : ~ROM_ADDR0;
 // copies; cycle stealing under a PSRAM-executing CPU failed on this cart at
 // rev 0.7-0.9.
 wire       STG_HIT, STG_REG_HIT, STG_BUSY;
+// rev 0.32: it can read the second bus instead (the FMV ring, F2)
+wire       STG_B2_REQ, STG_B2_ACK;
+wire [18:0] STG_B2_ADDR;
+wire [7:0] STG_B2_RDATA;
 wire [7:0] stg_dout;
 wire       STG_SLOT = (STATE == ST_IDLE) & ~MCU_RD_PENDr & ~MCU_WR_PENDr;
 
@@ -484,7 +489,11 @@ hx_stage #(.CYCLE_LEN(ROM_CYCLE_LEN)) stage (
   .active(STG_ACTIVE),
   .psram_addr(STG_ADDR),
   .rom_data_in(ROM_DATA),
-  .busy(STG_BUSY)
+  .busy(STG_BUSY),
+  .b2_req(STG_B2_REQ),
+  .b2_addr(STG_B2_ADDR),
+  .b2_ack(STG_B2_ACK),
+  .b2_rdata(STG_B2_RDATA)
 );
 
 // ---- system block (T4): ISR/vector BRAM, armed intercept, tick counter ------
@@ -532,6 +541,10 @@ hx_sram2 sram2 (
   .mx_addr(MX_ADDR),
   .mx_ack(MX_ACK),
   .mx_rdata(MX_RDATA),
+  .st_req(STG_B2_REQ),
+  .st_addr(STG_B2_ADDR),
+  .st_ack(STG_B2_ACK),
+  .st_rdata(STG_B2_RDATA),
   .ram_addr(RAM_ADDR),
   .ram_dout(SR2_DOUT),
   .ram_drive(SR2_DRIVE),

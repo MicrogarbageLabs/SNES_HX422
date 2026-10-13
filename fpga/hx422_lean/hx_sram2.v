@@ -17,12 +17,14 @@
 //                     the bus for a whole 512-byte block (43 us -- longer than
 //                     two mixer frames).
 //    the mixer        (G2) sample reads.
+//    the copier       (F2, rev 0.32) hx_stage reading the FMV ring, a byte
+//                     at a time, when nothing above wants the bus.
 //    the self-test    (G0) bring-up: walks the chip at a chosen access length.
 //
 //  Arbitration: the FIFO goes first when it holds two or more bytes, the
-//  mixer next, then a lone FIFO byte, then the self-test. A mixer read takes
-//  L+1 clocks, in which at most one SD byte can arrive, so the FIFO never
-//  passes three entries; an overflow is counted anyway.
+//  mixer next, then a lone FIFO byte, then the copier, then the self-test.
+//  A mixer read takes L+1 clocks, in which at most one SD byte can arrive,
+//  so the FIFO never passes three entries; an overflow is counted anyway.
 //
 //  The 65816 never sees this bus (rev 0.27): no window, no mapping. Games
 //  refer to second-bus addresses only as numbers in commands to the ARM
@@ -56,7 +58,8 @@
 //    +7     R bit 7 the FIFO has overflowed (sticky, cleared with +0),
 //           bits 2:0 the deepest it has been
 //    +8     R live: bit 0 an access in flight, bits 3:1 FIFO depth, bit 4 the
-//           mixer requesting, bit 5 the self-test, bit 6 the checksum running
+//           mixer requesting, bit 5 the self-test, bit 6 the checksum running,
+//           bit 7 the copier requesting
 //
 //  Checksum, $3CB0-$3CBF (Fletcher-16x2: s1 += byte, s2 += s1, both mod
 //  65,536, from 0; firmware op 15 computes the same over a file):
@@ -99,6 +102,12 @@ module hx_sram2 #(
   output reg        mx_ack = 1'b0,
   output reg  [7:0] mx_rdata = 8'd0,
 
+  // ---- the staging copier (F2, rev 0.32): the same handshake as the mixer ----
+  input             st_req,
+  input      [18:0] st_addr,
+  output reg        st_ack = 1'b0,
+  output reg  [7:0] st_rdata = 8'd0,
+
   // ---- the pins, before main.v's tristate ----
   output     [18:0] ram_addr,
   output      [7:0] ram_dout,
@@ -120,9 +129,9 @@ module hx_sram2 #(
   reg  [3:0] r_len  = 4'd7;
 
   // ---- the access machine --------------------------------------------------
-  localparam C_SD = 2'd0, C_MX = 2'd1, C_BI = 2'd2, C_CK = 2'd3;
+  localparam C_SD = 3'd0, C_MX = 3'd1, C_BI = 3'd2, C_CK = 3'd3, C_ST = 3'd4;
   reg        x_busy = 1'b0;
-  reg  [1:0] x_who;
+  reg  [2:0] x_who;
   reg        x_we;
   reg [18:0] x_addr;
   reg  [7:0] x_data;
@@ -217,10 +226,12 @@ module hx_sram2 #(
 
   // ---- arbitration ---------------------------------------------------------
   wire mx_want = mx_req & ~mx_ack;
+  wire st_want = st_req & ~st_ack;
   wire g_sd = ~x_busy & ((f_cnt >= 3'd2) | ((f_cnt != 3'd0) & ~mx_want));
   wire g_mx = ~x_busy & ~g_sd & mx_want;
-  wire g_bi = ~x_busy & ~g_sd & ~g_mx & bi_req;
-  wire g_ck = ~x_busy & ~g_sd & ~g_mx & ~bi_req & ck_req;
+  wire g_st = ~x_busy & ~g_sd & ~g_mx & st_want;
+  wire g_bi = ~x_busy & ~g_sd & ~g_mx & ~st_want & bi_req;
+  wire g_ck = ~x_busy & ~g_sd & ~g_mx & ~st_want & ~bi_req & ck_req;
 
   // ---- SD instruments ------------------------------------------------------
   reg [23:0] sd_bytes = 24'd0;
@@ -232,6 +243,7 @@ module hx_sram2 #(
     sd_we_q  <= sd_we_n;
     sd_act_q <= sd_active;
     mx_ack   <= 1'b0;
+    st_ack   <= 1'b0;
     bi_ack   <= 1'b0;
     ck_ack   <= 1'b0;
 
@@ -260,7 +272,7 @@ module hx_sram2 #(
     end
 
     // one access at a time
-    if (g_sd | g_mx | g_bi | g_ck) begin
+    if (g_sd | g_mx | g_st | g_bi | g_ck) begin
       x_busy <= 1'b1;
       c      <= 4'd0;
       we_n_r <= 1'b1;                       // clock 0: address out, WE high
@@ -273,6 +285,10 @@ module hx_sram2 #(
         x_who  <= C_MX;
         x_we   <= 1'b0;
         x_addr <= mx_addr;
+      end else if (g_st) begin
+        x_who  <= C_ST;
+        x_we   <= 1'b0;
+        x_addr <= st_addr;
       end else if (g_bi) begin
         x_who  <= C_BI;
         x_we   <= (st == S_WRITE);
@@ -291,6 +307,7 @@ module hx_sram2 #(
         c      <= 4'd0;
         we_n_r <= 1'b1;
         if (x_who == C_MX) begin mx_ack <= 1'b1; mx_rdata <= ram_din; end
+        if (x_who == C_ST) begin st_ack <= 1'b1; st_rdata <= ram_din; end
         if (x_who == C_BI) begin bi_ack <= 1'b1; bi_rdata <= ram_din; end
         if (x_who == C_CK) begin ck_ack <= 1'b1; ck_rdata <= ram_din; end
       end
@@ -375,7 +392,7 @@ module hx_sram2 #(
         4'h5: dout = sd_last[15:8];
         4'h6: dout = {5'd0, sd_last[18:16]};
         4'h7: dout = {f_ovf, 4'd0, f_max};
-        4'h8: dout = {1'b0, ck_run, busy, mx_req, f_cnt, x_busy};
+        4'h8: dout = {st_req, ck_run, busy, mx_req, f_cnt, x_busy};
         default: dout = 8'h00;
       endcase
     end else if (pgB) begin

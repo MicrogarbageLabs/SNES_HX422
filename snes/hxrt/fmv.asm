@@ -2,12 +2,14 @@
 ;  fmv.asm — the FMV player's frame loop (F2): 240x200 at 20 fps.
 ;
 ;  The whole clip is one long release. The loop runs from WRAM ($7F), so
-;  PSRAM belongs to the ARM and the staging copier for as long as it
-;  plays:
+;  PSRAM belongs to the ARM for as long as it plays:
 ;
-;    ARM      keeps a ring of whole records in PSRAM filled from the card
-;             (op 16, FMV), and the soundtrack's stream ring topped up
-;    copier   moves one part (8,704 B) of a record into the DMA window
+;    ARM      keeps a ring of whole records on the second bus (the 512 KB
+;             SRAM; core rev 0.32) filled from the card by SD DMA (op 16,
+;             FMV), and the soundtrack's stream ring topped up
+;    copier   moves one part (8,704 B) of a record from there into the DMA
+;             window ($3C15 = 1: its source is the second bus). Not PSRAM:
+;             full-rate PSRAM traffic shows on the video (cart, 2026-10-13)
 ;    65816    DMAs the window into VRAM in each extended vblank, then
 ;             starts the copy of the next part
 ;
@@ -250,6 +252,8 @@ fv_src:
         plb
         lda #HX_BUSY
         sta.w $2B0E                      ; parked: the ARM may take the bus
+        lda #1
+        sta.w $3C15                      ; the copier reads the second bus
 
         rep #$20
 .accu 16
@@ -681,9 +685,10 @@ fv_end:
         FV_UNBLANK                       ; the last frame stays up
         lda #1
         sta.w $2B1E                      ; stop: the ARM finishes its record
--       lda.w $3C13                      ; a copy running holds the bus
+-       lda.w $3C13                      ; let a copy running finish
         lsr a
         bcs -
+        stz.w $3C15                      ; the copier's source: PSRAM again
         ldy #40                          ; ~15 s for DONE
 fv_d_outer:
         ldx #0
