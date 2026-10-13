@@ -404,6 +404,10 @@ fv_loop:
 fv_open:
         lda #$80
         sta.w $2100                      ; the window opens: force blank
+        lda.w $4211                      ; ack TIMEUP again: the flag stays raised a
+                                         ; few cycles after it fires, so the poll's
+                                         ; read can clear it just before it's set
+                                         ; again (STALE 00B1 at line 14 on the cart)
         rep #$20                         ; now tell the ARM what has been
 .accu 16                                 ; consumed: it starts the next
         lda.w fv_used                    ; record's SD read into PSRAM at
