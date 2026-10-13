@@ -1,6 +1,6 @@
 diff -ruN a/src/fpga.h b/src/fpga.h
---- a/src/fpga.h	2026-10-13 12:03:50.511091600 -0400
-+++ b/src/fpga.h	2026-10-13 12:03:50.538032600 -0400
+--- a/src/fpga.h	2026-10-13 12:27:31.730164100 -0400
++++ b/src/fpga.h	2026-10-13 12:27:31.758209000 -0400
 @@ -45,6 +45,9 @@
  
  #define FPGA_CX4 ((const uint8_t*)"/sd2snes/fpga_cx4." FPGA_CONF_EXT)
@@ -12,9 +12,9 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SA1 ((const uint8_t*)"/sd2snes/fpga_sa1." FPGA_CONF_EXT)
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
---- a/src/main.c	2026-10-13 12:03:50.566233900 -0400
-+++ b/src/main.c	2026-10-13 12:03:50.594340200 -0400
-@@ -54,6 +54,1017 @@
+--- a/src/main.c	2026-10-13 12:27:31.787768400 -0400
++++ b/src/main.c	2026-10-13 12:27:31.817927700 -0400
+@@ -54,6 +54,1038 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -821,7 +821,20 @@ diff -ruN a/src/main.c b/src/main.c
 + * reset) we give up, so the firmware can't hang here. */
 +#define HX_B_FMV_USED  (HX_CMD_BLOCK + 28)
 +#define HX_B_FMV_STOP  (HX_CMD_BLOCK + 30)
++#define HX_B_FMV_DELAY (HX_CMD_BLOCK + 31)   /* test: SD read delay after a consumed record, 100 us units */
 +static FIL hx_fmv_fil;
++
++/* The SD pins' output speed (OSPEEDR: slew rate). Stock runs them at very
++ * high; during a clip they go to medium, gentler edges, in case the card's
++ * bus is what shows on the SNES's video. Restored on the way out. */
++static void hx_sd_speed(uint32_t sp) {
++  GPIO_SPEED(SD_DAT3REG, SD_DAT3BIT, sp);
++  GPIO_SPEED(SD_DAT2REG, SD_DAT2BIT, sp);
++  GPIO_SPEED(SD_DAT1REG, SD_DAT1BIT, sp);
++  GPIO_SPEED(SD_DAT0REG, SD_DAT0BIT, sp);
++  GPIO_SPEED(SD_CLKREG, SD_CLKBIT, sp);
++  GPIO_SPEED(SD_CMDREG, SD_CMDBIT, sp);
++}
 +
 +static uint8_t hx_op_fmv(void) {
 +  uint32_t off  = snescmd_readlong(HX_B_OFF);
@@ -844,6 +857,7 @@ diff -ruN a/src/main.c b/src/main.c
 +  if (fr != FR_OK) { f_close(&hx_fmv_fil); return HX_ST_FAT | fr; }
 +  printf("hx422 fmv %s rec@%lu x%lu, ring %06lx x%lu of %lu B\n",
 +         hx_path, off, total, ring, nring, rec);
++  hx_sd_speed(IO_SPEED_M);
 +  hx_wr24(0, HX_B_DONE);
 +  snescmd_writebyte(3, HX_B_STAGE);
 +
@@ -855,7 +869,13 @@ diff -ruN a/src/main.c b/src/main.c
 +     * a torn count could free slots the player hasn't copied yet */
 +    do used = snescmd_readshort(HX_B_FMV_USED);
 +    while (used != snescmd_readshort(HX_B_FMV_USED));
-+    if (used != last_used) { last_used = used; moved = getticks(); }
++    if (used != last_used) {
++      last_used = used;
++      moved = getticks();
++      /* test (+31, in 100 us): start this record's SD read later in the
++       * frame, to see whether the card's burst is what shows on the video */
++      if (snescmd_readbyte(HX_B_FMV_DELAY)) delay_us(100u * snescmd_readbyte(HX_B_FMV_DELAY));
++    }
 +    else if (getticks() - moved > 10 * HZ) { status = HX_ST_SHORT; break; }
 +
 +    if (used > written) used = written;    /* a stale count: clips stay under 65,536 frames */
@@ -879,6 +899,7 @@ diff -ruN a/src/main.c b/src/main.c
 +  hx_offload_off();
 +  flush_write();                           /* never leave the card mid-block */
 +  f_close(&hx_fmv_fil);
++  hx_sd_speed(IO_SPEED_VH);
 +  snescmd_writebyte(4, HX_B_STAGE);
 +  return status;
 +}
@@ -1032,7 +1053,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1492,20 @@
+@@ -481,12 +1513,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
@@ -1055,8 +1076,8 @@ diff -ruN a/src/main.c b/src/main.c
        // loop if we are in the middle of a reset
        if (usbint_server_reset()) continue;
 diff -ruN a/src/memory.c b/src/memory.c
---- a/src/memory.c	2026-10-13 12:03:50.623132200 -0400
-+++ b/src/memory.c	2026-10-13 12:03:50.652310500 -0400
+--- a/src/memory.c	2026-10-13 12:27:31.847158600 -0400
++++ b/src/memory.c	2026-10-13 12:27:31.876271700 -0400
 @@ -548,12 +548,21 @@
    }
  }
@@ -1084,8 +1105,8 @@ diff -ruN a/src/memory.c b/src/memory.c
    fpga_set_features(romprops.fpga_features);
    fpga_reset_srtc_state();
 diff -ruN a/src/smc.c b/src/smc.c
---- a/src/smc.c	2026-10-13 12:03:50.680150800 -0400
-+++ b/src/smc.c	2026-10-13 12:03:50.708780300 -0400
+--- a/src/smc.c	2026-10-13 12:27:31.905363900 -0400
++++ b/src/smc.c	2026-10-13 12:27:31.935949200 -0400
 @@ -78,6 +78,7 @@
    props->has_sa1 = 0;
    props->has_sdd1 = 0;
@@ -1124,8 +1145,8 @@ diff -ruN a/src/smc.c b/src/smc.c
          props->dsp_fw = DSPFW_1B;
          props->fpga_conf = FPGA_DSP;
 diff -ruN a/src/smc.h b/src/smc.h
---- a/src/smc.h	2026-10-13 12:03:50.739670300 -0400
-+++ b/src/smc.h	2026-10-13 12:03:50.771227900 -0400
+--- a/src/smc.h	2026-10-13 12:27:31.965473500 -0400
++++ b/src/smc.h	2026-10-13 12:27:31.997298900 -0400
 @@ -88,6 +88,7 @@
    uint8_t has_sdd1;           /* S-DD1 presence flag */
    uint8_t has_spc7110;        /* SPC7110 presence flag */
