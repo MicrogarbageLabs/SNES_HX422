@@ -19,9 +19,11 @@
 ;  never shown early; if the picture falls two frames behind, two whole
 ;  records are skipped (two, so the buffers keep alternating).
 ;
-;  The window: the picture is lines 12-211. An H+V timer at line 212 (in
-;  hblank) marks the start of the force-blanked window, which runs
-;  through vblank to line 12. Nothing vectors: I is set and the loop polls
+;  The window: the picture is lines 13-212 (VOFS -13). An H+V timer in
+;  line 212's hblank marks the start of the force-blanked window, which
+;  runs through vblank to line 12's hblank: the unblank waits for it
+;  even when the DMA ends sooner, since lines above the picture would
+;  show black-tile rows, i.e. the frame's colour 0. Nothing vectors: I is set and the loop polls
 ;  TIMEUP, since it has nothing else to do. NMI is off while it plays.
 ;
 ;  DMA channels, all from one trigger:
@@ -49,7 +51,8 @@
 .DEFINE FV_REC_BYTES  26112
 .DEFINE FV_PART_BYTES 8704
 .DEFINE FV_TILE_BYTES 8000
-.DEFINE FV_BOTTOM     212                ; first line below the picture
+.DEFINE FV_BOTTOM     212                ; last picture line: blank from 213
+.DEFINE FV_TOP        12                 ; unblank in its hblank: line 13 is row 0
 .DEFINE FV_HTIME      280                ; in hblank
 .DEFINE FV_K_START    $1000
 
@@ -325,8 +328,22 @@ fv_late:
         sep #$20
 .accu 8
 fv_unblank:
--       bit.w $4212                      ; wait for hblank, or the rest of
-        bvc -                            ; the line shows garbage
+-       lda.w $2137                      ; latch the counters ($4201 = $FF)
+        lda.w $213F                      ; reset the read flip-flops
+        lda.w $213D                      ; V, low
+        xba
+        lda.w $213D                      ; V, bit 8
+        and #$01
+        bne -                            ; 256-261: vblank
+        xba
+        cmp #FV_TOP
+        bcc -                            ; 0-11: above the picture
+        cmp #FV_BOTTOM
+        bcs -                            ; 212-255: below it, or vblank
+-       bit.w $4212                      ; out of any hblank we are in...
+        bvs -
+-       bit.w $4212                      ; ...and into the next, or the rest
+        bvc -                            ; of the line shows garbage
         lda #$0F
         sta.w $2100                      ; unblank, inside the black band
 
