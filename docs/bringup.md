@@ -950,8 +950,14 @@ build\hx422_fmvpack.exe build\fmvsync.fmv build\sd\hx422\fmv.hxv
 
 Copy `firmware.stm` + `firmware.img` + `fpga_hx422.bi3` to `/sd2snes/` (op 16 writing the second
 bus, core rev 0.33), and
-`hx422_exfmv.sfc` + `fmv.hxv` to `/hx422/`. A real movie: encode it with the HX-421 encoder at 240x200 20 fps
-(`encode-fmv.ps1 movie.mp4 -Fps 20 -Height 200`, branch `fmv-height-option`), pack it, name it `fmv.hxv`.
+`hx422_exfmv.sfc` + `fmv.hxv` to `/hx422/`.
+
+**A real movie, in one command:** `.\tools\encode-fmv.ps1 movie.mp4` writes `build\sd\hx422\fmv.hxv`
+(`-Seconds 30` for the first 30 s, `-Out x.hxv` for another name, `-Keep` to keep the FMV2 intermediate).
+It runs the HX-421 encoder unchanged (`..\SNES_HX_421`, branch `fmv-height-option`, at `-Fps 20 -Height 200`)
+and then `hx422_fmvpack`, building both tools when they're missing or stale. ffmpeg comes from PATH,
+`tools\ffmpeg.exe`, or MSYS2 (`C:\msys64\mingw64\bin`). The HX-421 encoder's own closing "play:/pack:"
+lines are about HX-421 and can be ignored.
 
 **What to watch:** the counter runs 0000-0599 with no jumps or repeats, the bar moves smoothly and never
 shows a step between thirds, its colour changes every 8 lines, and each flash lands on the beep.
