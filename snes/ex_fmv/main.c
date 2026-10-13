@@ -53,6 +53,7 @@ static void screen(void) {
 int main(void) {
     u16 st;
 
+    plays = 0; last_st = 0;              /* power-on WRAM is $55s, not zeros */
     REG(0x002100) = 0x80;
     tm_setup();
     tm_print(1, 1, "EX FMV");

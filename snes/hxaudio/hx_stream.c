@@ -52,7 +52,11 @@ u16 hx_music_load(const char *path, u32 loop_frame) {
     fb = (u32)hx_mus.channels * 2UL;
     head = HX_HEAD_BYTES;
     if (hx_mus.size <= head) return HX_ST_SHORT;   /* a song is longer than its head */
-    if (loop_frame != HX_NO_LOOP && loop_frame >= hx_mus.frames) return HX_ST_RANGE;
+    /* 816-tcc inverts a 32-bit != inside && (it returned RANGE for
+     * HX_NO_LOOP): nested ifs */
+    if (loop_frame != HX_NO_LOOP) {
+        if (loop_frame >= hx_mus.frames) return HX_ST_RANGE;
+    }
     hx_cmd_wait();
     hx_cmd_path(path);
     HX_BLK(20) = 1;                               /* buffered: any file offset */
