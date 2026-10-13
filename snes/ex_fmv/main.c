@@ -32,6 +32,7 @@ u16 plays, last_st;
 
 static void screen(void) {
     REG(0x002100) = 0x80;
+    REG(0x002125) = 0; REG(0x002130) = 0;   /* the clip's colour window, off */
     tm_setup();
     REG(0x00210D) = 0; REG(0x00210D) = 0;         /* the clip's scroll, undone */
     REG(0x00210E) = 0xFF; REG(0x00210E) = 0x03;

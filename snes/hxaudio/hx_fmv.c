@@ -65,9 +65,15 @@ static void ppu_setup(u16 maps) {
     REG(0x00210B) = (u8)(hx_fmv_flip[0] >> 8);
     REG(0x00212C) = 0x01;                /* BG1 only (OBJ: subtitles, later) */
     REG(0x00212D) = 0;
-    REG(0x002123) = 0; REG(0x002124) = 0; REG(0x002125) = 0;
+    /* the side columns: a black tile is colour 0, and colour 0 shows the
+     * backdrop, which is each frame's own CGRAM 0. The colour window
+     * (window 1, x 8-247) forces the main screen black outside it. */
+    REG(0x002123) = 0; REG(0x002124) = 0;
+    REG(0x002125) = 0x20;                /* colour window: window 1 */
+    REG(0x002126) = 8; REG(0x002127) = 247;
     REG(0x00212E) = 0; REG(0x00212F) = 0;
-    REG(0x002130) = 0x30; REG(0x002131) = 0; REG(0x002133) = 0;
+    REG(0x002130) = 0x70;                /* black outside it; no colour math */
+    REG(0x002131) = 0; REG(0x002133) = 0;
 
     REG(0x002115) = 0x80;                /* all 64 KB of VRAM: zero */
     REGW(0x002116) = 0;
