@@ -86,6 +86,8 @@ hx_fmv_late    dsw 1                     ; windows whose DMA ran past FV_TOP
 hx_fmv_cbusy   dsw 1                     ; unblanks with the copy still running
 hx_fmv_ublate  dsw 1                     ; unblanks that came after line 12 (top lines black)
 hx_fmv_ubmax   dsw 1                     ; the latest line one came on
+hx_fmv_stale   dsw 1                     ; windows skipped: the timer flag was stale (a pass overran)
+hx_fmv_stalev  dsw 1                     ; the latest line a stale flag was found on
 ; ---- the loop's own ----
 fv_n       dsw 1                         ; record being uploaded
 fv_part    dsw 1                         ; its next part, 0-2
@@ -314,6 +316,8 @@ fv_src:
         stz.w hx_fmv_cbusy
         stz.w hx_fmv_ublate
         stz.w hx_fmv_ubmax
+        stz.w hx_fmv_stale
+        stz.w hx_fmv_stalev
         lda.w hx_fmv_ring
         sta.w fv_rec
         lda.w hx_fmv_ring+2
@@ -373,6 +377,31 @@ fv_src:
 fv_loop:
 -       lda.w $4211                      ; line 212, in hblank
         bpl -
+        ; A stale flag: the last pass ran past line 212, so the flag was
+        ; already set when it got back here. Opening the window now would
+        ; blank the picture partway down and the DMA would end inside the
+        ; next one (seen on the cart: windows ending at line 66). Only lines
+        ; 212-261 are in time; anything else is stale: count it, and wait
+        ; for the next 212.
+        lda.w $2137
+        lda.w $213F
+        lda.w $213D
+        xba
+        lda.w $213D
+        and #$01
+        bne fv_open                      ; 256-261: vblank, in time
+        xba
+        cmp #FV_BOTTOM
+        bcs fv_open                      ; 212-255: in time
+        rep #$20
+        and #$00FF
+        cmp.w hx_fmv_stalev
+        bcc +
+        sta.w hx_fmv_stalev
++       inc.w hx_fmv_stale
+        sep #$20
+        bra fv_loop
+fv_open:
         lda #$80
         sta.w $2100                      ; the window opens: force blank
         rep #$20                         ; now tell the ARM what has been

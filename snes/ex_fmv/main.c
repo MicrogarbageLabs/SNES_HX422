@@ -58,7 +58,8 @@ static void screen(void) {
     tm_print(1, 16, "SD DELAY");  tm_hex16(12, 16, hx_fmv_sd_delay);
     tm_print(1, 17, "UB LATE");   tm_hex16(12, 17, hx_fmv_ublate);
     tm_print(1, 18, "UB MAX");    tm_hex16(12, 18, hx_fmv_ubmax);
-    tm_print(1, 20, "START PLAYS FMV HXV");
+    tm_print(1, 19, "STALE");     tm_hex16(12, 19, hx_fmv_stale);  tm_hex16(18, 19, hx_fmv_stalev);
+    tm_print(1, 21, "START PLAYS FMV HXV");
     tm_screen_on();
 }
 
