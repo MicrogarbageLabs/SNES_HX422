@@ -69,6 +69,7 @@ hx_fmv_vmm     dsw 6                     ; [parity*3 + part] VRAM word, map byte
 hx_fmv_mlen    dsw 3                     ; [part] map bytes
 hx_fmv_flip    dsw 2                     ; [parity] BG1SC low, BG12NBA high
 hx_fmv_keys    dsw 1                     ; voices to key on with frame 0
+hx_fmv_stage_v dsw 1                     ; test: the copy starts no earlier than this line (< 200)
 ; ---- results ----
 hx_fmv_shown   dsw 1                     ; frames flipped
 hx_fmv_skipped dsw 1                     ; records skipped to catch up
@@ -507,6 +508,20 @@ fv_noclock:
         sbc.w fv_n
         beq fv_nodata                    ; not in the ring yet
         bmi fv_nodata
+        sep #$20                         ; test: start the copy no earlier
+.accu 8                                  ; than line hx_fmv_stage_v
+-       lda.w $2137
+        lda.w $213F
+        lda.w $213D
+        xba
+        lda.w $213D
+        and #$01
+        bne +                            ; vblank: go
+        xba
+        cmp.w hx_fmv_stage_v
+        bcc -
++       rep #$20
+.accu 16
         lda.w fv_rec                     ; source = record + part * 8,704
         sta.w fv_tmp
         lda.w fv_rec+2
