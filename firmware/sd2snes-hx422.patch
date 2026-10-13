@@ -1,6 +1,6 @@
 diff -ruN a/src/fpga.h b/src/fpga.h
---- a/src/fpga.h	2026-10-12 17:30:26.386262700 -0400
-+++ b/src/fpga.h	2026-10-12 17:30:26.414876600 -0400
+--- a/src/fpga.h	2026-10-13 11:38:01.466558900 -0400
++++ b/src/fpga.h	2026-10-13 11:38:01.503843500 -0400
 @@ -45,6 +45,9 @@
  
  #define FPGA_CX4 ((const uint8_t*)"/sd2snes/fpga_cx4." FPGA_CONF_EXT)
@@ -12,9 +12,9 @@ diff -ruN a/src/fpga.h b/src/fpga.h
  #define FPGA_SA1 ((const uint8_t*)"/sd2snes/fpga_sa1." FPGA_CONF_EXT)
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 diff -ruN a/src/main.c b/src/main.c
---- a/src/main.c	2026-10-12 17:30:26.443963400 -0400
-+++ b/src/main.c	2026-10-12 17:30:26.473104400 -0400
-@@ -54,6 +54,1008 @@
+--- a/src/main.c	2026-10-13 11:38:01.542052300 -0400
++++ b/src/main.c	2026-10-13 11:38:01.572688900 -0400
+@@ -54,6 +54,1011 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -843,6 +843,9 @@ diff -ruN a/src/main.c b/src/main.c
 +  snescmd_writebyte(3, HX_B_STAGE);
 +
 +  while (!snescmd_readbyte(HX_B_FMV_STOP)) {
++    /* the console's reset: leave at once, so the main loop sees it (a long
++     * press is the way back to the menu, and it only looks between ops) */
++    if (get_snes_reset()) { status = HX_ST_SHORT; break; }
 +    /* two bytes the 65816 may be writing: read until two reads agree, or
 +     * a torn count could free slots the player hasn't copied yet */
 +    do used = snescmd_readshort(HX_B_FMV_USED);
@@ -1023,7 +1026,7 @@ diff -ruN a/src/main.c b/src/main.c
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1483,20 @@
+@@ -481,12 +1486,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();
@@ -1046,8 +1049,8 @@ diff -ruN a/src/main.c b/src/main.c
        // loop if we are in the middle of a reset
        if (usbint_server_reset()) continue;
 diff -ruN a/src/memory.c b/src/memory.c
---- a/src/memory.c	2026-10-12 17:30:26.504322100 -0400
-+++ b/src/memory.c	2026-10-12 17:30:26.532497600 -0400
+--- a/src/memory.c	2026-10-13 11:38:01.612876700 -0400
++++ b/src/memory.c	2026-10-13 11:38:01.650246100 -0400
 @@ -548,12 +548,21 @@
    }
  }
@@ -1075,8 +1078,8 @@ diff -ruN a/src/memory.c b/src/memory.c
    fpga_set_features(romprops.fpga_features);
    fpga_reset_srtc_state();
 diff -ruN a/src/smc.c b/src/smc.c
---- a/src/smc.c	2026-10-12 17:30:26.561046500 -0400
-+++ b/src/smc.c	2026-10-12 17:30:26.588161800 -0400
+--- a/src/smc.c	2026-10-13 11:38:01.688940800 -0400
++++ b/src/smc.c	2026-10-13 11:38:01.719117800 -0400
 @@ -78,6 +78,7 @@
    props->has_sa1 = 0;
    props->has_sdd1 = 0;
@@ -1115,8 +1118,8 @@ diff -ruN a/src/smc.c b/src/smc.c
          props->dsp_fw = DSPFW_1B;
          props->fpga_conf = FPGA_DSP;
 diff -ruN a/src/smc.h b/src/smc.h
---- a/src/smc.h	2026-10-12 17:30:26.616360600 -0400
-+++ b/src/smc.h	2026-10-12 17:30:26.643463800 -0400
+--- a/src/smc.h	2026-10-13 11:38:01.756704100 -0400
++++ b/src/smc.h	2026-10-13 11:38:01.793377200 -0400
 @@ -88,6 +88,7 @@
    uint8_t has_sdd1;           /* S-DD1 presence flag */
    uint8_t has_spc7110;        /* SPC7110 presence flag */
