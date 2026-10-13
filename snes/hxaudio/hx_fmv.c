@@ -53,7 +53,9 @@ static void ppu_setup(u16 maps) {
     u32 zsrc, msrc;
     zero = 0;
     zsrc = (u32)&zero;                   /* bank 0 low RAM: 816-tcc keeps it */
-    msrc = HX_FMV_RING + maps;
+    /* 816-tcc drops the bank of HX_FMV_RING + maps in one expression */
+    msrc = HX_FMV_RING;
+    msrc += maps;
 
     REG(0x002100) = 0x80;
     REG(0x00420C) = 0;                   /* no HDMA */
