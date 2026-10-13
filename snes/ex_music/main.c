@@ -8,7 +8,11 @@
  *    START   play / stop (g3song.wav, 44.1 kHz stereo; loops from 2 s)
  *    UP/DOWN volume
  *    B       fade out / back in (the master volume ramps)
- *    Y       load g4asset.bin (256 KB) into PSRAM at $D0:0000
+ *    Y       load g4asset.bin (256 KB) into PSRAM at $D0:0000, again and
+ *            again while held (SD DMA into PSRAM, as the FMV's records)
+ *    X       the same file into the second bus's SRAM at $40000 by SD DMA,
+ *            again and again while held (where the FMV ring could live)
+ *    SELECT  backdrop grey / black: video noise shows best on grey
  *
  *  UND must stay 00: the ARM tops the ring up through the load.
  *
@@ -17,6 +21,7 @@
 
 #include "hx422.h"
 #include "hx_audio.h"
+#include "hx_audio_hw.h"
 #include "build_id.h"
 
 #define K_UP     0x0800
@@ -24,10 +29,14 @@
 #define K_B      0x8000
 #define K_Y      0x4000
 #define K_START  0x1000
+#define K_X      0x0040
+#define K_SELECT 0x2000
+
+#define REG(a)   (*(volatile u8 *)(a))
 
 #define LOOP_FRAME  88200UL               /* 2 s in: where the song loops back to */
 
-u16 vol, faded, loads, load_ms, load_st;
+u16 vol, faded, loads, load_ms, load_st, loads2, load2_ms, load2_st, grey;
 
 int main(void) {
     u16 st, nw, held, frame;
@@ -55,9 +64,13 @@ int main(void) {
     tm_print(1, 10, "LOADS        MS       ST");
     tm_print(1, 14, "START PLAY STOP");
     tm_print(1, 15, "UP DOWN VOLUME  B FADE");
-    tm_print(1, 16, "Y ASSET LOAD");
+    tm_print(1, 11, "SRAM");
+    tm_print(1, 16, "Y ASSET LOAD  X SRAM LOAD");
+    tm_print(1, 17, "SELECT GREY");
 
     vol = 200;
+    loads = 0; load_ms = 0; load_st = 0;  /* power-on WRAM is $55s, not zeros */
+    loads2 = 0; load2_ms = 0; load2_st = 0; grey = 0;
     frame = 0;
     for (;;) {
         hx_wait_vblank();
@@ -74,7 +87,26 @@ int main(void) {
             faded ^= 1;
             hx_master(faded ? 0 : 256);
         }
-        if (nw & K_Y) {
+        if (nw & K_SELECT) {                  /* still in vblank: CGRAM 0 */
+            grey ^= 1;
+            REG(0x002121) = 0;
+            REG(0x002122) = grey ? 0x10 : 0;  /* $4210: mid grey */
+            REG(0x002122) = grey ? 0x42 : 0;
+        }
+        if (held & K_X) {
+            t0 = hx_ticks();
+            hx_cmd_wait();
+            hx_cmd_path("g4asset.bin");
+            HX_BLK(20) = 0;                   /* SD DMA (target 3), not buffered */
+            hx_cmd_put32(4, 0UL);
+            hx_cmd_put24(8, 0x40000UL);
+            hx_cmd_put24(11, 262144UL);
+            hx_cmd_submit(HX_OP_LOAD2);
+            load2_st = hx_cmd_wait();
+            load2_ms = (u16)((hx_ticks() - t0) / 1000UL);
+            loads2++;
+        }
+        if (held & K_Y) {
             t0 = hx_ticks();
             load_st = hx_asset_load("g4asset.bin", 0x100000UL, 262144UL);
             load_ms = (u16)((hx_ticks() - t0) / 1000UL);
@@ -90,6 +122,9 @@ int main(void) {
             tm_hex16(7, 10, loads);
             tm_hex16(15, 10, load_ms);
             tm_hex8(26, 10, load_st);
+            tm_hex16(7, 11, loads2);
+            tm_hex16(15, 11, load2_ms);
+            tm_hex8(26, 11, load2_st);
         }
     }
     return 0;
