@@ -84,6 +84,8 @@ hx_fmv_timeout dsw 1                     ; 1 = the ARM never posted DONE
 hx_fmv_endv    dsw 1                     ; latest line a window's DMA ended on (0-212)
 hx_fmv_late    dsw 1                     ; windows whose DMA ran past FV_TOP
 hx_fmv_cbusy   dsw 1                     ; unblanks with the copy still running
+hx_fmv_ublate  dsw 1                     ; unblanks that came after line 12 (top lines black)
+hx_fmv_ubmax   dsw 1                     ; the latest line one came on
 ; ---- the loop's own ----
 fv_n       dsw 1                         ; record being uploaded
 fv_part    dsw 1                         ; its next part, 0-2
@@ -108,7 +110,7 @@ fv_rb      dsw 1                         ; the window the armed part is in
 .ENDS
 
 .RAMSECTION ".hx_fmv_wram" BANK $7F SLOT 3
-hx_fmv_code    dsb 1536                  ; the loop, copied here by hx_fmv_run (~1,170 B)
+hx_fmv_code    dsb 2048                  ; the loop, copied here by hx_fmv_run (~1,580 B: check fv_src_end - fv_src in the .sym)
 .ENDS
 
 .BASE $C0
@@ -210,6 +212,30 @@ _fv_adv\@:
 ;      the copier's PSRAM burst falls in the blank: while the picture
 ;      is up it shows as a faint line (seen on the cart) ----
 .MACRO FV_UNBLANK
+        ; measure (F2): was the picture already due? Lines 13-211 here mean
+        ; the work before this unblank ran into the picture, so its top lines
+        ; stayed black this frame. (A START quit lands here mid-picture too.)
+        lda.w $2137
+        lda.w $213F
+        lda.w $213D
+        xba
+        lda.w $213D
+        and #$01
+        bne _fv_ub_ok\@                  ; 256-261: vblank
+        xba
+        cmp #FV_TOP+1
+        bcc _fv_ub_ok\@                  ; in time
+        cmp #FV_BOTTOM
+        bcs _fv_ub_ok\@                  ; 212-255: the bottom band
+        rep #$20
+        and #$00FF
+        cmp.w hx_fmv_ubmax
+        bcc _fv_ub_nm\@
+        sta.w hx_fmv_ubmax
+_fv_ub_nm\@:
+        inc.w hx_fmv_ublate
+        sep #$20
+_fv_ub_ok\@:
 _fv_ub_v\@:
         lda.w $2137                      ; latch the counters ($4201 = $FF)
         lda.w $213F                      ; reset the read flip-flops
@@ -286,6 +312,8 @@ fv_src:
         stz.w hx_fmv_endv
         stz.w hx_fmv_late
         stz.w hx_fmv_cbusy
+        stz.w hx_fmv_ublate
+        stz.w hx_fmv_ubmax
         lda.w hx_fmv_ring
         sta.w fv_rec
         lda.w hx_fmv_ring+2
