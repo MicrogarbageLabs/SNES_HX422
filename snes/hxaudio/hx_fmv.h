@@ -53,6 +53,5 @@ extern u16 hx_fmv_ublate;             /* unblanks after line 12: the top lines b
 extern u16 hx_fmv_ubmax;              /* the latest line one came on */
 extern u16 hx_fmv_stale;              /* windows skipped: a pass overran line 212 */
 extern u16 hx_fmv_stalev;             /* the latest line such a pass ended on */
-extern u16 hx_fmv_sd_delay;           /* test: the ARM starts each record's SD read this long (100 us units) after the player frees a slot */
 
 #endif

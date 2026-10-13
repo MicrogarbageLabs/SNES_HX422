@@ -894,10 +894,10 @@ PSRAM reads, all retried cleanly. The first runs failed only on the test ROM: a 
 between two 24-bit sources compiled to 16 bits (816-tcc), so phase 3 copied from bank `$00`; and
 the VRAM readback discarded half a word, so it read one word late.
 
-## Running F2, the FMV player (lean core rev 0.32, firmware 20261013120358+)
+## Running F2, the FMV player (lean core rev 0.33, firmware 20261013134518+)
 
-**Status: plays on the cart** (2026-10-13: all 600 frames, SKIPPED 0, UND 0, sound in sync) **with the ring
-in PSRAM; the second-bus ring (rev 0.32) is built and not yet run.** `hx_fmv_play("fmv.hxv")`
+**Status: PASSES on the cart** (2026-10-13, ring on the second bus, rev 0.33: all 600 frames, SKIPPED 0,
+UND 0, sound in sync, no flicker). `hx_fmv_play("fmv.hxv")`
 (snes/hxaudio/hx_fmv.c) reads the clip's header and maps into PSRAM ($40:0000), sets the PPU up, cues the
 soundtrack on the music lane, and hands over to the frame loop in `snes/hxrt/fmv.asm`, which runs from WRAM
 ($7F:0000) for the whole clip as one long release. The ARM's op 16 (FMV) keeps a 13-record ring (0.65 s) on
@@ -920,12 +920,19 @@ the bank, and the game reloads its sounds after the clip. Each SNES frame the lo
 The side columns (x 0-7, 248-255) are forced black by the colour window: a black tile is colour 0, which
 shows the backdrop, the frame's own CGRAM 0.
 
-**What the cart taught (2026-10-13).** With the ring in PSRAM, full-rate PSRAM traffic showed on the video
-as faint flickering bands wherever it fell in the frame: the copier's reads (a line that followed the copy
-when it was moved to line 120) and the ARM's SD DMA of each record (the top quarter after the flip; the
-bottom lines when it was held to line 200). `ex_music` with Y held (SD DMA into PSRAM) shows the same; with X
-held (the same SD DMA into the second bus) it's clean, and so is ordinary 65816 execution from PSRAM. So
-the ring moved to the second bus, and the copier reads it there (rev 0.32). Two 816-tcc traps also bit:
+**What the cart taught (2026-10-13).**
+- **The top-quarter flicker was TIMEUP, not noise.** The loop polls `$4211` tightly, and the flag stays
+  raised a few cycles after it fires: the poll's first read could clear it just before it was raised again.
+  The loop then came back at line ~13 to a set flag and opened a second window inside the picture; its DMA
+  ended near line 66 and the picture came on at ~70 (ENDV `0042`, UB MAX `0046`). Now a window only opens at
+  lines 212-261 (anything else counts in STALE and is skipped), and `$4211` is read again as the window opens.
+- **SD DMA into PSRAM does show on the video:** `ex_music` with Y held (256 KB SD DMAs into PSRAM) flickers,
+  with X held (the same into the second bus) it doesn't, and ordinary 65816 execution from PSRAM is clean.
+  So the ring lives on the second bus and the copier reads it there (rev 0.32), with two windows (rev 0.33).
+  The in-FMV experiments that seemed to blame the copier and the SD reads were confounded by the TIMEUP bug;
+  the SD pin-drive and read-delay changes they prompted are gone.
+- A console reset during a clip now leaves the FMV op at once, so a long press reaches the menu.
+- Two 816-tcc traps also bit:
 `loop != HX_NO_LOOP && ...` compiled inverted (every no-loop music load failed with `06`), and
 `u32 = 0x400000UL + u16` dropped the bank (the static maps came from bank $00). Both are now two statements.
 
@@ -941,8 +948,8 @@ build\hx422_fmvpack.exe build\fmvsync.fmv build\sd\hx422\fmv.hxv
 .\snes\build-rom.ps1 -Project ex_fmv           # -> hx422_exfmv.sfc
 ```
 
-Copy `firmware.stm` + `firmware.img` + `fpga_hx422.bi3` to `/sd2snes/` (both new: op 16 writing the second
-bus, core rev 0.32), and
+Copy `firmware.stm` + `firmware.img` + `fpga_hx422.bi3` to `/sd2snes/` (op 16 writing the second
+bus, core rev 0.33), and
 `hx422_exfmv.sfc` + `fmv.hxv` to `/hx422/`. A real movie: encode it with the HX-421 encoder at 240x200 20 fps
 (`encode-fmv.ps1 movie.mp4 -Fps 20 -Height 200`, branch `fmv-height-option`), pack it, name it `fmv.hxv`.
 
@@ -963,3 +970,5 @@ shows a step between thirds, its colour changes every 8 lines, and each flash la
 | `ENDV` | the latest line a window's DMA ended on (`0000`: always in vblank) | up to `000C` |
 | `LATE` | windows whose DMA ran past line 12 (the top lines black) | `0000` |
 | `CBUSY` | unblanks with the next copy still running (harmless on the second bus) | any |
+| `UB LATE`, `UB MAX` | unblanks after line 12 (the top lines black that frame), and the latest line | `0000` (a START quit adds one) |
+| `STALE` | windows skipped because the timer flag was stale, and the latest line | `0000 0000` |

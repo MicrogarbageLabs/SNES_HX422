@@ -55,7 +55,6 @@ static void screen(void) {
     tm_print(1, 13, "ENDV");     tm_hex16(12, 13, hx_fmv_endv);
     tm_print(1, 14, "LATE");     tm_hex16(12, 14, hx_fmv_late);
     tm_print(1, 15, "CBUSY");    tm_hex16(12, 15, hx_fmv_cbusy);
-    tm_print(1, 16, "SD DELAY");  tm_hex16(12, 16, hx_fmv_sd_delay);
     tm_print(1, 17, "UB LATE");   tm_hex16(12, 17, hx_fmv_ublate);
     tm_print(1, 18, "UB MAX");    tm_hex16(12, 18, hx_fmv_ubmax);
     tm_print(1, 19, "STALE");     tm_hex16(12, 19, hx_fmv_stale);  tm_hex16(18, 19, hx_fmv_stalev);
@@ -83,8 +82,6 @@ int main(void) {
     if (st) { REG(0x002100) = 0x80; tm_print(1, 3, "NEEDS LEAN CORE"); tm_screen_on(); for (;;) ; }
 
     for (;;) {
-        if (plays & 1) hx_fmv_sd_delay = 80;  /* test: odd plays read 8 ms later */
-        else hx_fmv_sd_delay = 0;
         last_st = hx_fmv_play("fmv.hxv");
         plays++;
         screen();

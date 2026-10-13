@@ -21,7 +21,6 @@ extern u32 hx_fmv_ring;
 extern u16 hx_fmv_vmt[6], hx_fmv_vmm[6], hx_fmv_mlen[3], hx_fmv_flip[2];
 extern u16 hx_fmv_timeout;
 u16 hx_fmv_run(void);
-u16 hx_fmv_sd_delay;                     /* test knob, see hx_fmv.h */
 
 extern hx_wav hx_mus;                    /* hx_stream.c */
 
@@ -160,7 +159,6 @@ u16 hx_fmv_play(const char *path) {
     hx_cmd_put24(11, REC_BYTES);
     HX_BLK(19) = HX_FMV_RECS;
     hx_cmd_put32(24, frames);
-    HX_BLK(31) = (u8)hx_fmv_sd_delay;     /* test: the ARM's read delay, 100 us units */
     st = hx_fmv_run();
 
     for (v = 0; v < 3; v++) hx_wait_vblank();   /* the last frame's sound */
