@@ -46,10 +46,13 @@
 
 u16 vol, faded, loads, load_ms, load_st, loads2, load2_ms, load2_st, grey, copies;
 
+u8 vl_dummy;
 static u16 vline(void) {
     u16 lo;
-    REG(0x002137);                        /* latch ($4201 = $FF) */
-    REG(0x00213F);                        /* reset the read flip-flops */
+    /* assigned: 816-tcc drops a bare volatile read, and these reads ARE the
+     * operation */
+    vl_dummy = REG(0x002137);             /* latch ($4201 = $FF) */
+    vl_dummy = REG(0x00213F);             /* reset the read flip-flops */
     lo = REG(0x00213D);
     return lo | ((u16)(REG(0x00213D) & 1) << 8);
 }
