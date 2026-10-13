@@ -897,7 +897,7 @@ the VRAM readback discarded half a word, so it read one word late.
 ## Running F2, the FMV player (lean core rev 0.33, firmware 20261013134518+)
 
 **Status: PASSES on the cart** (2026-10-13, ring on the second bus, rev 0.33: all 600 frames, SKIPPED 0,
-UND 0, sound in sync, no flicker). A real movie encoded with `toolsncode-fmv.ps1` plays too
+UND 0, sound in sync, no flicker). A real movie encoded with `tools\encode-fmv.ps1` plays too
 (Big Buck Bunny, 2026-10-13). Tagged `fmv-player`. `hx_fmv_play("fmv.hxv")`
 (snes/hxaudio/hx_fmv.c) reads the clip's header and maps into PSRAM ($40:0000), sets the PPU up, cues the
 soundtrack on the music lane, and hands over to the frame loop in `snes/hxrt/fmv.asm`, which runs from WRAM
