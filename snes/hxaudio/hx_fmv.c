@@ -105,7 +105,7 @@ u16 hx_fmv_play(const char *path) {
     hx_fmv_stalls = 0; hx_fmv_waits = 0; hx_fmv_quit = 0;
     hd = (u8 *)0x400000UL;               /* = HX_FMV_HDR; assigned here, not in a static */
 
-    if (!hx_sig_ok || hx_core_rev < 32) return HX_ST_CORE;
+    if (!hx_sig_ok || hx_core_rev < 33) return HX_ST_CORE;
     hx_music_stop();                     /* waits for anything still running */
     hx_cmd_wait();
     if (hx_load(path, HX_FMV_HDR, HD_LOAD)) return hx_cmd_status;

@@ -103,6 +103,8 @@ fv_pad     dsw 1                         ; last pad state
 fv_vm      dsw 2                         ; DMA sources: the two VRAM addresses
 fv_zero    dsw 1                         ; DMA source: CGRAM address 0
 fv_v       dsw 1                         ; V when the DMA ended
+fv_wb      dsw 1                         ; the window the next copy fills (0/1)
+fv_rb      dsw 1                         ; the window the armed part is in
 .ENDS
 
 .RAMSECTION ".hx_fmv_wram" BANK $7F SLOT 3
@@ -273,6 +275,8 @@ fv_src:
         stz.w fv_rd
         stz.w fv_rd+2
         stz.w fv_zero
+        stz.w fv_wb
+        stz.w fv_rb
         stz.w hx_fmv_shown
         stz.w hx_fmv_skipped
         stz.w hx_fmv_stalls
@@ -354,6 +358,8 @@ fv_loop:
         lda.w $3C13                      ; the copy must be done (it takes
         lsr a                            ; ~0.5 ms, a frame ago); if not,
         bcs fv_late                      ; this part waits a window
+        lda.w fv_rb
+        sta.w $3C16                      ; read the window its copy filled
         lda.w fv_arm
         sta.w $420B                      ; the CPU halts for the DMA
         lda #1
@@ -552,7 +558,19 @@ fv_noclock:
         sta.w fv_tmp+2
         dex
         bne -
-+       lda.w fv_tmp
++       lda.w fv_wb                      ; ping-pong (rev 0.33): fill the
+        sta.w fv_rb                      ; window the last DMA didn't read
+        asl a
+        ora #$0001                       ; and the source is the second bus
+        sep #$20
+.accu 8
+        sta.w $3C15
+        rep #$20
+.accu 16
+        lda.w fv_wb
+        eor #$0001
+        sta.w fv_wb
+        lda.w fv_tmp
         sta.w $3C10                      ; source low, middle
         sep #$20
 .accu 8
@@ -689,6 +707,7 @@ fv_end:
         lsr a
         bcs -
         stz.w $3C15                      ; the copier's source: PSRAM again
+        stz.w $3C16                      ; and window 0 for everyone
         ldy #40                          ; ~15 s for DONE
 fv_d_outer:
         ldx #0

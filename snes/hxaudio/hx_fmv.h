@@ -23,7 +23,7 @@
  *  the copier reading it) shows on the video as faint bands; the second
  *  bus's doesn't (cart, 2026-10-13).
  *
- *  Needs core rev 0.32+ (the staging copier reading the second bus)
+ *  Needs core rev 0.33+ (the staging copier reading the second bus, two windows)
  *  and firmware with op 16 writing it there (20261013+).
  *
  *  Public domain (CC0). No warranty.

@@ -304,6 +304,24 @@ module hx_stage_tb;
     check("PSRAM reads after bus 2", reads, 4352);
     check_window("PSRAM copy after bus 2", 1);
 
+    // ---- rev 0.33: two windows. Window 0 holds B now; fill window 1 with A
+    // while the SNES reads window 0 the whole time ----
+    wr(24'h003C15, 8'h02);                  // PSRAM source, into window 1
+    rd(24'h003C15, b); check("window select reads back", b, 8'h02);
+    start(SRC_A);
+    check_window("window 0 read during a copy into window 1", 1);
+    wait_idle;
+    check_window("window 0 after a copy into window 1", 1);
+    wr(24'h003C16, 8'h01);
+    rd(24'h003C16, b); check("read select reads back", b, 8'h01);
+    check_window("window 1", 0);
+    wr(24'h003C15, 8'h00);                  // window 0 again; still reading 1
+    start(SRC_A);
+    check_window("window 1 read during a copy into window 0", 0);
+    wait_idle;
+    wr(24'h003C16, 8'h00);
+    check_window("window 0 refilled", 0);
+
     // ---- the SD DMA did interrupt copies, and the retries counted it ----
     rd(24'h003C14, b);
     if (b == 8'd0) begin $display("FAIL no retries: the SD DMA never overlapped a copy"); fails = fails + 1; end

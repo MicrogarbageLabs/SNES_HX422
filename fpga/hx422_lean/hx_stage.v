@@ -26,6 +26,9 @@
 //                      hx_sram2.v), not PSRAM. Rev 0.32. Taken at the start:
 //                      $3C10-$3C12 are then a 19-bit byte address there, bit
 //                      0 included.
+//    $3C15 bit 1 (rev 0.33) the window the copy fills: 0 or 1, taken at the
+//                      start like bit 0
+//    $3C16        R/W  bit 0: the window the SNES reads (rev 0.33)
 //
 //  Why the second bus (F2 on the cart, 2026-10-13): full-rate PSRAM traffic
 //  -- this copier's reads and the SD DMA's record writes -- shows on the
@@ -90,6 +93,9 @@ module hx_stage #(
   reg  [3:0] delay = 4'd0;
   reg  [7:0] retries = 8'd0;
   reg        r_src2 = 1'b0;             // $3C15 bit 0
+  reg        r_wbank = 1'b0;            // $3C15 bit 1: the window the copy fills
+  reg        wbank = 1'b0;              // ...taken at the start
+  reg        r_rbank = 1'b0;            // $3C16 bit 0: the window the SNES reads
   reg        src2 = 1'b0;               // this copy's source: the second bus
   reg [18:0] cur2 = 19'd0;              // its byte address
   reg        half = 1'b0;               // the even byte is waiting in hold
@@ -107,15 +113,22 @@ module hx_stage #(
   // the byte. One always block per port, so it infers a simple dual-port
   // block RAM. 4,352 words isn't a power of two, and left alone Quartus
   // slices it a bit per M9K (16 of them); 512-deep blocks need 9.
-  (* max_depth = 512 *) reg [15:0] win [0:WORDS-1];
+  // Two windows (rev 0.33, John's ping-pong test): the copy fills one while
+  // the SNES may read the other, so a copy can never race a DMA.
+  (* max_depth = 512 *) reg [15:0] wram0 [0:WORDS-1];
+  (* max_depth = 512 *) reg [15:0] wram1 [0:WORDS-1];
   reg        we_e = 1'b0;
+  reg        wb_e = 1'b0;               // the write's window
   reg [12:0] wa_e = 13'd0;
   reg [15:0] wd_e = 16'd0;
   wire [12:0] wa_s = {addr_lo[16], addr_lo[12:1]};
-  reg [15:0] win_q;
+  reg [15:0] win_q0, win_q1;
+  wire [15:0] win_q = r_rbank ? win_q1 : win_q0;
 
-  always @(posedge clk) if (we_e) win[wa_e] <= wd_e;
-  always @(posedge clk) win_q <= win[wa_s];
+  always @(posedge clk) if (we_e & ~wb_e) wram0[wa_e] <= wd_e;
+  always @(posedge clk) if (we_e &  wb_e) wram1[wa_e] <= wd_e;
+  always @(posedge clk) win_q0 <= wram0[wa_s];
+  always @(posedge clk) win_q1 <= wram1[wa_s];
 
   // ---- register writes and the copy ----------------------------------------
   wire reg_wr = wr_end & reg_hit;
@@ -133,12 +146,14 @@ module hx_stage #(
                   cur    <= {din, r_mid, r_lo[7:1]};
                   cur2   <= {din[2:0], r_mid, r_lo};
                   src2   <= r_src2;
+                  wbank  <= r_wbank;
                   half   <= 1'b0;
                   cnt    <= 13'd0;
                   busy_r <= 1'b1;
                 end
               end
-        4'h5: r_src2 <= din[0];
+        4'h5: begin r_src2 <= din[0]; r_wbank <= din[1]; end
+        4'h6: r_rbank <= din[0];
         default: ;
       endcase
     end
@@ -153,6 +168,7 @@ module hx_stage #(
         end else begin
           half <= 1'b0;
           we_e <= 1'b1;
+          wb_e <= wbank;
           wa_e <= cnt;
           wd_e <= {hold, b2_rdata};
           cnt  <= cnt + 13'd1;
@@ -173,6 +189,7 @@ module hx_stage #(
       end else if (delay == 4'd0) begin
         active <= 1'b0;
         we_e   <= 1'b1;
+        wb_e   <= wbank;
         wa_e   <= cnt;
         wd_e   <= rom_data_in;
         cur    <= cur + 23'd1;
@@ -193,7 +210,8 @@ module hx_stage #(
         4'h2: dout = r_hi;
         4'h3: dout = {7'd0, busy_r};
         4'h4: dout = retries;
-        4'h5: dout = {7'd0, r_src2};
+        4'h5: dout = {6'd0, r_wbank, r_src2};
+        4'h6: dout = {7'd0, r_rbank};
         default: dout = 8'h00;
       endcase
     end else begin

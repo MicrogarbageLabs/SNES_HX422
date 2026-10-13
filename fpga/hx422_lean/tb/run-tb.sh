@@ -121,6 +121,11 @@ mutant stage "bus-2 copy stops one word early"          "s#          if (cnt == 
 # waits at most one copier access)
 mutant stage2 "copier granted over an access in flight"  "s#wire g_st = ~x_busy \& #wire g_st = #"
 mutant stage2 "copier ack carries a stale byte"         "s#st_ack <= 1'b1; st_rdata <= ram_din;#st_ack <= 1'b1;#"
+# rev 0.33: two windows
+mutant stage "copy ignores its window select"           "s#wbank  <= r_wbank;#wbank  <= 1'b0;#"
+mutant stage "SNES read select ignored"                 "s#wire \[15:0\] win_q = r_rbank ? win_q1 : win_q0;#wire [15:0] win_q = win_q0;#"
+mutant stage "a copy writes both windows"               "s#if (we_e \& ~wb_e) wram0#if (we_e) wram0#"
+mutant stage "window select followed live"              "s#          wb_e <= wbank;#          wb_e <= r_wbank;#"
 # G0: the second bus
 mutant sram2 "hash ignores A15-A8, so a stuck A9 aliases unseen"  's#a19\[7:0\] ^ a19\[15:8\] ^#a19[7:0] ^#'
 mutant sram2 "WE falls with the address (no setup)"               "s#we_n_r <= 1'b1;                       // clock 0#we_n_r <= 1'b0;                       // clock 0#"

@@ -102,7 +102,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd32;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd33;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -116,6 +116,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd32;   // 0.9 cycle stealing (failed on har
                                             // 0.30 IMA ADPCM voices (mono); 8-bit samples unsigned, as WAV
                                             // 0.31 F1 staging copier: PSRAM -> an 8.5 KB DMA window, read-only
                                             // 0.32 the copier can read Bus 2 ($3C15): the FMV ring moves there
+                                            // 0.33 two staging windows ($3C15 bit 1 fills, $3C16 reads): ping-pong
 
 wire CLK2;
 wire DCM_RST = 1'b0;
