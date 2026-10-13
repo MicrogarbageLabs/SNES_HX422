@@ -38,4 +38,5 @@ fpga/hx422_lean/tb/mix_ref
 
 # Source videos and encoder previews (tools/encode-fmv.ps1 input, fmv_preview.ppm)
 *.mov
+*.mp4
 *.ppm
