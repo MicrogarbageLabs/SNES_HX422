@@ -72,7 +72,6 @@ hx_fmv_vmm     dsw 6                     ; [parity*3 + part] VRAM word, map byte
 hx_fmv_mlen    dsw 3                     ; [part] map bytes
 hx_fmv_flip    dsw 2                     ; [parity] BG1SC low, BG12NBA high
 hx_fmv_keys    dsw 1                     ; voices to key on with frame 0
-hx_fmv_tell_v  dsw 1                     ; test: tell the ARM no earlier than this line (< 212)
 ; ---- results ----
 hx_fmv_shown   dsw 1                     ; frames flipped
 hx_fmv_skipped dsw 1                     ; records skipped to catch up
@@ -336,29 +335,16 @@ fv_src:
 
 ; ===================== one pass per frame =====================
 fv_loop:
-        ; tell the ARM what has been consumed (it starts the next record's
-        ; SD read at once), no earlier than line hx_fmv_tell_v: a test of
-        ; whether that SD burst into PSRAM shows on the picture
--       lda.w $2137
-        lda.w $213F
-        lda.w $213D
-        xba
-        lda.w $213D
-        and #$01
-        bne +                            ; vblank: go
-        xba
-        cmp.w hx_fmv_tell_v
-        bcc -
-+       rep #$20
-.accu 16
-        lda.w fv_used
-        sta.w $2B1C
-        sep #$20
-.accu 8
 -       lda.w $4211                      ; line 212, in hblank
         bpl -
         lda #$80
         sta.w $2100                      ; the window opens: force blank
+        rep #$20                         ; now tell the ARM what has been
+.accu 16                                 ; consumed: it starts the next
+        lda.w fv_used                    ; record's SD read into PSRAM at
+        sta.w $2B1C                      ; once, and that burst shows on
+        sep #$20                         ; the picture (seen on the cart),
+.accu 8                                  ; so it goes in the blank too
         lda.w fv_arm
         beq fv_unblank
         lda.w $3C13                      ; the copy must be done (it takes
