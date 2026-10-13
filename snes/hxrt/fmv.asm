@@ -23,8 +23,11 @@
 ;  line 212's hblank marks the start of the force-blanked window, which
 ;  runs through vblank to line 12's hblank: the unblank waits for it
 ;  even when the DMA ends sooner, since lines above the picture would
-;  show black-tile rows, i.e. the frame's colour 0. Nothing vectors: I is set and the loop polls
-;  TIMEUP, since it has nothing else to do. NMI is off while it plays.
+;  show black-tile rows, i.e. the frame's colour 0. The next part's copy
+;  starts inside the window too (just after the DMA, which ends by
+;  line 2): the copier's PSRAM burst shows as a faint line on the
+;  picture, so the unblank comes after it. Nothing vectors: I is set
+;  and the loop polls TIMEUP, since it has nothing else to do. NMI is off while it plays.
 ;
 ;  DMA channels, all from one trigger:
 ;    0  VRAM address for the tiles (2 B from fv_vm)
@@ -69,7 +72,6 @@ hx_fmv_vmm     dsw 6                     ; [parity*3 + part] VRAM word, map byte
 hx_fmv_mlen    dsw 3                     ; [part] map bytes
 hx_fmv_flip    dsw 2                     ; [parity] BG1SC low, BG12NBA high
 hx_fmv_keys    dsw 1                     ; voices to key on with frame 0
-hx_fmv_stage_v dsw 1                     ; test: the copy starts no earlier than this line (< 200)
 ; ---- results ----
 hx_fmv_shown   dsw 1                     ; frames flipped
 hx_fmv_skipped dsw 1                     ; records skipped to catch up
@@ -79,6 +81,7 @@ hx_fmv_quit    dsw 1                     ; 1 = START ended it
 hx_fmv_timeout dsw 1                     ; 1 = the ARM never posted DONE
 hx_fmv_endv    dsw 1                     ; latest line a window's DMA ended on (0-212)
 hx_fmv_late    dsw 1                     ; windows whose DMA ran past FV_TOP
+hx_fmv_cbusy   dsw 1                     ; unblanks with the copy still running
 ; ---- the loop's own ----
 fv_n       dsw 1                         ; record being uploaded
 fv_part    dsw 1                         ; its next part, 0-2
@@ -200,6 +203,41 @@ _fv_nowrap\@:
 _fv_adv\@:
 .ENDM
 
+; ---- end the window (A 8 bit, DB 0): wait for line 12's hblank and
+;      unblank. Called once the next part's copy has been started, so
+;      the copier's PSRAM burst falls in the blank: while the picture
+;      is up it shows as a faint line (seen on the cart) ----
+.MACRO FV_UNBLANK
+_fv_ub_v\@:
+        lda.w $2137                      ; latch the counters ($4201 = $FF)
+        lda.w $213F                      ; reset the read flip-flops
+        lda.w $213D                      ; V, low
+        xba
+        lda.w $213D                      ; V, bit 8
+        and #$01
+        bne _fv_ub_v\@                   ; 256-261: vblank
+        xba
+        cmp #FV_TOP
+        bcc _fv_ub_v\@                   ; 0-11: above the picture
+        cmp #FV_BOTTOM
+        bcs _fv_ub_v\@                   ; 212-255: below it, or vblank
+_fv_ub_h1\@:
+        bit.w $4212                      ; out of any hblank we are in...
+        bvs _fv_ub_h1\@
+_fv_ub_h2\@:
+        bit.w $4212                      ; ...and into the next, or the rest
+        bvc _fv_ub_h2\@                  ; of the line shows garbage
+        lda.w $3C13                      ; is the copy still running?
+        lsr a
+        bcc _fv_ub_go\@
+        rep #$20
+        inc.w hx_fmv_cbusy
+        sep #$20
+_fv_ub_go\@:
+        lda #$0F
+        sta.w $2100
+.ENDM
+
 ; ---------------------------------------------------------------
 ;  The loop. Position-independent: relative branches and fixed
 ;  variables only, since it runs from the WRAM copy. DB = 0 inside, so
@@ -241,6 +279,7 @@ fv_src:
         stz.w hx_fmv_timeout
         stz.w hx_fmv_endv
         stz.w hx_fmv_late
+        stz.w hx_fmv_cbusy
         lda.w hx_fmv_ring
         sta.w fv_rec
         lda.w hx_fmv_ring+2
@@ -335,7 +374,7 @@ fv_late:
 .accu 8
 fv_unblank:
         lda.w fv_fired                   ; where did the DMA end? lines
-        beq fv_unb_wait                  ; 213-261 are vblank: in time
+        beq fv_unb_ok                    ; 213-261 are vblank: in time
         lda.w $2137
         lda.w $213F
         lda.w $213D
@@ -357,27 +396,7 @@ fv_unblank:
 fv_unb_ok:
         sep #$20
 .accu 8
-fv_unb_wait:
--       lda.w $2137                      ; latch the counters ($4201 = $FF)
-        lda.w $213F                      ; reset the read flip-flops
-        lda.w $213D                      ; V, low
-        xba
-        lda.w $213D                      ; V, bit 8
-        and #$01
-        bne -                            ; 256-261: vblank
-        xba
-        cmp #FV_TOP
-        bcc -                            ; 0-11: above the picture
-        cmp #FV_BOTTOM
-        bcs -                            ; 212-255: below it, or vblank
--       bit.w $4212                      ; out of any hblank we are in...
-        bvs -
--       bit.w $4212                      ; ...and into the next, or the rest
-        bvc -                            ; of the line shows garbage
-        lda #$0F
-        sta.w $2100                      ; unblank, inside the black band
-
-        ; ---- the window's part is in VRAM: move on ----
+        ; ---- the window's part is in VRAM: move on (still blanked) ----
         rep #$20
 .accu 16
         lda.w fv_fired
@@ -502,26 +521,14 @@ fv_noclock:
 
         ; ---- stage the next part ----
         lda.w fv_staged
-        bne fv_arming
+        beq +
+        brl fv_arming
++
         lda.w fv_wr
         sec
         sbc.w fv_n
         beq fv_nodata                    ; not in the ring yet
         bmi fv_nodata
-        sep #$20                         ; test: start the copy no earlier
-.accu 8                                  ; than line hx_fmv_stage_v
--       lda.w $2137
-        lda.w $213F
-        lda.w $213D
-        xba
-        lda.w $213D
-        and #$01
-        bne +                            ; vblank: go
-        xba
-        cmp.w hx_fmv_stage_v
-        bcc -
-+       rep #$20
-.accu 16
         lda.w fv_rec                     ; source = record + part * 8,704
         sta.w fv_tmp
         lda.w fv_rec+2
@@ -550,10 +557,19 @@ fv_noclock:
         bra fv_arming
 fv_nodata:
         inc.w hx_fmv_stalls
-        brl fv_pad_read
+        sep #$20
+.accu 8
+        FV_UNBLANK
+        brl fv_pad_read                  ; (fv_pad_read starts 8 bit)
+.accu 16
 
         ; ---- arm the next window ----
 fv_arming:
+        sep #$20
+.accu 8
+        FV_UNBLANK
+        rep #$20
+.accu 16
         lda.w fv_arm
         beq +
         brl fv_pad_read                  ; already armed (a late copy)
@@ -658,6 +674,7 @@ fv_pad_read:
 fv_end:
         sep #$20
 .accu 8
+        FV_UNBLANK                       ; the last frame stays up
         lda #1
         sta.w $2B1E                      ; stop: the ARM finishes its record
 -       lda.w $3C13                      ; a copy running holds the bus
