@@ -36,5 +36,7 @@ extern u16 hx_fmv_skipped;            /* frames skipped to keep up with the soun
 extern u16 hx_fmv_stalls;             /* windows with no part ready to go up */
 extern u16 hx_fmv_waits;              /* flip windows held back for the sound */
 extern u16 hx_fmv_quit;               /* 1 = START ended it */
+extern u16 hx_fmv_endv;               /* latest line a window's DMA ended on (0 = all in vblank) */
+extern u16 hx_fmv_late;               /* windows whose DMA ran past line 12: top lines lost */
 
 #endif

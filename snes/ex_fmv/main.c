@@ -13,6 +13,9 @@
  *    WAITS    flip windows held for the sound: about one in 600 at
  *             60.1 Hz against 20.00 fps, so a few per clip is right
  *    UND      the soundtrack's underruns: must stay 00
+ *    ENDV     the latest line a DMA ended on, in hex: 0000 = always in
+ *             vblank; up to 000C (line 12) is in time
+ *    LATE     windows whose DMA ran past line 12 (the top lines black)
  *
  *    START    play it again (and, while it plays, stop it)
  *
@@ -47,7 +50,9 @@ static void screen(void) {
     tm_print(1, 10, "WAITS");    tm_hex16(12, 10, hx_fmv_waits);
     tm_print(1, 11, "UND");      tm_hex8(12, 11, hx_music_underruns());
     tm_print(1, 12, "QUIT");     tm_hex8(12, 12, hx_fmv_quit);
-    tm_print(1, 15, "START PLAYS FMV HXV");
+    tm_print(1, 13, "ENDV");     tm_hex16(12, 13, hx_fmv_endv);
+    tm_print(1, 14, "LATE");     tm_hex16(12, 14, hx_fmv_late);
+    tm_print(1, 16, "START PLAYS FMV HXV");
     tm_screen_on();
 }
 

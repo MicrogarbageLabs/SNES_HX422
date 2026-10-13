@@ -76,6 +76,8 @@ hx_fmv_stalls  dsw 1                     ; windows with no part ready
 hx_fmv_waits   dsw 1                     ; flip windows held for the audio
 hx_fmv_quit    dsw 1                     ; 1 = START ended it
 hx_fmv_timeout dsw 1                     ; 1 = the ARM never posted DONE
+hx_fmv_endv    dsw 1                     ; latest line a window's DMA ended on (0-212)
+hx_fmv_late    dsw 1                     ; windows whose DMA ran past FV_TOP
 ; ---- the loop's own ----
 fv_n       dsw 1                         ; record being uploaded
 fv_part    dsw 1                         ; its next part, 0-2
@@ -94,6 +96,7 @@ fv_on      dsw 1                         ; 1 = the soundtrack is keyed on
 fv_pad     dsw 1                         ; last pad state
 fv_vm      dsw 2                         ; DMA sources: the two VRAM addresses
 fv_zero    dsw 1                         ; DMA source: CGRAM address 0
+fv_v       dsw 1                         ; V when the DMA ended
 .ENDS
 
 .RAMSECTION ".hx_fmv_wram" BANK $7F SLOT 3
@@ -235,6 +238,8 @@ fv_src:
         stz.w hx_fmv_waits
         stz.w hx_fmv_quit
         stz.w hx_fmv_timeout
+        stz.w hx_fmv_endv
+        stz.w hx_fmv_late
         lda.w hx_fmv_ring
         sta.w fv_rec
         lda.w hx_fmv_ring+2
@@ -328,6 +333,30 @@ fv_late:
         sep #$20
 .accu 8
 fv_unblank:
+        lda.w fv_fired                   ; where did the DMA end? lines
+        beq fv_unb_wait                  ; 213-261 are vblank: in time
+        lda.w $2137
+        lda.w $213F
+        lda.w $213D
+        sta.w fv_v
+        lda.w $213D
+        and #$01
+        sta.w fv_v+1
+        rep #$20
+.accu 16
+        lda.w fv_v
+        cmp #FV_BOTTOM+1
+        bcs fv_unb_ok
+        cmp.w hx_fmv_endv
+        bcc +
+        sta.w hx_fmv_endv
++       cmp #FV_TOP+1
+        bcc fv_unb_ok
+        inc.w hx_fmv_late
+fv_unb_ok:
+        sep #$20
+.accu 8
+fv_unb_wait:
 -       lda.w $2137                      ; latch the counters ($4201 = $FF)
         lda.w $213F                      ; reset the read flip-flops
         lda.w $213D                      ; V, low
