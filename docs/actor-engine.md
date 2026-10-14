@@ -1,7 +1,8 @@
 # HX-422 actor engine (T14)
 
-Status: **proposed. Nothing is built** beyond the collider core it grows from
-(`fpga/cores/collider/`, see [lean-core-architecture.md](lean-core-architecture.md)).
+Status: **golden model built** (`fpga/cores/actor/ref/`, below). No RTL yet beyond the collider
+core it grows from (`fpga/cores/collider/`, see [lean-core-architecture.md](lean-core-architecture.md)).
+Where this doc and `actor_ref.h` differ in detail, the header is the definition.
 
 One engine does three jobs for up to **128 actors**, every frame, with **no release**:
 
@@ -20,7 +21,8 @@ Decided by John (2026-10-14):
   actors") are several actors the programmer keeps together.
 - **The FPGA builds the 544-byte OAM image.**
 - **The HUD and every other sprite go in the actor table**, so the line budget sees all of them.
-- **The engine keeps one age byte per slot between frames**, for fair flicker.
+- **The engine keeps per-slot state between frames**, for fair flicker. It ended up as a 16-bit
+  stamp rather than an age byte: the model showed a frame count can't be fair (see Leave out).
 
 ## Where the data lives
 
@@ -32,7 +34,7 @@ Nothing reads PSRAM, which the SNES is running from, so nothing needs a release:
 | Frame descriptors and masks, loaded from SD with the other assets | the second bus | 8 B header + mask; a 64×64 mask is 512 B, a 16×16 one 32 B |
 | OAM image, read by the NMI's DMA | block RAM, double-buffered | 2 × 544 B |
 | Results: contacts, touched layers, status | block RAM, double-buffered | 2 × about 1.7 KB |
-| Age bytes | block RAM, owned by the engine | 128 B |
+| Leave-out stamps, plus the 16-bit counter | block RAM, owned by the engine | 256 B |
 
 ## The actor table
 
@@ -99,8 +101,9 @@ it covers. The counter has to match the PPU exactly:
   on hardware**, not taken from documents.
 
 **Leave out.** Walk the lines top-down. A line over **32 sprites or 34 slivers** makes every
-non-pinned actor on it a candidate. Leave out the candidates that were **drawn most recently**
-(lowest age) until the line fits, then take each one's counts off all its lines.
+non-pinned actor on it a candidate. Leave out the candidate that was **left out least recently**,
+then take its counts off all its lines, and repeat until the line fits. Ties go to the one further
+back.
 
 - An actor is left out whole: a flickering character looks better than half of one.
 - A flicker group is left out together, so a macro actor never loses a piece. Pin a boss instead
@@ -112,9 +115,16 @@ non-pinned actor on it a candidate. Leave out the candidates that were **drawn m
 - If pinned actors alone overload a line, nothing can fix it: the PPU drops sprites itself, and
   the status byte reports PINNED OVERLOAD so it shows up in testing.
 
-**Age.** After the choice, each active slot's age becomes 0 if it was drawn, or goes up by one
-(stopping at 255) if it was left out. An inactive slot's age is cleared, so a reused slot starts
-fresh. It's the only actor state the engine keeps between frames.
+**Stamps.** A 16-bit counter goes up by one on every single leave-out, and the slot left out takes
+its value. "Left out least recently" is the largest counter − stamp. After the choice, an inactive
+slot's stamp is set to the counter, so a new actor counts as just left out and shows first, and
+every other stamp is clamped to at most 32,768 behind so it can never wrap. It's the only actor
+state the engine keeps between frames.
+
+The first draft used an age byte counting frames, which the model showed is unfair. Everything
+left out in the same frame got the same age, so the tie rule picked the same actors again and
+again: 7 actors sharing 4 places split into some shown 2/3 of the time and some 1/2, instead of
+4/7 each. Stamping every leave-out separately gives exact rotation.
 
 **Build OAM.** Write the kept actors' entries in sorted order: x and y from the actor (minus the
 camera unless screen-fixed, y − z, plus the sprite offset), bytes 2–3 from the table, and the
@@ -154,9 +164,13 @@ Time per frame, at 96 MHz:
 
 | Scene | Draw | Collide |
 |---|---|---|
-| 128 actors, 16×16, scattered | under 0.1 ms | about 0.25 ms (4 KB of masks) |
-| 128 actors, 64×64, scattered | about 0.2 ms | about 3.5 ms, limited by reading 64 KB from the second bus |
-| 128 actors, 64×64, piled on the same 64 lines | about 0.3 ms | about 5.4 ms (8,128 pairs × 64 lines) |
+| 128 actors, 16×16, scattered | under 0.1 ms | **0.22 ms** (4 KB of masks) |
+| 128 actors, 64×64, scattered | about 0.2 ms | **3.42 ms**, limited by reading 64 KB from the second bus |
+| 128 actors, 64×64, piled on the same 64 lines | about 0.3 ms | **5.36 ms** (512,925 pair tests) |
+
+The collide figures are counted by the model's sweep (`actor_test.c` prints them), at one pair
+test per clock and 5 clocks per second-bus byte, with ring-shaped masks so hits come late or never.
+The draw figures are still estimates.
 
 While the SD card loads assets it can take up to 63% of the second bus, which can stretch the large
 cases to about 10 ms. That's still inside a frame, and the draw half is unaffected.
@@ -167,15 +181,15 @@ fit on a line**, about 14 fit on the whole screen at once, and sprite VRAM holds
 
 **Logic (estimate):** about 3,000–4,500 LE and about 18–20 M9K: the table and its copy, the row
 buffers, the pair-hit bits, the line table, sort storage, two OAM images, two result buffers and
-the ages. The core is 5,356 LE today, so about 60% with this. My collider estimate came in at half
+the stamps. The core is 5,356 LE today, so about 60% with this. My collider estimate came in at half
 the real figure, so treat these as floors. It fits the Cyclone IV; it doesn't fit the Spartan-3
 target, so it stays an optional add-on.
 
 ## Gate (T14)
 
 - **Offline:**
-  - a C golden model of the whole engine: sort, line counts, the leave-out choice with ages over a
-    run of frames, the OAM image, and the sweep's contacts;
+  - a C golden model of the whole engine: sort, line counts, the leave-out choice with stamps
+    over a run of frames, the OAM image, and the sweep's contacts. **Done**, see below;
   - a bit-exact co-sim with negative controls, plus the collider's 28 scenes against the sweep;
   - a standalone fit at 96 MHz.
 - **On the cart:** a top-down scene with 48 actors walking through each other and bunching on the
@@ -183,3 +197,47 @@ target, so it stays an optional add-on.
   - The ROM compares OAM images and contacts against the model's for recorded frames.
   - On screen, front and back must stay right, and only actors on overloaded lines may flicker.
   - It also settles the two PPU questions above: off-screen slivers and the hide position.
+
+## Golden model: `fpga/cores/actor/ref/`
+
+| | |
+|---|---|
+| `actor_ref.h` | The formats and every rule, including the results layout. The definition the RTL is co-simulated against |
+| `actor_ref.c` | The draw half (sort, line counts, leave-out, stamps, OAM) and collision by definition: every pair through HX-421's `hx421_mask_overlap`, unchanged |
+| `actor_sweep.c` | Collision as the RTL will do it, the scanline sweep, written independently, with its cost counters |
+| `actor_test.c`, `run-test.sh` | **2.26 million checks pass** |
+| `run-negative.py` | **14 of 14 broken models caught** |
+
+The test recomputes everything independently of the model and checks consequences:
+
+- **OAM is decoded the way the PPU reads it.** The test re-counts every row from that decode and
+  requires it to equal the model's counts and to stay within 32 and 34 unless PINNED OVERLOAD is
+  set.
+- **Order:** the front-to-back order is re-sorted from the table, and the drawn sprites must be
+  that order with some left out, never reordered.
+- **Leave-out:** only actors on rows that were over may be left out; pinned actors never are;
+  flicker groups go together.
+- **Fairness:** 4 to 9 actors 64 wide share one band of rows for 240 frames, starting from
+  long-settled stamps. Each must be shown K/N of the frames to within one, and miss no more than
+  ⌈(N − K)/K⌉ frames in a row.
+- **Collision:**
+  - the sweep equals the pairwise definition on 1,500 random scenes (104,290 hits), covering piles,
+    rings, noise, box-only masks, 1- to 64-pixel sizes, junk padding bits, layer filters, and
+    descriptors that wrap the end of the 512 KB bus;
+  - the pairwise definition equals the built collider's golden model (`collide_ref.c`, in its own
+    PSRAM format) on 370 scenes of up to 64 actors;
+  - a pile of 128 shows every pair as a hit, with the first 256 listed and the overflow flag set.
+
+The negative controls cover the sort key, the sort direction and ties, the wrap, the OAM y
+offset, flicker groups, pinned groups, coarse stamps, the sliver limit, the off-screen test,
+hidden actors, the sweep's pair-hit memory, mask padding, and retiring actors. Two further mutants
+can't change any output (inclusive x edges in the sweep, and sweeping actors with mask 0), so
+they're documented in the script rather than run.
+
+The model also found a bug in itself: the box loader copied mask rows for inactive slots, whose
+pointers aim at leftover data. A junk width over 64 wrote past the row buffer into the sweep's
+pair-hit memory, and the sweep then missed hits. Inactive slots are now never read past the
+header. **The RTL has the same hazard**, so it must not fetch rows for inactive slots either.
+
+Still open, for the cart: whether off-screen slivers count (`HX_AE_OPT_ONSCREEN_SLIVERS`
+switches the rule), the OAM y offset of one line, and the hide position.
