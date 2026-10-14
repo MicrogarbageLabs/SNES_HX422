@@ -30,7 +30,7 @@ flowchart TD
   T11["T11 · Collider integration"]
   T12["T12 · Metatile fetcher"]
   T13["T13 · Math unit<br/>trig, multiply, divide"]
-  T14["T14 · Actor sorter<br/>depth order + flicker"]
+  T14["T14 · Actor engine<br/>sort, flicker, collide"]
   T15["T15 · Image scaler (optional)<br/>scale + rotate to tiles"]
   T16["T16 · Full-core fit and timing"]
   T0 --> T1 --> T2 --> T3
@@ -74,10 +74,10 @@ flowchart TD
 | **T8** | RTL: `hx_mixer_bram` plus queue filler plus a channel-config register window | A one-shot loaded with T3's READ plays on cue from a ROM loop | T3, T6, T7 | **Mixer RTL built and co-simulated** |
 | **T9** | Stream slots: ARM stream command (HX-421's `hx421_stream.c`) plus filler on `free_strobe` | Music from SD plays under a ROM game loop; a test that forces lag frames gives no dropouts | T8 | Not started |
 | **T10** | FMV mode: quarter sub-frames, ISR DMA, audio on stream A, plus the WRAM overlay hook and the release-safe API subset (`hx_w_*`) | A 240×208 at 15 fps clip plays on the cart with sound; with an overlay, a mouse crosshair moves, bullet-hole sprites spawn and a panned gunshot fires while the clip plays | T5, T9 | Emulator-proven layout (HX-421) |
-| **T11** | Collider in the core, table pointer via the job list, contacts window | Test ROM with moving actors shows the right contacts | T6 | **RTL built and co-simulated** |
+| **T11** | Collider in the core, table pointer via the job list, contacts window | Test ROM with moving actors shows the right contacts | T6 | **RTL built and co-simulated**; folded into T14, the actor engine |
 | **T12** | Metatile fetcher: RTL, golden model, co-sim, then integration | Tile queries around actors match a C model and on the cart | T6 | Not started |
 | **T13** | RTL: the math unit ([math-unit.md](math-unit.md)). CORDIC sin/cos/rotate/atan2/magnitude, a 16×16 multiply and a 32÷16 divide, in FPGA registers the 65816 can use at any time | Co-sim bit-exact to the C model across full sweeps; on the cart, a test ROM's results table matches the model's | T0 | Not started |
-| **T14** | RTL: the actor sorter ([sorter.md](sorter.md)). Depth-sorted OAM from the actor table, flickering only on overloaded scanlines, by leaving actors out rather than reordering | Co-sim bit-exact to the C model; on the cart, a top-down scene with 48 actors keeps front/back right and flickers only on overloaded lines | T6 | Not started |
+| **T14** | RTL: the actor engine ([actor-engine.md](actor-engine.md)), which absorbs T11. 128 actors with no release: depth-sorted OAM built by the FPGA, per-line flicker by leaving actors out (fair, by age), and pixel-exact collision by a scanline sweep over masks on the second bus | Co-sim bit-exact to the C model; on the cart, a top-down scene with 48 actors and HUD sprites keeps front/back right, flickers only on overloaded lines, and its contacts match the model | T6 | Not started |
 | **T15** | RTL: the image scaler ([scaler.md](scaler.md)), **optional**. Scales and rotates a chunky source image from PSRAM into 4bpp or 8bpp tiles, nearest-neighbour, clipped to a destination box | Co-sim bit-exact to the C model; on the cart, a sprite spins and zooms smoothly and its tiles match the model's | T6 | Not started; built last, if the budget allows |
 | **T16** | Everything together | Whole-core fit, timing closed at 96 MHz, LE/M9K against the budget | T10–T15 | — |
 

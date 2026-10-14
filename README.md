@@ -48,8 +48,8 @@ controls, each checked to actually apply, build and fail.
   co-simulated, fit.
 - [docs/math-unit.md](docs/math-unit.md) — proposed trig and arithmetic registers: sin, cos,
   atan2, magnitude, multiply and divide, usable by the 65816 at any time.
-- [docs/sorter.md](docs/sorter.md) — proposed actor sorter: depth-ordered OAM for top-down games,
-  with flicker only on overloaded scanlines.
+- [docs/actor-engine.md](docs/actor-engine.md) — proposed actor engine: 128 actors, depth-ordered OAM,
+  per-line flicker and pixel-exact collision, with no release.
 - [docs/scaler.md](docs/scaler.md) — proposed, optional image scaler: scale and rotate a PSRAM image
   into SNES tiles, clipped to a box.
 - [docs/plan.md](docs/plan.md) — **the build order**: a bottom-up waterfall of tasks T0–T16, each

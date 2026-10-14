@@ -225,13 +225,18 @@ DONE             65816 leaves the spin; next frame's logic reads collision/metat
   | Collider | 3 | measured |
   | Metatile fetcher | 2 | estimate |
   | Queue-filler segment chains | 1 | estimate |
-  | Actor sorter ([sorter.md](sorter.md)) | 3 | estimate |
+  | Actor engine ([actor-engine.md](actor-engine.md)), replacing the collider's 3 above | 18–20 | estimate |
   | Math unit ([math-unit.md](math-unit.md)) | 0 | CORDIC needs no table |
   | Image scaler, optional ([scaler.md](scaler.md)) | 1 | estimate |
   | BRAM scratch, `$3400–$3BFF`, shared by the 65816 and the engines | 2 | reserved |
   | **Total** | **43 (77%)** | |
 
 ## Actor collider (release engine)
+
+> **Superseded by the actor engine ([actor-engine.md](actor-engine.md)), 2026-10-14.** It keeps
+> this section's mask format, contact rule and golden model, but runs with no release: the table
+> is in block RAM, masks are on the second bus, it handles 128 actors, and a scanline sweep
+> replaces the pairwise narrow phase. The text below is the built 64-actor core.
 
 It covers actor against actor only, with no background. Tile collision stays on the 65816, or
 later goes to the metatile fetcher. **The FPGA keeps no actor state between frames.** Every frame
@@ -251,7 +256,7 @@ frame's job list carries its pointer and count. Entries are 16 bytes, power-of-t
 | 7 | flags | bit 7 = active. The sorter also uses bit 6 (hidden) and bits 0–1 (draw group). |
 | 8 | layer | what this actor is (player, enemy, projectile, ...) |
 | 9 | mask | which layers it collides with |
-| 10–11 | z | height above the ground, used by the sorter ([sorter.md](sorter.md)); the collider ignores it |
+| 10–11 | z | height above the ground, used by the sorter ([actor-engine.md](actor-engine.md)); the collider ignores it |
 | 12–15 | spare | the 65816's own use; ignored by the FPGA |
 
 Each **frame descriptor** sits in PSRAM and is emitted by the asset tool from the CHR. It's derived,

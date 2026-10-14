@@ -468,7 +468,7 @@ loop point, rate) followed by mono sample data. That keeps the call to three arg
 | T11 | `hx_collide`, `hx_contacts` |
 | T12 | The metatile fetcher; its shape is settled then |
 | T13 | The math macros: `HX_SIN`, `HX_COS`, `HX_ATAN2`, `HX_MAG`, plus rotate, multiply and divide ([math-unit.md](math-unit.md)) |
-| T14 | `hx_sort` ([sorter.md](sorter.md)) |
+| T14 | The actor engine ([actor-engine.md](actor-engine.md)); its calls are settled when it's built |
 | T15 | `hx_scale_rotate` ([scaler.md](scaler.md)); optional, built last if the budget allows |
 
 The T1–T3 test ROMs are C programs built this way. Before T4 they poll the vblank flag
