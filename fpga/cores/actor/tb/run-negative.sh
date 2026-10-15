@@ -1,0 +1,129 @@
+#!/bin/sh
+# run-negative.sh -- negative controls for the actor engine co-sim.
+#
+# Builds deliberately broken copies of the RTL and checks that the co-sim
+# FAILS on each. A mutant that passes means the scenes don't exercise that
+# logic, and the co-sim's PASS is worth less than it looks. Every mutant is
+# checked three ways: the edit must change the file, it must build, and a
+# case must then fail.
+#
+# Needs the vectors from run-cosim.sh ("run-cosim.sh build" makes them). The
+# mutants come in sections, which can be run one at a time:
+#   sort placement leaveout stamps buffers collide
+# e.g. "run-negative.sh sort placement". The argument "check" only checks that
+# every pattern applies; ONLY="name" runs one mutant. Same PowerShell/TMP
+# invocation:
+#   $env:TMP=$env:TEMP='C:\mgtmp'; & C:\msys64\usr\bin\bash.exe fpga/cores/actor/tb/run-negative.sh
+export PATH=/c/msys64/mingw64/bin:/c/msys64/usr/bin:$PATH
+export TMP=C:/mgtmp TEMP=C:/mgtmp TMPDIR=C:/mgtmp
+cd "$(cd "$(dirname "$0")" && pwd)"
+[ -f vec/ncases.txt ] || { echo "run run-cosim.sh first (no vectors)"; exit 1; }
+ncases=$(cat vec/ncases.txt)
+# quick, varied cases first: most mutants die early
+order="0 1 11 12 13 14 16 17 21 22 26 31 5 6 2 4 3 10 18 19 20 23 24 25 27 28 29 30 15 7 9 8"
+survivors=0
+CHECK=0
+[ "$1" = "check" ] && { CHECK=1; shift; }
+SECTIONS=" $* "                          # empty: every section
+for s in $SECTIONS; do
+  case " sort placement leaveout stamps buffers collide " in
+    *" $s "*) ;;
+    *) echo "no section \"$s\" (sections: sort placement leaveout stamps buffers collide)"; exit 1 ;;
+  esac
+done
+M=./mutant.$$                            # per run, so sections can run side by side
+rm -rf "$M"; mkdir -p "$M"
+
+mutant() {
+  f=$1; name=$2; expr=$3
+  [ -n "$ONLY" ] && [ "$ONLY" != "$name" ] && return     # ONLY="name": run just that one
+  [ "$SECTIONS" != "  " ] && case "$SECTIONS" in *" $sec "*) ;; *) return ;; esac
+  cp ../hx_actor.v ../hx_ae_sweep.v ../hx_ae_ram.v "$M/"
+  sed "$expr" "../$f" > "$M/$f"
+  if [ "$(cksum < "../$f")" = "$(cksum < "$M/$f")" ]; then
+    echo "mutant $name: SED DID NOT CHANGE THE RTL (fix the pattern)"; survivors=1; return
+  fi
+  [ "$CHECK" = 1 ] && return              # "check": only that every pattern applies
+  if ! iverilog -g2012 -o "$M/sim" hx_actor_tb.v "$M/hx_actor.v" "$M/hx_ae_sweep.v" "$M/hx_ae_ram.v" 2>"$M/log"; then
+    echo "mutant $name: DOES NOT BUILD"; sed -n 1,3p "$M/log"; survivors=1; return
+  fi
+  for c in $order; do
+    [ "$c" -lt "$ncases" ] || continue
+    if vvp -n "$M/sim" +case=$c | grep -q "FAIL"; then
+      echo "mutant $name: caught (case $c)"; return
+    fi
+  done
+  echo "mutant $name: SURVIVED all $ncases cases"
+  survivors=1
+}
+
+A=hx_actor.v
+S=hx_ae_sweep.v
+# ---- draw: sort --------------------------------------------------------------
+sec=sort
+mutant $A "sorted higher on screen first"     's/: (kq > rk_ki);/: (kq < rk_ki);/'
+mutant $A "ties to the higher slot"            's/((kq == rk_ki) \& (rq1 < p))/((kq == rk_ki) \& (rq1 > p))/'
+mutant $A "draw group ignored"                 's/el_wd <= {i, tfl\[1:0\], gy ^ 16.h8000};/el_wd <= {i, 2'"'"'b00, gy ^ 16'"'"'h8000};/'
+mutant $A "sorted by sprite top, not feet"     's/el_wd <= {i, tfl\[1:0\], gy ^ 16.h8000};/el_wd <= {i, tfl[1:0], sy ^ 16'"'"'h8000};/'
+mutant $A "colliders sorted unsigned"          's/\$signed(kq\[15:0\]) < \$signed(rk_ki\[15:0\])/kq[15:0] < rk_ki[15:0]/'
+# ---- draw: placement ----------------------------------------------------------
+sec=placement
+mutant $A "camera applied to screen-fixed"     's/gx <= tx - (tfl\[4\] ? 16.d0 : cx_l);/gx <= tx - cx_l;/'
+mutant $A "z ignored"                          's/sy <= gy - tz + /sy <= gy + /'
+mutant $A "OAM y without the -1"               's/ob_y <= q_s - 8.d1;/ob_y <= q_s;/'
+mutant $A "high table x bit dropped"           's/{6.d0, q_lg, q_sx\[8\]}/{6'"'"'d0, q_lg, 1'"'"'b0}/'
+mutant $A "sprite just off the left drawn"     's/(\$signed(sx) > -\$signed({9.d0, sw}))/($signed(sx) >= -$signed({9'"'"'d0, sw}))/'
+mutant $A "hidden actors drawn"                's/elig <= t_act \& ~tfl\[6\]/elig <= t_act/'
+mutant $A "on-screen sliver option ignored"    's/sliv <= ~opts_l\[0\] ? n8 :/sliv <= 1'"'"'b1 ? n8 :/'
+mutant $A "hide entries at y 224"              "s/ob_y <= 8'd223;/ob_y <= 8'd224;/"
+# ---- draw: line counts and leave-out ---------------------------------------------
+sec=leaveout
+mutant $A "wrapping sprites not counted at the top" 's/end else if (esum != 9.d256) begin *\/\/ wraps.*/end else if (1'"'"'b0) begin/'
+mutant $A "sliver limit 42"                    's/cur_sl > 12.d34/cur_sl > 12'"'"'d42/'
+mutant $A "sprite limit 33"                    's/cur_spr > 10.d32/cur_spr > 10'"'"'d33/'
+mutant $A "ties to the one further in front"   's/sage3 >= bage/sage3 > bage/'
+mutant $A "coarse stamps (no counter step)"    's/drops <= drops + 16.d1;//'
+mutant $A "flicker group not left out together" 's/if (kept\[rk\] \&\& q_fg == bfg) begin/if (kept[rk] \&\& rk == best) begin/'
+mutant $A "a group with a pinned member left out" 's/ \& ~((q_fg != 6.d0) \& gpinned\[q_fg\]);/;/'
+mutant $A "pinned actors left out"             's/ \& ~q_pin \& / \& /'
+mutant $A "start entry not undone"             's/S_RA: if (es < 8.d224 \&\& es > L) begin/S_RA: if (1'"'"'b0) begin/'
+mutant $A "end entry not undone"               's/if (esum\[7:0\] < 8.d224 \&\& esum\[7:0\] > L) begin/if (1'"'"'b0) begin/'
+mutant $A "leaving out ignores the row it covers" 's/      if (e_cov) begin/      if (1'"'"'b0) begin/'
+mutant $A "pinned overload not flagged"        's/pinned_over <= 1.b1; *\/\/ only pinned/pinned_over <= 1'"'"'b0; \/\/ only pinned/'
+# ---- draw: stamps -----------------------------------------------------------------
+sec=stamps
+mutant $A "inactive slots keep their stamp"    's/if (!st_act) begin/if (1'"'"'b0) begin/'
+mutant $A "stamps never clamped"               's/end else if (st_back > 16.d32768) begin/end else if (1'"'"'b0) begin/'
+# ---- buffers --------------------------------------------------------------------
+sec=buffers
+mutant $A "a run writes the buffer being read" 's/oam_wb  <= ~oam_rsel;/oam_wb  <= oam_rsel;/'
+mutant $A "no fallback when the newest is overwritten" 's/^wire oam_new_nx = .*/wire oam_new_nx = oam_new;/'
+mutant $A "results buffer being read written"  's/res_wb  <= ~res_rsel;/res_wb  <= res_rsel;/'
+# ---- collide --------------------------------------------------------------------
+sec=collide
+mutant $S "pair bit ignored"                   's/ \& ~ht_q\[j2\[3:0\]\];/;/'
+mutant $S "one-sided layer filter"             's/ok3 <= ci\[pp_lay\] \& pp_cm\[li\] \& /ok3 <= ci[pp_lay] \& /'
+mutant $S "mask padding bits kept"             's/rb_wd <= frow \& wmask(fw);/rb_wd <= frow;/'
+mutant $S "box retired one row late"           's/if (f_rq >= \$signed({10.d0, pf_hq})) fst <= F_RF;/if (f_rq > $signed({10'"'"'d0, pf_hq})) fst <= F_RF;/'
+mutant $S "contact x off by one"               's/hcx <= xi + {10.d0, lm5};/hcx <= xi + {10'"'"'d0, lm5} + 16'"'"'d1;/'
+mutant $S "shift the wrong way"                's/sh_amt = 7.d64 + dx3\[6:0\];/sh_amt = 7'"'"'d64 - dx3[6:0];/'
+mutant $S "x overlap checked on one side"      's/ \&\& (dx3 > -\$signed({10.d0, wj3}));/;/'
+mutant $S "the pair after a hit skipped"       's/qj  <= q5 + 8.d1;/qj  <= q5 + 8'"'"'d2;/'
+mutant $S "deferred first row never fetched"   's/pend0 <= (fpos == 8.d1);/pend0 <= 1'"'"'b0;/'
+mutant $S "merge out of slot order"            's/old_slot < adm_slot/old_slot > adm_slot/'
+mutant $S "touched only on one side"           's/res_wd <= res_rd | (8.d1 << li);/res_wd <= res_rd;/'
+mutant $S "row stride ignored"                 's/fa   <= fbase + {9.d0, {4.d0, fr} \* {6.d0, fsst}};/fa   <= fbase + {13'"'"'d0, fr};/'
+mutant $S "box-only rows empty"                's/if (fbox) frow <= ~64.d0;//'
+mutant $S "contact list capped at 255"         's/if (listed\[8\]) begin/if (listed == 9'"'"'d255) begin/'
+mutant $S "touched bytes not cleared"          's/if (cc < 10.d128) begin res_we <= 1.b1;/if (1'"'"'b0) begin res_we <= 1'"'"'b1;/'
+mutant $S "pair bits not cleared"              's/ht_we <= 1.b1; ht_wa <= cc;/ht_we <= 1'"'"'b0; ht_wa <= cc;/'
+# Not here: flipping RESULTS READY on the clock the last header byte is
+# written rather than the clock after. Equivalent: that byte is reserved and
+# always 0, in both buffers.
+# Not here: inclusive x edges in the overlap test, and colliders whose mask
+# is 0 swept anyway. Both are equivalent mutants (boxes that only touch share
+# no pixels; a 0 mask fails the layer filter), as in ref/run-negative.py.
+
+rm -rf "$M"
+[ "$CHECK" = 1 ] && [ "$survivors" -eq 0 ] && { echo "every mutant pattern applies"; exit 0; }
+if [ "$survivors" -eq 0 ]; then echo "NEGATIVE CONTROLS PASS: every mutant caught$(echo $SECTIONS | sed "s/..*/ in: &/")"; else echo "NEGATIVE CONTROLS: see above"; exit 1; fi

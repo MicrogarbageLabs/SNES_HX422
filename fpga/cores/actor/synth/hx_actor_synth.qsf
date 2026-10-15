@@ -1,0 +1,13 @@
+# Standalone resource and timing probe of the actor engine on the real part
+# (EP4CE15F17C8). All pins virtual except the clock, which is constrained to
+# the lean core's 96 MHz (main.sdc). Run with run-synth.ps1.
+set_global_assignment -name FAMILY "Cyclone IV E"
+set_global_assignment -name DEVICE EP4CE15F17C8
+set_global_assignment -name TOP_LEVEL_ENTITY hx_actor
+set_global_assignment -name VERILOG_FILE hx_actor.v
+set_global_assignment -name VERILOG_FILE hx_ae_sweep.v
+set_global_assignment -name VERILOG_FILE hx_ae_ram.v
+set_global_assignment -name SDC_FILE hx_actor.sdc
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_instance_assignment -name VIRTUAL_PIN ON -to *
+set_instance_assignment -name VIRTUAL_PIN OFF -to clk

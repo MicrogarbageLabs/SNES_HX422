@@ -1,8 +1,9 @@
 # HX-422 actor engine (T14)
 
-Status: **golden model built** (`fpga/cores/actor/ref/`, below). No RTL yet beyond the collider
-core it grows from (`fpga/cores/collider/`, see [lean-core-architecture.md](lean-core-architecture.md)).
-Where this doc and `actor_ref.h` differ in detail, the header is the definition.
+Status: **RTL built** (`fpga/cores/actor/`, see RTL below): bit-exact against the golden model
+(`fpga/cores/actor/ref/`) on 32 co-sim cases, with negative controls, and it fits the EP4CE15 at
+96 MHz on its own. Not yet wired into the lean core. Where this doc and `actor_ref.h` differ in
+detail, the header is the definition.
 
 One engine does three jobs for up to **128 actors**, every frame, with **no release**:
 
@@ -73,7 +74,11 @@ value the game wrote to `$2101` (so the engine knows each size in pixels), and G
 ## A frame
 
 1. The 65816's logic updates the table, then writes **GO**.
-2. The engine copies the table (about 21 µs), so the 65816 can start editing it for the next frame.
+2. The engine loads the table: every slot, plus each active actor's descriptor header from the
+   second bus. Then it sets TAKEN, and the 65816 can start editing the table for the next frame.
+   That's about **85 µs** for 128 actors (measured), not the 21 µs a straight copy would take. The
+   RTL keeps no copy of the table, which saves 2 M9K. Keeping a copy is the alternative if 85 µs is
+   too long to wait.
 3. **Draw:** sort, count lines, choose who is left out, write the OAM image, set OAM READY. About
    **0.3 ms** worst case. GO by about line 215 and the picture shows this frame's positions.
 4. **Collide:** the sweep below. Results land in the other results buffer, then RESULTS READY.
@@ -91,7 +96,9 @@ value the game wrote to `$2101` (so the engine knows each size in pixels), and G
   feet, tall and short actors standing on the same line sort as level;
 - ties to the lower slot index, every frame, so side-by-side actors never swap.
 
-A radix sort over 128 entries: about 1,000 clocks, no comparisons.
+The RTL ranks rather than sorts: for each actor it counts the actors that go in front of it, one
+comparison per clock. That's n² clocks (16,384 for 128 actors, 0.17 ms). It's smaller than a radix
+sort's buckets and fits inside the draw time measured below.
 
 **Count lines.** For each drawn actor, add 1 sprite and its width / 8 slivers to every screen line
 it covers. The counter has to match the PPU exactly:
@@ -142,7 +149,7 @@ The built collider tests pairs one at a time and fetches both masks' rows for ev
 large actors that doesn't fit in a frame, because the masks are on the 8-bit second bus (5 clocks a
 byte, about 19 MB/s). The sweep reads **every mask byte once**:
 
-1. Sort the colliding actors by the top of their mask box, in world y (radix sort, as above).
+1. Sort the colliding actors by the top of their mask box, in world y (ranked, as above).
 2. Walk world y top-down, skipping empty spans. On each line, the active set is every actor whose
    mask covers it. Fetch each active actor's row for this line into a row buffer, prefetching the
    next line's rows while this line is tested.
@@ -162,36 +169,65 @@ status byte (PINNED OVERLOAD, a late GO), and the frame number the results belon
 
 Time per frame, at 96 MHz:
 
-| Scene | Draw | Collide |
-|---|---|---|
-| 128 actors, 16×16, scattered | under 0.1 ms | **0.22 ms** (4 KB of masks) |
-| 128 actors, 64×64, scattered | about 0.2 ms | **3.42 ms**, limited by reading 64 KB from the second bus |
-| 128 actors, 64×64, piled on the same 64 lines | about 0.3 ms | **5.36 ms** (512,925 pair tests) |
+| Scene | Draw (RTL) | Collide (RTL) | Collide (model's count) |
+|---|---|---|---|
+| 128 actors, 16×16, scattered | **0.30 ms** | **0.70 ms** | 0.22 ms (4 KB of masks) |
+| 128 actors, 64×64, scattered | **0.31 ms** | **5.76 ms** | 3.42 ms (64 KB from the second bus) |
+| 128 actors, 64×64, piled on the same 64 lines | **0.47 ms** | **7.50 ms** | 5.36 ms (512,925 pair tests) |
 
-The collide figures are counted by the model's sweep (`actor_test.c` prints them), at one pair
-test per clock and 5 clocks per second-bus byte, with ring-shaped masks so hits come late or never.
-The draw figures are still estimates.
+The RTL figures are clocks counted in the co-sim (`run-cosim.sh cost`). Draw runs from GO to OAM
+done and includes the 85 µs load. Collide runs from there to RESULTS READY. The bus model averages
+about 7 clocks per byte. Ring-shaped masks make hits come late or never.
 
-While the SD card loads assets it can take up to 63% of the second bus, which can stretch the large
-cases to about 10 ms. That's still inside a frame, and the draw half is unaffected.
+The model's count is the floor it assumed: 5 clocks per byte and no overhead. The RTL is slower
+than that for two reasons:
+
+- the second bus takes about 7 clocks per byte in practice;
+- the fetch engine spends about 10 clocks per actor per row on top of its bytes (choosing the next
+  actor, reading its store, retiring, writing the row).
+
+That overhead dominates small actors, so 16×16 costs three times the model's count. Pipelining the
+fetch engine's per-actor steps is the obvious next speed-up if it's needed. Each hit also stops the
+pair tester for about 20 clocks, which adds about 0.4 ms to the 128-actor pile, where every pair hits.
+
+While the SD card loads assets it can take up to 63% of the second bus. That could stretch the 64×64
+cases toward 13 ms, still inside a frame, and the draw half is unaffected. The design point stays
+around 1 ms.
 
 The max-size case is a timing bound, not a usable scene: a 64-wide sprite is 8 slivers, so **only 4
 fit on a line**, about 14 fit on the whole screen at once, and sprite VRAM holds only 8 different
 64×64 graphics. The design point is 16×16 to 16×32 actors.
 
-**Logic (estimate):** about 3,000–4,500 LE and about 18–20 M9K: the table and its copy, the row
-buffers, the pair-hit bits, the line table, sort storage, two OAM images, two result buffers and
-the stamps. The core is 5,356 LE today, so about 60% with this. My collider estimate came in at half
-the real figure, so treat these as floors. It fits the Cyclone IV; it doesn't fit the Spartan-3
-target, so it stays an optional add-on.
+**Logic (measured, standalone fit on the EP4CE15):** **4,117 LE** (27%), 2,141 registers, **24
+M9K** (of 56), no multipliers. Timing closes at 96 MHz with 0.84 ns to spare. That's inside the LE
+estimate (3,000–4,500) but over the 18–20 M9K estimate. Where the 24 go:
+
+| Blocks | M9K |
+|---|---|
+| Table, two byte banks | 2 |
+| Draw store (2) and the two list RAMs (eligible/collider, order) | 4 |
+| Collision stores (pair side 1, fetch side 2) | 3 |
+| Stamps | 1 |
+| Line differences | 1 |
+| Row buffer | 2 |
+| Pair bits | 2 |
+| Active list | 1 |
+| OAM ×2 | 2 |
+| Results ×2 | 4 |
+| Two pipeline delay lines in the pair tester, which Quartus moved into block RAM (a synthesis setting keeps them in registers instead) | 2 |
+
+With the core's 5,356 LE that's about 62% of the part. It fits the Cyclone IV. It doesn't fit the
+Spartan-3 target, so it stays an optional add-on.
 
 ## Gate (T14)
 
 - **Offline:**
   - a C golden model of the whole engine: sort, line counts, the leave-out choice with stamps
     over a run of frames, the OAM image, and the sweep's contacts. **Done**, see below;
-  - a bit-exact co-sim with negative controls, plus the collider's 28 scenes against the sweep;
-  - a standalone fit at 96 MHz.
+  - a bit-exact co-sim with negative controls. **Done**, see RTL below. The model's pairwise
+    collision already equals the built collider's golden model on 370 scenes, so the RTL inherits
+    that check;
+  - a standalone fit at 96 MHz. **Done**: 4,117 LE, 24 M9K, +0.84 ns.
 - **On the cart:** a top-down scene with 48 actors walking through each other and bunching on the
   same lines, plus HUD sprites.
   - The ROM compares OAM images and contacts against the model's for recorded frames.
@@ -241,3 +277,65 @@ header. **The RTL has the same hazard**, so it must not fetch rows for inactive 
 
 Still open, for the cart: whether off-screen slivers count (`HX_AE_OPT_ONSCREEN_SLIVERS`
 switches the rule), the OAM y offset of one line, and the hide position.
+
+## RTL: `fpga/cores/actor/`
+
+| | |
+|---|---|
+| `hx_actor.v` | The engine: load, rank, line differences, leave-out, stamps, OAM, results header, and the double-buffered OAM and results with the SNES-side read ports |
+| `hx_ae_sweep.v` | Collision: the scanline sweep, as two engines one row apart |
+| `hx_ae_ram.v` | The block RAMs (simple dual port, and true dual port for the results) |
+| `tb/gen_vectors.c`, `tb/hx_actor_tb.v`, `tb/run-cosim.sh` | Co-sim against `actor_ref.c`: **32 cases bit-exact** |
+| `tb/run-negative.sh` | **46 broken copies of the RTL**, each of which must fail the co-sim |
+| `synth/run-synth.ps1` | The standalone fit |
+
+**How it works.**
+
+- **Line counts** are a difference list: a sprite adds its counts on its first row and takes them
+  off after its last. A sprite that wraps past row 255 counts from row 0. The walk down the rows
+  keeps a running sum. Leaving an actor out takes it off the current row and undoes its entries
+  further down, so the 224 rows are never recounted.
+- **The sweep** is two engines one row apart:
+  - The fetcher builds row L+1's active list, in slot order: it merges the survivors of row L with
+    the actors whose box starts on L+1, and reads each one's mask row from the second bus.
+  - Meanwhile the pair tester checks row L, one pair per clock through a 6-stage pipeline.
+  - Because the list is in slot order and the rows go top-down, hits come out in exactly the model's
+    (cy, a, b) order, with no sorting afterwards.
+  - A row with only one actor fetches nothing.
+  - A hit stops the tester: it drops the pipeline, records the hit, and reissues the pairs after it.
+    So a record never races a read.
+
+**What the co-sim covers.** The scenes follow `actor_test.c`:
+
+- sorting;
+- the camera, every screen edge on each side of the line, and the row wrap, with both sliver
+  rules;
+- fair rotation with 5 and 7 actors for 4 places;
+- flicker groups, pinned groups and pinned overload;
+- the stamp clamp: the counter starts 16 short of wrapping, so an unclamped stamp would wrap and
+  look "just left out" by the third frame;
+- three walker runs;
+- a chaos run with every byte random, including OBSEL and the options, and frames that wrap the
+  end of the bus;
+- 20 random collision scenes;
+- the overflowing pile.
+
+The bench also checks the interfaces:
+
+- **The second bus:** it fills everything a scene didn't write with random bytes, gives each
+  request random latency, and checks that the request is held until acknowledged.
+- **The registers:** it checks that the registers are latched at GO, that a GO while busy is
+  ignored, and that TAKEN comes before the OAM.
+- **No tearing:** it reads OAM and the results throughout every run, and requires them to be
+  exactly what the SNES side was last shown. Now and then it skips the latch after a run (a missed
+  vblank), so the next run has to overwrite the newest image and fall back to the shown one.
+
+**Left for integration into the lean core** (`main.v`):
+
+- a SNES window onto the table;
+- registers for GO, CLEAR, the camera, OBSEL and the options, and status reads for TAKEN and the two
+  ready flags;
+- windows the NMI's DMA and the 65816 can read the OAM image and the results through, with the
+  latches tied to vblank and to a results read;
+- a client port on `hx_sram2`'s arbiter, with the same handshake as the mixer's;
+- then the cart gate above.

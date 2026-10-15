@@ -20,6 +20,8 @@ output_files/
 fpga/cores/*/tb/vec/
 fpga/cores/*/tb/*_sim
 fpga/cores/*/tb/mut.v
+fpga/cores/*/tb/vcost/
+fpga/cores/*/tb/mutant*/
 
 # Host tools and objects
 *.exe
