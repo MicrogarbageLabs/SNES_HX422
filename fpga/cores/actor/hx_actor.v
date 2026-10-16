@@ -113,14 +113,14 @@ endfunction
 localparam [5:0]
   S_IDLE = 6'd0,  S_CLR  = 6'd1,  S_LT   = 6'd2,  S_LD   = 6'd3,  S_LC1  = 6'd4,
   S_LC2  = 6'd5,  S_LC3  = 6'd6,  S_LW1  = 6'd7,  S_LW2  = 6'd8,  S_LNX  = 6'd9,
-  S_RK0  = 6'd10, S_RK1  = 6'd11, S_RKQ  = 6'd12, S_RKW  = 6'd13, S_DC   = 6'd14,
+  S_XC   = 6'd10, S_X0   = 6'd11, S_X1   = 6'd12, S_X2   = 6'd13, S_DC   = 6'd14,
   S_DB0  = 6'd15, S_DB1  = 6'd16, S_DB2  = 6'd17, S_DBA  = 6'd18, S_DBB  = 6'd19,
   S_DBN  = 6'd20, S_RMWR = 6'd21, S_RMWW = 6'd22, S_DW0  = 6'd23, S_DW1  = 6'd24,
   S_DWC  = 6'd25, S_SC   = 6'd26, S_SCE  = 6'd27, S_R1A  = 6'd28, S_R1B  = 6'd29,
   S_RG0  = 6'd30, S_RG1  = 6'd31, S_RG2  = 6'd32, S_RDO  = 6'd33, S_RA   = 6'd34,
   S_RB   = 6'd35, S_RN   = 6'd36, S_ST0  = 6'd37, S_ST1  = 6'd38, S_OB0  = 6'd39,
   S_OB1  = 6'd40, S_OB2  = 6'd41, S_OBW  = 6'd42, S_SWGO = 6'd43, S_SWW  = 6'd44,
-  S_HD   = 6'd45, S_HDE  = 6'd46, S_ST2  = 6'd47, S_CP   = 6'd48;
+  S_HD   = 6'd45, S_HDE  = 6'd46, S_ST2  = 6'd47, S_CP   = 6'd48, S_XP   = 6'd49;
 
 reg [5:0] state, rmw_ret;
 assign busy = (state != S_IDLE);
@@ -214,14 +214,15 @@ reg  [7:0]  el_ra;
 wire [24:0] el_q;
 hx_ae_sdp #(.W(25), .AW(8)) u_el (.clk(clk), .we(el_we), .wa(el_wa), .wd(el_wd), .ra(el_ra), .rd(el_q));
 
-// ---- order: [0..127] draw order {slot, -}, [128..255] colliders by box top {slot, y} ----
+// ---- order: [0..127] draw order, [128..255] colliders by box top: {key 17:16, slot, key 15:0}
+// (the sort's middle pass uses the half not yet written, so it carries the whole key) ----
 reg         od_we;
 reg  [7:0]  od_wa;
-reg  [22:0] od_wd;
+reg  [24:0] od_wd;
 reg  [7:0]  od_ra;
-wire [22:0] od_q;
+wire [24:0] od_q;
 wire [6:0]  sw_co_ra;
-hx_ae_sdp #(.W(23), .AW(8)) u_od (.clk(clk), .we(od_we), .wa(od_wa), .wd(od_wd), .ra(od_ra), .rd(od_q));
+hx_ae_sdp #(.W(25), .AW(8)) u_od (.clk(clk), .we(od_we), .wa(od_wa), .wd(od_wd), .ra(od_ra), .rd(od_q));
 
 // ---- leave-out stamps ----------------------------------------------------------------
 reg         st_we;
@@ -271,7 +272,7 @@ wire [6:0]  sw_pp_ra, sw_pf_ra;
 hx_ae_sweep u_sweep (
   .clk(clk), .rst(rst), .start(sw_start), .n_c(n_c),
   .done(sw_done), .listed(sw_listed), .overflow(sw_ovf),
-  .co_ra(sw_co_ra), .co_rd(od_q),
+  .co_ra(sw_co_ra), .co_rd(od_q[22:0]),
   .pp_ra(sw_pp_ra), .pp_rd(pp_q), .pf_ra(sw_pf_ra), .pf_rd(pf_q),
   .res_we(sw_res_we), .res_a(sw_res_a), .res_wd(sw_res_d), .res_rd(res_qa),
   .b2_req(sw_b2_req), .b2_addr(sw_b2_addr), .b2_ack(b2_ack), .b2_rdata(b2_rdata)
@@ -310,16 +311,34 @@ wire [11:0] dsl_in = dl_q[11:0];
 wire [8:0]  dsp_out = rmw_sub ? dsp_in - 9'd1 : dsp_in + 9'd1;
 wire [11:0] dsl_out = rmw_sub ? dsl_in - {8'd0, esl} : dsl_in + {8'd0, esl};
 
-// rank
+// sort: stable radix, two passes of 9 bits through 512 bucket counts. Each pass clears
+// the counts, counts the digits, turns them into start positions, then scatters. Ties
+// keep list (slot) order, as the rank sort before it did.
+//   draw (rk_m 0):      el[0] -> od[1] -> od[0], key descending
+//   colliders (rk_m 1): el[1] -> el[0] -> od[1], box y ascending, signed
 reg         rk_m;              // 0: draw order, 1: colliders by box top
-reg  [6:0]  rk_si;
-reg  [17:0] rk_ki;
-reg         rv1, rv2, rb2;
-reg  [7:0]  rq1, rcnt;
+reg         xp;                // pass: 0 low digit, 1 high
+reg         xs;                // 0 counting, 1 scattering
+reg  [9:0]  xb;                // bucket (clear, prefix)
+reg  [7:0]  xe;                // element
+reg  [7:0]  xsum;
+reg  [8:0]  xd;
+reg  [6:0]  xslot;
+reg  [17:0] xkey;
 wire [7:0]  rk_n = rk_m ? n_c : n_e;
-wire [17:0] kq = el_q[17:0];
-wire        rk_lt = rk_m ? ($signed(kq[15:0]) < $signed(rk_ki[15:0])) : (kq > rk_ki);
-wire        rk_before = rk_lt | ((kq == rk_ki) & (rq1 < p));
+wire        x_src_od = ~rk_m & xp;
+wire        x_dst_od = ~(rk_m & ~xp);
+wire        x_dst_b  = ~(rk_m ^ xp);
+wire [6:0]  xq_slot = x_src_od ? od_q[22:16] : el_q[24:18];
+wire [17:0] xq_key  = x_src_od ? {od_q[24:23], od_q[15:0]} : el_q[17:0];
+wire [17:0] xq_skey = rk_m ? {2'b00, xq_key[15:0] ^ 16'h8000} : ~xq_key;
+wire [8:0]  xq_dig  = xp ? xq_skey[17:9] : xq_skey[8:0];
+reg         bk_we;
+reg  [8:0]  bk_wa;
+reg  [7:0]  bk_wd;
+wire [8:0]  bk_ra = (state == S_XP) ? xb[8:0] : xq_dig;
+wire [7:0]  bk_q;
+hx_ae_sdp #(.W(8), .AW(9)) u_bk (.clk(clk), .we(bk_we), .wa(bk_wa), .wd(bk_wd), .ra(bk_ra), .rd(bk_q));
 
 // scan
 reg         sv1, sv2, sv3;
@@ -357,8 +376,7 @@ always @* begin
   endcase
   st_ra = (state == S_SC) ? od_q[22:16] : i;
   case (state)
-    S_RK0:   el_ra = {rk_m, p[6:0]};
-    S_RKQ:   el_ra = {rk_m, q[6:0]};
+    S_X0:    el_ra = {rk_m & ~xp, xe[6:0]};
     S_DB0:   el_ra = {1'b0, q[6:0]};
     S_RG0:   el_ra = {1'b0, gq[6:0]};
     default: el_ra = {1'b0, q[6:0]};
@@ -367,6 +385,7 @@ always @* begin
     S_SC:    od_ra = {1'b0, sp[6:0]};
     S_OB0:   od_ra = {1'b0, p[6:0]};
     S_SWW:   od_ra = {1'b1, sw_co_ra};
+    S_X0:    od_ra = {1'b1, xe[6:0]};
     default: od_ra = {1'b0, p[6:0]};
   endcase
   dl_ra = (state == S_RMWR) ? rmw_a : L;
@@ -377,6 +396,7 @@ always @(posedge clk) begin
   drw_we   <= 1'b0;
   el_we    <= 1'b0;
   od_we    <= 1'b0;
+  bk_we    <= 1'b0;
   st_we    <= 1'b0;
   dl_we    <= 1'b0;
   om_we    <= 1'b0;
@@ -523,8 +543,9 @@ always @(posedge clk) begin
     S_LNX: begin
       if (i == 7'd127) begin
         rk_m  <= 1'b0;
-        p     <= 8'd0;
-        state <= S_RK0;
+        xp    <= 1'b0;
+        xb    <= 10'd0;
+        state <= S_XC;
       end else begin
         i <= i + 7'd1;
         k <= 4'd0;
@@ -532,35 +553,44 @@ always @(posedge clk) begin
       end
     end
 
-    // ------------------------------------------------------------------ rank
-    S_RK0: if (p == rk_n) begin
-             if (rk_m) state <= S_SWGO;
-             else begin q <= 8'd0; state <= S_DC; end
-           end else state <= S_RK1;
-    S_RK1: begin
-      rk_si <= el_q[24:18];
-      rk_ki <= el_q[17:0];
-      q     <= 8'd0;
-      rcnt  <= 8'd0;
-      rv1   <= 1'b0;
-      rv2   <= 1'b0;
-      state <= S_RKQ;
+    // ------------------------------------------------------------------ sort
+    S_XC: if (rk_n == 8'd0) begin                // nothing to sort
+            if (rk_m) state <= S_SWGO;
+            else begin q <= 8'd0; state <= S_DC; end
+          end else begin
+            bk_we <= 1'b1; bk_wa <= xb[8:0]; bk_wd <= 8'd0;
+            xb <= xb + 10'd1;
+            if (xb == 10'd511) begin xe <= 8'd0; xs <= 1'b0; state <= S_X0; end
+          end
+    S_X0: if (xe == rk_n) begin
+            if (!xs) begin xb <= 10'd0; xsum <= 8'd0; state <= S_XP; end
+            else if (!xp) begin xp <= 1'b1; xb <= 10'd0; state <= S_XC; end
+            else if (rk_m) state <= S_SWGO;
+            else begin q <= 8'd0; state <= S_DC; end
+          end else state <= S_X1;
+    S_X1: begin                                  // the element is here; read its bucket
+      xd <= xq_dig; xslot <= xq_slot; xkey <= xq_key;
+      state <= S_X2;
     end
-    S_RKQ: begin
-      rv1 <= (q != rk_n);
-      rq1 <= q;
-      if (q != rk_n) q <= q + 8'd1;
-      rv2 <= rv1;
-      rb2 <= rk_before;
-      if (rv2 && rb2) rcnt <= rcnt + 8'd1;
-      if (q == rk_n && !rv1 && !rv2) state <= S_RKW;
+    S_X2: begin
+      bk_we <= 1'b1; bk_wa <= xd; bk_wd <= bk_q + 8'd1;
+      if (xs) begin
+        if (x_dst_od) begin
+          od_we <= 1'b1; od_wa <= {x_dst_b, bk_q[6:0]}; od_wd <= {xkey[17:16], xslot, xkey[15:0]};
+        end else begin
+          el_we <= 1'b1; el_wa <= {x_dst_b, bk_q[6:0]}; el_wd <= {xslot, xkey};
+        end
+      end
+      xe <= xe + 8'd1;
+      state <= S_X0;
     end
-    S_RKW: begin
-      od_we <= 1'b1;
-      od_wa <= {rk_m, rcnt[6:0]};
-      od_wd <= {rk_si, rk_ki[15:0]};
-      p     <= p + 8'd1;
-      state <= S_RK0;
+    S_XP: begin                                  // counts -> start positions, a bucket a clock
+      if (xb != 10'd0) begin
+        bk_we <= 1'b1; bk_wa <= xb[8:0] - 9'd1; bk_wd <= xsum;
+        xsum  <= xsum + bk_q;
+      end
+      xb <= xb + 10'd1;
+      if (xb == 10'd512) begin xe <= 8'd0; xs <= 1'b1; state <= S_X0; end
     end
 
     // -------------------------------------------------------- line differences
@@ -717,8 +747,9 @@ always @(posedge clk) begin
              oam_new  <= oam_wb;
              oam_done <= 1'b1;
              rk_m     <= 1'b1;
-             p        <= 8'd0;
-             state    <= S_RK0;
+             xp       <= 1'b0;
+             xb       <= 10'd0;
+             state    <= S_XC;
            end
     S_OB1: begin ob_slot <= od_q[22:16]; state <= S_OB2; end
     S_OB2: begin

@@ -61,11 +61,20 @@ A=hx_actor.v
 S=hx_ae_sweep.v
 # ---- draw: sort --------------------------------------------------------------
 sec=sort
-mutant $A "sorted higher on screen first"     's/: (kq > rk_ki);/: (kq < rk_ki);/'
-mutant $A "ties to the higher slot"            's/((kq == rk_ki) \& (rq1 < p))/((kq == rk_ki) \& (rq1 > p))/'
+mutant $A "sorted higher on screen first"     's/: ~xq_key;/: xq_key;/'
+mutant $A "high digit sorted first"           's/xp ? xq_skey\[17:9\] : xq_skey\[8:0\]/xp ? xq_skey[8:0] : xq_skey[17:9]/'
 mutant $A "draw group ignored"                 's/el_wd <= {i, tfl\[1:0\], gy ^ 16.h8000};/el_wd <= {i, 2'"'"'b00, gy ^ 16'"'"'h8000};/'
 mutant $A "sorted by sprite top, not feet"     's/el_wd <= {i, tfl\[1:0\], gy ^ 16.h8000};/el_wd <= {i, tfl[1:0], sy ^ 16'"'"'h8000};/'
-mutant $A "colliders sorted unsigned"          's/\$signed(kq\[15:0\]) < \$signed(rk_ki\[15:0\])/kq[15:0] < rk_ki[15:0]/'
+mutant $A "colliders sorted unsigned"          's/{2.b00, xq_key\[15:0\] ^ 16.h8000}/{2'"'"'b00, xq_key[15:0]}/'
+mutant $A "one pass only"                      's/else if (!xp) begin xp <= 1.b1;/else if (1'"'"'b0) begin xp <= 1'"'"'b1;/'
+mutant $A "counts not cleared for pass two"    's/begin xp <= 1.b1; xb <= 10.d0; state <= S_XC; end/begin xp <= 1'"'"'b1; xe <= 8'"'"'d0; xs <= 1'"'"'b0; state <= S_X0; end/'
+# ("clear stops a bucket short" is an equivalent mutant: bucket 511's count is never read,
+#  since its start is the sum of buckets 0-510 and nothing follows it.)
+mutant $A "pass two skips clearing bucket 0"    's/begin xp <= 1.b1; xb <= 10.d0; state <= S_XC; end/begin xp <= 1'"'"'b1; xb <= 10'"'"'d1; state <= S_XC; end/'
+mutant $A "start positions inclusive"          's/bk_wd <= xsum;/bk_wd <= xsum + bk_q;/'
+mutant $A "last bucket never given a start"    's/if (xb == 10.d512) begin xe/if (xb == 10'"'"'d511) begin xe/'
+mutant $A "scatter reuses a position"          's/bk_wd <= bk_q + 8.d1;/bk_wd <= bk_q + {7'"'"'d0, ~xs};/'
+mutant $A "middle pass drops the key top"      's/od_wd <= {xkey\[17:16\], xslot/od_wd <= {2'"'"'b00, xslot/'
 # ---- draw: placement ----------------------------------------------------------
 sec=placement
 mutant $A "camera applied to screen-fixed"     's/gx <= tx - (tfl\[4\] ? 16.d0 : cx_l);/gx <= tx - cx_l;/'

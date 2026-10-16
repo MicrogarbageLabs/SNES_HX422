@@ -65,7 +65,7 @@ initial if ($test$plusargs("prof")) prof = 1;
 function integer pcat(input [5:0] s, input rkm);
   if (s == 6'd48)                    pcat = 1;   // copy
   else if (s >= 6'd2 && s <= 6'd9)   pcat = 2;   // load
-  else if (s >= 6'd10 && s <= 6'd13) pcat = rkm ? 10 : 3;   // rank: draw, colliders
+  else if ((s >= 6'd10 && s <= 6'd13) || s == 6'd49) pcat = rkm ? 10 : 3;   // sort: draw, colliders
   else if (s >= 6'd14 && s <= 6'd20) pcat = 4;   // line counts
   else if (s >= 6'd23 && s <= 6'd25) pcat = 5;   // line walk
   else if (s == 6'd26 || s == 6'd27) pcat = 6;   // candidate scan

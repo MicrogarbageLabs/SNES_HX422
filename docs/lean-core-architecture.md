@@ -230,7 +230,7 @@ DONE             65816 leaves the spin; next frame's logic reads collision/metat
   | Collider | 3 | measured |
   | Metatile fetcher | 2 | estimate |
   | Queue-filler segment chains | 1 | estimate |
-  | Actor engine ([actor-engine.md](actor-engine.md)), replacing the collider's 3 above and the scratch below (its table) | 23 | measured, rev 0.34 |
+  | Actor engine ([actor-engine.md](actor-engine.md)), replacing the collider's 3 above and the scratch below (its table) | 24 | measured, rev 0.34 + radix sort |
   | Math unit ([math-unit.md](math-unit.md)) | 0 | CORDIC needs no table |
   | Image scaler, optional ([scaler.md](scaler.md)) | 1 | estimate |
   | BRAM scratch, `$3400–$3BFF`, shared by the 65816 and the engines | 0 | the actor table since rev 0.34, counted above |

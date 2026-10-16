@@ -116,9 +116,11 @@ second bus as one more client of `hx_sram2`, below the staging copier.
   feet, tall and short actors standing on the same line sort as level;
 - ties to the lower slot index, every frame, so side-by-side actors never swap.
 
-The RTL ranks rather than sorts: for each actor it counts the actors that go in front of it, one
-comparison per clock. That's n² clocks (16,384 for 128 actors, 0.17 ms). It's smaller than a radix
-sort's buckets and fits inside the draw time measured below.
+The RTL uses a stable radix sort: two passes of 9 bits over 512 buckets in one M9K. Each pass
+clears the buckets, counts the digits, turns the counts into start positions, then scatters the
+list into the other list RAM. The draw key is inverted, so a pass is ascending and still puts
+larger keys first; ties keep slot order because each pass is stable. It costs 3,590 clocks for 128
+actors (0.04 ms), whatever the order. The n² rank sort it replaced cost 17,153 clocks (0.18 ms).
 
 **Count lines.** For each drawn actor, add 1 sprite and its width / 8 slivers to every screen line
 it covers. The counter has to match the PPU exactly:
@@ -169,7 +171,7 @@ The built collider tests pairs one at a time and fetches both masks' rows for ev
 large actors that doesn't fit in a frame, because the masks are on the 8-bit second bus (5 clocks a
 byte, about 19 MB/s). The sweep reads **every mask byte once**:
 
-1. Sort the colliding actors by the top of their mask box, in world y (ranked, as above).
+1. Sort the colliding actors by the top of their mask box, in signed world y (the same radix sort).
 2. Walk world y top-down, skipping empty spans. On each line, the active set is every actor whose
    mask covers it. Fetch each active actor's row for this line into a row buffer, prefetching the
    next line's rows while this line is tested.
@@ -219,18 +221,18 @@ around 1 ms.
 | Phase | 16×16 scattered | 64×64 scattered | 64×64 piled | 32 large + 96 small, piled |
 |---|---:|---:|---:|---:|
 | Copy, load | 9,241 | 9,241 | 9,241 | 9,241 |
-| Sort by bottom edge (n²) | 17,153 | 17,153 | 17,153 | 17,153 |
+| Sort by bottom edge (radix) | 3,590 | 3,590 | 3,590 | 3,590 |
 | Line counts, walk, scan, leave-outs, stamps, OAM | 3,488 | 4,634 | 19,363 | 21,222 |
-| Collider sort (n²) | 17,153 | 17,153 | 17,153 | 17,153 |
-| Sweep: fetch only / both / pairs only | 19,116 / 28,949 / 1 | 247,548 / 286,702 / 0 | 2,791 / 531,014 / 168,746 | 60,687 / 108,741 / 179,228 |
-| **Total** | **1.01 ms** | **6.08 ms** | **7.99 ms** | **4.32 ms** |
+| Collider sort (radix) | 3,590 | 3,590 | 3,590 | 3,590 |
+| Sweep: fetch only / both / pairs only | 19,261 / 28,942 / 1 | 246,592 / 286,753 / 0 | 2,778 / 530,591 / 169,142 | 60,417 / 108,617 / 179,338 |
+| **Total** | **0.73 ms** | **5.79 ms** | **7.70 ms** | **4.03 ms** |
 
-The two sorts are 0.36 ms whatever the scene. Scattered large actors wait on the second bus; piled
+The two sorts are 0.07 ms whatever the scene (0.36 ms with the n² rank sort they replaced). Scattered large actors wait on the second bus; piled
 ones on the pair tester, where each new hit costs about 13 clocks (the pipeline flush, the hit bit,
 the contact record, and two read-modify-writes of the touched bytes). The same mixed pile with
-half-size masks, which is the collision work of 2×2-pixel masks, measured 2.80 ms.
+half-size masks, which is the collision work of 2×2-pixel masks, measures 2.51 ms.
 
-**Next (decided 2026-10-16):** a bucket sort for both sorts, then 2×2-pixel collision masks. Estimated
+**Next (decided 2026-10-16):** a radix sort for both sorts (**done**), then 2×2-pixel collision masks. Estimated
 worst case about 2 ms for 128 large actors scattered, under 1 ms for a real scene. Piles of every
 actor on the same lines are out of scope (2.4–4 ms, still inside a frame); no hit queue.
 
@@ -247,6 +249,7 @@ estimate (3,000–4,500) but over the 18–20 M9K estimate. Where the 26 go:
 | Table, two byte banks | 2 |
 | The engine's copy of the table (so TAKEN comes after 10.7 µs, not 85) | 2 |
 | Draw store (2) and the two list RAMs (eligible/collider, order) | 4 |
+| Radix-sort bucket counts (added after this fit) | 1 |
 | Collision stores (pair side 1, fetch side 2) | 3 |
 | Stamps | 1 |
 | Line differences | 1 |
@@ -394,7 +397,8 @@ is still set) and the engine granted over an access in flight (under random traf
 access only costs time, so the bench now fails any access that restarts before its last clock).
 
 **Fit** (rev 0.34, the whole lean core): **9,904 LE (64%), 4,949 registers, 47 of 56 M9K, worst
-setup slack +1.147 ns at 96 MHz.** The core alone was 5,356 LE and 24 M9K. The first fit was
+setup slack +1.147 ns at 96 MHz.** With the radix sort: **9,987 LE (65%), 4,995 registers, 48 of
+56 M9K (the bucket counts), worst setup slack +1.094 ns** (on the mixer, not the engine). The core alone was 5,356 LE and 24 M9K. The first fit was
 15,542 LE and did not fit: the lean project's aggressive-performance mode built three small RAMs
 (`u_drw`, `u_st`, the sweep's `u_ls`) from about 10,000 LE of logic. `hx_ae_ram.v` now forces
 M9K with `ramstyle`.
