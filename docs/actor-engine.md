@@ -1,9 +1,9 @@
 # HX-422 actor engine (T14)
 
-Status: **RTL built** (`fpga/cores/actor/`, see RTL below): bit-exact against the golden model
-(`fpga/cores/actor/ref/`) on 32 co-sim cases, with negative controls, and it fits the EP4CE15 at
-96 MHz on its own. Not yet wired into the lean core. Where this doc and `actor_ref.h` differ in
-detail, the header is the definition.
+Status: **RTL built and in the lean core** (rev 0.34; `fpga/cores/actor/`, see RTL below):
+bit-exact against the golden model (`fpga/cores/actor/ref/`) on 32 co-sim cases, with negative
+controls, and replayed through the SNES windows with the real second-bus arbiter. Not yet tested on
+the cart. Where this doc and `actor_ref.h` differ in detail, the header is the definition.
 
 One engine does three jobs for up to **128 actors**, every frame, with **no release**:
 
@@ -68,8 +68,27 @@ separate frames, and the 65816 points `frame` at the matching one. No flip logic
 | 7 | reserved |
 | 8… | `h × stride` mask bytes, MSB-first, as now |
 
-**Engine registers** written once per scene or per frame: the camera (cam_x, cam_y), the OBSEL
-value the game wrote to `$2101` (so the engine knows each size in pixels), and GO.
+**On the SNES bus** (core rev 0.34, `fpga/hx422_lean/hx_ae_if.v`; defines in `snes/hxrt/hx422.h`).
+Everything is in the system banks (A22 = 0: `$00-$3F`, `$80-$BF`), fast (3.58 MHz) and outside
+PSRAM:
+
+| Address | | |
+|---|---|---|
+| `$3400-$3BFF` | R/W | the actor table, slot s at +16·s. Not between GO and TAKEN |
+| `$32:6000-621F` | R | the OAM image as at the last LATCH OAM: GP-DMA it to `$2104` (also at `$B2`) |
+| `$32:6800-6E87` | R | the results (1,672 bytes) as at the last LATCH RESULTS (also at `$B2`) |
+| `$3C20` | W | command, any bits at once: bit 0 GO (ignored while busy), bit 1 CLEAR (idle only; wins over GO), bit 2 LATCH OAM, bit 3 LATCH RESULTS |
+| `$3C20` | R | status: bit 0 BUSY, bit 1 TAKEN, bit 2 OAM READY, bit 3 RESULTS READY. The two ready bits belong to the last GO: cleared when it's taken, set as each half finishes |
+| `$3C21` | R/W | options: bit 0 count on-screen slivers only |
+| `$3C22` | R/W | OBSEL: the value the game wrote to `$2101`, so the engine knows each size in pixels |
+| `$3C24-$3C27` | R/W | camera x, y (signed, low byte first) |
+| `$3C28-$3C29` | R/W | the leave-out counter CLEAR loads |
+| `$3C2A-$3C2B` | R | frames run since CLEAR |
+
+The camera, OBSEL and options are taken at GO, so the next frame's can be written straight after.
+The latches are explicit writes because the lean core can't see vblank: the NMI writes LATCH OAM
+just before its DMA, and the game writes LATCH RESULTS before reading them. The engine reads the
+second bus as one more client of `hx_sram2`, below the staging copier.
 
 ## A frame
 
@@ -194,6 +213,26 @@ pair tester for about 20 clocks, which adds about 0.4 ms to the 128-actor pile, 
 While the SD card loads assets it can take up to 63% of the second bus. That could stretch the 64×64
 cases toward 13 ms, still inside a frame, and the draw half is unaffected. The design point stays
 around 1 ms.
+
+**Where the time goes** (`hx_actor_tb.v +prof`, clocks; the sweep's fetcher and pair tester overlap):
+
+| Phase | 16×16 scattered | 64×64 scattered | 64×64 piled | 32 large + 96 small, piled |
+|---|---:|---:|---:|---:|
+| Copy, load | 9,241 | 9,241 | 9,241 | 9,241 |
+| Sort by bottom edge (n²) | 17,153 | 17,153 | 17,153 | 17,153 |
+| Line counts, walk, scan, leave-outs, stamps, OAM | 3,488 | 4,634 | 19,363 | 21,222 |
+| Collider sort (n²) | 17,153 | 17,153 | 17,153 | 17,153 |
+| Sweep: fetch only / both / pairs only | 19,116 / 28,949 / 1 | 247,548 / 286,702 / 0 | 2,791 / 531,014 / 168,746 | 60,687 / 108,741 / 179,228 |
+| **Total** | **1.01 ms** | **6.08 ms** | **7.99 ms** | **4.32 ms** |
+
+The two sorts are 0.36 ms whatever the scene. Scattered large actors wait on the second bus; piled
+ones on the pair tester, where each new hit costs about 13 clocks (the pipeline flush, the hit bit,
+the contact record, and two read-modify-writes of the touched bytes). The same mixed pile with
+half-size masks, which is the collision work of 2×2-pixel masks, measured 2.80 ms.
+
+**Next (decided 2026-10-16):** a bucket sort for both sorts, then 2×2-pixel collision masks. Estimated
+worst case about 2 ms for 128 large actors scattered, under 1 ms for a real scene. Piles of every
+actor on the same lines are out of scope (2.4–4 ms, still inside a frame); no hit queue.
 
 The max-size case is a timing bound, not a usable scene: a 64-wide sprite is 8 slivers, so **only 4
 fit on a line**, about 14 fit on the whole screen at once, and sprite VRAM holds only 8 different
@@ -333,12 +372,31 @@ The bench also checks the interfaces:
   exactly what the SNES side was last shown. Now and then it skips the latch after a run (a missed
   vblank), so the next run has to overwrite the newest image and fall back to the shown one.
 
-**Left for integration into the lean core** (`main.v`):
+**In the lean core** (rev 0.34): `fpga/hx422_lean/hx_ae_if.v` puts the engine on the SNES bus (the
+map is under The actor table, above), and `hx_sram2` gives it a second-bus port below the staging
+copier. `tools/build-fpga.ps1` copies the engine's three files into the build.
 
-- a SNES window onto the table;
-- registers for GO, CLEAR, the camera, OBSEL and the options, and status reads for TAKEN and the two
-  ready flags;
-- windows the NMI's DMA and the 65816 can read the OAM image and the results through, with the
-  latches tied to vblank and to a results read;
-- a client port on `hx_sram2`'s arbiter, with the same handshake as the mixer's;
-- then the cart gate above.
+`fpga/hx422_lean/tb/hx_ae_if_tb.v` (in `run-tb.sh`) replays co-sim cases 0, 5, 10, 16 and 31
+through the SNES windows: the table written byte by byte, the registers, GO, status polled, then the
+OAM and results windows read back against the golden. It runs with the real `hx_sram2` arbiter and
+the timed SRAM model, with a mixer and a copier asking for the bus at random above the engine. It
+also checks:
+
+- the decode edges;
+- that the table and the registers read back;
+- the status bits around GO;
+- the frame counter;
+- random table writes from the moment TAKEN shows.
+
+14 more mutants cover the SNES side and the new port. Two of them got through the first cut of the
+bench: TAKEN wired as ~BUSY (the bench only waited for TAKEN, so it now has to show while BUSY
+is still set) and the engine granted over an access in flight (under random traffic a restarted
+access only costs time, so the bench now fails any access that restarts before its last clock).
+
+**Fit** (rev 0.34, the whole lean core): **9,904 LE (64%), 4,949 registers, 47 of 56 M9K, worst
+setup slack +1.147 ns at 96 MHz.** The core alone was 5,356 LE and 24 M9K. The first fit was
+15,542 LE and did not fit: the lean project's aggressive-performance mode built three small RAMs
+(`u_drw`, `u_st`, the sweep's `u_ls`) from about 10,000 LE of logic. `hx_ae_ram.v` now forces
+M9K with `ramstyle`.
+
+Next: the cart gate above.

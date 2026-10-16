@@ -29,8 +29,8 @@
 //
 //  Bus 2 (lean-audio): the 512 KB 8-bit SRAM, through hx_sram2.v. The 65816
 //  never sees it (rev 0.27 removed the window); the SD DMA, the ARM's SPI
-//  bursts, the mixer, a self-test and a checksum engine share it. Stock left
-//  these pins undriven.
+//  bursts, the mixer, the staging copier, the actor engine (rev 0.34), a
+//  self-test and a checksum engine share it. Stock left these pins undriven.
 //
 //  Signature: $2800-$2807 (banks $00-$3F/$80-$BF) read
 //      'H' 'X' '4' '2' '2' <rev major> <rev minor> $A5
@@ -102,7 +102,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd33;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd34;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -117,6 +117,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd33;   // 0.9 cycle stealing (failed on har
                                             // 0.31 F1 staging copier: PSRAM -> an 8.5 KB DMA window, read-only
                                             // 0.32 the copier can read Bus 2 ($3C15): the FMV ring moves there
                                             // 0.33 two staging windows ($3C15 bit 1 fills, $3C16 reads): ping-pong
+                                            // 0.34 the actor engine (T14): table $3400, regs $3C20, OAM/results $32:6000
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -523,6 +524,9 @@ wire       SR2_DRIVE;
 wire       MX_REQ, MX_ACK;
 wire [18:0] MX_ADDR;
 wire [7:0] MX_RDATA;
+wire       AE_B2_REQ, AE_B2_ACK;
+wire [18:0] AE_B2_ADDR;
+wire [7:0] AE_B2_RDATA;
 
 hx_sram2 sram2 (
   .clk(CLK2),
@@ -546,6 +550,10 @@ hx_sram2 sram2 (
   .st_addr(STG_B2_ADDR),
   .st_ack(STG_B2_ACK),
   .st_rdata(STG_B2_RDATA),
+  .ae_req(AE_B2_REQ),
+  .ae_addr(AE_B2_ADDR),
+  .ae_ack(AE_B2_ACK),
+  .ae_rdata(AE_B2_RDATA),
   .ram_addr(RAM_ADDR),
   .ram_dout(SR2_DOUT),
   .ram_drive(SR2_DRIVE),
@@ -554,6 +562,26 @@ hx_sram2 sram2 (
   .ram_din(RAM_DATA)
 );
 assign RAM_DATA = SR2_DRIVE ? SR2_DOUT : 8'bZ;
+
+// ---- the actor engine (T14): depth sort, fair flicker, OAM, collision ---------
+// Table $3400-$3BFF, registers $3C20-$3C2B, OAM image $32:6000, results
+// $32:6800 (hx_ae_if.v); descriptors and masks from the second bus.
+wire       AE_HIT;
+wire [7:0] ae_dout;
+
+hx_ae_if actor (
+  .clk(CLK2),
+  .addr_q(ADDR_q),
+  .addr_lo(SNES_ADDR[16:0]),
+  .wr_end(SNES_WR_end),
+  .din(SNES_DATA),
+  .hit(AE_HIT),
+  .dout(ae_dout),
+  .b2_req(AE_B2_REQ),
+  .b2_addr(AE_B2_ADDR),
+  .b2_ack(AE_B2_ACK),
+  .b2_rdata(AE_B2_RDATA)
+);
 
 // ---- the serial mixer and the DAC stage (G2) ----------------------------------
 wire       MIX_HIT, MIX_EN, SAMPLE_REQ;
@@ -603,12 +631,13 @@ assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
                                : (STG_HIT | STG_REG_HIT) ? stg_dout
                                : SR2_REG_HIT ? sr2_dout
                                : MIX_HIT ? mix_dout
+                               : AE_HIT ? ae_dout
                                : (ROM_ADDR0 ? ROM_DATA[7:0] : ROM_DATA[15:8]))
                               : 8'bZ;
 
 // transceiver enable (active low): on for cartridge accesses and our
 // register windows, off otherwise so we never fight WRAM or the PPU
-assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | STG_HIT | STG_REG_HIT | SR2_REG_HIT | MIX_HIT) & ReadOrWrite_r) ? 1'b0
+assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | STG_HIT | STG_REG_HIT | SR2_REG_HIT | MIX_HIT | AE_HIT) & ReadOrWrite_r) ? 1'b0
                        : (SNES_ROMSEL | (SNES_READ & SNES_WRITE));
 // direction: 1 = FPGA -> SNES, only while the SNES reads
 assign SNES_DATABUS_DIR = ~SNES_READ;

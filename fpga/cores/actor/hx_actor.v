@@ -50,6 +50,8 @@ module hx_actor (
   input             tbl_we,          // one byte into the actor table
   input      [10:0] tbl_addr,
   input       [7:0] tbl_data,
+  input      [10:0] tbl_raddr,       // the 65816 reading its table back (any time but
+  output      [7:0] tbl_rdata,       //   GO to taken, when the copy owns the read port)
   input      [15:0] cam_x,
   input      [15:0] cam_y,
   input       [7:0] obsel,           // what the game wrote to $2101
@@ -163,10 +165,15 @@ wire        t_col = tfl[7] & (tcm != 8'd0);
 // ---- the table: two byte banks so the copy reads 16-bit words --------------------------
 reg  [10:0] ca;                // copy address; word ca-1 is written as word ca is read
 wire [7:0] tlo_q, thi_q;
+// the read port: the copy while it runs, otherwise the 65816
+wire [9:0] tbl_ra = (state == S_CP) ? ca[9:0] : tbl_raddr[10:1];
+reg        tbl_rb;
+always @(posedge clk) tbl_rb <= tbl_raddr[0];
+assign tbl_rdata = tbl_rb ? thi_q : tlo_q;
 hx_ae_sdp #(.W(8), .AW(10)) u_tlo (.clk(clk), .we(tbl_we & ~tbl_addr[0]), .wa(tbl_addr[10:1]),
-  .wd(tbl_data), .ra(ca[9:0]), .rd(tlo_q));
+  .wd(tbl_data), .ra(tbl_ra), .rd(tlo_q));
 hx_ae_sdp #(.W(8), .AW(10)) u_thi (.clk(clk), .we(tbl_we & tbl_addr[0]), .wa(tbl_addr[10:1]),
-  .wd(tbl_data), .ra(ca[9:0]), .rd(thi_q));
+  .wd(tbl_data), .ra(tbl_ra), .rd(thi_q));
 // the engine's copy, which the load reads
 wire [15:0] tw;
 hx_ae_sdp #(.W(16), .AW(10)) u_tcp (.clk(clk), .we((state == S_CP) && (ca != 11'd0)), .wa(ca[9:0] - 10'd1),

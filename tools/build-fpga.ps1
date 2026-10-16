@@ -52,6 +52,11 @@ if (-not (Test-Path (Join-Path $src "main.qsf"))) { throw "no main.qsf in $src (
 New-Item -ItemType Directory -Force $work | Out-Null
 Get-ChildItem $src -File | Where-Object { $_.Extension -notin ".xise", ".ucf" } |
     Copy-Item -Destination $work -Force
+if ($Core -eq "lean") {
+    # the actor engine (T14) lives with its golden model and co-sim in fpga/cores/actor
+    $actor = Join-Path $repo "fpga/cores/actor"
+    "hx_actor.v", "hx_ae_sweep.v", "hx_ae_ram.v" | ForEach-Object { Copy-Item (Join-Path $actor $_) -Destination $work -Force }
+}
 Step "staged $src -> $work"
 
 # ---- compile ----

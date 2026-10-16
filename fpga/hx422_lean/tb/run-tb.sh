@@ -13,11 +13,13 @@ export PATH=/c/msys64/mingw64/bin:/c/msys64/usr/bin:$PATH
 # MSYS2 bash hands native tools TMP=C:\TEMP, which may not exist
 export TMP=C:/mgtmp TEMP=C:/mgtmp TMPDIR=C:/mgtmp
 cd "$(cd "$(dirname "$0")" && pwd)"
+ACTOR=../../cores/actor
 
 file_for() {
   case $1 in
     mcu) echo "mcu_cmd.v" ;;
     stage2) echo "hx_sram2.v" ;;   # the arbiter, under the copier's bench
+    ae2)    echo "hx_sram2.v" ;;   # the arbiter, under the actor engine's bench
     *)   echo "hx_$1.v" ;;
   esac
 }
@@ -25,6 +27,7 @@ file_for() {
 tb_for() {
   case $1 in
     stage2) echo "hx_stage_tb.v" ;;
+    ae2)    echo "hx_ae_if_tb.v" ;;
     *)      echo "hx_$1_tb.v" ;;
   esac
 }
@@ -36,6 +39,7 @@ srcs_for() {
     stage2)    echo "../hx_stage.v ../hx_sram2.v sram_model.v" ;;
     mix)       echo "../hx_mix.v ../hx_sram2.v sram_model.v" ;;
     mcu)       echo "../mcu_cmd.v ../clk_test.v" ;;
+    ae_if|ae2) echo "../hx_ae_if.v $ACTOR/hx_actor.v $ACTOR/hx_ae_sweep.v $ACTOR/hx_ae_ram.v ../hx_sram2.v sram_model.v" ;;
     *)         echo "../hx_$1.v" ;;
   esac
 }
@@ -65,6 +69,15 @@ vvp -n hx_mix_sim +dir=mix_s3 +frames=420 | grep -q "^PASS" || { echo "TB FAIL: 
 vvp -n hx_mix_sim +dir=mix_s4 +frames=420 | grep -E "^(PASS|FAIL)"
 vvp -n hx_mix_sim +dir=mix_s4 +frames=420 | grep -q "^PASS" || { echo "TB FAIL: hx_mix scene 4"; exit 1; }
 
+# T14: the actor engine on the SNES bus, replaying the engine's co-sim
+# vectors (sort, pins, chaos with bus wraps, dense collisions, the pile)
+sh $ACTOR/tb/run-cosim.sh build > /dev/null
+iverilog -g2012 -Wall -o hx_ae_if_sim hx_ae_if_tb.v $(srcs_for ae_if)
+for c in 0 5 10 16 31; do
+  vvp -n hx_ae_if_sim +case=$c | grep -E "^(PASS|FAIL)"
+  vvp -n hx_ae_if_sim +case=$c | grep -q "^PASS" || { echo "TB FAIL: hx_ae_if case $c"; exit 1; }
+done
+
 # mktemp -d gives an MSYS path the native tools cannot open, so keep the
 # mutants in the working directory instead.
 T=./mutants
@@ -74,7 +87,7 @@ MARGS=""
 mutant() {
   mod=$1; what=$2; edit=$3; mf=$(file_for "$mod")
   sed "$edit" "../$mf" > "$T/$mf"
-  if cmp -s "../$mf" "$T/$mf"; then
+  if [ "$(cksum < "../$mf")" = "$(cksum < "$T/$mf")" ]; then    # MSYS2 has no cmp
     echo "MUTANT DID NOT APPLY: $what"; bad=1; return
   fi
   others=$(srcs_for "$mod" | tr ' ' '\n' | grep -v "/$mf" | tr '\n' ' ')
@@ -197,6 +210,25 @@ mutant mcu "the read-back tears: middle byte read live"  "s#MCU_DATA_IN_BUF <= S
 # G3: SPI $CC bursts -- the ARM's buffered stream writes
 mutant mcu   "a burst writes every byte to the same address"   "s#MW_NEXT <= MW_NEXT + 19'd1;##"
 mutant sram2 "an MCU burst byte is never queued"               "s#wire       sd_push = sd_byte | mw_we;#wire       sd_push = sd_byte;#"
+
+# T14 (rev 0.34): the actor engine's SNES side and its second-bus port, under
+# the chaos case (random camera, OBSEL and options; frames wrapping the bus)
+MARGS="+case=10"
+mutant ae_if "table window loses A11"                    "s#wire \[10:0\] tbl_wa = {addr_q\[11\], addr_q\[9:0\]};#wire [10:0] tbl_wa = {1'b0, addr_q[9:0]};#"
+mutant ae_if "table decode ignores A22"                  "s#wire tbl_hit = sysbank \& #wire tbl_hit = #"
+mutant ae_if "windows in every bank"                     "s#wire win     = sysbank \& (addr_q\[21:16\] == 6'h32) \& #wire win     = sysbank \& #"
+mutant ae_if "OAM and results windows swapped"           "s#wire oam_hit = win \& ~addr_q\[11\];#wire oam_hit = win \& addr_q[11];#"
+mutant ae_if "camera x high byte never written"          "s#4'h5: r_cx\[15:8\]   <= din;##"
+mutant ae_if "OBSEL register never written"              "s#4'h2: r_obsel      <= din;##"
+mutant ae_if "OAM latch ignored"                         "s#oam_latch <= cmd_wr \& din\[2\];#oam_latch <= 1'b0;#"
+mutant ae_if "results latch ignored"                     "s#res_latch <= cmd_wr \& din\[3\];#res_latch <= 1'b0;#"
+mutant ae_if "ready flags not cleared at GO"             "s#      oam_rdy <= 1'b0;##"
+mutant ae_if "status TAKEN is not busy"                  "s#{4'd0, res_rdy, oam_rdy, taken, busy}#{4'd0, res_rdy, oam_rdy, ~busy, busy}#"
+mutant ae_if "CLEAR ignored"                             "s#clear     <= cmd_wr \& din\[1\];#clear     <= 1'b0;#"
+mutant ae2   "actor ack carries a stale byte"            "s#ae_ack <= 1'b1; ae_rdata <= ram_din;#ae_ack <= 1'b1;#"
+mutant ae2   "actor granted over an access in flight"    "s#wire g_ae = ~x_busy \& #wire g_ae = #"
+mutant ae2   "actor reads the copier's address"          "s#x_addr <= ae_addr;#x_addr <= st_addr;#"
+MARGS=""
 
 rm -rf "$T"
 [ "$bad" -eq 0 ] && echo "TB PASS: directed tests + negative controls" || { echo "TB FAIL"; exit 1; }

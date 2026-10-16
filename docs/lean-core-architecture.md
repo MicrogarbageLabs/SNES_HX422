@@ -115,6 +115,10 @@ so **no new SD engine is needed for loads.**
 A 2 KB block of FPGA block RAM at `$3400–$3BFF` in the system banks (A22 = 0). It sits next to the
 vector and ISR block, in the CPU's fast 3.58 MHz region.
 
+On the lean-audio line the scratch went with the copy engine at rev 0.28. Since rev 0.34
+`$3400–$3BFF` is the actor engine's table, the same size and just as readable and writable; see
+[actor-engine.md](actor-engine.md).
+
 - **Always available.** It isn't PSRAM, so the 65816 and the vblank handler can read and write it at
   any time, including during a release.
 - **Engines use it too.** The copy engine, the scaler and the other engines accept its addresses as
@@ -136,6 +140,7 @@ and the mixer's configuration. **T4 took `$3C00-$3C0F`** (rev 0.3, `hx_sys.v`):
 | `$3C01` | R | bit 0 = a reset disarmed the intercept since it was last armed: a RESET vector fetch, or the SNES clock stopping (the firmware holds the CPU in reset long enough for that). Arming clears it. |
 | `$3C08-$3C0F` | R | the microsecond counter, 64-bit little-endian; reading `$3C08` latches all eight bytes |
 | `$3C10-$3C1B` | R/W | the copy engine (T5): `+0..2` source, `+3..5` destination, `+6..7` length, `+8` spaces (bits 1:0 source, 3:2 destination: 0 PSRAM, 1 scratch, 2 staging), `+9` fill byte, `+A` command (1 copy, 2 fill), `+B` bit 0 busy |
+| `$3C20-$3C2B` | R/W | the actor engine (T14, lean-audio rev 0.34): command/status, options, OBSEL, camera, leave-out counter, frame count; see [actor-engine.md](actor-engine.md) |
 
 A RESET vector fetch (`$00:FFFC`) clears ARMED, and so does losing the SNES clock. So every reset,
 from any source, boots with the intercept off and reads the ROM's own vectors.
@@ -225,10 +230,10 @@ DONE             65816 leaves the spin; next frame's logic reads collision/metat
   | Collider | 3 | measured |
   | Metatile fetcher | 2 | estimate |
   | Queue-filler segment chains | 1 | estimate |
-  | Actor engine ([actor-engine.md](actor-engine.md)), replacing the collider's 3 above | 18–20 | estimate |
+  | Actor engine ([actor-engine.md](actor-engine.md)), replacing the collider's 3 above and the scratch below (its table) | 23 | measured, rev 0.34 |
   | Math unit ([math-unit.md](math-unit.md)) | 0 | CORDIC needs no table |
   | Image scaler, optional ([scaler.md](scaler.md)) | 1 | estimate |
-  | BRAM scratch, `$3400–$3BFF`, shared by the 65816 and the engines | 2 | reserved |
+  | BRAM scratch, `$3400–$3BFF`, shared by the 65816 and the engines | 0 | the actor table since rev 0.34, counted above |
   | **Total** | **43 (77%)** | |
 
 ## Actor collider (release engine)

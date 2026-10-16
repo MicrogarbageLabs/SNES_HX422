@@ -16,7 +16,7 @@
  *  Writes vec/caseNN_info.hex, vec/caseNN_mem.hex, vec/caseNN_fMMM.hex,
  *  vec/ncases.txt and vec/groups.txt (each case's number and group, so
  *  run-cosim.sh can run one group at a time); with the argument "cost", the
- *  doc's three cost scenes go to vcost/ instead.
+ *  doc's cost scenes go to vcost/ instead.
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -380,6 +380,28 @@ static void c_cost(const char *name, unsigned w, int spread_x, int spread_y, int
     printf("         model: %u bytes, %u pair tests, %u clocks\n", c.mask_bytes, c.pair_tests, c.cycles);
 }
 
+
+/* 32 large and 96 small, all piled on the same lines. With masks of half the
+ * sprite's size this is the collision work of 2x2-pixel masks (a 64x64 actor
+ * is 32 cell rows of 4 bytes), the proxy used to size that change. */
+static void c_cost_mix(const char *name, unsigned wl, unsigned ws) {
+    HxAeRegs rg = { 0, 0, 4u << 5, 0 };
+    HxAeHits hb;
+    HxAeSweepCost c;
+    case_begin(0);
+    scene_reset(0x10000);
+    const uint32_t fl = frame(wl, wl, SH_RING, 0, 0, 0, 0);
+    const uint32_t fs = frame(ws, ws, SH_RING, 0, 0, 0, 0);
+    for (unsigned i = 0; i < 128; ++i)
+        slot(i, (int)(i % 4), (int)(i % 3), i < 32 ? fl : fs, 0x81, 0, 0xFF, 0, i < 32, 0);
+    hx_ae_collide_sweep(table, mem2, &hb, &c);
+    run_frame(&rg);
+    char nm[64];
+    snprintf(nm, sizeof nm, "cost %s", name);
+    case_end(nm);
+    printf("         model: %u bytes, %u pair tests, %u clocks\n", c.mask_bytes, c.pair_tests, c.cycles);
+}
+
 int main(int argc, char **argv) {
     const int cost = argc > 1 && strcmp(argv[1], "cost") == 0;
     if (cost) dir = "vcost";
@@ -406,6 +428,8 @@ int main(int argc, char **argv) {
         c_cost("16x16 scattered", 16, 240, 208, 0);
         c_cost("64x64 scattered", 64, 192, 160, 0);
         c_cost("64x64 piled", 64, 0, 0, 1);
+        c_cost_mix("32 at 64x64 + 96 at 16x16 piled", 64, 16);
+        c_cost_mix("same, 2x2 masks (32x32 + 8x8)", 32, 8);
     }
     char fn[64];
     snprintf(fn, sizeof fn, "%s/ncases.txt", dir);

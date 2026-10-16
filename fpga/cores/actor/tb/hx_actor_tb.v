@@ -47,6 +47,7 @@ reg  [7:0]  b2_rdata = 8'd0;
 hx_actor dut (
   .clk(clk), .rst(rst),
   .tbl_we(tbl_we), .tbl_addr(tbl_addr), .tbl_data(tbl_data),
+  .tbl_raddr(11'd0), .tbl_rdata(),
   .cam_x(cam_x), .cam_y(cam_y), .obsel(obsel), .opts(opts),
   .go(go), .clear(clear), .clear_drops(clear_drops),
   .busy(busy), .taken(taken), .oam_done(oam_done), .res_done(res_done), .frame(frame),
@@ -54,6 +55,48 @@ hx_actor dut (
   .res_latch(res_latch), .res_raddr(res_raddr), .res_rdata(res_rdata),
   .b2_req(b2_req), .b2_addr(b2_addr), .b2_ack(b2_ack), .b2_rdata(b2_rdata)
 );
+
+
+// ---- +prof: clocks per phase of each run, from the engine's state -----------
+// RMW clocks count toward the phase that issued them.
+integer pc [0:17];
+integer pk, plast = 0, prof = 0;
+initial if ($test$plusargs("prof")) prof = 1;
+function integer pcat(input [5:0] s, input rkm);
+  if (s == 6'd48)                    pcat = 1;   // copy
+  else if (s >= 6'd2 && s <= 6'd9)   pcat = 2;   // load
+  else if (s >= 6'd10 && s <= 6'd13) pcat = rkm ? 10 : 3;   // rank: draw, colliders
+  else if (s >= 6'd14 && s <= 6'd20) pcat = 4;   // line counts
+  else if (s >= 6'd23 && s <= 6'd25) pcat = 5;   // line walk
+  else if (s == 6'd26 || s == 6'd27) pcat = 6;   // candidate scan
+  else if (s >= 6'd28 && s <= 6'd36) pcat = 7;   // leave-outs
+  else if (s == 6'd37 || s == 6'd38 || s == 6'd47) pcat = 8;   // stamps
+  else if (s >= 6'd39 && s <= 6'd42) pcat = 9;   // OAM build
+  else if (s == 6'd43 || s == 6'd44) pcat = 11;  // sweep
+  else if (s == 6'd45 || s == 6'd46) pcat = 12;  // header
+  else                               pcat = 0;
+endfunction
+always @(posedge clk) if (prof) begin
+  if (go && !busy) for (pk = 0; pk < 18; pk = pk + 1) pc[pk] = 0;
+  if (busy) begin
+    pk = (dut.state == 6'd21 || dut.state == 6'd22) ? plast : pcat(dut.state, dut.rk_m);
+    plast = pk;
+    pc[pk] = pc[pk] + 1;
+    if (pk == 11) begin
+      if (dut.u_sweep.cst == 3'd1)                        pc[13] = pc[13] + 1;   // clearing
+      else if (dut.u_sweep.f_busy && dut.u_sweep.p_busy) pc[14] = pc[14] + 1;   // both
+      else if (dut.u_sweep.f_busy)                       pc[15] = pc[15] + 1;   // fetch only
+      else if (dut.u_sweep.p_busy)                       pc[16] = pc[16] + 1;   // pairs only
+      else                                               pc[17] = pc[17] + 1;
+    end
+  end
+end
+task show_prof(input integer cs, input integer f);
+  if (prof)
+    $display("prof case %0d frame %0d: copy %0d load %0d rank %0d counts %0d walk %0d scan %0d leaveout %0d stamps %0d oam %0d | crank %0d sweep %0d (clear %0d both %0d fetch %0d pairs %0d other %0d) header %0d",
+             cs, f, pc[1], pc[2], pc[3], pc[4], pc[5], pc[6], pc[7], pc[8], pc[9],
+             pc[10], pc[11], pc[13], pc[14], pc[15], pc[16], pc[17], pc[12]);
+endtask
 
 reg  [7:0]  mem [0:524287];
 reg  [7:0]  fb  [0:4271];                // regs 8, table 2048, OAM 544, results 1672
@@ -188,6 +231,7 @@ initial begin
     end
     if (dcyc > dmax) dmax = dcyc;
     if (tcyc > tmax) tmax = tcyc;
+    show_prof(cs, f);
     @(posedge clk);
     if (busy) begin $display("FAIL case %0d frame %0d: the GO while busy started a run", cs, f); errors = errors + 1; end
     errors = errors + mid_bad;

@@ -143,6 +143,35 @@ extern u8  hx_stage_stuck;     /* 1 = a copy never reported finished */
  * alone. */
 void hx_stage_upload(u16 vram_word, u16 stage_off, u16 len);
 
+/* ---- actor engine (T14, core rev 0.34; docs/actor-engine.md) ----
+ *  128 actors: depth sort, fair per-line flicker, the 544-byte OAM image,
+ *  pixel collision. Masks and frame descriptors live on the second bus.
+ *  Per frame: write the table, the camera, OBSEL and options, then GO. Poll
+ *  TAKEN before writing the table again (10.7 us after GO). In the NMI:
+ *  LATCH OAM, then GP-DMA HX_AE_OAM (544 bytes) to $2104. When RESULTS
+ *  READY: LATCH RESULTS, then read HX_AE_RES.
+ */
+#define HX_AE_TABLE    ((volatile u8 *)0x003400)     /* $3400-$3BFF: slot s at +16*s */
+#define HX_AE_CMD      (*(volatile u8 *)0x003C20)   /* W: GO, CLEAR, LATCH OAM, LATCH RESULTS */
+#define HX_AE_STATUS   (*(volatile u8 *)0x003C20)   /* R: BUSY, TAKEN, OAM READY, RESULTS READY */
+#define HX_AE_OPTS     (*(volatile u8 *)0x003C21)   /* bit 0: count on-screen slivers only */
+#define HX_AE_OBSEL    (*(volatile u8 *)0x003C22)   /* what the game wrote to $2101 */
+#define HX_AE_CAM_X    (*(volatile u16 *)0x003C24)
+#define HX_AE_CAM_Y    (*(volatile u16 *)0x003C26)
+#define HX_AE_DROPS    (*(volatile u16 *)0x003C28)  /* the leave-out counter CLEAR loads */
+#define HX_AE_FRAME    (*(volatile u16 *)0x003C2A)  /* R: frames run since CLEAR */
+#define HX_AE_OAM      ((volatile u8 *)0x326000)    /* 544 bytes, as at the last LATCH OAM */
+#define HX_AE_RES      ((volatile u8 *)0x326800)    /* 1,672 bytes, as at the last LATCH RESULTS */
+
+#define HX_AE_GO         0x01
+#define HX_AE_CLEAR      0x02    /* idle only: stamps 0, frame 0, counter = HX_AE_DROPS */
+#define HX_AE_LATCH_OAM  0x04
+#define HX_AE_LATCH_RES  0x08
+#define HX_AE_BUSY       0x01    /* status bits */
+#define HX_AE_TAKEN      0x02
+#define HX_AE_OAM_READY  0x04
+#define HX_AE_RES_READY  0x08
+
 /* ---- clock, published once a second ---- */
 void hx_time_poll(void);
 
