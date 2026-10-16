@@ -74,11 +74,12 @@ value the game wrote to `$2101` (so the engine knows each size in pixels), and G
 ## A frame
 
 1. The 65816's logic updates the table, then writes **GO**.
-2. The engine loads the table: every slot, plus each active actor's descriptor header from the
-   second bus. Then it sets TAKEN, and the 65816 can start editing the table for the next frame.
-   That's about **85 µs** for 128 actors (measured), not the 21 µs a straight copy would take. The
-   RTL keeps no copy of the table, which saves 2 M9K. Keeping a copy is the alternative if 85 µs is
-   too long to wait.
+2. The engine copies the table into its own RAM, one 16-bit word a clock: 1,024 clocks, **10.7 µs**
+   (about 230 master clocks, a sixth of a scanline). Then it sets TAKEN, and the 65816 can start
+   editing the table for the next frame while the engine runs from the copy. The 65816 must not
+   write the table between GO and TAKEN. The copy costs 2 M9K; without it TAKEN would have to wait
+   for the whole load (each active actor's descriptor header comes from the second bus), about
+   85 µs.
 3. **Draw:** sort, count lines, choose who is left out, write the OAM image, set OAM READY. About
    **0.3 ms** worst case. GO by about line 215 and the picture shows this frame's positions.
 4. **Collide:** the sweep below. Results land in the other results buffer, then RESULTS READY.
@@ -171,12 +172,12 @@ Time per frame, at 96 MHz:
 
 | Scene | Draw (RTL) | Collide (RTL) | Collide (model's count) |
 |---|---|---|---|
-| 128 actors, 16×16, scattered | **0.30 ms** | **0.70 ms** | 0.22 ms (4 KB of masks) |
-| 128 actors, 64×64, scattered | **0.31 ms** | **5.76 ms** | 3.42 ms (64 KB from the second bus) |
-| 128 actors, 64×64, piled on the same 64 lines | **0.47 ms** | **7.50 ms** | 5.36 ms (512,925 pair tests) |
+| 128 actors, 16×16, scattered | **0.31 ms** | **0.70 ms** | 0.22 ms (4 KB of masks) |
+| 128 actors, 64×64, scattered | **0.32 ms** | **5.76 ms** | 3.42 ms (64 KB from the second bus) |
+| 128 actors, 64×64, piled on the same 64 lines | **0.48 ms** | **7.51 ms** | 5.36 ms (512,925 pair tests) |
 
 The RTL figures are clocks counted in the co-sim (`run-cosim.sh cost`). Draw runs from GO to OAM
-done and includes the 85 µs load. Collide runs from there to RESULTS READY. The bus model averages
+done and includes the 10.7 µs copy and the load. Collide runs from there to RESULTS READY. The bus model averages
 about 7 clocks per byte. Ring-shaped masks make hits come late or never.
 
 The model's count is the floor it assumed: 5 clocks per byte and no overhead. The RTL is slower
@@ -198,13 +199,14 @@ The max-size case is a timing bound, not a usable scene: a 64-wide sprite is 8 s
 fit on a line**, about 14 fit on the whole screen at once, and sprite VRAM holds only 8 different
 64×64 graphics. The design point is 16×16 to 16×32 actors.
 
-**Logic (measured, standalone fit on the EP4CE15):** **4,117 LE** (27%), 2,141 registers, **24
-M9K** (of 56), no multipliers. Timing closes at 96 MHz with 0.84 ns to spare. That's inside the LE
-estimate (3,000–4,500) but over the 18–20 M9K estimate. Where the 24 go:
+**Logic (measured, standalone fit on the EP4CE15):** **4,122 LE** (27%), 2,153 registers, **26
+M9K** (of 56), no multipliers. Timing closes at 96 MHz with 1.24 ns to spare. That's inside the LE
+estimate (3,000–4,500) but over the 18–20 M9K estimate. Where the 26 go:
 
 | Blocks | M9K |
 |---|---|
 | Table, two byte banks | 2 |
+| The engine's copy of the table (so TAKEN comes after 10.7 µs, not 85) | 2 |
 | Draw store (2) and the two list RAMs (eligible/collider, order) | 4 |
 | Collision stores (pair side 1, fetch side 2) | 3 |
 | Stamps | 1 |
@@ -227,7 +229,7 @@ Spartan-3 target, so it stays an optional add-on.
   - a bit-exact co-sim with negative controls. **Done**, see RTL below. The model's pairwise
     collision already equals the built collider's golden model on 370 scenes, so the RTL inherits
     that check;
-  - a standalone fit at 96 MHz. **Done**: 4,117 LE, 24 M9K, +0.84 ns.
+  - a standalone fit at 96 MHz. **Done**: 4,122 LE, 26 M9K, +1.24 ns.
 - **On the cart:** a top-down scene with 48 actors walking through each other and bunching on the
   same lines, plus HUD sprites.
   - The ROM compares OAM images and contacts against the model's for recorded frames.
@@ -282,11 +284,11 @@ switches the rule), the OAM y offset of one line, and the hide position.
 
 | | |
 |---|---|
-| `hx_actor.v` | The engine: load, rank, line differences, leave-out, stamps, OAM, results header, and the double-buffered OAM and results with the SNES-side read ports |
+| `hx_actor.v` | The engine: table copy, load, rank, line differences, leave-out, stamps, OAM, results header, and the double-buffered OAM and results with the SNES-side read ports |
 | `hx_ae_sweep.v` | Collision: the scanline sweep, as two engines one row apart |
 | `hx_ae_ram.v` | The block RAMs (simple dual port, and true dual port for the results) |
 | `tb/gen_vectors.c`, `tb/hx_actor_tb.v`, `tb/run-cosim.sh` | Co-sim against `actor_ref.c`: **32 cases bit-exact** |
-| `tb/run-negative.sh` | **46 broken copies of the RTL**, each of which must fail the co-sim |
+| `tb/run-negative.sh` | **49 broken copies of the RTL**, each of which must fail the co-sim. Runs by section: `sort`, `placement`, `leaveout`, `stamps`, `buffers`, `collide` |
 | `synth/run-synth.ps1` | The standalone fit |
 
 **How it works.**
@@ -325,7 +327,8 @@ The bench also checks the interfaces:
 - **The second bus:** it fills everything a scene didn't write with random bytes, gives each
   request random latency, and checks that the request is held until acknowledged.
 - **The registers:** it checks that the registers are latched at GO, that a GO while busy is
-  ignored, and that TAKEN comes before the OAM.
+  ignored, and that TAKEN comes before the OAM. From TAKEN to the end of the run it writes random
+  bytes into the table every clock, so an engine that read the live table after TAKEN would fail.
 - **No tearing:** it reads OAM and the results throughout every run, and requires them to be
   exactly what the SNES side was last shown. Now and then it skips the latch after a run (a missed
   vblank), so the next run has to overwrite the newest image and fall back to the shown one.

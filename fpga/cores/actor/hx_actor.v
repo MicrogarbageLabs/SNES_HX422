@@ -7,26 +7,28 @@
 //  OAM image and the results must match it. Design: docs/actor-engine.md.
 //
 //  One GO runs, in order:
-//    1. Load: walk the 128 table slots (16-bit reads), and for each active
+//    1. Copy the table into the engine's own RAM, one 16-bit word a clock
+//       (1,024 clocks, about 11 us), then `taken`: the 65816 may edit the
+//       table again while the rest runs from the copy.
+//    2. Load: walk the 128 copied slots (16-bit reads), and for each active
 //       one fetch its frame descriptor's header (bytes 0-6) from the second
-//       bus. Everything the engine needs later goes into per-slot stores, so
-//       when the load ends (`taken`) the 65816 may edit the table again.
-//    2. Rank: the drawn ("eligible") actors are ranked front first by
+//       bus. Everything the engine needs later goes into per-slot stores.
+//    3. Rank: the drawn ("eligible") actors are ranked front first by
 //       counting, for each, the actors that go in front of it (n^2 clocks:
 //       128 actors = 16,384 clocks). No comparison network.
-//    3. Line counts as a difference list: each sprite adds +1 sprite and +w/8
+//    4. Line counts as a difference list: each sprite adds +1 sprite and +w/8
 //       slivers on its first row and takes them off after its last (a sprite
 //       wrapping past row 255 starts the count at row 0 instead). The walk
 //       down rows 0-223 keeps the running sum.
-//    4. Leave out: on a row over 32 sprites or 34 slivers, scan the order
+//    5. Leave out: on a row over 32 sprites or 34 slivers, scan the order
 //       for the candidate left out least recently (largest counter - stamp,
 //       ties further back), leave it (or its whole flicker group) out, take
 //       its counts off this row and undo its entries further down, repeat.
-//    5. Stamps: inactive slots get the counter; the rest are clamped to at
+//    6. Stamps: inactive slots get the counter; the rest are clamped to at
 //       most 32768 behind.
-//    6. OAM: kept actors in order, then hidden entries; the high table is
+//    7. OAM: kept actors in order, then hidden entries; the high table is
 //       packed as it goes. The image becomes the newest complete one.
-//    7. Collide (hx_ae_sweep.v): rank the colliders by box top, sweep, then
+//    8. Collide (hx_ae_sweep.v): rank the colliders by box top, sweep, then
 //       write the results header. The results become the newest complete.
 //
 //  OAM and results are each double-buffered. The SNES side reads the
@@ -56,7 +58,7 @@ module hx_actor (
   input             clear,           // one clock, idle only: stamps 0, frame 0,
   input      [15:0] clear_drops,     //   leave-out counter = clear_drops
   output            busy,
-  output reg        taken,           // the load is done: the table may change
+  output reg        taken,           // the copy is done: the table may change
   output reg        oam_done,        // one clock: a new OAM image is complete
   output reg        res_done,        // one clock: new results are complete
   output reg [15:0] frame,
@@ -116,7 +118,7 @@ localparam [5:0]
   S_RG0  = 6'd30, S_RG1  = 6'd31, S_RG2  = 6'd32, S_RDO  = 6'd33, S_RA   = 6'd34,
   S_RB   = 6'd35, S_RN   = 6'd36, S_ST0  = 6'd37, S_ST1  = 6'd38, S_OB0  = 6'd39,
   S_OB1  = 6'd40, S_OB2  = 6'd41, S_OBW  = 6'd42, S_SWGO = 6'd43, S_SWW  = 6'd44,
-  S_HD   = 6'd45, S_HDE  = 6'd46, S_ST2  = 6'd47;
+  S_HD   = 6'd45, S_HDE  = 6'd46, S_ST2  = 6'd47, S_CP   = 6'd48;
 
 reg [5:0] state, rmw_ret;
 assign busy = (state != S_IDLE);
@@ -158,14 +160,17 @@ reg  [3:0]  sliv;
 wire        t_act = tfl[7];
 wire        t_col = tfl[7] & (tcm != 8'd0);
 
-// ---- the table: two byte banks so the engine reads 16-bit words ------------------------
-wire [9:0] tbl_ra = {i, k[2:0]};
+// ---- the table: two byte banks so the copy reads 16-bit words --------------------------
+reg  [10:0] ca;                // copy address; word ca-1 is written as word ca is read
 wire [7:0] tlo_q, thi_q;
 hx_ae_sdp #(.W(8), .AW(10)) u_tlo (.clk(clk), .we(tbl_we & ~tbl_addr[0]), .wa(tbl_addr[10:1]),
-  .wd(tbl_data), .ra(tbl_ra), .rd(tlo_q));
+  .wd(tbl_data), .ra(ca[9:0]), .rd(tlo_q));
 hx_ae_sdp #(.W(8), .AW(10)) u_thi (.clk(clk), .we(tbl_we & tbl_addr[0]), .wa(tbl_addr[10:1]),
-  .wd(tbl_data), .ra(tbl_ra), .rd(thi_q));
-wire [15:0] tw = {thi_q, tlo_q};
+  .wd(tbl_data), .ra(ca[9:0]), .rd(thi_q));
+// the engine's copy, which the load reads
+wire [15:0] tw;
+hx_ae_sdp #(.W(16), .AW(10)) u_tcp (.clk(clk), .we((state == S_CP) && (ca != 11'd0)), .wa(ca[9:0] - 10'd1),
+  .wd({thi_q, tlo_q}), .ra({i, k[2:0]}), .rd(tw));
 
 // ---- per-slot draw store: {act, s[7:0], sx[8:0], large, pinned, fg[5:0], sliv[3:0], oam2, oam3} --
 reg         drw_we;
@@ -408,7 +413,15 @@ always @(posedge clk) begin
         ndrop   <= 8'd0;
         gpinned <= 64'd0;
         pinned_over <= 1'b0;
-        state   <= S_LT;
+        ca      <= 11'd0;
+        state   <= S_CP;
+      end
+    end
+    S_CP: begin                      // u_tcp writes word ca-1 this clock
+      ca <= ca + 11'd1;
+      if (ca == 11'd1024) begin
+        taken <= 1'b1;
+        state <= S_LT;
       end
     end
     S_CLR: begin
@@ -502,7 +515,6 @@ always @(posedge clk) begin
     end
     S_LNX: begin
       if (i == 7'd127) begin
-        taken <= 1'b1;
         rk_m  <= 1'b0;
         p     <= 8'd0;
         state <= S_RK0;

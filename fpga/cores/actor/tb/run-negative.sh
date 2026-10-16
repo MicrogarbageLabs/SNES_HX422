@@ -99,6 +99,9 @@ sec=buffers
 mutant $A "a run writes the buffer being read" 's/oam_wb  <= ~oam_rsel;/oam_wb  <= oam_rsel;/'
 mutant $A "no fallback when the newest is overwritten" 's/^wire oam_new_nx = .*/wire oam_new_nx = oam_new;/'
 mutant $A "results buffer being read written"  's/res_wb  <= ~res_rsel;/res_wb  <= res_rsel;/'
+mutant $A "taken before the copy"              's/taken   <= 1.b0;/taken   <= 1'"'"'b1;/'
+mutant $A "copy stops halfway"                 's/if (ca == 11.d1024) begin/if (ca == 11'"'"'d512) begin/'
+mutant $A "copy a word out of place"           's/\.wa(ca\[9:0\] - 10.d1)/.wa(ca[9:0])/'
 # ---- collide --------------------------------------------------------------------
 sec=collide
 mutant $S "pair bit ignored"                   's/ \& ~ht_q\[j2\[3:0\]\];/;/'

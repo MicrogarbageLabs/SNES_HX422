@@ -10,7 +10,9 @@
 //  byte and the results (header, touched, the listed contacts) with the
 //  golden. The bus model has random latency and checks the port contract:
 //  b2_req and b2_addr held until b2_ack. It also checks `taken` comes
-//  before the OAM, and that GO while busy is ignored.
+//  before the OAM, and that GO while busy is ignored. From `taken` to the
+//  end of the run it writes random bytes into the table every clock, as a
+//  65816 editing the next frame would.
 //
 //  Prints the worst load time (GO to taken), draw time (GO to OAM done)
 //  and total, and the bus reads, per case.
@@ -170,12 +172,16 @@ initial begin
       if (cyc == 10) begin oam_latch <= 1'b1; res_latch <= 1'b1; end
       if (cyc == 11) begin oam_latch <= 1'b0; res_latch <= 1'b0; end
       if (taken && !taken_seen) begin taken_seen = 1; if (cyc > kmax) kmax = cyc; end
+      // after taken the 65816 may edit the table: scribble on it every clock
+      // (the next frame rewrites all of it), so a read of the live table fails
+      if (taken_seen) begin tbl_we <= 1'b1; tbl_addr <= $urandom; tbl_data <= $urandom; end
       if (oam_done) begin
         dcyc = cyc;
         if (!taken_seen) begin $display("FAIL case %0d frame %0d: OAM before taken", cs, f); errors = errors + 1; end
       end
       if (res_done) tcyc = cyc;
     end
+    tbl_we <= 1'b0;
     if (tcyc < 0) begin
       $display("FAIL case %0d frame %0d: timeout (busy=%0d)", cs, f, busy);
       $finish;
