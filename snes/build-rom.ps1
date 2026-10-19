@@ -17,6 +17,7 @@
     .\snes\build-rom.ps1 -Project ex_voice     # hxaudio example: voice lines from any frame, a mouth
     .\snes\build-rom.ps1 -Project game_skeleton  # hxaudio: a game's frame loop with all of it
     .\snes\build-rom.ps1 -Project a1_sort      # actor engine A1: the depth sort by hand (+ a1frames.bin)
+    .\snes\build-rom.ps1 -Project a2_flicker   # actor engine A2: flicker, pinned, pairs (+ a1frames.bin)
 
   Produces build\sd\hx422\hx422_<project>.sfc (HiROM, map $31, carttype
   $E3), plus the known files the tests use: t2data.bin for t2_load;
@@ -34,7 +35,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "f1_stage", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "f1_stage", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort", "a2_flicker")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
 )
@@ -142,7 +143,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "f1_stage" = "hx422_f1"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "ex_fmv" = "hx422_exfmv"; "game_skeleton" = "hx422_game"; "a1_sort" = "hx422_a1" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "f1_stage" = "hx422_f1"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "ex_fmv" = "hx422_exfmv"; "game_skeleton" = "hx422_game"; "a1_sort" = "hx422_a1"; "a2_flicker" = "hx422_a2" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"
@@ -150,7 +151,7 @@ try {
     # ---- A1's frame descriptor, loaded onto the second bus: one 16x16
     # box-only frame (stride 0), mask box and sprite both at (-8, -16) from
     # the actor's (x, y), so the sprite's bottom edge sits on y. ----
-    if ($Project -eq "a1_sort") {
+    if ($Project -eq "a1_sort" -or $Project -eq "a2_flicker") {
         $d = [byte[]](16, 16, 0, 0xF8, 0xF0, 0xF8, 0xF0, 0)
         [IO.File]::WriteAllBytes((Join-Path $repo "$sd\a1frames.bin"), $d)
         Step "wrote $sd\a1frames.bin (8 bytes)"

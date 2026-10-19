@@ -175,6 +175,24 @@ static void table_write(void) {
     if (lifted) hx_act[sel].z = 12;
 }
 
+/* the path the ARM resolved, in capitals (the font has no lower case,
+   and / . _ show as spaces), 30 characters to a line */
+char pbuf[31];
+static void show_path(u16 row) {
+    u16 p, q;
+    char c;
+    for (p = 0; p < 63 && HX_REL_PATH[p]; p += 30) {
+        for (q = 0; q < 30 && p + q < 63; q++) {
+            c = HX_REL_PATH[p + q];
+            if (!c) break;
+            if (c >= 'a' && c <= 'z') c -= 32;
+            pbuf[q] = c;
+        }
+        pbuf[q] = 0;
+        tm_print(1, row++, pbuf);
+    }
+}
+
 static void halt(void) {
     for (;;) hx_wait_vblank();
 }
@@ -200,6 +218,8 @@ int main(void) {
     if (st) {
         tm_print(1, 3, "A1FRAMES.BIN LOAD FAILED ST");
         tm_hex8(29, 3, st);
+        tm_print(1, 5, "PATH TRIED");          /* what the ARM resolved */
+        show_path(6);
         halt();
     }
 

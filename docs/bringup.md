@@ -1,29 +1,24 @@
+# HX-422 bring-up
 
-## Running A1, the actor sort (lean core rev 0.34+)
+Two cores share the `/sd2snes/fpga_hx422.bi3` slot:
 
-**Status: PASSED on the cart (2026-10-19, John: "seems to work").**
+| Core | Build | What it is | Test ROM |
+|---|---|---|---|
+| **lean (rev 0.2)**, the default | `.\tools\build-fpga.ps1` | Minimal core: fixed 8 MB HiROM-style map, SNES writes above 512 KB. 928 LE. See [lean-core-architecture.md](lean-core-architecture.md). | `hx422_memtest.sfc` |
+| ref (rev 0.1) | `.\tools\build-fpga.ps1 -Core ref` | Stock sd2snes_base plus a signature window. The known-good fallback. | `hx422_probe.sfc` |
 
-```
-.\snes\build-rom.ps1 -Project a1_sort
-```
+The lean core maps the reset vector from PSRAM `0x00FFFC`, so it needs **HiROM-layout** ROMs. The
+LoROM probe ROM works only on the ref core, and the memtest only on the lean core.
 
-Copy `build\sd\hx422\hx422_a1.sfc` and `a1frames.bin` (one box-only frame descriptor, 8 bytes) to
-`/hx422/` on the card, with the rev 0.34+ core as `/sd2snes/fpga_hx422.bi3`.
+## Build
 
-Eight 16×16 actors, one palette each, with a white line along each box's bottom: its feet, the y
-it sorts by. The D-pad moves the selected one (thick white border; A held moves faster), L and R
-pick another, B held lifts it (z = 12), and Y sets the others walking.
+From PowerShell at the repo root (Quartus 25.1std, MSYS2 mingw64 with arm-none-eabi-gcc, cc65):
 
-What to check:
-
-- an actor whose feet are lower on the screen is always in front;
-- two with their feet on the same line keep slot order (the lower slot in front) and never swap;
-- lifting an actor moves it up but never changes the order;
-- DRAWN reads 08, FRAME counts up, LAG stays still while nothing else runs.
-
-Failure screens: `NEEDS CORE REV 0.34+` (the wrong core), `A1FRAMES.BIN LOAD FAILED` with the
-status (the file is missing), `ENGINE NEVER READY` with the engine's status byte.
-ef.bi3
+```powershell
+git submodule update --init
+.\tools\build-fpga.ps1 -Core mini     # boot core the firmware embeds (once)
+.\tools\build-fpga.ps1                # lean core      -> build\sd\sd2snes\fpga_hx422.bi3
+.\tools\build-fpga.ps1 -Core ref      # fallback core  -> build\cores\fpga_hx422_ref.bi3
 $env:TMP=$env:TEMP='C:\mgtmp'; & C:\msys64\usr\bin\bash.exe firmware/build-firmware.sh
                                       # firmware      -> build\sd\sd2snes\firmware.stm (+ .img)
 .\snes\build-memtest.ps1              # lean-core test -> build\sd\hx422\hx422_memtest.sfc
@@ -984,3 +979,73 @@ shows a step between thirds, its colour changes every 8 lines, and each flash la
 | `CBUSY` | unblanks with the next copy still running (harmless on the second bus) | any |
 | `UB LATE`, `UB MAX` | unblanks after line 12 (the top lines black that frame), and the latest line | `0000` (a START quit adds one) |
 | `STALE` | windows skipped because the timer flag was stale, and the latest line | `0000 0000` |
+
+## Running A1, the actor sort (lean core rev 0.34+)
+
+**Status: PASSED on the cart (2026-10-19, John: "seems to work").**
+
+```
+.\snes\build-rom.ps1 -Project a1_sort
+```
+
+Copy `build\sd\hx422\hx422_a1.sfc` and `a1frames.bin` (one box-only frame descriptor, 8 bytes) to
+`/hx422/` on the card, with the rev 0.34+ core as `/sd2snes/fpga_hx422.bi3`.
+
+Eight 16×16 actors, one palette each, with a white line along each box's bottom: its feet, the y
+it sorts by. The D-pad moves the selected one (thick white border; A held moves faster), L and R
+pick another, B held lifts it (z = 12), and Y sets the others walking.
+
+What to check:
+
+- an actor whose feet are lower on the screen is always in front;
+- two with their feet on the same line keep slot order (the lower slot in front) and never swap;
+- lifting an actor moves it up but never changes the order;
+- DRAWN reads 08, FRAME counts up, LAG stays still while nothing else runs.
+
+Failure screens: `NEEDS CORE REV 0.34+` (the wrong core), `A1FRAMES.BIN LOAD FAILED` with the
+status (the file is missing), `ENGINE NEVER READY` with the engine's status byte.
+
+## Running A2, the flicker (lean core rev 0.34+)
+
+**Status: runs on the cart and flickers (2026-10-19); the meters not yet read off.**
+
+```
+.\snes\build-rom.ps1 -Project a2_flicker
+```
+
+Copy `build\sd\hx422\hx422_a2.sfc` to `/hx422/`, with A1's `a1frames.bin` (the same box frame) and
+the rev 0.34+ core.
+
+Up to 64 numbered 16×16 actors walk inside a narrow band (feet from line 104), so many share
+scanlines; more than 17 of them on a line (34 slivers) can't all show. Three white HUD boxes with
+grey insides sit on the band: screen-fixed, draw group 3, pinned.
+
+| Button | Does |
+|---|---|
+| Up / Down | one actor more / fewer (8 to 64) |
+| Right / Left | eight more / fewer |
+| X | band height 0 (every foot on one line), 8, 24, 48 |
+| Y | pairs: actors 2j and 2j+1 walk side by side in flicker group j+1 |
+| Select | pin the HUD boxes, or not |
+| B | freeze, or walk again |
+| Start | clear the meters (any setting change clears them too) |
+
+The meters read the OAM the vblank just put up (an actor's tile number says its slot) and count over
+60 frames. What to check, best frozen (B):
+
+- only actors on overloaded lines blink; the rest show 60 of 60;
+- MIN SHOWN is close to 60·K/N for N candidates sharing K places, and NEVER stays 00: fair rotation;
+- HUD MISS stays 0000 while PIN is on; with PIN off the boxes take their turn like the others;
+- with PAIRS on, SPLIT stays 0000: both halves of a pair blink together;
+- STAT stays 00 (bit 1 would be PINNED OVERLOAD); DRAWN + LEFT = actors + 3.
+
+Failure screens are A1's.
+
+**Open: a load late in boot failed.** A2 first loaded `a1frames.bin` after building its 256 sprite
+tiles, about a second into the game, and got status `45` (FatFs "no such path") with the firmware's
+echoed path showing the ROM's folder twice (`/hx422-leanaudio/hx422-leanaudio/a1frames.bin`). A1,
+which loads the same file a moment after boot, worked from the same folder, and so did A2 once it
+loaded first. The firmware writes the resolved path back over the name field, so a second resolve
+of the same field doubles the folder: something on the ARM side re-runs or replays a load around
+then. Not found yet. Until it is, load early, and A2 retries once and prints the block (rows 10-11)
+if a first load fails.
