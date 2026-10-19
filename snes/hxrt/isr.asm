@@ -14,8 +14,9 @@
 ;
 ;  Each vblank:
 ;    - stores the tick counter in hx_vblank_ticks;
-;    - if the game is waiting in hx_wait_vblank: DMAs hx_oam to OAM on
-;      channel 7, reads the four pads and both mice, counts a frame and
+;    - if the game is waiting in hx_wait_vblank: DMAs the OAM image to OAM
+;      on channel 7 (hx_oam, or the actor engine's after a LATCH OAM once
+;      hx_ae_oam(1) has switched it), reads the four pads and both mice, counts a frame and
 ;      releases the wait. Otherwise it counts a lag frame;
 ;    - outside a release, calls the game's callback (hx_nmi_set), on its
 ;      own direct page so the interrupted C code's tcc__r* survive.
@@ -59,6 +60,9 @@ hx_stage_vram     dsw 1                  ; VRAM word address
 hx_stage_src      dsw 1                  ; source address, low word
 hx_stage_bank     dsb 1                  ; source bank (PSRAM or WRAM; was the staging window)
 hx_stage_len      dsw 1                  ; bytes
+hx_oam_src        dsw 1                  ; the OAM image's address: hx_oam, or the
+hx_oam_bank       dsb 1                  ;   actor engine's window ($32:6000)
+hx_ae_latch       dsb 1                  ; 1 = write LATCH OAM before the DMA
 hx_nmi_dp         dsb 64                 ; the callback's direct page (tcc__r* live here)
 .ENDS
 
@@ -135,21 +139,26 @@ hx_isr_nostage:
 
 .accu 8
 hx_isr_frame:
-        ; ---- OAM: 544 bytes from hx_oam, channel 7 ----
-        rep #$20
+        ; ---- OAM: 544 bytes from hx_oam or the actor engine, channel 7 ----
+        lda.l hx_ae_latch
+        beq +
+        lda #$04
+        sta.l $003C20                    ; LATCH OAM: the engine's newest image
++       rep #$20
 .accu 16
         lda #0
         sta.l $002102                    ; OAM address 0
         lda #$0400
         sta.l $004370                    ; A -> B, one register: $2104
-        lda #hx_oam
+        lda.l hx_oam_src
         sta.l $004372
         lda #544
         sta.l $004375
         sep #$20
 .accu 8
-        lda #:hx_oam
+        lda.l hx_oam_bank
         sta.l $004374
+
         lda #$80
         sta.l $00420B
 
@@ -339,6 +348,15 @@ hx_isr_install:
         ; the handler DMA a garbage length from the staging window into
         ; VRAM every single vblank.
         sta.l hx_stage_ready
+        sta.l hx_ae_latch
+        lda #:hx_oam
+        sta.l hx_oam_bank
+        rep #$20
+.accu 16
+        lda #hx_oam
+        sta.l hx_oam_src
+        sep #$20
+.accu 8
 
         ldx #0
 -       lda.l hx_isr_src,x

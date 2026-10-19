@@ -1,24 +1,29 @@
-# HX-422 bring-up
 
-Two cores share the `/sd2snes/fpga_hx422.bi3` slot:
+## Running A1, the actor sort (lean core rev 0.34+)
 
-| Core | Build | What it is | Test ROM |
-|---|---|---|---|
-| **lean (rev 0.2)**, the default | `.\tools\build-fpga.ps1` | Minimal core: fixed 8 MB HiROM-style map, SNES writes above 512 KB. 928 LE. See [lean-core-architecture.md](lean-core-architecture.md). | `hx422_memtest.sfc` |
-| ref (rev 0.1) | `.\tools\build-fpga.ps1 -Core ref` | Stock sd2snes_base plus a signature window. The known-good fallback. | `hx422_probe.sfc` |
+**Status: PASSED on the cart (2026-10-19, John: "seems to work").**
 
-The lean core maps the reset vector from PSRAM `0x00FFFC`, so it needs **HiROM-layout** ROMs. The
-LoROM probe ROM works only on the ref core, and the memtest only on the lean core.
+```
+.\snes\build-rom.ps1 -Project a1_sort
+```
 
-## Build
+Copy `build\sd\hx422\hx422_a1.sfc` and `a1frames.bin` (one box-only frame descriptor, 8 bytes) to
+`/hx422/` on the card, with the rev 0.34+ core as `/sd2snes/fpga_hx422.bi3`.
 
-From PowerShell at the repo root (Quartus 25.1std, MSYS2 mingw64 with arm-none-eabi-gcc, cc65):
+Eight 16×16 actors, one palette each, with a white line along each box's bottom: its feet, the y
+it sorts by. The D-pad moves the selected one (thick white border; A held moves faster), L and R
+pick another, B held lifts it (z = 12), and Y sets the others walking.
 
-```powershell
-git submodule update --init
-.\tools\build-fpga.ps1 -Core mini     # boot core the firmware embeds (once)
-.\tools\build-fpga.ps1                # lean core      -> build\sd\sd2snes\fpga_hx422.bi3
-.\tools\build-fpga.ps1 -Core ref      # fallback core  -> build\cores\fpga_hx422_ref.bi3
+What to check:
+
+- an actor whose feet are lower on the screen is always in front;
+- two with their feet on the same line keep slot order (the lower slot in front) and never swap;
+- lifting an actor moves it up but never changes the order;
+- DRAWN reads 08, FRAME counts up, LAG stays still while nothing else runs.
+
+Failure screens: `NEEDS CORE REV 0.34+` (the wrong core), `A1FRAMES.BIN LOAD FAILED` with the
+status (the file is missing), `ENGINE NEVER READY` with the engine's status byte.
+ef.bi3
 $env:TMP=$env:TEMP='C:\mgtmp'; & C:\msys64\usr\bin\bash.exe firmware/build-firmware.sh
                                       # firmware      -> build\sd\sd2snes\firmware.stm (+ .img)
 .\snes\build-memtest.ps1              # lean-core test -> build\sd\hx422\hx422_memtest.sfc

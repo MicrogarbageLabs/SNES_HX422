@@ -107,6 +107,35 @@ second bus as one more client of `hx_sram2`, below the staging copier.
    re-sends the previous one: a lag frame for sprites, never a torn OAM.
 6. The next frame's logic reads the results: the usual one-frame latency for collisions.
 
+## The C API (decided 2026-10-19)
+
+No call per actor. The table is a C array the game writes directly (`snes/hxrt/hx422.h`,
+`snes/hxrt/actor.asm`):
+
+```c
+extern hx_actor hx_act[128];     /* pinned at $00:3400: the engine's table */
+
+hx_act[PLAYER].x = px;           /* constant slot: ONE long store, sta.l $3400+off */
+hx_act[i].frame  = walk_frame;   /* global index: four shifts, an add, one store */
+HX_AE_CMD = HX_AE_GO;            /* end of the frame's logic */
+```
+
+- **Slots are the game's to assign.** Fixed slots (`#define PLAYER 0`) are the fast path, since
+  816-tcc folds a constant index into the address. Loops use a **global** index variable; a
+  walking pointer is slower, because 816-tcc keeps it on the stack. Measured from the compiler's
+  output: a pointer-cast macro (`((hx_actor *)0x3400)[3].x`) costs six instructions where the
+  extern array costs one.
+- **Frames are numbers.** `.frame` and `.frame_hi` are the descriptor's second-bus address. The
+  game adds the address `hx_bank_load` returned to the asset tool's offsets, and animates by
+  storing a new one.
+- **`hx_ae_init(obsel, opts)`** at boot: every slot inactive, camera 0, OBSEL and options set,
+  CLEAR. OBSEL must be the value written to `$2101`.
+- **`hx_ae_oam(1)`** after the first OAM READY: from then on the vblank handler writes LATCH OAM
+  and DMAs the engine's image from `$32:6000` instead of `hx_oam`.
+- **Camera and options** are the registers themselves: `HX_AE_CAM_X = cx;`.
+- **Results:** `HX_AE_CMD = HX_AE_LATCH_RES;` then read `HX_AE_RES[]`.
+
+
 ## Draw: sort, count, leave out, build OAM
 
 **Sort.** Order the drawn actors front first:

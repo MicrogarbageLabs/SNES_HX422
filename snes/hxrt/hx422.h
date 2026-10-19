@@ -146,11 +146,47 @@ void hx_stage_upload(u16 vram_word, u16 stage_off, u16 len);
 /* ---- actor engine (T14, core rev 0.34; docs/actor-engine.md) ----
  *  128 actors: depth sort, fair per-line flicker, the 544-byte OAM image,
  *  pixel collision. Masks and frame descriptors live on the second bus.
- *  Per frame: write the table, the camera, OBSEL and options, then GO. Poll
- *  TAKEN before writing the table again (10.7 us after GO). In the NMI:
- *  LATCH OAM, then GP-DMA HX_AE_OAM (544 bytes) to $2104. When RESULTS
- *  READY: LATCH RESULTS, then read HX_AE_RES.
+ *
+ *  The table is the array hx_act, pinned at $00:3400 (actor.asm). Write it
+ *  directly: with a constant slot, hx_act[PLAYER].x = px is ONE long store
+ *  (816-tcc folds the address). In a loop use a global index, hx_act[i]
+ *  (four shifts and an add); never walk a pointer, which 816-tcc keeps on
+ *  the stack.
+ *
+ *  A frame:
+ *    hx_wait_vblank();             the vblank put up last frame's OAM
+ *    ... game logic writes hx_act[...] ...
+ *    HX_AE_CMD = HX_AE_GO;         the engine copies the table in 10.7 us
+ *  Don't write the table between GO and TAKEN; GO last in the frame and
+ *  the wait after it make that automatic. With hx_ae_oam(1), each waited
+ *  vblank writes LATCH OAM and DMAs the engine's image: the newest
+ *  finished one, so a late frame shows the last good OAM, never a torn one.
+ *  Results: HX_AE_CMD = HX_AE_LATCH_RES, then read HX_AE_RES.
  */
+typedef struct {
+    s16 x, y;           /*  0  world pixels; y is where the actor stands (its feet) */
+    u16 frame;          /*  4  frame descriptor on the second bus, address bits 0-15 */
+    u8  frame_hi;       /*  6  address bits 16-18 */
+    u8  flags;          /*  7  HX_AE_F_* | draw group 0-3 */
+    u8  layer;          /*  8  what it is, bits 0-2 */
+    u8  mask;           /*  9  layers it collides with; 0 = never collides */
+    s16 z;              /* 10  height: drawn at y - z, sorted by y */
+    u8  tile;           /* 12  OAM byte 2 */
+    u8  attr;           /* 13  OAM byte 3: vhoopppN */
+    u8  size;           /* 14  bit 0 large; bits 1-6 flicker group (0 = none) */
+    u8  spare;          /* 15  the game's own */
+} hx_actor;
+extern hx_actor hx_act[128];
+
+#define HX_AE_F_ACTIVE   0x80
+#define HX_AE_F_HIDDEN   0x40    /* collides, not drawn */
+#define HX_AE_F_PINNED   0x20    /* never left out */
+#define HX_AE_F_FIXED    0x10    /* x, y are screen pixels: no camera (HUD) */
+
+void hx_ae_init(u16 obsel, u16 opts);  /* every slot inactive, camera 0, then CLEAR */
+void hx_ae_oam(u16 on);                /* 1: vblanks upload the engine's OAM; 0: hx_oam */
+
+
 #define HX_AE_TABLE    ((volatile u8 *)0x003400)     /* $3400-$3BFF: slot s at +16*s */
 #define HX_AE_CMD      (*(volatile u8 *)0x003C20)   /* W: GO, CLEAR, LATCH OAM, LATCH RESULTS */
 #define HX_AE_STATUS   (*(volatile u8 *)0x003C20)   /* R: BUSY, TAKEN, OAM READY, RESULTS READY */
