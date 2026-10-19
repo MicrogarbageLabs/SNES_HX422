@@ -154,7 +154,7 @@ void hx_stage_upload(u16 vram_word, u16 stage_off, u16 len);
 #define HX_AE_TABLE    ((volatile u8 *)0x003400)     /* $3400-$3BFF: slot s at +16*s */
 #define HX_AE_CMD      (*(volatile u8 *)0x003C20)   /* W: GO, CLEAR, LATCH OAM, LATCH RESULTS */
 #define HX_AE_STATUS   (*(volatile u8 *)0x003C20)   /* R: BUSY, TAKEN, OAM READY, RESULTS READY */
-#define HX_AE_OPTS     (*(volatile u8 *)0x003C21)   /* bit 0: count on-screen slivers only */
+#define HX_AE_OPTS     (*(volatile u8 *)0x003C21)   /* HX_AE_OPT_* */
 #define HX_AE_OBSEL    (*(volatile u8 *)0x003C22)   /* what the game wrote to $2101 */
 #define HX_AE_CAM_X    (*(volatile u16 *)0x003C24)
 #define HX_AE_CAM_Y    (*(volatile u16 *)0x003C26)
@@ -171,6 +171,8 @@ void hx_stage_upload(u16 vram_word, u16 stage_off, u16 len);
 #define HX_AE_TAKEN      0x02
 #define HX_AE_OAM_READY  0x04
 #define HX_AE_RES_READY  0x08
+#define HX_AE_OPT_ONSCREEN_SLIVERS 0x01   /* options: count on-screen slivers only */
+#define HX_AE_OPT_COARSE           0x02   /* collide on 2x2-pixel cells: masks, w, h in cells */
 
 /* ---- clock, published once a second ---- */
 void hx_time_poll(void);

@@ -332,8 +332,8 @@ static void c_clamp(void) {
     case_end("stamp clamp");
 }
 
-static void c_collide(unsigned n, int region) {
-    HxAeRegs rg = { 0, 0, 3u << 5, 0 };
+static void c_collide(unsigned n, int region, uint8_t opts) {
+    HxAeRegs rg = { 0, 0, 3u << 5, opts };
     case_begin(0);
     scene_reset((uint32_t)rr(0, 0x7FFFF));
     uint32_t fr[6];
@@ -349,22 +349,22 @@ static void c_collide(unsigned n, int region) {
     }
     run_frame(&rg);
     char name[40];
-    snprintf(name, sizeof name, "collide n=%u region %d", n, region);
+    snprintf(name, sizeof name, "collide%s n=%u region %d", opts & HX_AE_OPT_COARSE ? " 2x2" : "", n, region);
     case_end(name);
 }
 
-static void c_overflow(void) {
-    HxAeRegs rg = { 0, 0, 3u << 5, 0 };
+static void c_overflow(uint8_t opts) {
+    HxAeRegs rg = { 0, 0, 3u << 5, opts };
     case_begin(0);
     scene_reset(0x7000);
     const uint32_t f = frame(32, 32, SH_SOLID, 0, 0, 0, -32);
     for (unsigned i = 0; i < 128; ++i) slot(i, 100 + (int)(i % 7), 100 + (int)(i % 5), f, 0x81, (uint8_t)(i & 7), 0xFF, 0, 0, 0);
     run_frame(&rg);
-    case_end("overflow pile");
+    case_end(opts & HX_AE_OPT_COARSE ? "overflow pile 2x2" : "overflow pile");
 }
 
-static void c_cost(const char *name, unsigned w, int spread_x, int spread_y, int pile) {
-    HxAeRegs rg = { 0, 0, 4u << 5, 0 };
+static void c_cost(const char *name, unsigned w, int spread_x, int spread_y, int pile, uint8_t opts) {
+    HxAeRegs rg = { 0, 0, 4u << 5, opts };
     HxAeHits hb;
     HxAeSweepCost c;
     case_begin(0);
@@ -372,7 +372,7 @@ static void c_cost(const char *name, unsigned w, int spread_x, int spread_y, int
     const uint32_t f = frame(w, w, SH_RING, 0, 0, 0, 0);
     for (unsigned i = 0; i < 128; ++i)
         slot(i, pile ? (int)(i % 4) : rr(0, spread_x), pile ? (int)(i % 3) : rr(0, spread_y), f, 0x81, 0, 0xFF, 0, 0, 0);
-    hx_ae_collide_sweep(table, mem2, &hb, &c);
+    hx_ae_collide_sweep(table, mem2, opts, &hb, &c);
     run_frame(&rg);
     char nm[64];
     snprintf(nm, sizeof nm, "cost %s", name);
@@ -381,11 +381,11 @@ static void c_cost(const char *name, unsigned w, int spread_x, int spread_y, int
 }
 
 
-/* 32 large and 96 small, all piled on the same lines. With masks of half the
- * sprite's size this is the collision work of 2x2-pixel masks (a 64x64 actor
- * is 32 cell rows of 4 bytes), the proxy used to size that change. */
-static void c_cost_mix(const char *name, unsigned wl, unsigned ws) {
-    HxAeRegs rg = { 0, 0, 4u << 5, 0 };
+/* 32 large and 96 small, all piled on the same lines. In 2x2 cells the
+ * masks are half the sprite's size (a 64x64 actor is 32 cell rows of 4
+ * bytes). */
+static void c_cost_mix(const char *name, unsigned wl, unsigned ws, uint8_t opts) {
+    HxAeRegs rg = { 0, 0, 4u << 5, opts };
     HxAeHits hb;
     HxAeSweepCost c;
     case_begin(0);
@@ -394,7 +394,7 @@ static void c_cost_mix(const char *name, unsigned wl, unsigned ws) {
     const uint32_t fs = frame(ws, ws, SH_RING, 0, 0, 0, 0);
     for (unsigned i = 0; i < 128; ++i)
         slot(i, (int)(i % 4), (int)(i % 3), i < 32 ? fl : fs, 0x81, 0, 0xFF, 0, i < 32, 0);
-    hx_ae_collide_sweep(table, mem2, &hb, &c);
+    hx_ae_collide_sweep(table, mem2, opts, &hb, &c);
     run_frame(&rg);
     char nm[64];
     snprintf(nm, sizeof nm, "cost %s", name);
@@ -422,15 +422,22 @@ int main(int argc, char **argv) {
         c_chaos(12);
         group = "collide";
         static const int regions[5] = { 20, 80, 200, 600, 32000 };
-        for (unsigned s = 0; s < 20; ++s) c_collide(s == 0 ? 0 : s == 1 ? 1 : s == 2 ? 2 : (unsigned)rr(3, 128), regions[s % 5]);
-        c_overflow();
+        for (unsigned s = 0; s < 20; ++s) c_collide(s == 0 ? 0 : s == 1 ? 1 : s == 2 ? 2 : (unsigned)rr(3, 128), regions[s % 5], 0);
+        c_overflow(0);
+        group = "coarse";
+        for (unsigned s = 0; s < 15; ++s) c_collide(s == 0 ? 2 : (unsigned)rr(3, 128), regions[s % 5], HX_AE_OPT_COARSE);
+        c_overflow(HX_AE_OPT_COARSE);
     } else {
-        c_cost("16x16 scattered", 16, 240, 208, 0);
-        c_cost("64x64 scattered", 64, 192, 160, 0);
-        c_cost("64x64 piled", 64, 0, 0, 1);
-        c_cost_mix("32 at 64x64 + 96 at 16x16 piled", 64, 16);
-        c_cost_mix("same, 2x2 masks (32x32 + 8x8)", 32, 8);
+        c_cost("16x16 scattered", 16, 240, 208, 0, 0);
+        c_cost("64x64 scattered", 64, 192, 160, 0, 0);
+        c_cost("64x64 piled", 64, 0, 0, 1, 0);
+        c_cost_mix("32 at 64x64 + 96 at 16x16 piled", 64, 16, 0);
+        c_cost_mix("same, 2x2 cells (32x32 + 8x8)", 32, 8, HX_AE_OPT_COARSE);
+        c_cost("16x16 scattered, 2x2 cells", 8, 240, 208, 0, HX_AE_OPT_COARSE);
+        c_cost("64x64 scattered, 2x2 cells", 32, 192, 160, 0, HX_AE_OPT_COARSE);
+        c_cost("64x64 piled, 2x2 cells", 32, 0, 0, 1, HX_AE_OPT_COARSE);
     }
+
     char fn[64];
     snprintf(fn, sizeof fn, "%s/ncases.txt", dir);
     FILE *f = fopen(fn, "w");

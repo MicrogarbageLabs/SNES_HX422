@@ -10,7 +10,8 @@ One engine does three jobs for up to **128 actors**, every frame, with **no rele
 1. **Depth sort:** the lower on the screen an actor stands, the further in front it's drawn.
 2. **Per-line flicker:** when a scanline has more sprites than the PPU can show, only the actors
    on that line flicker, and the ones left out rotate fairly.
-3. **Collision:** pixel-exact, actor against actor, from 1-bit masks.
+3. **Collision:** actor against actor, from 1-bit masks: pixel-exact, or on 2×2-pixel cells for
+   about a third of the time (an option, below).
 
 The FPGA builds OAM. The programmer still owns tiles, VRAM, palettes and animation: each actor
 carries its own OAM fields and a pointer to its current mask frame, and the engine only decides the
@@ -61,7 +62,7 @@ separate frames, and the 65816 points `frame` at the matching one. No flip logic
 
 | Offset | Field |
 |---|---|
-| 0, 1 | mask `w`, `h` (1–64) |
+| 0, 1 | mask `w`, `h` (1–64; in 2×2 cells when the game collides on cells) |
 | 2 | `stride`, bytes per mask row; 0 = box only |
 | 3, 4 | mask box offset from (x, y), signed |
 | 5, 6 | sprite top-left offset from (x, y), signed. The tool sets it so the sprite's bottom edge sits on y |
@@ -79,7 +80,7 @@ PSRAM:
 | `$32:6800-6E87` | R | the results (1,672 bytes) as at the last LATCH RESULTS (also at `$B2`) |
 | `$3C20` | W | command, any bits at once: bit 0 GO (ignored while busy), bit 1 CLEAR (idle only; wins over GO), bit 2 LATCH OAM, bit 3 LATCH RESULTS |
 | `$3C20` | R | status: bit 0 BUSY, bit 1 TAKEN, bit 2 OAM READY, bit 3 RESULTS READY. The two ready bits belong to the last GO: cleared when it's taken, set as each half finishes |
-| `$3C21` | R/W | options: bit 0 count on-screen slivers only |
+| `$3C21` | R/W | options: bit 0 count on-screen slivers only; bit 1 collide on 2×2-pixel cells |
 | `$3C22` | R/W | OBSEL: the value the game wrote to `$2101`, so the engine knows each size in pixels |
 | `$3C24-$3C27` | R/W | camera x, y (signed, low byte first) |
 | `$3C28-$3C29` | R/W | the leave-out counter CLEAR loads |
@@ -229,12 +230,36 @@ around 1 ms.
 
 The two sorts are 0.07 ms whatever the scene (0.36 ms with the n² rank sort they replaced). Scattered large actors wait on the second bus; piled
 ones on the pair tester, where each new hit costs about 13 clocks (the pipeline flush, the hit bit,
-the contact record, and two read-modify-writes of the touched bytes). The same mixed pile with
-half-size masks, which is the collision work of 2×2-pixel masks, measures 2.51 ms.
+the contact record, and two read-modify-writes of the touched bytes).
 
-**Next (decided 2026-10-16):** a radix sort for both sorts (**done**), then 2×2-pixel collision masks. Estimated
-worst case about 2 ms for 128 large actors scattered, under 1 ms for a real scene. Piles of every
-actor on the same lines are out of scope (2.4–4 ms, still inside a frame); no hit queue.
+**Decided 2026-10-16:** a radix sort for both sorts, then 2×2-pixel collision cells (both
+**done**). Piles of every actor on the same lines are out of scope; no hit queue, no extra pair
+testers. The 65816 keeps actors out of collision by giving them mask 0 (for example, actors more
+than a margin off screen), so there is no on-screen-only rule in the engine.
+
+### 2×2-pixel cells (`HX_AE_OPT_COARSE`)
+
+With options bit 1 set, the whole collision runs on a grid of 2×2-pixel cells:
+
+- a box's cell is floor((x + offset) / 2), and the same for y, with an arithmetic shift, so
+  negative coordinates round down;
+- the descriptor's `w`, `h` and mask rows count cells, so a 64×64 sprite has a 32×32 mask of 4
+  bytes a row (a quarter of the bytes), and masks up to 128 pixels across are possible;
+- a contact is reported as its cell's top-left pixel (cell × 2). Each actor's position is
+  rounded by up to 1 pixel, so contacts are within a pixel or two of the pixel-exact ones.
+
+The option is global, so every mask in a frame must be in cells. It costs 43 LE (two shifts at
+the load, two on the contact). The masks come from the asset tool at half size.
+
+| Scene (128 actors) | Pixels | 2×2 cells |
+|---|---:|---:|
+| 16×16 scattered | 0.73 ms | **0.41 ms** |
+| 64×64 scattered | 5.79 ms | **2.00 ms** |
+| 32 large + 96 small, piled | 4.03 ms | 2.57 ms |
+| 64×64 piled (out of scope) | 7.70 ms | 4.62 ms |
+
+Totals from GO to RESULTS READY, measured in the co-sim. The large scattered case, the worst case
+in scope, is 2.0 ms, as estimated; a real scene of about 16 actors on screen is well under 1 ms.
 
 The max-size case is a timing bound, not a usable scene: a 64-wide sprite is 8 slivers, so **only 4
 fit on a line**, about 14 fit on the whole screen at once, and sprite VRAM holds only 8 different
@@ -301,7 +326,10 @@ The test recomputes everything independently of the model and checks consequence
   long-settled stamps. Each must be shown K/N of the frames to within one, and miss no more than
   ⌈(N − K)/K⌉ frames in a row.
 - **Collision:**
-  - the sweep equals the pairwise definition on 1,500 random scenes (104,290 hits), covering piles,
+  - 2×2 cells by a second definition: each scene's masks are drawn at twice the size at their
+    cells' pixel positions and collided pixel by pixel, and must give the same contacts (600
+    scenes, 63,822 hits). Seven directed cases check the rounding of negative coordinates;
+  - the sweep equals the pairwise definition on 1,500 random scenes, in pixels and in cells, covering piles,
     rings, noise, box-only masks, 1- to 64-pixel sizes, junk padding bits, layer filters, and
     descriptors that wrap the end of the 512 KB bus;
   - the pairwise definition equals the built collider's golden model (`collide_ref.c`, in its own
@@ -329,8 +357,8 @@ switches the rule), the OAM y offset of one line, and the hide position.
 | `hx_actor.v` | The engine: table copy, load, rank, line differences, leave-out, stamps, OAM, results header, and the double-buffered OAM and results with the SNES-side read ports |
 | `hx_ae_sweep.v` | Collision: the scanline sweep, as two engines one row apart |
 | `hx_ae_ram.v` | The block RAMs (simple dual port, and true dual port for the results) |
-| `tb/gen_vectors.c`, `tb/hx_actor_tb.v`, `tb/run-cosim.sh` | Co-sim against `actor_ref.c`: **32 cases bit-exact** |
-| `tb/run-negative.sh` | **49 broken copies of the RTL**, each of which must fail the co-sim. Runs by section: `sort`, `placement`, `leaveout`, `stamps`, `buffers`, `collide` |
+| `tb/gen_vectors.c`, `tb/hx_actor_tb.v`, `tb/run-cosim.sh` | Co-sim against `actor_ref.c`: **48 cases bit-exact** |
+| `tb/run-negative.sh` | **66 broken copies of the RTL**, each of which must fail the co-sim. Runs by section: `sort`, `placement`, `leaveout`, `stamps`, `buffers`, `collide`, `coarse` |
 | `synth/run-synth.ps1` | The standalone fit |
 
 **How it works.**
@@ -362,7 +390,9 @@ switches the rule), the OAM y offset of one line, and the hide position.
 - a chaos run with every byte random, including OBSEL and the options, and frames that wrap the
   end of the bus;
 - 20 random collision scenes;
-- the overflowing pile.
+- the overflowing pile;
+- the same on 2×2 cells: 15 random scenes and the pile (the chaos run also sets the option at
+  random).
 
 The bench also checks the interfaces:
 
@@ -398,7 +428,9 @@ access only costs time, so the bench now fails any access that restarts before i
 
 **Fit** (rev 0.34, the whole lean core): **9,904 LE (64%), 4,949 registers, 47 of 56 M9K, worst
 setup slack +1.147 ns at 96 MHz.** With the radix sort: **9,987 LE (65%), 4,995 registers, 48 of
-56 M9K (the bucket counts), worst setup slack +1.094 ns** (on the mixer, not the engine). The core alone was 5,356 LE and 24 M9K. The first fit was
+56 M9K (the bucket counts), worst setup slack +1.094 ns** (on the mixer, not the engine). With
+2×2 cells: **10,030 LE, 4,980 registers, 48 of 56 M9K, worst setup slack +1.331 ns.**
+ The core alone was 5,356 LE and 24 M9K. The first fit was
 15,542 LE and did not fit: the lean project's aggressive-performance mode built three small RAMs
 (`u_drw`, `u_st`, the sweep's `u_ls`) from about 10,000 LE of logic. `hx_ae_ram.v` now forces
 M9K with `ramstyle`.

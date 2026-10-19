@@ -10,6 +10,7 @@
 #   walkers  the three walker runs (7-9)
 #   chaos    every byte random (10)
 #   collide  the 20 random collision scenes and the overflow pile (11-31)
+#   coarse   the same on 2x2 cells: 15 scenes and the pile (32-47)
 # A case number runs just that case. "build" only builds the vectors and the
 # sim; "cost" runs the doc's three cost scenes and prints their clock counts.
 #

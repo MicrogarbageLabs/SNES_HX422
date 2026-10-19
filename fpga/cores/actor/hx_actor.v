@@ -55,7 +55,7 @@ module hx_actor (
   input      [15:0] cam_x,
   input      [15:0] cam_y,
   input       [7:0] obsel,           // what the game wrote to $2101
-  input       [7:0] opts,            // bit 0: count on-screen slivers only
+  input       [7:0] opts,            // bit 0: count on-screen slivers only; bit 1: collide on 2x2 cells
   input             go,              // one clock; ignored while busy
   input             clear,           // one clock, idle only: stamps 0, frame 0,
   input      [15:0] clear_drops,     //   leave-out counter = clear_drops
@@ -198,6 +198,8 @@ wire [6:0]  q_h   = spr_h(osz, q_lg);
 
 // ---- sweep stores, written by the load ------------------------------------------------
 // pair side {box x, w, layer, mask}; fetch side {box y, h, mask address, stride, w, box only}
+wire [15:0] bx_px = tx + {{8{d3[7]}}, d3};   // collision box top-left, pixels
+wire [15:0] by_px = ty + {{8{d4[7]}}, d4};
 wire [33:0] pp_wd = {bx, wc, tlay, tcm};
 wire [53:0] pf_wd = {by, hc, tfp + 19'd8, d2[3:0], wc, (d2[3:0] == 4'd0)};
 wire [6:0]  pp_ra, pf_ra;
@@ -270,7 +272,8 @@ wire        sw_b2_req;
 wire [18:0] sw_b2_addr;
 wire [6:0]  sw_pp_ra, sw_pf_ra;
 hx_ae_sweep u_sweep (
-  .clk(clk), .rst(rst), .start(sw_start), .n_c(n_c),
+  .clk(clk), .rst(rst), .start(sw_start), .n_c(n_c), .coarse(opts_l[1]),
+
   .done(sw_done), .listed(sw_listed), .overflow(sw_ovf),
   .co_ra(sw_co_ra), .co_rd(od_q[22:0]),
   .pp_ra(sw_pp_ra), .pp_rd(pp_q), .pf_ra(sw_pf_ra), .pf_rd(pf_q),
@@ -492,8 +495,8 @@ always @(posedge clk) begin
     S_LC1: begin
       gx <= tx - (tfl[4] ? 16'd0 : cx_l);
       gy <= ty - (tfl[4] ? 16'd0 : cy_l);
-      bx <= tx + {{8{d3[7]}}, d3};
-      by <= ty + {{8{d4[7]}}, d4};
+      bx <= opts_l[1] ? {bx_px[15], bx_px[15:1]} : bx_px;   // 2x2 cells: floor(/2)
+      by <= opts_l[1] ? {by_px[15], by_px[15:1]} : by_px;
       wc <= (d0 > 8'd64) ? 7'd64 : d0[6:0];
       hc <= (d1 > 8'd64) ? 7'd64 : d1[6:0];
       sw <= spr_w(osz, tb14[0]);

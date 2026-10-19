@@ -30,8 +30,9 @@ static unsigned leftmost(uint64_t v) {          /* v != 0; pixel 0 = bit 63 */
     return n;
 }
 
-void hx_ae_collide_sweep(const uint8_t *table, const uint8_t *mem2, HxAeHits *out,
-                         HxAeSweepCost *cost) {
+void hx_ae_collide_sweep(const uint8_t *table, const uint8_t *mem2, uint8_t opts,
+                         HxAeHits *out, HxAeSweepCost *cost) {
+    const int sc = (opts & HX_AE_OPT_COARSE) ? 2 : 1;   /* rows walked in cells */
     static HxAeBox b[HX_AE_SLOTS];
     static uint8_t hit[HX_AE_SLOTS][HX_AE_SLOTS];
     uint8_t  list[HX_AE_SLOTS];
@@ -46,7 +47,7 @@ void hx_ae_collide_sweep(const uint8_t *table, const uint8_t *mem2, HxAeHits *ou
 
     /* colliders in order of box top (stable: slot order within a row) */
     for (unsigned i = 0; i < HX_AE_SLOTS; ++i) {
-        hx_ae_load_box(table, mem2, i, &b[i]);
+        hx_ae_load_box(table, mem2, opts, i, &b[i]);
         if (!b[i].active || !b[i].cmask) continue;   /* mask 0 never pairs */
         unsigned p = n;
         while (p > 0 && b[list[p - 1]].y > b[i].y) { list[p] = list[p - 1]; --p; }
@@ -87,8 +88,8 @@ void hx_ae_collide_sweep(const uint8_t *table, const uint8_t *mem2, HxAeHits *ou
                     HxAeHit *o = &out->hit[out->n++];
                     o->a  = (uint8_t)i;
                     o->b  = (uint8_t)j;
-                    o->cx = (int16_t)(b[i].x + (int)leftmost(both));
-                    o->cy = (int16_t)L;
+                    o->cx = (int16_t)((b[i].x + (int)leftmost(both)) * sc);
+                    o->cy = (int16_t)(L * sc);
                     out->touched[i] |= (uint8_t)(1u << b[j].layer);
                     out->touched[j] |= (uint8_t)(1u << b[i].layer);
                 }

@@ -26,7 +26,8 @@
 //           R  status: bit 0 busy, bit 1 TAKEN (the table may be written),
 //                bit 2 OAM READY, bit 3 RESULTS READY (both for the last
 //                GO: cleared when one is taken, set when that half is done)
-//    $3C21  R/W  options: bit 0 count on-screen slivers only
+//    $3C21  R/W  options: bit 0 count on-screen slivers only, bit 1 collide
+//                on 2x2-pixel cells
 //    $3C22  R/W  OBSEL: the value the game wrote to $2101
 //    $3C24-25  R/W  camera x (signed, low first)
 //    $3C26-27  R/W  camera y

@@ -34,6 +34,7 @@ module hx_ae_sweep (
   input             rst,
   input             start,
   input       [7:0] n_c,             // colliders, ranked by box top
+  input             coarse,          // 2x2 cells: contacts go out as cell * 2
   output reg        done,            // one clock
   output reg  [8:0] listed,          // contacts written, 0-256
   output reg        overflow,        // more hits than that
@@ -415,10 +416,11 @@ always @(posedge clk) begin
         case (pt)
           3'd0: res_wd <= {1'b0, si};
           3'd1: res_wd <= {1'b0, hj};
-          3'd2: res_wd <= hcx[7:0];
-          3'd3: res_wd <= hcx[15:8];
-          3'd4: res_wd <= pL[7:0];
-          default: res_wd <= pL[15:8];
+          3'd2: res_wd <= coarse ? {hcx[6:0], 1'b0} : hcx[7:0];
+          3'd3: res_wd <= coarse ? hcx[14:7] : hcx[15:8];
+          3'd4: res_wd <= coarse ? {pL[6:0], 1'b0} : pL[7:0];
+          default: res_wd <= coarse ? pL[14:7] : pL[15:8];
+
         endcase
         pt <= pt + 3'd1;
         if (pt == 3'd5) begin listed <= listed + 9'd1; cptr <= cptr + 11'd6; pst <= P_T1; end

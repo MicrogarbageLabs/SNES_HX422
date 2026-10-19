@@ -9,7 +9,7 @@
 #
 # Needs the vectors from run-cosim.sh ("run-cosim.sh build" makes them). The
 # mutants come in sections, which can be run one at a time:
-#   sort placement leaveout stamps buffers collide
+#   sort placement leaveout stamps buffers collide coarse
 # e.g. "run-negative.sh sort placement". The argument "check" only checks that
 # every pattern applies; ONLY="name" runs one mutant. Same PowerShell/TMP
 # invocation:
@@ -20,15 +20,15 @@ cd "$(cd "$(dirname "$0")" && pwd)"
 [ -f vec/ncases.txt ] || { echo "run run-cosim.sh first (no vectors)"; exit 1; }
 ncases=$(cat vec/ncases.txt)
 # quick, varied cases first: most mutants die early
-order="0 1 11 12 13 14 16 17 21 22 26 31 5 6 2 4 3 10 18 19 20 23 24 25 27 28 29 30 15 7 9 8"
+order="0 1 11 12 13 14 16 17 21 22 26 31 32 47 5 6 2 4 3 10 18 19 20 23 24 25 27 28 29 30 33 34 35 36 37 38 39 40 41 42 43 44 45 46 15 7 9 8"
 survivors=0
 CHECK=0
 [ "$1" = "check" ] && { CHECK=1; shift; }
 SECTIONS=" $* "                          # empty: every section
 for s in $SECTIONS; do
-  case " sort placement leaveout stamps buffers collide " in
+  case " sort placement leaveout stamps buffers collide coarse " in
     *" $s "*) ;;
-    *) echo "no section \"$s\" (sections: sort placement leaveout stamps buffers collide)"; exit 1 ;;
+    *) echo "no section \"$s\" (sections: sort placement leaveout stamps buffers collide coarse)"; exit 1 ;;
   esac
 done
 M=./mutant.$$                            # per run, so sections can run side by side
@@ -39,7 +39,9 @@ mutant() {
   [ -n "$ONLY" ] && [ "$ONLY" != "$name" ] && return     # ONLY="name": run just that one
   [ "$SECTIONS" != "  " ] && case "$SECTIONS" in *" $sec "*) ;; *) return ;; esac
   cp ../hx_actor.v ../hx_ae_sweep.v ../hx_ae_ram.v "$M/"
-  sed "$expr" "../$f" > "$M/$f"
+  if ! sed "$expr" "../$f" > "$M/$f"; then
+    echo "mutant $name: SED FAILED (fix the pattern)"; survivors=1; return
+  fi
   if [ "$(cksum < "../$f")" = "$(cksum < "$M/$f")" ]; then
     echo "mutant $name: SED DID NOT CHANGE THE RTL (fix the pattern)"; survivors=1; return
   fi
@@ -135,6 +137,20 @@ mutant $S "pair bits not cleared"              's/ht_we <= 1.b1; ht_wa <= cc;/ht
 # Not here: inclusive x edges in the overlap test, and colliders whose mask
 # is 0 swept anyway. Both are equivalent mutants (boxes that only touch share
 # no pixels; a 0 mask fails the layer filter), as in ref/run-negative.py.
+
+# ---- collide: 2x2 cells --------------------------------------------------------
+sec=coarse
+mutant $A "coarse bit ignored"                 's/(n_c), \.coarse(opts_l\[1\])/(n_c), .coarse(1'"'"'b0)/'
+mutant $A "box x not halved"                   's/bx <= opts_l\[1\] ? {bx_px\[15\], bx_px\[15:1\]} : bx_px;/bx <= bx_px;/'
+mutant $A "box y not halved"                   's/by <= opts_l\[1\] ? {by_px\[15\], by_px\[15:1\]} : by_px;/by <= by_px;/'
+mutant $A "box x halved unsigned"              's/{bx_px\[15\], bx_px\[15:1\]}/{1'"'"'b0, bx_px[15:1]}/'
+mutant $A "box y halved unsigned"              's/{by_px\[15\], by_px\[15:1\]}/{1'"'"'b0, by_px[15:1]}/'
+mutant $A "box halved before the offset"       's/{bx_px\[15\], bx_px\[15:1\]}/{tx[15], tx[15:1]} + {{8{d3[7]}}, d3}/'
+mutant $S "contact x not doubled"              's/coarse ? {hcx\[6:0\], 1.b0} : hcx\[7:0\]/hcx[7:0]/'
+mutant $S "contact x high byte not doubled"    's/coarse ? hcx\[14:7\] : hcx\[15:8\]/hcx[15:8]/'
+mutant $S "contact y not doubled"              's/coarse ? {pL\[6:0\], 1.b0} : pL\[7:0\]/pL[7:0]/'
+mutant $S "contact y high byte not doubled"    's/coarse ? pL\[14:7\] : pL\[15:8\]/pL[15:8]/'
+
 
 rm -rf "$M"
 [ "$CHECK" = 1 ] && [ "$survivors" -eq 0 ] && { echo "every mutant pattern applies"; exit 0; }

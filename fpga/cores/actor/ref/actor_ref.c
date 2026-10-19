@@ -38,7 +38,13 @@ static uint32_t frame_ptr(const uint8_t *e) {
     return (e[4] | ((uint32_t)e[5] << 8) | ((uint32_t)e[6] << 16)) & (HX_AE_MEM2_SIZE - 1u);
 }
 
-void hx_ae_load_box(const uint8_t *table, const uint8_t *mem2, unsigned i, HxAeBox *b) {
+/* floor(v / 2) of a 16-bit world coordinate: the arithmetic shift the RTL does */
+static int half(int v) {
+    return (int16_t)v >= 0 ? (int16_t)v / 2 : -((1 - (int16_t)v) / 2);
+}
+
+void hx_ae_load_box(const uint8_t *table, const uint8_t *mem2, uint8_t opts, unsigned i,
+                    HxAeBox *b) {
     const uint8_t *e  = table + HX_AE_SLOT_BYTES * i;
     const uint32_t fp = frame_ptr(e);
     const unsigned src_stride = m2(mem2, fp + 2) & 15u;
@@ -52,6 +58,8 @@ void hx_ae_load_box(const uint8_t *table, const uint8_t *mem2, unsigned i, HxAeB
     b->y        = (int16_t)(le16(e + 2) + (int8_t)m2(mem2, fp + 4));
     b->stride   = (b->w + 7u) / 8u;
     b->box_only = (src_stride == 0);
+    b->coarse   = (opts & HX_AE_OPT_COARSE) != 0;
+    if (b->coarse) b->x = half(b->x), b->y = half(b->y);
     /* An inactive slot's pointer can aim at anything, so its "descriptor"
        is never read further. An active one must be valid (w, h 1-64); if it
        isn't, the result is undefined but the copy stays inside rows[]. */
@@ -77,9 +85,11 @@ static int hit_cmp(const void *pa, const void *pb) {
     return 0;
 }
 
-void hx_ae_collide_pairwise(const uint8_t *table, const uint8_t *mem2, HxAeHits *out) {
+void hx_ae_collide_pairwise(const uint8_t *table, const uint8_t *mem2, uint8_t opts,
+                            HxAeHits *out) {
     static HxAeBox bx[HX_AE_SLOTS];
-    for (unsigned i = 0; i < HX_AE_SLOTS; ++i) hx_ae_load_box(table, mem2, i, &bx[i]);
+    const int sc = (opts & HX_AE_OPT_COARSE) ? 2 : 1;   /* cells back to pixels */
+    for (unsigned i = 0; i < HX_AE_SLOTS; ++i) hx_ae_load_box(table, mem2, opts, i, &bx[i]);
     out->n = 0;
     memset(out->touched, 0, sizeof out->touched);
 
@@ -98,8 +108,8 @@ void hx_ae_collide_pairwise(const uint8_t *table, const uint8_t *mem2, HxAeHits 
             HxAeHit *o = &out->hit[out->n++];
             o->a = (uint8_t)i;
             o->b = (uint8_t)j;
-            o->cx = h.x;
-            o->cy = h.y;
+            o->cx = (int16_t)(h.x * sc);
+            o->cy = (int16_t)(h.y * sc);
             out->touched[i] |= (uint8_t)(1u << bx[j].layer);
             out->touched[j] |= (uint8_t)(1u << bx[i].layer);
         }
@@ -255,7 +265,7 @@ void hx_ae_run(const uint8_t *table, const uint8_t *mem2, const HxAeRegs *regs,
     for (unsigned i = 0; i < HX_AE_SLOTS; ++i) drawn += kept[i];
 
     /* collisions */
-    hx_ae_collide_pairwise(table, mem2, &hits);
+    hx_ae_collide_pairwise(table, mem2, regs->opts, &hits);
     const unsigned nc = hits.n < HX_AE_MAX_CONTACTS ? hits.n : HX_AE_MAX_CONTACTS;
     if (hits.n > HX_AE_MAX_CONTACTS) status |= HX_AE_ST_OVERFLOW;
 

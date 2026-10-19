@@ -461,12 +461,84 @@ static void test_sweep_equals_pairwise(void) {
     for (unsigned s = 0; s < 1500; ++s) {
         const int region = (int)(s % 5 == 0 ? 20 : s % 5 == 1 ? 80 : s % 5 == 2 ? 200 : s % 5 == 3 ? 600 : 32000);
         random_collision_scene((unsigned)rr(0, 128), region);
-        hx_ae_collide_pairwise(table, mem2, &ha);
-        hx_ae_collide_sweep(table, mem2, &hb, &c);
-        compare_hits("sweep");
+        for (unsigned m = 0; m < 2; ++m) {
+            const uint8_t opts = m ? HX_AE_OPT_COARSE : 0;
+            hx_ae_collide_pairwise(table, mem2, opts, &ha);
+            hx_ae_collide_sweep(table, mem2, opts, &hb, &c);
+            compare_hits(m ? "sweep coarse" : "sweep");
+            total += ha.n;
+        }
+    }
+    printf("sweep = pairwise on 1500 scenes, pixels and 2x2 cells (%u hits)\n", total);
+}
+
+/* 2x2 cells by a second definition: the same scene with every mask drawn
+   at twice the size, at its cell's pixel position, collided pixel by pixel,
+   must give the same contacts. Masks up to 32 cells so the copy fits 64. */
+static HxAeBox cb[HX_AE_SLOTS];
+
+static void test_coarse_is_doubled_pixels(void) {
+    unsigned total = 0;
+    for (unsigned s = 0; s < 600; ++s) {
+        const int region = s % 4 == 0 ? 12 : s % 4 == 1 ? 60 : s % 4 == 2 ? 300 : 8000;
+        scene_reset((uint32_t)rr(0, 0x7FFFF));
+        uint32_t fr[6];
+        for (unsigned k = 0; k < 6; ++k)
+            fr[k] = frame((unsigned)rr(1, 32), (unsigned)rr(1, 32), rr(0, 4), rr(-64, 63), rr(-64, 63), 0, 0);
+        const unsigned n = (unsigned)rr(0, 128);
+        for (unsigned i = 0; i < n; ++i) {
+            const unsigned c = rnd() % 8u;
+            const uint8_t cmask = c == 0 ? 0 : c == 1 ? (uint8_t)rnd() : 0xFF;
+            slot(i, rr(-region, region), rr(-region, region), fr[rnd() % 6], (rnd() % 9 ? 0x80 : 0x00) | (uint8_t)(rnd() & 0x7F),
+                 (uint8_t)(rnd() & 7), cmask, 0, 0, 0);
+        }
+        hx_ae_collide_pairwise(table, mem2, HX_AE_OPT_COARSE, &ha);
+        for (unsigned i = 0; i < HX_AE_SLOTS; ++i) hx_ae_load_box(table, mem2, HX_AE_OPT_COARSE, i, &cb[i]);
+
+        scene_reset(0x40000);
+        for (unsigned i = 0; i < HX_AE_SLOTS; ++i) {
+            const HxAeBox *b = &cb[i];
+            if (!b->active) continue;
+            const unsigned w = 2 * b->w, h = 2 * b->h, st = b->box_only ? 0u : (w + 7u) / 8u;
+            const uint32_t a = alloc_at;
+            w2(a, (uint8_t)w); w2(a + 1, (uint8_t)h); w2(a + 2, (uint8_t)st);
+            for (unsigned k = 3; k < 8; ++k) w2(a + k, 0);
+            for (unsigned y = 0; y < h; ++y)
+                for (unsigned k = 0; k < st; ++k) {
+                    uint8_t v = 0;
+                    for (unsigned t = 0; t < 8; ++t) {
+                        const unsigned x = 8 * k + t, cx = x / 2, cy = y / 2;
+                        if (x < w && (b->rows[cy * b->stride + cx / 8] & (0x80u >> (cx % 8)))) v |= (uint8_t)(0x80u >> t);
+                    }
+                    w2(a + 8 + y * st + k, v);
+                }
+            alloc_at = a + 8 + h * st;
+            slot(i, 2 * b->x, 2 * b->y, a, 0x80, b->layer, b->cmask, 0, 0, 0);
+        }
+        hx_ae_collide_pairwise(table, mem2, 0, &hb);
+        compare_hits("coarse vs doubled");
         total += ha.n;
     }
-    printf("sweep = pairwise on 1500 scenes (%u hits)\n", total);
+    printf("2x2 cells = doubled masks in pixels on 600 scenes (%u hits)\n", total);
+}
+
+/* Cells are floor(x / 2), negative coordinates included. */
+static void test_coarse_edges(void) {
+    static const struct { int ax, bx, hit, cx; } T[] = {
+        { -2, -1, 1, -2 }, { -1,  0, 0, 0 }, { -3, -2, 0, 0 }, {  0,  1, 1, 0 },
+        {  1,  2, 0, 0 },  { -4, -3, 1, -4 }, { 7, 6, 1, 6 },
+    };
+    for (unsigned t = 0; t < sizeof T / sizeof T[0]; ++t) {
+        scene_reset(0x1000);
+        const uint32_t f = frame(1, 1, SH_SOLID, 0, 0, 0, 0);
+        slot(0, T[t].ax, -5, f, 0x80, 1, 0xFF, 0, 0, 0);
+        slot(1, T[t].bx, -6, f, 0x80, 2, 0xFF, 0, 0, 0);
+        hx_ae_collide_pairwise(table, mem2, HX_AE_OPT_COARSE, &ha);
+        CHECK(ha.n == (unsigned)T[t].hit, "coarse edge %d/%d: %u hits", T[t].ax, T[t].bx, ha.n);
+        if (ha.n && T[t].hit)
+            CHECK(ha.hit[0].cx == T[t].cx && ha.hit[0].cy == -6, "coarse edge %d/%d: contact %d,%d",
+                  T[t].ax, T[t].bx, ha.hit[0].cx, ha.hit[0].cy);
+    }
 }
 
 /* The built collider's golden model, on the same scene in its own format
@@ -502,7 +574,7 @@ static void test_against_collide_ref(void) {
         }
         uint8_t r[HX422_COLL_RES_BYTES];
         hx422_collide_ref(old_mem, sizeof old_mem, 0, 64, r);
-        hx_ae_collide_pairwise(table, mem2, &ha);
+        hx_ae_collide_pairwise(table, mem2, 0, &ha);
         if (r[1]) continue;                              /* over its 64 cap: not comparable */
         HxAeHit old[64];
         for (unsigned k = 0; k < r[0]; ++k) {
@@ -526,7 +598,7 @@ static void test_results_and_overflow(void) {
     const uint32_t f = frame(32, 32, SH_SOLID, 0, 0, 0, -32);
     for (unsigned i = 0; i < 128; ++i) slot(i, 100 + (int)(i % 7), 100 + (int)(i % 5), f, 0x81, (uint8_t)(i & 7), 0xFF, 0, 0, 0);
     run_checked(&rg, &st, "overflow");
-    hx_ae_collide_pairwise(table, mem2, &ha);
+    hx_ae_collide_pairwise(table, mem2, 0, &ha);
     CHECK(ha.n == HX_AE_MAX_HITS, "overflow: %u hits, want every pair", ha.n);
     CHECK((res[2] | (res[3] << 8)) == 256 && (res[4] & HX_AE_ST_OVERFLOW), "overflow: count %u status %u",
           res[2] | (res[3] << 8), res[4]);
@@ -541,13 +613,13 @@ static void test_results_and_overflow(void) {
 
 /* ---- cost of the doc's scenes ---------------------------------------------- */
 
-static void cost(const char *name, unsigned w, int spread_x, int spread_y, int pile) {
+static void cost(const char *name, unsigned w, int spread_x, int spread_y, int pile, uint8_t opts) {
     HxAeSweepCost c;
     scene_reset(0x10000);
     const uint32_t f = frame(w, w, SH_RING, 0, 0, 0, 0);   /* rings: hits come late or never */
     for (unsigned i = 0; i < 128; ++i)
         slot(i, pile ? (int)(i % 4) : rr(0, spread_x), pile ? (int)(i % 3) : rr(0, spread_y), f, 0x81, 0, 0xFF, 0, 0, 0);
-    hx_ae_collide_sweep(table, mem2, &hb, &c);
+    hx_ae_collide_sweep(table, mem2, opts, &hb, &c);
     printf("  %-34s %6u bytes %8u pair tests %8u clocks = %5.2f ms (%u hits)\n", name, c.mask_bytes,
            c.pair_tests, c.cycles, c.cycles / 96000.0, hb.n);
 }
@@ -561,13 +633,19 @@ int main(void) {
     test_walkers(4u << 5, HX_AE_OPT_ONSCREEN_SLIVERS, 128, "walk16/64 onscreen");
     test_walkers(0u << 5, 0, 128, "walk8/16");
     test_sweep_equals_pairwise();
+    test_coarse_is_doubled_pixels();
+    test_coarse_edges();
     test_against_collide_ref();
     test_results_and_overflow();
 
     printf("collision sweep cost at 96 MHz (128 actors, ring masks):\n");
-    cost("16x16 scattered", 16, 240, 208, 0);
-    cost("64x64 scattered", 64, 192, 160, 0);
-    cost("64x64 piled", 64, 0, 0, 1);
+    cost("16x16 scattered", 16, 240, 208, 0, 0);
+    cost("64x64 scattered", 64, 192, 160, 0, 0);
+    cost("64x64 piled", 64, 0, 0, 1, 0);
+    cost("16x16 scattered, 2x2 cells", 8, 240, 208, 0, HX_AE_OPT_COARSE);
+    cost("64x64 scattered, 2x2 cells", 32, 192, 160, 0, HX_AE_OPT_COARSE);
+    cost("64x64 piled, 2x2 cells", 32, 0, 0, 1, HX_AE_OPT_COARSE);
+
 
     if (fails) { printf("ACTOR REF FAIL: %u of %u checks\n", fails, checks); return 1; }
     printf("ACTOR REF PASS: %u checks\n", checks);

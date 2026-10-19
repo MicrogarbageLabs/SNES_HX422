@@ -58,7 +58,10 @@
  *   - Unused OAM entries: x 0, OAM y 223 (rows 224+), small, tile 0.
  *
  *  Collision rules: a pair i < j is tested when both are active and each
- *  one's mask accepts the other's layer. The contact is the topmost
+ *  one's mask accepts the other's layer. With HX_AE_OPT_COARSE, collision
+ *  runs on a grid of 2x2-pixel cells: a box's cell is floor((x + offset) / 2)
+ *  (same for y), the descriptor's w, h and mask rows count cells, and a
+ *  contact is reported as its cell's top-left pixel (cell * 2). The contact is the topmost
  *  overlapping row and its leftmost pixel (HX-421's HX421_SCAN_TOPLEFT,
  *  the built collider's rule). z is ignored. Boxes must not cross the
  *  16-bit world wrap. Contacts are listed by (cy, a, b) ascending, at most
@@ -95,6 +98,7 @@
 
 /* HxAeRegs.opts */
 #define HX_AE_OPT_ONSCREEN_SLIVERS 0x01u
+#define HX_AE_OPT_COARSE           0x02u   /* collide on 2x2-pixel cells */
 
 /* Results (block RAM, SNES-readable):
  *    0-1   frame number (counts runs, from 1)
@@ -150,7 +154,8 @@ typedef struct {
 /* An actor's collision box with its mask rows copied out (wrapped reads). */
 typedef struct {
     int      active, box_only;
-    int      x, y;                      /* box top-left, 16-bit wrapped */
+    int      coarse;                    /* x, y, w, h, rows in 2x2 cells */
+    int      x, y;                      /* box top-left, 16-bit wrapped (cells if coarse) */
     unsigned w, h, stride;              /* stride = (w + 7) / 8 */
     uint8_t  layer, cmask;
     uint8_t  rows[64u * 8u];
@@ -166,7 +171,8 @@ void     hx_ae_run(const uint8_t *table, const uint8_t *mem2, const HxAeRegs *re
                    uint8_t res[HX_AE_RES_BYTES], HxAeDebug *dbg);
 
 /* Collision by definition: every pair through hx421_mask_overlap. */
-void     hx_ae_collide_pairwise(const uint8_t *table, const uint8_t *mem2, HxAeHits *out);
+void     hx_ae_collide_pairwise(const uint8_t *table, const uint8_t *mem2, uint8_t opts,
+                                HxAeHits *out);
 
 /* Collision as the RTL will do it: the scanline sweep (actor_sweep.c), with
  * its cost. Must equal the pairwise result exactly. */
@@ -176,9 +182,10 @@ typedef struct {
     uint32_t pair_tests;     /* one per clock */
     uint32_t cycles;         /* per row: max(5 x bytes, pairs) + 4 */
 } HxAeSweepCost;
-void     hx_ae_collide_sweep(const uint8_t *table, const uint8_t *mem2, HxAeHits *out,
-                             HxAeSweepCost *cost);
+void     hx_ae_collide_sweep(const uint8_t *table, const uint8_t *mem2, uint8_t opts,
+                             HxAeHits *out, HxAeSweepCost *cost);
 
-void     hx_ae_load_box(const uint8_t *table, const uint8_t *mem2, unsigned i, HxAeBox *b);
+void     hx_ae_load_box(const uint8_t *table, const uint8_t *mem2, uint8_t opts, unsigned i,
+                        HxAeBox *b);
 
 #endif /* HX422_ACTOR_REF_H */
