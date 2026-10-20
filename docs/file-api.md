@@ -108,8 +108,11 @@ moved up from the draft's `+2`/`+3`.
     was launched (browsed, picked from recents, a favourite, autoboot). On the cart that gave FatFs
     "no such path" (status `45`) for a game whose data file was sitting right beside it, while the
     same build worked for a ROM launched another way.
-  - After OPEN and LOAD the ARM echoes the path it resolved back into the block's path field, so a
-    game (or a test ROM) can show exactly what was tried.
+  - After OPEN and LOAD the ARM echoes the path it resolved into its own field, `$2B4A-$2B6F`
+    (`HX_REL_PATH`: NUL terminated, the last 37 characters of a longer path), so a game (or a test
+    ROM) can show exactly what was tried. The name field (`+32`, 31 characters + NUL) is only ever
+    read. Until firmware 2026-10-19 the echo went back over the name, 63 bytes of it running into the
+    clock at `$2B40`, and a second resolve of the same block put the ROM's folder in twice.
   - A leading `/` means the game's folder, not the card's root.
   - Backslashes, drive colons, control characters, and empty, `.` or `..` components are refused
     with status `05`. Subfolders are fine.

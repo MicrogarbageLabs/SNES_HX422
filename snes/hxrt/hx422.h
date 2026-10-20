@@ -79,8 +79,11 @@ extern u32 hx_file_done;       /* bytes the last file op moved */
 /* Bring-up: how far the ARM got in the last release (block +18), and
  * the bytes it reported done (+15..17, low 16 bits here). */
 /* After OPEN or LOAD the ARM echoes the path it actually resolved here,
- * NUL terminated: the game's name with its own folder in front. */
-#define HX_REL_PATH   ((const char *)0x002B20)
+ * NUL terminated: the game's name with its own folder in front, the last
+ * 37 characters of a longer one. Its own field ($2B4A-$2B6F, between the
+ * clock and the lane statistics), not the name's at $2B20: firmware
+ * 2026-10-19+. Earlier firmware wrote it over the name. */
+#define HX_REL_PATH   ((const char *)0x002B4A)
 #define HX_REL_STAGE  (*(volatile u8 *)0x002B12)
 #define HX_REL_DONE   (*(volatile u16 *)0x002B0F)
 

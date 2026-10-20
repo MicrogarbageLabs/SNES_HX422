@@ -309,7 +309,8 @@ failed with FatFs "no such path" — but only for some launches. The sandbox der
 folder from `file_lfn`, a scratch buffer whose contents depend on how the ROM was started. Firmware
 **20260919191342** takes the folder from `current_filename`, which `load_rom` copies from the name
 it actually opened, and the ARM now echoes the resolved path back into the block so the T2 screen
-can show it on a `PATH` line.
+can show it on a `PATH` line. (Since firmware 2026-10-19 the echo has its own field, `$2B4A`, not the
+name's; see [file-api.md](file-api.md).)
 
 **Regression pass, 2026-09-19 (firmware 20260919191342, core rev 0.4):** T1, T2, T3 and T4 all pass
 on the same build, including the menu round trip that used to hang and `AT RESET 01` after a
