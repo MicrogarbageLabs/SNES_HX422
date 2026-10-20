@@ -224,17 +224,21 @@ hx_fast:
         cpx #(SECTIONEND_glob.data-SECTIONSTART_glob.data)
         bcc -
 
-        ; clear .bss
+        ; clear .bss: ALL of slot 2, $7E:2000-$FFFF (about 70 ms). Every C
+        ; object has its own .bss section, so SECTIONSTART_/SECTIONEND_.bss
+        ; name one of several and cleared a few bytes: the rest kept what
+        ; WRAM held ($55 at power-on on the cart). A3 saw its globals read
+        ; $5555 and gave the player a junk frame; the command code's own
+        ; .bss (pending, sequence, status) was left the same way. Initialised
+        ; data is in $7F (globram), so nothing here needs keeping.
         pea $7e7e
         plb
         plb                             ; data bank = $7E
-        ldx #(((SECTIONEND_.bss-SECTIONSTART_.bss) & $fffe) + 2)
-        beq +
+        ldx #$E000
 -       dex
         dex
         stz.w $2000, x
         bne -
-+
 
         ; the stubs memcpy and memmove call
         lda #$0054                      ; mvn + first byte

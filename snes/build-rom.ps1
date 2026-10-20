@@ -18,6 +18,7 @@
     .\snes\build-rom.ps1 -Project game_skeleton  # hxaudio: a game's frame loop with all of it
     .\snes\build-rom.ps1 -Project a1_sort      # actor engine A1: the depth sort by hand (+ a1frames.bin)
     .\snes\build-rom.ps1 -Project a2_flicker   # actor engine A2: flicker, pinned, pairs (+ a1frames.bin)
+    .\snes\build-rom.ps1 -Project a3_collide   # actor engine A3: collision, masks, contacts (+ a3frames.bin)
 
   Produces build\sd\hx422\hx422_<project>.sfc (HiROM, map $31, carttype
   $E3), plus the known files the tests use: t2data.bin for t2_load;
@@ -35,7 +36,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "f1_stage", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort", "a2_flicker")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "f1_stage", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort", "a2_flicker", "a3_collide")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
 )
@@ -143,7 +144,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "f1_stage" = "hx422_f1"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "ex_fmv" = "hx422_exfmv"; "game_skeleton" = "hx422_game"; "a1_sort" = "hx422_a1"; "a2_flicker" = "hx422_a2" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "f1_stage" = "hx422_f1"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "ex_fmv" = "hx422_exfmv"; "game_skeleton" = "hx422_game"; "a1_sort" = "hx422_a1"; "a2_flicker" = "hx422_a2"; "a3_collide" = "hx422_a3" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"
@@ -155,6 +156,65 @@ try {
         $d = [byte[]](16, 16, 0, 0xF8, 0xF0, 0xF8, 0xF0, 0)
         [IO.File]::WriteAllBytes((Join-Path $repo "$sd\a1frames.bin"), $d)
         Step "wrote $sd\a1frames.bin (8 bytes)"
+    }
+
+    # ---- A3's frames: seven shapes, each as a pixel frame and a 2x2-cell
+    # frame (for HX_AE_OPT_COARSE). The file starts with 7 x (u16 pixel
+    # offset, u16 cell offset); the ROM loads it twice, onto the second bus
+    # for the engine and into PSRAM, where it draws the sprites from the
+    # same mask bits. Shapes: 0 orb 16, 1 dot 16, 2 ring 32 (a hole in the
+    # middle), 3 diagonal bar 32, 4 box-only square 32, 5 plus 32, 6 the
+    # contact cursor (box-only 1x1, sprite at -7,-7). Mask and sprite both
+    # at (-S/2, -S): the sprite's bottom edge on the actor's feet. ----
+    if ($Project -eq "a3_collide") {
+        $sizes = @(16, 16, 32, 32, 32, 32, 16)
+        function A3Pix([int]$s, [int]$x, [int]$y) {
+            switch ($s) {
+                0 { $dx = 2 * $x - 15; $dy = 2 * $y - 15; return ($dx * $dx + $dy * $dy) -le 225 }
+                1 { $dx = 2 * $x - 15; $dy = 2 * $y - 15; return ($dx * $dx + $dy * $dy) -le 49 }
+                2 { $dx = 2 * $x - 31; $dy = 2 * $y - 31; $d = $dx * $dx + $dy * $dy; return ($d -gt 324) -and ($d -le 961) }
+                3 { return [Math]::Abs($x - $y) -le 2 }
+                5 { return (($x -ge 12) -and ($x -le 19)) -or (($y -ge 12) -and ($y -le 19)) }
+            }
+            return $true
+        }
+        $bytes = New-Object System.Collections.Generic.List[byte]
+        for ($i = 0; $i -lt 28; $i++) { $bytes.Add(0) }
+        for ($s = 0; $s -lt 7; $s++) {
+            $size = $sizes[$s]
+            foreach ($coarse in 0, 1) {
+                $at = $bytes.Count
+                $bytes[$s * 4 + $coarse * 2] = [byte]($at -band 0xFF)
+                $bytes[$s * 4 + $coarse * 2 + 1] = [byte]($at -shr 8)
+                if ($s -eq 6) {
+                    foreach ($b in 1, 1, 0, 0, 0, 0xF9, 0xF9, 0) { $bytes.Add([byte]$b) }
+                    continue
+                }
+                $w = if ($coarse) { $size / 2 } else { $size }
+                $stride = if ($s -eq 4) { 0 } else { [int][Math]::Floor(($w + 7) / 8) }
+                $off = [byte]((256 - $size / 2) -band 0xFF)
+                $offy = [byte]((256 - $size) -band 0xFF)
+                foreach ($b in $w, $w, $stride, $off, $offy, $off, $offy, 0) { $bytes.Add([byte]$b) }
+                for ($r = 0; $r -lt $w; $r++) {
+                    for ($k = 0; $k -lt $stride; $k++) {
+                        $v = 0
+                        for ($c = 0; $c -lt 8; $c++) {
+                            $x = $k * 8 + $c
+                            if ($coarse) {
+                                $on = (A3Pix $s (2 * $x) (2 * $r)) -or (A3Pix $s (2 * $x + 1) (2 * $r)) -or
+                                      (A3Pix $s (2 * $x) (2 * $r + 1)) -or (A3Pix $s (2 * $x + 1) (2 * $r + 1))
+                            } else {
+                                $on = A3Pix $s $x $r
+                            }
+                            if ($on) { $v = $v -bor (0x80 -shr $c) }
+                        }
+                        $bytes.Add([byte]$v)
+                    }
+                }
+            }
+        }
+        [IO.File]::WriteAllBytes((Join-Path $repo "$sd\a3frames.bin"), $bytes.ToArray())
+        Step "wrote $sd\a3frames.bin ($($bytes.Count) bytes)"
     }
 
     # ---- the known file T2 loads: byte i = (i * 13 + 7) & 0xFF ----

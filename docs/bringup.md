@@ -1041,11 +1041,54 @@ The meters read the OAM the vblank just put up (an actor's tile number says its 
 
 Failure screens are A1's.
 
-**Open: a load late in boot failed.** A2 first loaded `a1frames.bin` after building its 256 sprite
-tiles, about a second into the game, and got status `45` (FatFs "no such path") with the firmware's
-echoed path showing the ROM's folder twice (`/hx422-leanaudio/hx422-leanaudio/a1frames.bin`). A1,
-which loads the same file a moment after boot, worked from the same folder, and so did A2 once it
-loaded first. The firmware writes the resolved path back over the name field, so a second resolve
-of the same field doubles the folder: something on the ARM side re-runs or replays a load around
-then. Not found yet. Until it is, load early, and A2 retries once and prints the block (rows 10-11)
-if a first load fails.
+**A first load that failed: probably uncleared RAM.** A2 first got status `45` (FatFs "no such path")
+with the firmware's echoed path showing the ROM's folder twice. Moving the load earlier made it go
+away, but A3 then showed the real fault: crt0 cleared only one of the several `.bss` sections the C
+objects emit, so globals started with whatever WRAM held (`$55` after power-on), the command code's
+pending, sequence and status among them. crt0 now clears all of `$7E:2000-$FFFF`. A2 still retries
+once and prints the block (rows 10-11) if a first load fails.
+
+## Running A3, the collider (lean core rev 0.34+)
+
+**Status: built, not yet run on the cart.**
+
+```
+.\snes\build-rom.ps1 -Project a3_collide
+```
+
+Copy `build\sd\hx422\hx422_a3.sfc` and `a3frames.bin` (700 bytes: seven shapes, each as a pixel frame
+and a 2×2-cell frame) to the same folder, with the rev 0.34+ core.
+
+A green player (draw group 2, so always drawn above the shapes) among seven shapes. Every sprite is drawn from the mask bits the engine collides
+with: the ROM loads `a3frames.bin` onto the second bus for the engine and into PSRAM for the
+drawing. Top row: a ring (with a hole), a diagonal bar, a box-only square. Bottom row: a plus with
+a dot on its arm, a dot, and a grey ring with mask 0. An actor that touched something turns red; a
+white cross marks each of the first four contacts.
+
+| Button | Does |
+|---|---|
+| D-pad | move the player one pixel (A held: four) |
+| L / R | the player's shape: orb, dot, ring, bar, box, plus |
+| Select | 2×2 cells (`HX_AE_OPT_COARSE`) |
+| X | hide the player: not drawn, still collides |
+| B held | player mask 0: collides with nothing |
+
+What the golden model says for the orb (X and Y as the HUD shows them, contacts as `A B X Y`):
+
+| Player at | Pixels | Cells |
+|---|---|---|
+| start, `0018 0078` | none | none |
+| in the ring's hole, `0048 0070` | none | none |
+| against the ring's inside, `004D 0070` | `00 01 004E 0061` | `00 01 004C 0060` |
+| on the ring's rim, `0048 0060` | `00 01 0043 0059` | `00 01 0042 0058` |
+| in the bar's box, off the bar, `0090 0068` | none | none |
+| on the bar, `0088 0070` | `00 02 0083 0062` | `00 02 0082 0062` |
+| on the box, `00C8 0078` | `00 03 00C4 0069` | `00 03 00C4 0068` |
+| on the grey ring, `00C8 00B0` | none | none |
+| on the dot, `0088 00B0` | `00 05 0086 00A5` | `00 05 0086 00A4` |
+
+Also check: the dot on the plus's arm never turns the plus red, and no contact ever lists `04 07`
+(enemies don't collide with enemies); B held clears every contact; X hides the player but its
+contacts stay; with cells on, every contact X and Y is even; the cross sits on the topmost row of
+the overlap, at its leftmost pixel; RES counts up; STAT stays 00. Contacts show one frame late (the
+results are last frame's).
