@@ -102,7 +102,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd34;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd35;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -118,6 +118,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd34;   // 0.9 cycle stealing (failed on har
                                             // 0.32 the copier can read Bus 2 ($3C15): the FMV ring moves there
                                             // 0.33 two staging windows ($3C15 bit 1 fills, $3C16 reads): ping-pong
                                             // 0.34 the actor engine (T14): table $3400, regs $3C20, OAM/results $32:6000
+                                            // 0.35 the hardware multiplier: 16x16 -> 32, unsigned and signed, regs $3C30
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -583,6 +584,19 @@ hx_ae_if actor (
   .b2_rdata(AE_B2_RDATA)
 );
 
+// ---- the hardware multiplier (rev 0.35): $3C30-$3C3B -----------------------
+wire       MUL_HIT;
+wire [7:0] mul_dout;
+
+hx_mul mul (
+  .clk(CLK2),
+  .addr_q(ADDR_q),
+  .wr_end(SNES_WR_end),
+  .din(SNES_DATA),
+  .reg_hit(MUL_HIT),
+  .dout(mul_dout)
+);
+
 // ---- the serial mixer and the DAC stage (G2) ----------------------------------
 wire       MIX_HIT, MIX_EN, SAMPLE_REQ;
 wire [7:0] mix_dout;
@@ -632,12 +646,13 @@ assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
                                : SR2_REG_HIT ? sr2_dout
                                : MIX_HIT ? mix_dout
                                : AE_HIT ? ae_dout
+                               : MUL_HIT ? mul_dout
                                : (ROM_ADDR0 ? ROM_DATA[7:0] : ROM_DATA[15:8]))
                               : 8'bZ;
 
 // transceiver enable (active low): on for cartridge accesses and our
 // register windows, off otherwise so we never fight WRAM or the PPU
-assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | STG_HIT | STG_REG_HIT | SR2_REG_HIT | MIX_HIT | AE_HIT) & ReadOrWrite_r) ? 1'b0
+assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | STG_HIT | STG_REG_HIT | SR2_REG_HIT | MIX_HIT | AE_HIT | MUL_HIT) & ReadOrWrite_r) ? 1'b0
                        : (SNES_ROMSEL | (SNES_READ & SNES_WRITE));
 // direction: 1 = FPGA -> SNES, only while the SNES reads
 assign SNES_DATABUS_DIR = ~SNES_READ;

@@ -57,7 +57,7 @@ mkdir -p mix_s3
 mkdir -p mix_s4
 ./mix_ref scene 4 mix_s4
 
-for m in sys stage sram2 mix dac mcu; do
+for m in sys stage sram2 mix dac mcu mul; do
   iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
   vvp -n "hx_${m}_sim" | grep -E "^(PASS|FAIL)"
   vvp -n "hx_${m}_sim" | grep -q "^PASS" || { echo "TB FAIL: hx_$m"; exit 1; }
@@ -229,6 +229,13 @@ mutant ae2   "actor ack carries a stale byte"            "s#ae_ack <= 1'b1; ae_r
 mutant ae2   "actor granted over an access in flight"    "s#wire g_ae = ~x_busy \& #wire g_ae = #"
 mutant ae2   "actor reads the copier's address"          "s#x_addr <= ae_addr;#x_addr <= st_addr;#"
 MARGS=""
+
+# rev 0.35: the hardware multiplier
+mutant mul "signed product computed unsigned"           "s#ps <= \$signed(a) \* \$signed(b);#ps <= a * b;#"
+mutant mul "A high byte never written"                  "s#4'h1: a\[15:8\] <= din;##"
+mutant mul "decode ignores A22"                         "s#assign reg_hit = ~addr_q\[22\] \& #assign reg_hit = #"
+mutant mul "unsigned product bytes 0 and 1 swapped"     "s#4'h5:    dout = pu\[15:8\];#4'h5:    dout = pu[7:0];#"
+mutant mul "signed top byte read from the unsigned product" "s#4'hB:    dout = ps\[31:24\];#4'hB:    dout = pu[31:24];#"
 
 rm -rf "$T"
 [ "$bad" -eq 0 ] && echo "TB PASS: directed tests + negative controls" || { echo "TB FAIL"; exit 1; }

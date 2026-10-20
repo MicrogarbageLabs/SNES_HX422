@@ -141,6 +141,7 @@ and the mixer's configuration. **T4 took `$3C00-$3C0F`** (rev 0.3, `hx_sys.v`):
 | `$3C08-$3C0F` | R | the microsecond counter, 64-bit little-endian; reading `$3C08` latches all eight bytes |
 | `$3C10-$3C1B` | R/W | the copy engine (T5): `+0..2` source, `+3..5` destination, `+6..7` length, `+8` spaces (bits 1:0 source, 3:2 destination: 0 PSRAM, 1 scratch, 2 staging), `+9` fill byte, `+A` command (1 copy, 2 fill), `+B` bit 0 busy |
 | `$3C20-$3C2B` | R/W | the actor engine (T14, lean-audio rev 0.34): command/status, options, OBSEL, camera, leave-out counter, frame count; see [actor-engine.md](actor-engine.md) |
+| `$3C30-$3C3B` | R/W, R | the hardware multiplier (rev 0.35, `hx_mul.v`): `+0..1` A, `+2..3` B, `+4..7` A × B unsigned, `+8..B` A × B signed; see [math-unit.md](math-unit.md) |
 
 A RESET vector fetch (`$00:FFFC`) clears ARMED, and so does losing the SNES clock. So every reset,
 from any source, boots with the intercept off and reads the ROM's own vectors.

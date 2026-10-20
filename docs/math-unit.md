@@ -1,6 +1,28 @@
 # HX-422 math unit (T13)
 
-Status: **proposed. Nothing is built.**
+Status: **multiply built (core rev 0.35, `hx_mul.v`); trig, rotate, magnitude and divide proposed.**
+
+## Multiply, as built (rev 0.35)
+
+| Address | | |
+|---|---|---|
+| `$3C30-31` | R/W | A, 16 bit |
+| `$3C32-33` | R/W | B, 16 bit |
+| `$3C34-37` | R | A × B unsigned, 32 bit |
+| `$3C38-3B` | R | A × B signed, 32 bit |
+
+- **No start bit, no busy flag.** Both products are recomputed every clock from the operands, two
+  clocks (21 ns) after a write. A store and then a load always sees the new product.
+- **Shifted views for free:** a 16-bit read at `$3C35` is `(A × B) >> 8` unsigned and at `$3C39`
+  signed (8.8 fixed point); `$3C36` and `$3C3A` are the high words.
+- **Two 18×18 multipliers** (4 of the 112 9-bit elements), registered in and out. The core went
+  from 10,030 to 10,263 LE, mostly the read mux, and timing was unchanged.
+- **From C:** `HX_MULU(a, b)`, `HX_MULS(a, b)`, `HX_MUL88(a, b)` and the `HX_MUL_*` registers in
+  `hx422.h`. The same one-user rule as below applies: the vblank handler mustn't multiply.
+- **Tests:** `tb/hx_mul_tb.v` (edges against each other, 2,000 random pairs, the decode and the
+  views; five negative controls in `run-tb.sh`), and the M1 ROM on the cart (bringup.md).
+
+The rest of this page is the original T13 proposal.
 
 Trig and arithmetic in FPGA registers. The 65816 writes operands and reads results with ordinary
 stores and loads, at any time. The registers are FPGA fabric, not PSRAM, so they work during game

@@ -414,9 +414,9 @@ engine is release-gated instead, which is what the frame schedule does anyway, a
 stayed in as a bring-up aid. If cycle stealing is ever wanted, start from the counters and a
 scope, not from another guess at which cycle to take.
 
-`.\snesuild-rom.ps1 -Project t6_arbiter` builds `hx422_t6.sfc` and `t6data.bin` (64 KB).
+`.\snes\build-rom.ps1 -Project t6_arbiter` builds `hx422_t6.sfc` and `t6data.bin` (64 KB).
 
-1. Copy `build\sd\sd2snespga_hx422.bi3` (rev 0.10) into `/sd2snes/`. Firmware unchanged
+1. Copy `build\sd\sd2snes\fpga_hx422.bi3` (rev 0.10) into `/sd2snes/`. Firmware unchanged
    (20260919191342).
 2. Copy `hx422_t6.sfc` and `t6data.bin` into the same folder on the card, cold-boot and run it.
    It takes about 40 seconds.
@@ -453,8 +453,8 @@ memory bus: a 512 KB, 8-bit, 45 ns SRAM on `RAM_ADDR/RAM_DATA/RAM_WE/RAM_OE`, wh
 core never drives and the GSU core uses for save RAM. G0 proves it is there, holds data, and
 measures its speed.
 
-**Build:** `.	oolsuild-fpga.ps1` (rev 0.20: 1,915 LE, 0 multipliers, +0.146 ns) and
-`.\snesuild-rom.ps1 -Project g0_sram2`. Copy `build\sd\sd2snespga_hx422.bi3` to
+**Build:** `.\tools\build-fpga.ps1` (rev 0.20: 1,915 LE, 0 multipliers, +0.146 ns) and
+`.\snes\build-rom.ps1 -Project g0_sram2`. Copy `build\sd\sd2snes\fpga_hx422.bi3` to
 `/sd2snes/` and `build\sd\hx422\hx422_g0.sfc` anywhere. **Keep the card's current
 `fpga_hx422.bi3`:** it is `main`'s T9 core, and this one replaces it. No firmware change is
 needed. Any HX-422 firmware loads the core for a `$31/$E3` ROM, and G0 talks to no ARM.
@@ -1051,7 +1051,7 @@ once and prints the block (rows 10-11) if a first load fails.
 
 ## Running A3, the collider (lean core rev 0.34+)
 
-**Status: built, not yet run on the cart.**
+**Status: passed on the cart (2026-10-19): everything collides but the mask-0 ring.**
 
 ```
 .\snes\build-rom.ps1 -Project a3_collide
@@ -1093,3 +1093,23 @@ Also check: the dot on the plus's arm never turns the plus red, and no contact e
 contacts stay; with cells on, every contact X and Y is even; the cross sits on the topmost row of
 the overlap, at its leftmost pixel; RES counts up; STAT stays 00. Contacts show one frame late (the
 results are last frame's).
+
+## Running M1, the hardware multiplier (lean core rev 0.35+)
+
+**Status: passed on the cart (2026-10-20): EDGES 0090 / 0000, RANDOM climbing with FAIL 0000.**
+
+```
+.\tools\build-fpga.ps1
+.\snes\build-rom.ps1 -Project m1_mul
+```
+
+Copy `build\sd\sd2snes\fpga_hx422.bi3` (rev 0.35) and `build\sd\hx422\hx422_m1.sfc`. No data
+files. The ROM checks the multiplier ([math-unit.md](math-unit.md)) against a shift-and-add multiply
+done on the 65816:
+
+| Line | Pass |
+|---|---|
+| `EDGES OK / FAIL` | `0090 / 0000`: 12 edge operands against each other, all six views |
+| `RANDOM OK / FAIL` | OK counts up by 64 a frame, FAIL stays `0000` |
+| `256 MULS, US IN HEX` | microseconds for 256 multiplies: `HW` the registers, `C` the compiler's 32-bit multiply, `SHIFT ADD` the checker's own |
+| `LAST BAD` | only on a failure: which view (1 unsigned, 2 signed, 3/4 unsigned >> 8 / >> 16, 5/6 signed), A, B, then what the hardware gave and what it should |

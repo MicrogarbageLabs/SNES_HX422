@@ -213,6 +213,29 @@ void hx_ae_oam(u16 on);                /* 1: vblanks upload the engine's OAM; 0:
 #define HX_AE_OPT_ONSCREEN_SLIVERS 0x01   /* options: count on-screen slivers only */
 #define HX_AE_OPT_COARSE           0x02   /* collide on 2x2-pixel cells: masks, w, h in cells */
 
+/* ---- hardware multiplier (core rev 0.35) ----
+ *  16 x 16 -> 32, unsigned and signed at once. No start bit, no busy flag:
+ *  the products follow the operands within 21 ns, and the 65816's next read
+ *  is ~1 us away, so write A and B, then read.
+ *
+ *    s32 p = HX_MULS(x, y);          s16 q = HX_MUL88(x, y);   (8.8 fixed point)
+ *
+ *  One user at a time: a vblank handler that multiplies between a game's
+ *  write and its read changes the result, so the handler mustn't use it.
+ */
+#define HX_MUL_A      (*(volatile u16 *)0x003C30)
+#define HX_MUL_B      (*(volatile u16 *)0x003C32)
+#define HX_MUL_U32    (*(volatile u32 *)0x003C34)   /* A * B unsigned */
+#define HX_MUL_S32    (*(volatile s32 *)0x003C38)   /* A * B signed */
+#define HX_MUL_U_88   (*(volatile u16 *)0x003C35)   /* (A * B) >> 8, unsigned */
+#define HX_MUL_U_HI   (*(volatile u16 *)0x003C36)   /* (A * B) >> 16, unsigned */
+#define HX_MUL_S_88   (*(volatile s16 *)0x003C39)   /* (A * B) >> 8, signed */
+#define HX_MUL_S_HI   (*(volatile s16 *)0x003C3A)   /* (A * B) >> 16, signed */
+
+#define HX_MULU(a, b)  (HX_MUL_A = (a), HX_MUL_B = (b), HX_MUL_U32)
+#define HX_MULS(a, b)  (HX_MUL_A = (a), HX_MUL_B = (b), HX_MUL_S32)
+#define HX_MUL88(a, b) (HX_MUL_A = (a), HX_MUL_B = (b), HX_MUL_S_88)
+
 /* ---- clock, published once a second ---- */
 void hx_time_poll(void);
 
