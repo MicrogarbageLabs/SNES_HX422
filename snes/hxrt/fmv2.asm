@@ -120,6 +120,14 @@ hx_fv2_sipmiss dsw 1                     ; siphons dropped: the burst ran past l
 hx_fv2_vmax    dsw 3                     ; [V1, V2, V0] most lines a burst took from line 209
 hx_fv2_seeks   dsw 1
 hx_fv2_zero    dsw 1                     ; a zero byte in bank-0 low RAM: hx_fmv2.c's clear source
+hx_fv2_stale   dsw 1                     ; under a game: windows held off past the frame's end
+hx_fv2_tmlate  dsw 1                     ; under a game: TM switches held off past their line
+hx_fv2_wins    dsw 1                     ; under a game: windows run
+hx_fv2_bgstop  dsw 1                     ; under a game: 1 = stop at the next window (hx_fv2bg_end)
+fc_phase   dsw 1                         ; the next IRQ: 0 window, 1 TM on, 2 TM off, 3 the end's unblank
+fc_end     dsw 1                         ; 1 = the clip is over: stop at the next window
+fc_rsync   dsw 1                         ; 1 = the next window seeks the port back to f2_n
+fc_lsub    dsw 1                         ; the subtitle track last told to the ARM
 ; ---- the loop's own ----
 f2_n       dsw 1                         ; the record in hand
 f2_st      dsw 1                         ; its step: 0 S0/V1, 1 S1/V2, 2 V0
@@ -1120,5 +1128,960 @@ f2_t7:  .db $80|113                      ; unblank, lines 36-207
         .dw f2_b80
         .db 0
 f2_src_end:
+
+; ===================================================================
+;  The 192hq mode under a game (hx_fmv_start): the loop above, split
+;  into IRQs, so the game's code runs from PSRAM in between. No release:
+;  the ARM fills the ring from its main loop (op 18, mailbox $2BC0, as
+;  the 200 mode's background engine). Three IRQs a frame (H+V timer, NMI
+;  off):
+;
+;    window, line 208   blank, the burst, the flip, a seek, the unblank at
+;                       16, the siphon primed and on (to line 36); then
+;                       the vblank handler's work (the pads, the frame
+;                       count and hx_wait_vblank's release, ticks) and the
+;                       housekeeping: the clock, the ring, the next burst
+;    TM on, line 174    channel 6's target to TM for line 176 (or the CPU
+;    TM off, line 198   writes TM itself, with no siphon), polled to the dot
+;
+;  The game gets lines 37-175 and 178-199, less what the siphon's HDMA
+;  takes from every line (about a fifth): some 8 ms a frame. Its rules
+;  are stricter than the 200 mode's: no sprites (no VRAM is free and OAM
+;  isn't uploaded); no PPU register, no DMA or HDMA at all (every channel
+;  is the engine's); no sei. A window held off past the frame's end is
+;  counted in hx_fv2_stale and the record starts again; a TM switch held
+;  off past its line, in hx_fv2_tmlate (that frame's picture is torn).
+;
+;  The handler goes into hx_fmvbg_code (fmv.asm: the two modes' engines
+;  never run together), through the same trampoline and vector.
+; ===================================================================
+.DEFINE FC_MBOX   $2BC0                  ; +0 used, +3 sub, +12 written, +15 ARM state
+.DEFINE FC_VEC    $0033EE
+.DEFINE FC_TICKS  $003C08
+.DEFINE FC_HIRQ   10                     ; the window IRQ: ~300 dots of entry put it late in line 208; then wait for its hblank
+
+; ---- set the H+V timer to (line, H) and drop a stale flag (A 8 bit) ----
+.MACRO FC_TIMER
+        rep #$20
+.accu 16
+        lda #\2
+        sta.w $4207
+        lda #\1
+        sta.w $4209
+        sep #$20
+.accu 8
+        lda.w $4211
+        lda.w $4211
+.ENDM
+
+; ---------------------------------------------------------------
+;  void hx_fv2bg_begin(void)
+;
+;  C (hx_fmv_start) has filled hx_fv2_* as for the loop, set the PPU and
+;  the port up and started op 18. Copies the HDMA tables (with the loop,
+;  to where it keeps them) and the handler to WRAM, starts the state,
+;  points the IRQ vector at it, and turns the timer on.
+; ---------------------------------------------------------------
+.accu 16
+.index 16
+hx_fv2bg_begin:
+        php
+        sep #$20
+.accu 8
+        rep #$10
+.index 16
+        ldx #0
+-       lda.l f2_src,x
+        sta.l hx_fv2_code,x
+        inx
+        cpx #(f2_src_end - f2_src)
+        bne -
+        ldx #0
+-       lda.l fc_src,x
+        sta.l hx_fmvbg_code,x
+        inx
+        cpx #(fc_src_end - fc_src)
+        bne -
+        sei
+        phb
+        lda #0
+        pha
+        plb
+        rep #$20
+.accu 16
+        stz.w f2_n
+        stz.w f2_st
+        stz.w f2_ran
+        stz.w f2_plan
+        stz.w f2_act
+        stz.w f2_par
+        stz.w f2_used
+        stz.w f2_wr
+        stz.w f2_sbase
+        stz.w f2_seek
+        stz.w f2_slot
+        stz.w f2_due
+        stz.w f2_due+2
+        stz.w f2_heard
+        stz.w f2_heard+2
+        stz.w f2_rd
+        stz.w f2_rd+2
+        stz.w f2_on
+        stz.w hx_fv2_shown
+        stz.w hx_fv2_skipped
+        stz.w hx_fv2_stalls
+        stz.w hx_fv2_waits
+        stz.w hx_fv2_quit
+        stz.w hx_fv2_timeout
+        stz.w hx_fv2_late
+        stz.w hx_fv2_sipmiss
+        stz.w hx_fv2_vmax
+        stz.w hx_fv2_vmax+2
+        stz.w hx_fv2_vmax+4
+        stz.w hx_fv2_seeks
+        stz.w hx_fv2_stale
+        stz.w hx_fv2_tmlate
+        stz.w hx_fv2_wins
+        stz.w hx_fv2_bgstop
+        stz.w fc_phase
+        stz.w fc_end
+        stz.w fc_rsync
+        lda.w hx_fv2_sub
+        sta.w fc_lsub
+        lda.w hx_fv2_ring
+        sta.w f2_saddr
+        lda.w hx_fv2_ring+2
+        sta.w f2_saddr+2
+        lda.w hx_fv2_tmon
+        and #$00FF
+        ora #(F2_TS << 8)
+        sta.w f2_tmon
+        sta.w f2_tmon+2
+        lda #(F2_TS << 8) | F2_TM_OFF
+        sta.w f2_tmoff
+        sta.w f2_tmoff+2
+        ldx #0
+        lda #$8080
+-       sta.w f2_b80,x
+        inx
+        inx
+        cpx #128
+        bne -
+        ldx #0
+        lda #$0F0F
+-       sta.w f2_b0f,x
+        inx
+        inx
+        cpx #128
+        bne -
+        stz.w FC_MBOX                    ; nothing consumed yet
+        sep #$20
+.accu 8
+        lda #$80
+        sta.w $2115
+        stz.w $420C
+        lda #F2_TM_OFF
+        sta.w $212C
+        lda #F2_TS
+        sta.w $212D
+        lda #$FF
+        sta.w $4201
+        ldx #0
+-       lda #$7F
+        sta.w $4304,x
+        lda #$33
+        sta.w $4307,x
+        rep #$20
+        txa
+        clc
+        adc #$0010
+        tax
+        sep #$20
+        cpx #$0080
+        bne -
+        ; the trampoline, and the vector pointed at it
+        lda #$5C                         ; JML long
+        sta.w fb_jml
+        rep #$20
+.accu 16
+        lda #(hx_fmvbg_code + (fc_irq - fc_src))
+        sta.w fb_jml+1
+        sep #$20
+.accu 8
+        lda #$7F
+        sta.w fb_jml+3
+        rep #$20
+.accu 16
+        lda.l FC_VEC
+        sta.w fb_oldirq
+        lda #fb_jml
+        sta.l FC_VEC
+        sep #$20
+.accu 8
+        FC_TIMER F2_BOT, FC_HIRQ           ; the first IRQ: a window (with nothing to burst)
+        lda #$31                         ; H+V timer, auto-joypad, no NMI
+        sta.w $4200
+        lda.w $4211
+        lda #1
+        sta.w hx_fmvbg_on
+        stz.w hx_fmvbg_on+1
+        plb
+        plp
+        cli
+        rtl
+
+; ---------------------------------------------------------------
+;  void hx_fv2bg_end(void)
+;
+;  Stops the engine (hx_fmv_stop): it's asked to, and does it at the next
+;  window, so the frame on screen stays up (a frame, at most). If it never
+;  gets there, it's stopped here.
+; ---------------------------------------------------------------
+hx_fv2bg_end:
+        php
+        sep #$20
+.accu 8
+        rep #$10
+.index 16
+        lda.l hx_fmvbg_on
+        beq fc_e_done
+        lda #1
+        sta.l hx_fv2_bgstop
+        ldy #16                          ; ~3 s
+fc_e_outer:
+        ldx #0
+fc_e_inner:
+        lda.l hx_fmvbg_on
+        beq fc_e_done
+        dex
+        bne fc_e_inner
+        dey
+        bne fc_e_outer
+        sei
+        lda #0
+        sta.l $00420C
+        lda #F2_TM_OFF
+        sta.l $00212C
+        lda.l hx_nmitimen
+        sta.l $004200
+        lda.l $004211
+        rep #$20
+.accu 16
+        lda.l fb_oldirq
+        sta.l FC_VEC
+        lda #0
+        sta.l hx_fmvbg_on
+        sep #$20
+.accu 8
+fc_e_done:
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  The handler, copied to WRAM. Position-independent; DB = 0 inside, no
+;  direct page.
+; ---------------------------------------------------------------
+.accu 16
+.index 16
+fc_src:
+fc_irq:
+        rep #$30
+        pha
+        phx
+        phy
+        phb
+        sep #$20
+.accu 8
+        lda #0
+        pha
+        plb
+        lda.w $4211
+        bmi +
+        brl fc_out                       ; not the timer
++       lda.w fc_phase
+        bne +
+        brl fc_window
++       cmp #1
+        bne +
+        brl fc_tmon
++       cmp #2
+        bne +
+        brl fc_tmoff
++       brl fc_unend
+
+; ===================== the window =====================
+.accu 8
+fc_window:
+        ; in time: lines 208-261. Later, the frame has wrapped and HDMA has
+        ; started the siphon again from line 0: off with it, and the record
+        ; starts again from its first pass, after a seek
+        F2_VREAD
+.accu 16
+        cmp #F2_BOT
+        bcs fc_w_open
+        sep #$20
+.accu 8
+        stz.w $420C
+        rep #$20
+.accu 16
+        inc.w hx_fv2_stale
+        lda #1
+        sta.w fc_rsync
+        stz.w f2_st
+        stz.w f2_act
+        stz.w f2_plan
+        stz.w f2_ran
+        brl fc_to_window
+fc_w_open:
+.accu 16
+        cmp #F2_BOT                      ; still line 208: blank in its hblank
+        sep #$20
+.accu 8
+        bne +
+-       bit.w $4212
+        bvc -
++
+        lda #$80
+        sta.w $2100                      ; force blank (ch7 already did, with a siphon)
+        ; then out of the hblank before HDMA goes off and the burst starts:
+        ; line 208's HDMA runs at its start, and a burst on channel 0 begun
+        ; on top of it lost whole frames (the chain ran one in 2.3 on the
+        ; cart, and every missed window let HDMA run the siphon again from
+        ; line 0: the picture mangled)
+-       bit.w $4212
+        bvs -
+        rep #$20
+.accu 16
+        inc.w hx_fv2_wins                ; windows run (a missing one isn't stale: it never came)
+        sep #$20
+.accu 8
+        stz.w $420C                      ; HDMA off across line 0
+        lda.w hx_fv2_bgstop
+        ora.w fc_end
+        beq +
+        brl fc_ending
+
++       rep #$20
+.accu 16
+        lda.w f2_act
+        bne +
+        brl fc_noburst
++       dec a                            ; X = (burst*2 + parity) * 2
+        asl a
+        ora.w f2_par
+        asl a
+        tax
+        lda.w hx_fv2_rn,x
+        sta.w f2_cnt
+        txa                              ; X = that * 4: its first run
+        asl a
+        asl a
+        tax
+        lda #$6000                       ; channel 0 reads the port
+        sta.w $4302
+        sep #$20
+.accu 8
+        lda #$33
+        sta.w $4304
+        rep #$20
+.accu 16
+fc_run:
+        lda.w f2_cnt
+        beq fc_runs_done
+        lda.w hx_fv2_rt,x
+        bne fc_run_cg
+        lda.w hx_fv2_rv,x
+        sta.w $2116
+        lda #$1809                       ; fixed source, two registers, $2118
+        bra fc_run_go
+fc_run_cg:
+        sep #$20
+.accu 8
+        stz.w $2121
+        rep #$20
+.accu 16
+        lda #$2208                       ; fixed source, one register, $2122
+fc_run_go:
+        sta.w $4300
+        lda.w hx_fv2_rl,x
+        sta.w $4305
+        sep #$20
+.accu 8
+        lda #$01
+        sta.w $420B                      ; the CPU halts for the run
+        rep #$20
+.accu 16
+        inx
+        inx
+        dec.w f2_cnt
+        bra fc_run
+fc_runs_done:
+        sep #$20
+.accu 8
+        F2_VREAD
+.accu 16
+        cmp #209
+        bcc +
+        sec
+        sbc #209
+        bra ++
++       clc
+        adc #(262 - 209)
+++      sta.w f2_tmp
+        lda.w f2_act
+        dec a
+        asl a
+        tax
+        lda.w f2_tmp
+        cmp.w hx_fv2_vmax,x
+        bcc +
+        sta.w hx_fv2_vmax,x
++
+        lda.w f2_act
+        cmp #3
+        bne fc_noburst
+        ; V0: the flip, and the record is finished
+        inc.w f2_used
+        inc.w hx_fv2_shown
+        lda.w f2_par
+        asl a
+        tax
+        sep #$20
+.accu 8
+        lda.w hx_fv2_flip,x
+        sta.w $210B
+        lda.w hx_fv2_flip+1,x
+        sta.w $210C
+        rep #$20
+.accu 16
+        lda.w f2_on
+        bne fc_noburst
+        sep #$20                         ; frame 0 is up: the sound starts
+.accu 8
+        lda.w hx_fv2_keys
+        sta.w $3C95
+        lda.w hx_fv2_keys+1
+        sta.w $3C96
+        rep #$20
+.accu 16
+        lda #2
+        sta.w f2_on
+
+fc_noburst:
+.accu 16
+        ; a skip, or starting a record again: the port goes to f2_n
+        lda.w f2_seek
+        ora.w fc_rsync
+        beq fc_noseek
+        lda.w f2_seek
+        clc
+        adc.w f2_used
+        sta.w f2_used                    ; a skipped pair is done with too
+        stz.w f2_seek
+        stz.w fc_rsync
+        inc.w hx_fv2_seeks
+        lda.w f2_n
+        sta.w f2_sbase
+        sep #$20
+.accu 8
+        lda #0
+        sta.w $3C4D                      ; GRANT 0 while it lands
+        lda.w f2_saddr
+        sta.w $3C4A
+        lda.w f2_saddr+1
+        sta.w $3C4B
+        lda.w f2_saddr+2
+        sta.w $3C4C                      ; the seek
+        rep #$20
+.accu 16
+        lda.w f2_wr
+        sec
+        sbc.w f2_sbase
+        bcs +
+        lda #0
++       sep #$20
+.accu 8
+        sta.w $3C4D
+        rep #$20
+.accu 16
+fc_noseek:
+
+        ; unblank in line 16's hblank, or now if the burst ran late
+        sep #$20
+.accu 8
+        F2_VREAD
+.accu 16
+        cmp #209
+        bcs fc_ub_wait
+        cmp #F2_TOP
+        bcc fc_ub_wait
+        beq +
+        inc.w hx_fv2_late
++       sep #$20
+.accu 8
+-       bit.w $4212
+        bvs -
+-       bit.w $4212
+        bvc -
+        bra fc_ub_go
+fc_ub_wait:
+        sep #$20
+.accu 8
+        F2_AT F2_TOP, F2_HB
+fc_ub_go:
+        lda #$0F
+        sta.w $2100
+
+        ; ---- the siphon: prime the channels, HDMA on at line 35 ----
+        stz.w f2_ran
+        stz.w f2_ran+1
+        lda.w f2_plan
+        bne +
+        brl fc_vbl
++       F2_VREAD
+.accu 16
+        cmp #F2_ON-2
+        bcc +
+        inc.w hx_fv2_sipmiss
+        brl fc_vbl
++
+        lda #(hx_fv2_code + (f2_t0 - f2_src))
+        sta.w $4308
+        lda #(hx_fv2_code + (f2_t1 - f2_src))
+        sta.w $4318
+        lda #(hx_fv2_code + (f2_t2 - f2_src))
+        sta.w $4328
+        lda #(hx_fv2_code + (f2_t3 - f2_src))
+        sta.w $4338
+        lda #(hx_fv2_code + (f2_t4 - f2_src))
+        sta.w $4348
+        lda #(hx_fv2_code + (f2_t5 - f2_src))
+        sta.w $4358
+        lda #(hx_fv2_code + (f2_t6 - f2_src))
+        sta.w $4368
+        lda #(hx_fv2_code + (f2_t7 - f2_src))
+        sta.w $4378
+        lda #f2_b80
+        sta.w $4305
+        sta.w $4315
+        sta.w $4325
+        sta.w $4335
+        sta.w $4345
+        sta.w $4355
+        sta.w $4365
+        lda #f2_b0f
+        sta.w $4375
+        lda #$0040
+        sta.w $4300
+        lda #$1845
+        sta.w $4310
+        sta.w $4320
+        sta.w $4330
+        sta.w $4340
+        sta.w $4350
+        sta.w $4360
+        lda #$0040
+        sta.w $4370
+        lda #F2_SCRATCH
+        sta.w $2116
+        sep #$20
+.accu 8
+        lda #$7F
+        sta.w $4304
+        lda #$01
+        sta.w $430A
+        sta.w $431A
+        sta.w $432A
+        sta.w $433A
+        sta.w $434A
+        sta.w $435A
+        sta.w $436A
+        sta.w $437A
+        F2_AT F2_ON, F2_HE
+        lda #$FF
+        sta.w $420C
+        lda #1
+        sta.w f2_ran
+        rep #$20
+.accu 16
+        lda.w f2_st
+        asl a
+        sta.w f2_tmp
+        lda.w f2_n
+        and #$0001
+        ora.w f2_tmp
+        asl a
+        tax
+        sep #$20
+.accu 8
+        F2_AT F2_SIP, F2_HE
+        rep #$20
+.accu 16
+        lda.w hx_fv2_sv,x
+        sta.w $2116
+
+        ; ---- the vblank handler's work: the pads, the frame ----
+fc_vbl:
+        rep #$30
+.accu 16
+        ldx #0
+fc_v_pad:
+        lda.l hx_pad_held,x              ; new = held now and not before
+        eor #$FFFF
+        and.w $4218,x
+        sta.l hx_pad_new,x
+        lda.w $4218,x
+        sta.l hx_pad_held,x
+        inx
+        inx
+        cpx #8
+        bne fc_v_pad
+        lda.l FC_TICKS
+        sta.l hx_vblank_ticks
+        lda.l FC_TICKS+2
+        sta.l hx_vblank_ticks+2
+        lda.l hx_tick_gen
+        inc a
+        sta.l hx_tick_gen
+        sep #$20
+.accu 8
+        lda.l hx_waiting
+        bne fc_v_frame
+        rep #$20
+.accu 16
+        lda.l hx_lag_frames              ; the game wasn't waiting: a lag frame
+        inc a
+        sta.l hx_lag_frames
+        bra fc_hk
+fc_v_frame:
+.accu 8
+        rep #$20
+.accu 16
+        lda.l hx_frames
+        inc a
+        sta.l hx_frames
+        sep #$20
+.accu 8
+        lda #0
+        sta.l hx_waiting                 ; releases hx_wait_vblank
+        rep #$20
+.accu 16
+
+; ---- housekeeping: the coming window's burst and the next picture's siphon ----
+fc_hk:
+.accu 16
+        lda.w f2_n
+        cmp.w hx_fv2_frames
+        bcc +
+        lda #1                           ; the last flip was this window: done
+        sta.w fc_end
+        brl fc_hk_sub
++
+        lda.w f2_on
+        bne +
+        brl fc_noclock
++       cmp #2
+        bne fc_clock
+        lda #1
+        sta.w f2_on
+        brl fc_noclock
+fc_clock:
+        sep #$20
+.accu 8
+        lda.w $3CA3                      ; low byte first: it latches
+        sta.w f2_tmp
+        lda.w $3CA4
+        sta.w f2_tmp+1
+        lda.w $3CA5
+        and #$0F
+        sta.w f2_tmp+2
+        stz.w f2_tmp+3
+        rep #$20
+.accu 16
+        lda.w f2_tmp
+        sec
+        sbc.w f2_rd
+        tax
+        lda.w f2_tmp+2
+        sbc.w f2_rd+2
+        and #$000F
+        tay
+        txa
+        clc
+        adc.w f2_heard
+        sta.w f2_heard
+        tya
+        adc.w f2_heard+2
+        sta.w f2_heard+2
+        lda.w f2_tmp
+        sta.w f2_rd
+        lda.w f2_tmp+2
+        sta.w f2_rd+2
+fc_noclock:
+
+        ; ---- records written; the ARM's run failed? ----
+        sep #$20
+.accu 8
+        lda.w FC_MBOX+15
+        bpl +
+        rep #$20
+.accu 16
+        lda #1
+        sta.w hx_fv2_timeout
+        sta.w fc_end
+        brl fc_hk_sub
++       rep #$20
+.accu 16
+-       lda.w FC_MBOX+12                 ; two equal reads (the ARM writes bytes)
+        cmp.w FC_MBOX+12
+        bne -
+        sta.w f2_wr
+        lda.w f2_used
+        sta.w FC_MBOX                    ; what is finished, so it can refill
+        lda.w f2_seek                    ; a seek pending: GRANT goes with it
+        ora.w fc_rsync
+        bne +
+        lda.w f2_wr
+        sec
+        sbc.w f2_sbase
+        bcs ++
++       lda #0
+++      ldy.w f2_seek
+        bne +
+        ldy.w fc_rsync
+        bne +
+        sep #$20
+.accu 8
+        sta.w $3C4D                      ; GRANT, relative to the last seek
+        rep #$20
+.accu 16
++
+
+        ; ---- the coming window's burst ----
+        stz.w f2_act
+        lda.w f2_n
+        and #$0001
+        sta.w f2_par
+        lda.w f2_st
+        cmp #2
+        beq fc_hk_v0
+        lda.w f2_ran
+        and #$00FF
+        bne +
+        brl fc_hk_planned
++       lda.w f2_st
+        inc a
+        sta.w f2_act
+        sta.w f2_st
+        brl fc_hk_planned
+fc_hk_v0:
+        lda.w f2_on
+        bne fc_hk_clock
+        lda.w f2_wr                      ; frame 0: once the ring has filled
+        cmp.w hx_fv2_prefill
+        bcs fc_hk_due
+        bra fc_hk_hold
+fc_hk_clock:
+        lda.w f2_heard+2
+        cmp.w f2_due+2
+        bcc fc_hk_hold
+        bne fc_hk_due
+        lda.w f2_heard
+        cmp.w f2_due
+        bcs fc_hk_due
+fc_hk_hold:
+        inc.w hx_fv2_waits
+        brl fc_hk_planned
+fc_hk_due:
+        lda #3
+        sta.w f2_act
+        stz.w f2_st
+        F2_ADVANCE
+        lda.w f2_on
+        bne +
+        brl fc_hk_planned
++       lda.w hx_fv2_spf
+        asl a
+        clc
+        adc.w f2_due
+        sta.w f2_tmp
+        lda.w f2_due+2
+        adc #0
+        sta.w f2_tmp+2                   ; tmp = due + 2 frames
+        lda.w f2_heard+2
+        cmp.w f2_tmp+2
+        bcc fc_hk_noskip
+        bne fc_hk_skip
+        lda.w f2_heard
+        cmp.w f2_tmp
+        bcs fc_hk_skip
+fc_hk_noskip:
+        brl fc_hk_planned
+fc_hk_skip:
+        F2_ADVANCE
+        F2_ADVANCE
+        inc.w hx_fv2_skipped
+        inc.w hx_fv2_skipped
+        lda #2
+        sta.w f2_seek
+fc_hk_planned:
+        stz.w f2_plan
+        lda.w f2_st
+        cmp #1
+        beq fc_hk_sip
+        cmp #2
+        beq fc_hk_sub
+        lda.w f2_n
+        cmp.w hx_fv2_frames
+        bcs fc_hk_sub
+        cmp.w f2_wr
+        bcc fc_hk_sip
+        inc.w hx_fv2_stalls
+        bra fc_hk_sub
+fc_hk_sip:
+        lda #1
+        sta.w f2_plan
+
+        ; ---- the game changed the subtitle track (hx_fmv_set_sub) ----
+fc_hk_sub:
+        rep #$20
+.accu 16
+        lda.w hx_fv2_sub
+        cmp.w fc_lsub
+        beq fc_hk_tm
+        sta.w fc_lsub
+        sep #$20
+.accu 8
+        sta.w FC_MBOX+3                  ; the ARM swaps the ring's subtitles to it
+        rep #$20
+.accu 16
+        cmp #$00FF
+        beq +
+        lda #F2_TM_ON
+        bra ++
++       lda #F2_TM_OFF                   ; off: BG2 never on
+++      sta.w hx_fv2_tmon
+        ora #(F2_TS << 8)
+        sta.w f2_tmon                    ; channel 6's TM bytes
+        sta.w f2_tmon+2
+fc_hk_tm:
+        sep #$20
+.accu 8
+        lda #1
+        sta.w fc_phase
+        FC_TIMER F2_TMON-2, F2_HE
+        brl fc_out
+
+; ===================== the subtitle band's TM =====================
+.accu 8
+; The IRQ comes two lines early and the switch is then polled to the dot, as
+; in the loop: the way in (the vector, the trampoline, the saves, the
+; dispatch, the line check) is ~300 dots on the cart. A line early wasn't
+; enough: the poll's target (176, H 40) had often just gone by when it was
+; set, and it waited a whole frame (40% of windows lost, the siphon run
+; again from line 0: the picture mangled, frames blank). Two lines early
+; leaves a line spare. About three lines of the game's time each.
+.accu 8
+fc_tmon:
+        F2_VREAD
+.accu 16
+        cmp #F2_TMON                     ; IRQ at 174: 174 or 175 is in time
+        sep #$20
+.accu 8
+        bcc +
+        rep #$20                         ; held off past it: no switch this frame
+.accu 16
+        inc.w hx_fv2_tmlate
+        sep #$20
+.accu 8
+        bra fc_tm1_done
++       lda.w f2_ran
+        beq fc_tm1_cpu
+        F2_AT F2_TMON, F2_HE
+        lda #$2C
+        sta.w $4361                      ; this line's entry goes to TM
+        F2_AT F2_TMON+1, F2_HE
+        lda #$18
+        sta.w $4361                      ; and back to VRAM
+        bra fc_tm1_done
+fc_tm1_cpu:
+        F2_AT F2_TMON, F2_HB             ; no HDMA: the CPU, in line 176's hblank
+        lda.w hx_fv2_tmon
+        sta.w $212C
+fc_tm1_done:
+        lda #2
+        sta.w fc_phase
+        FC_TIMER F2_TMOFF-2, F2_HE
+        brl fc_out
+
+fc_tmoff:
+        F2_VREAD
+.accu 16
+        cmp #F2_TMOFF
+        sep #$20
+.accu 8
+        bcc +
+        rep #$20
+.accu 16
+        inc.w hx_fv2_tmlate
+        sep #$20
+.accu 8
+        bra fc_to_window
++       lda.w f2_ran
+        beq fc_tm2_cpu
+        F2_AT F2_TMOFF, F2_HE
+        lda #$2C
+        sta.w $4361
+        F2_AT F2_TMOFF+1, F2_HE
+        lda #$18
+        sta.w $4361
+        bra fc_to_window
+fc_tm2_cpu:
+        F2_AT F2_TMOFF, F2_HB
+        lda #F2_TM_OFF
+        sta.w $212C
+fc_to_window:
+        sep #$20
+.accu 8
+        stz.w fc_phase
+        FC_TIMER F2_BOT, FC_HIRQ
+        brl fc_out
+
+; ===================== the end =====================
+; the window, blanked, HDMA off: the last frame comes back on at line 16,
+; and the engine stops there
+.accu 8
+fc_ending:
+        lda #F2_TM_OFF
+        sta.w $212C
+        lda #3
+        sta.w fc_phase
+        FC_TIMER F2_TOP, F2_HE
+        brl fc_out
+fc_unend:
+-       bit.w $4212
+        bvc -
+        lda #$0F
+        sta.w $2100
+        lda.l hx_nmitimen                ; NMI and its vblank handler back
+        sta.w $4200
+        lda.w $4211
+        rep #$20
+.accu 16
+        lda.w fb_oldirq
+        sta.l FC_VEC
+        stz.w hx_fmvbg_on
+        sep #$20
+.accu 8
+
+fc_out:
+        rep #$30
+.accu 16
+        plb
+        ply
+        plx
+        pla
+        rti
+fc_src_end:
 
 .ENDS

@@ -24,6 +24,10 @@ extern u32 hx_fmv_ring;
 extern u16 hx_fmv_vmt[6], hx_fmv_vmm[6], hx_fmv_mlen[3], hx_fmv_flip[2];
 extern u16 hx_fmv_timeout;
 u16 hx_fmv_run(void);
+void hx_fmvbg_begin(void);                /* the background engine (fmv.asm) */
+void hx_fmvbg_end(void);
+extern u16 hx_fmvbg_on;
+extern u16 hx_fv2_zero;                  /* a zero byte in bank-0 low RAM (fmv2.asm) */
 
 extern hx_wav hx_mus;                    /* hx_stream.c */
 
@@ -40,7 +44,6 @@ static u16 rd16(u16 at) { return (u16)hd[at] | ((u16)hd[at + 1] << 8); }
 static u32 rd32(u16 at) { return (u32)rd16(at) | ((u32)rd16(at + 2) << 16); }
 
 /* one general DMA on channel 7 (A to B): the setup's only DMA user */
-static u8 zero;
 static void dma7(u8 mode, u8 breg, u32 src, u16 len) {
     REG(0x004370) = mode;
     REG(0x004371) = breg;
@@ -51,11 +54,16 @@ static void dma7(u8 mode, u8 breg, u32 src, u16 len) {
 }
 
 /* forced blank throughout: VRAM, CGRAM, OAM and the BG registers */
-static void ppu_setup(u16 maps) {
+/* bg: under a game (hx_fmv_start). Then VRAM $6000-$7FFF (OBJ tiles), CGRAM
+ * 128-255 (OBJ palettes), OBSEL and OAM stay the game's, and TM shows OBJ. */
+static void ppu_setup(u16 maps, u16 bg) {
     u16 i;
     u32 zsrc, msrc;
-    zero = 0;
-    zsrc = (u32)&zero;                   /* bank 0 low RAM: 816-tcc keeps it */
+    /* the clears read one zero byte: in bank-0 low RAM, since 816-tcc's (u32)&
+     * sign-extends the address instead of taking the bank (a .bss byte came
+     * out as $00:2xxx, open bus: the clear filled VRAM with noise) */
+    hx_fv2_zero = 0;
+    zsrc = (u32)&hx_fv2_zero;
     /* 816-tcc drops the bank of HX_FMV_HDR + maps in one expression */
     msrc = HX_FMV_HDR;
     msrc += maps;
@@ -66,7 +74,7 @@ static void ppu_setup(u16 maps) {
     REG(0x002106) = 0;
     REG(0x002107) = (u8)hx_fmv_flip[0];  /* show the even buffer: black */
     REG(0x00210B) = (u8)(hx_fmv_flip[0] >> 8);
-    REG(0x00212C) = 0x01;                /* BG1 only (OBJ: subtitles, later) */
+    REG(0x00212C) = bg ? 0x11 : 0x01;    /* BG1, and the game's sprites under a game */
     REG(0x00212D) = 0;
     /* the side columns: a black tile is colour 0, and colour 0 shows the
      * backdrop, which is each frame's own CGRAM 0. The colour window
@@ -78,20 +86,22 @@ static void ppu_setup(u16 maps) {
     REG(0x002130) = 0x70;                /* black outside it; no colour math */
     REG(0x002131) = 0; REG(0x002133) = 0;
 
-    REG(0x002115) = 0x80;                /* all 64 KB of VRAM: zero */
+    REG(0x002115) = 0x80;                /* VRAM: zero (all 64 KB, or the video's 48 KB) */
     REGW(0x002116) = 0;
-    dma7(0x09, 0x18, zsrc, 0);
+    dma7(0x09, 0x18, zsrc, bg ? 0xC000 : 0);
     REGW(0x002116) = rd16(HD + 80 + 6);  /* the static maps */
     dma7(0x01, 0x18, msrc, 2048);
     REGW(0x002116) = rd16(HD + 80 + 16 + 6);
     dma7(0x01, 0x18, msrc + 2048UL, 2048);
-    REG(0x002121) = 0;                   /* CGRAM: black */
-    dma7(0x08, 0x22, zsrc, 512);
-    REGW(0x002102) = 0;                  /* every sprite off screen */
-    for (i = 0; i < 128; i++) {
-        REG(0x002104) = 0; REG(0x002104) = 0xF0; REG(0x002104) = 0; REG(0x002104) = 0;
+    REG(0x002121) = 0;                   /* CGRAM: black (the BG half under a game) */
+    dma7(0x08, 0x22, zsrc, bg ? 256 : 512);
+    if (!bg) {
+        REGW(0x002102) = 0;              /* every sprite off screen */
+        for (i = 0; i < 128; i++) {
+            REG(0x002104) = 0; REG(0x002104) = 0xF0; REG(0x002104) = 0; REG(0x002104) = 0;
+        }
+        for (i = 0; i < 32; i++) REG(0x002104) = 0;
     }
-    for (i = 0; i < 32; i++) REG(0x002104) = 0;
 
     i = rd16(HD + 112);                  /* scroll */
     REG(0x00210D) = (u8)i; REG(0x00210D) = (u8)(i >> 8);
@@ -158,21 +168,16 @@ u16 hx_fmv_info(const char *path) {
     return HX_OK;
 }
 
-static u16 play200(const char *path, u16 audio);
+/* ---- the 200 mode: one 4bpp layer (tools/hx422_fmvpack.c) ---- */
 
-u16 hx_fmv_play(const char *path, u16 sub, u16 audio) {
-    u16 st;
-    st = hx_fmv_info(path);
-    if (st) return st;
-    if (hx_fmv_mode == HX_FMV_192HQ) return hx_fmv2_play(path, sub, audio);
-    return play200(path, audio);
-}
+static u32 p_frames, p_recoff;
 
-/* the 200 mode: one 4bpp layer (tools/hx422_fmvpack.c); hx_fmv_info has
- * just loaded and checked the version and the soundtracks */
-static u16 play200(const char *path, u16 audio) {
+/* Everything up to handing the clip to the ARM: the header (hx_fmv_info
+ * has just loaded and checked it), the loop's tables, the PPU, and the
+ * soundtrack cued. bg: under a game (hx_fmv_start). */
+static u16 prep200(const char *path, u16 audio, u16 bg) {
     u16 st, p, v, maps;
-    u32 frames, recoff, track;
+    u32 track;
 
     hx_fmv_frames = 0; hx_fmv_shown = 0; hx_fmv_skipped = 0;
     hx_fmv_stalls = 0; hx_fmv_waits = 0; hx_fmv_quit = 0;
@@ -182,13 +187,13 @@ static u16 play200(const char *path, u16 audio) {
         || hd[HD] != 'H' || hd[HD + 1] != 'X' || hd[HD + 2] != 'F' || hd[HD + 3] != 'V'
         || rd16(HD + 4) != 2 || rd16(HD + 8) != 240 || rd16(HD + 10) != 200
         || rd32(HD + 20) != REC_BYTES || rd16(HD + 74) != 8704) return HX_ST_FORMAT;
-    frames = rd32(HD + 16);
-    if (!frames || frames > 65000UL) return HX_ST_FORMAT;
-    recoff = rd32(HD + 24);
+    p_frames = rd32(HD + 16);
+    if (!p_frames || p_frames > 65000UL) return HX_ST_FORMAT;
+    p_recoff = rd32(HD + 24);
     maps = (u16)rd32(HD + 28);
     if (maps + 4096 > (u16)HD_LOAD) return HX_ST_FORMAT;
 
-    hx_fmv_frames = (u16)frames;
+    hx_fmv_frames = (u16)p_frames;
     hx_fmv_spf = (u16)rd32(HD + 36);
     for (p = 0; p < 2; p++) {
         for (v = 0; v < 3; v++) {
@@ -199,7 +204,7 @@ static u16 play200(const char *path, u16 audio) {
     }
     for (v = 0; v < 3; v++) hx_fmv_mlen[v] = rd16(HD + 48 + v * 8 + 6);
 
-    ppu_setup(maps);                     /* uses the header: before the ring overwrites it */
+    ppu_setup(maps, bg);                 /* uses the header: before the ring overwrites it */
 
     /* the ring goes over the voice ring and the SFX bank: everything but the
      * music stops, and the bank's sounds are gone */
@@ -212,7 +217,7 @@ static u16 play200(const char *path, u16 audio) {
     if (audio >= hx_fmv_naudio) audio = hx_fmv_naudio - 1;
     track = 0;
     if (audio) track = rd32((u16)rd32(HD + 118) + 32 + audio * 4);
-    hx_fmv_aud = audio; hx_fmv_naud = hx_fmv_naudio;      /* for the loop's Up/Down */
+    hx_fmv_aud = audio; hx_fmv_naud = hx_fmv_naudio;      /* for Up/Down, or hx_fmv_set_audio */
     for (p = 0; p < 8; p++) hx_fmv_aoff[p] = 0;
     if (hx_fmv_naudio > 1)
         for (p = 0; p < hx_fmv_naudio; p++) hx_fmv_aoff[p] = rd32((u16)rd32(HD + 118) + 32 + p * 4);
@@ -231,16 +236,117 @@ static u16 play200(const char *path, u16 audio) {
     hx_fmv_keys = hx_music_keys();
 
     hx_cmd_path(path);
-    hx_cmd_put32(4, recoff);
+    hx_cmd_put32(4, p_recoff);
     hx_cmd_put24(8, HX_FMV_RING);
     hx_cmd_put24(11, REC_BYTES);
     HX_BLK(19) = HX_FMV_RECS;
     HX_BLK(21) = 0;                      /* the soundtrack switch count */
-    hx_cmd_put32(24, frames);
-    st = hx_fmv_run();
+    hx_cmd_put32(24, p_frames);
+    return HX_OK;
+}
 
+static u16 play200(const char *path, u16 audio) {
+    u16 st, v;
+    st = prep200(path, audio, 0);
+    if (st) return st;
+    st = hx_fmv_run();                   /* one long release, to the end */
     for (v = 0; v < 3; v++) hx_wait_vblank();   /* the last frame's sound */
     hx_music_stop();
     hx_cmd_wait();
     return st;
+}
+
+u16 hx_fmv_play(const char *path, u16 sub, u16 audio) {
+    u16 st;
+    st = hx_fmv_info(path);
+    if (st) return st;
+    if (hx_fmv_mode == HX_FMV_192HQ) return hx_fmv2_play(path, sub, audio);
+    return play200(path, audio);
+}
+
+/* ---- under a game: either mode ---- */
+
+#define BG_MBOX(o) (*(volatile u8 *)(0x002BC0 + (o)))   /* op 18's mailbox */
+
+static u16 bg_mode;                      /* the mode playing under the game */
+extern u16 hx_fmv_oamlo, hx_fmv_oamhi;   /* fmv.asm: what the window uploads */
+u16 hx_fmv_sprites;                      /* 0 = HX_FMV_SPRITES */
+
+u16 hx_fmv_start(const char *path, u16 sub, u16 audio) {
+    u16 st, i;
+    if (hx_fmvbg_on) return HX_ST_BADSTRM;        /* one at a time */
+    st = hx_fmv_info(path);
+    if (st) return st;
+    /* consumed 0, no stop, track switches 0. Each by a constant address: a
+     * loop's BG_MBOX(i) built the pointer from a 16-bit value, 816-tcc gave
+     * it a garbage bank, and the last clip's stop flag stayed set, so a
+     * second start closed at once (blank on the cart) */
+    BG_MBOX(0) = 0; BG_MBOX(1) = 0; BG_MBOX(2) = 0; BG_MBOX(3) = 0;
+    BG_MBOX(4) = 0; BG_MBOX(8) = 0; BG_MBOX(9) = 0; BG_MBOX(10) = 0;
+    BG_MBOX(11) = 0; BG_MBOX(12) = 0; BG_MBOX(13) = 0; BG_MBOX(14) = 0;
+    BG_MBOX(15) = 0;
+    bg_mode = hx_fmv_mode;
+    if (bg_mode == HX_FMV_192HQ) {
+        st = hx_fmv2_prep(path, sub, audio);
+        BG_MBOX(3) = (u8)hx_fv2_sub;              /* the ARM swaps in this subtitle track */
+    } else {
+        i = hx_fmv_sprites ? hx_fmv_sprites : HX_FMV_SPRITES;
+        if (i > 128) i = 128;
+        i = (i + 3) & ~3u;                         /* whole high-table bytes */
+        hx_fmv_oamlo = i * 4; hx_fmv_oamhi = i / 4;
+        st = prep200(path, audio, 1);
+    }
+    if (st) return st;
+    hx_cmd_submit(HX_OP_FMVBG);                   /* no release: it opens and returns */
+    st = hx_cmd_wait();
+    if (st) { hx_music_stop(); hx_cmd_wait(); return st; }
+    if (bg_mode == HX_FMV_192HQ) hx_fv2bg_begin();   /* the IRQs take it from here */
+    else hx_fmvbg_begin();
+    return HX_OK;
+}
+
+u16 hx_fmv_running(void) { return hx_fmvbg_on; }
+
+void hx_fmv_stop(void) {
+    u16 i;
+    if (bg_mode == HX_FMV_192HQ) {
+        hx_fv2bg_end();                           /* at the next window: the frame stays up */
+        BG_MBOX(2) = 1;                           /* the ARM closes the clip */
+        REG(0x003C4D) = 0;                        /* the port: GRANT 0 */
+    } else {
+        if (hx_fmvbg_on) hx_fmvbg_end();          /* stopped early: the engine off, NMI back */
+        BG_MBOX(2) = 1;
+        while (REG(0x003C13) & 1) ;               /* let a copy running finish */
+        REG(0x003C15) = 0;                        /* the copier's source: PSRAM again */
+        REG(0x003C16) = 0;
+    }
+    for (i = 0; i < 120 && BG_MBOX(15) == 1; i++) hx_wait_vblank();   /* the ARM has closed it: a new start can follow */
+    hx_music_stop();
+    hx_cmd_wait();
+}
+
+void hx_fmv_set_audio(u16 track) {
+    u32 off;
+    if (bg_mode == HX_FMV_192HQ) {
+        if (track >= hx_fv2_naud) track = hx_fv2_naud - 1;
+        if (track == hx_fv2_aud) return;
+        hx_fv2_aud = track;
+        off = hx_fv2_aoff[track];
+    } else {
+        if (track >= hx_fmv_naud) track = hx_fmv_naud - 1;
+        if (track == hx_fmv_aud) return;
+        hx_fmv_aud = track;
+        off = hx_fmv_aoff[track];
+    }
+    BG_MBOX(8) = (u8)off;                         /* its file offset, then the count */
+    BG_MBOX(9) = (u8)(off >> 8);
+    BG_MBOX(10) = (u8)(off >> 16);
+    BG_MBOX(11) = (u8)(off >> 24);
+    BG_MBOX(4) = BG_MBOX(4) + 1;
+}
+
+void hx_fmv_set_sub(u16 track) {
+    if (bg_mode != HX_FMV_192HQ) return;
+    if (track != HX_FMV2_SUBS_OFF && track >= hx_fv2_nsub) track = hx_fv2_nsub - 1;
+    hx_fv2_sub = track;                           /* the engine tells the ARM, at the next window */
 }

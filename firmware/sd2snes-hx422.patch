@@ -12,7 +12,7 @@
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 --- a/src/main.c
 +++ b/src/main.c
-@@ -54,6 +54,1182 @@
+@@ -54,6 +54,1273 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -61,6 +61,7 @@
 +#define HX_OP_SOPENAT 15   /* SOPEN, starting at a frame into the audio (+28..31) */
 +#define HX_OP_FMV     16   /* one long release: keep the FMV's PSRAM video ring full */
 +#define HX_OP_SOPENTK 17   /* SOPEN of another soundtrack in the file: +28..31 its offset */
++#define HX_OP_FMVBG   18   /* the FMV ring filled in the background: no release (op 16's fields) */
 +
 +#define HX_B_OFF       (HX_CMD_BLOCK + 4)
 +#define HX_B_ADDR      (HX_CMD_BLOCK + 8)
@@ -691,8 +692,11 @@
 + * this a stream the last ROM opened kept refilling under the next one, and
 + * the next ROM's first command could repeat the last one's sequence number
 + * and be ignored. Close everything and forget the sequence. */
++static void hx_fmv_bg_end(void);
++
 +void hx422_game_start(void) {
 +  int ln;
++  hx_fmv_bg_end();                        /* and a background FMV */
 +  for (ln = 0; ln < HX_LANES; ln++) {
 +    if (hx_lane[ln].open) f_close(&hx_lane[ln].fil);
 +    memset(&hx_lane[ln], 0, sizeof(hx_lane[ln]));
@@ -948,100 +952,182 @@
 +  printf("hx422 stream %d -> track at %lu\n", ln, noff);
 +}
 +
-+static uint8_t hx_op_fmv(void) {
-+  uint32_t off  = snescmd_readlong(HX_B_OFF);
-+  uint32_t ring = hx_rd24(HX_B_ADDR);
-+  uint32_t rec  = hx_rd24(HX_B_LEN);
-+  uint32_t nring = snescmd_readbyte(HX_B_SLOT);
-+  uint32_t total = snescmd_readlong(HX_B_SIZE);
-+  uint32_t written = 0, used, last_used = 0, done;
++/* One FMV run: the clip, the ring, how far it has got, and where its
++ * mailbox is. Op 16 (FMV) runs one in a loop inside a release, through the
++ * command block. Op 18 (FMVBG) starts one in the background, through its
++ * own mailbox at $2BC0, so the 65816 keeps running the game from PSRAM
++ * while the main loop below tops the ring up a record at a time (the ring
++ * and the copier are on the second bus: nothing needs PSRAM). One run at a
++ * time: they share hx_fmv_fil and hx_fmv_trk. */
++#define HX_FMVBG        0x2bc0   /* the background run's mailbox: */
++                                 /*  +0..1 SNES: records consumed  +2 SNES: stop */
++                                 /*  +3 SNES: subtitle track  +4 SNES: soundtrack switch count */
++                                 /*  +8..11 SNES: that soundtrack's file offset */
++                                 /*  +12..14 ARM: records written */
++                                 /*  +15 ARM: 0 idle, 1 running, 2 ended, $80 | status failed */
++struct hx_fmv_run {
++  uint8_t active;
++  uint32_t off, ring, rec, nring, total;
++  uint32_t written, last_used;
 +  uint8_t last_sub, last_aseq;
-+  tick_t moved = getticks();
-+  uint8_t status = HX_ST_OK;
-+  FRESULT fr;
-+  UINT br;
++  tick_t moved;
++  uint16_t a_used, a_stop, a_sub, a_aseq, a_aoff, a_done;   /* the mailbox */
++};
++static struct hx_fmv_run hx_fmv_fg, hx_fmv_bg;
 +
++/* the clip's fields are in the command block either way (path, +4 record
++ * offset, +8 ring, +11 record bytes, +19 ring size, +24 records) */
++static uint8_t hx_fmv_open(struct hx_fmv_run *F) {
++  FRESULT fr;
++  if (hx_fmv_fg.active || hx_fmv_bg.active) return HX_ST_BADSTRM;   /* one at a time */
++  F->off   = snescmd_readlong(HX_B_OFF);
++  F->ring  = hx_rd24(HX_B_ADDR);
++  F->rec   = hx_rd24(HX_B_LEN);
++  F->nring = snescmd_readbyte(HX_B_SLOT);
++  F->total = snescmd_readlong(HX_B_SIZE);
++  F->written = 0;
++  F->last_used = 0;
++  F->moved = getticks();
 +  if (!hx_resolve()) return HX_ST_BADPATH;
-+  if (!nring || !rec || rec % 512 || off % 512 || !total) return HX_ST_BADSTRM;
-+  if (ring >= 0x80000 || nring * rec > 0x80000 - ring) return HX_ST_RANGE;
++  if (!F->nring || !F->rec || F->rec % 512 || F->off % 512 || !F->total) return HX_ST_BADSTRM;
++  if (F->ring >= 0x80000 || F->nring * F->rec > 0x80000 - F->ring) return HX_ST_RANGE;
 +  fr = f_open(&hx_fmv_fil, (TCHAR *)hx_path, FA_READ);
 +  if (fr != FR_OK) return HX_ST_FAT | fr;
 +  hx_offload_off();
-+  hx_fmv_tracks(rec);
-+  printf("hx422 fmv %s rec@%lu x%lu, ring %06lx x%lu of %lu B, %lu subtitle tracks\n",
-+         hx_path, off, total, ring, nring, rec, hx_fmv_trk.nsub);
-+  hx_wr24(0, HX_B_DONE);
-+  snescmd_writebyte(3, HX_B_STAGE);
-+  last_sub = snescmd_readbyte(HX_B_FMV_SUB);
-+  last_aseq = snescmd_readbyte(HX_B_FMV_ASEQ);
++  hx_fmv_tracks(F->rec);
++  printf("hx422 fmv %s rec@%lu x%lu, ring %06lx x%lu of %lu B, %lu subtitle tracks%s\n",
++         hx_path, F->off, F->total, F->ring, F->nring, F->rec, hx_fmv_trk.nsub,
++         F == &hx_fmv_bg ? ", background" : "");
++  hx_wr24(0, F->a_done);
++  F->last_sub = snescmd_readbyte(F->a_sub);
++  F->last_aseq = snescmd_readbyte(F->a_aseq);
++  F->active = 1;
++  return HX_ST_OK;
++}
 +
-+  while (!snescmd_readbyte(HX_B_FMV_STOP)) {
-+    uint8_t s;
-+    /* the console's reset: leave at once, so the main loop sees it (a long
-+     * press is the way back to the menu, and it only looks between ops) */
-+    if (get_snes_reset()) { status = HX_ST_SHORT; break; }
-+    /* two bytes the 65816 may be writing: read until two reads agree, or
-+     * a torn count could free slots the player hasn't copied yet */
-+    do used = snescmd_readshort(HX_B_FMV_USED);
-+    while (used != snescmd_readshort(HX_B_FMV_USED));
-+    if (used != last_used) { last_used = used; moved = getticks(); }
-+    else if (getticks() - moved > 10 * HZ) { status = HX_ST_SHORT; break; }
-+
-+    if (used > written) used = written;    /* a stale count: clips stay under 65,536 frames */
-+
-+    /* the player changed the subtitle track: the records already in the
-+     * ring get it too, so it shows in a frame or two, not a ring later */
-+    s = snescmd_readbyte(HX_B_FMV_SUB);
-+    if (s != last_sub) {
-+      uint32_t r;
-+      last_sub = s;
-+      if (hx_fmv_trk.nsub > 1 && s != 0xff) {
-+        if (s >= hx_fmv_trk.nsub) s = hx_fmv_trk.nsub - 1;
-+        for (r = used; r < written; r++) {
-+          fr = hx_fmv_put_sub(off + r * hx_fmv_trk.fstride, ring + (r % nring) * rec, s);
-+          if (fr != FR_OK) break;
-+        }
-+      }
-+    }
-+    /* ... or the soundtrack: +4..7 its file offset, then +21 bumped */
-+    s = snescmd_readbyte(HX_B_FMV_ASEQ);
-+    if (s != last_aseq) {
-+      last_aseq = s;
-+      hx_lane_retarget(0, snescmd_readlong(HX_B_OFF));
-+    }
-+
-+    if (written < total && written - used < nring) {
-+      uint32_t dst = ring + (written % nring) * rec;
-+      uint32_t at  = off + written * hx_fmv_trk.fstride;
-+      uint8_t sub  = snescmd_readbyte(HX_B_FMV_SUB);
-+      fr = f_lseek(&hx_fmv_fil, at);
-+      if (fr != FR_OK) { status = HX_ST_FAT | fr; break; }
-+      set_mcu_addr(dst);
-+      for (done = 0; done < rec; done += br) {
-+        ff_sd_offload = 1;                 /* re-armed every block */
-+        sd_offload_tgt = 3;                /* the second bus */
-+        fr = f_read(&hx_fmv_fil, hx_buf, 512, &br);
-+        if (fr != FR_OK || br != 512) break;
-+      }
-+      hx_offload_off();
-+      hx_fmv_fil.dsect = 0;
-+      if (done < rec) { status = fr != FR_OK ? (HX_ST_FAT | fr) : HX_ST_SHORT; break; }
-+      /* another subtitle track: its bitmap over the record's two halves */
-+      if (hx_fmv_trk.nsub > 1 && sub != 0 && sub != 0xff) {
-+        if (sub >= hx_fmv_trk.nsub) sub = hx_fmv_trk.nsub - 1;
-+        fr = hx_fmv_put_sub(at, dst, sub);
-+        if (fr != FR_OK) { status = HX_ST_FAT | fr; break; }
-+      }
-+      written++;
-+      hx_wr24(written, HX_B_DONE);         /* only once the whole record is in */
-+    }
-+    hx_stream_service();                   /* the soundtrack, between records */
-+  }
++static void hx_fmv_close(struct hx_fmv_run *F) {
++  if (!F->active) return;
 +  hx_offload_off();
 +  flush_write();                           /* never leave the card mid-block */
 +  f_close(&hx_fmv_fil);
++  F->active = 0;
++}
++
++/* One pass: follow the player's count and choices, and write at most one
++ * record. HX_ST_OK to go on; anything else ends the run. */
++static uint8_t hx_fmv_step(struct hx_fmv_run *F) {
++  uint32_t used, done;
++  uint8_t s;
++  FRESULT fr;
++  UINT br;
++  /* two bytes the 65816 may be writing: read until two reads agree, or
++   * a torn count could free slots the player hasn't copied yet */
++  do used = snescmd_readshort(F->a_used);
++  while (used != snescmd_readshort(F->a_used));
++  if (used != F->last_used) { F->last_used = used; F->moved = getticks(); }
++  else if (getticks() - F->moved > 10 * HZ) return HX_ST_SHORT;
++  if (used > F->written) used = F->written;   /* a stale count: clips stay under 65,536 frames */
++
++  /* the player changed the subtitle track: the records already in the
++   * ring get it too, so it shows in a frame or two, not a ring later */
++  s = snescmd_readbyte(F->a_sub);
++  if (s != F->last_sub) {
++    uint32_t r;
++    F->last_sub = s;
++    if (hx_fmv_trk.nsub > 1 && s != 0xff) {
++      if (s >= hx_fmv_trk.nsub) s = hx_fmv_trk.nsub - 1;
++      for (r = used; r < F->written; r++)
++        if (hx_fmv_put_sub(F->off + r * hx_fmv_trk.fstride, F->ring + (r % F->nring) * F->rec, s) != FR_OK) break;
++    }
++  }
++  /* ... or the soundtrack: its file offset, then the count bumped */
++  s = snescmd_readbyte(F->a_aseq);
++  if (s != F->last_aseq) {
++    F->last_aseq = s;
++    hx_lane_retarget(0, snescmd_readlong(F->a_aoff));
++  }
++
++  if (F->written < F->total && F->written - used < F->nring) {
++    uint32_t dst = F->ring + (F->written % F->nring) * F->rec;
++    uint32_t at  = F->off + F->written * hx_fmv_trk.fstride;
++    uint8_t sub  = snescmd_readbyte(F->a_sub);
++    fr = f_lseek(&hx_fmv_fil, at);
++    if (fr != FR_OK) return HX_ST_FAT | fr;
++    set_mcu_addr(dst);
++    for (done = 0; done < F->rec; done += br) {
++      ff_sd_offload = 1;                 /* re-armed every block */
++      sd_offload_tgt = 3;                /* the second bus */
++      fr = f_read(&hx_fmv_fil, hx_buf, 512, &br);
++      if (fr != FR_OK || br != 512) break;
++    }
++    hx_offload_off();
++    hx_fmv_fil.dsect = 0;
++    if (done < F->rec) return fr != FR_OK ? (HX_ST_FAT | fr) : HX_ST_SHORT;
++    /* another subtitle track: its bitmap over the record's two halves */
++    if (hx_fmv_trk.nsub > 1 && sub != 0 && sub != 0xff) {
++      if (sub >= hx_fmv_trk.nsub) sub = hx_fmv_trk.nsub - 1;
++      fr = hx_fmv_put_sub(at, dst, sub);
++      if (fr != FR_OK) return HX_ST_FAT | fr;
++    }
++    F->written++;
++    hx_wr24(F->written, F->a_done);      /* only once the whole record is in */
++  }
++  return HX_ST_OK;
++}
++
++static uint8_t hx_op_fmv(void) {
++  struct hx_fmv_run *F = &hx_fmv_fg;
++  uint8_t status;
++  F->a_used = HX_B_FMV_USED; F->a_stop = HX_B_FMV_STOP; F->a_sub = HX_B_FMV_SUB;
++  F->a_aseq = HX_B_FMV_ASEQ; F->a_aoff = HX_B_OFF; F->a_done = HX_B_DONE;
++  status = hx_fmv_open(F);
++  if (status != HX_ST_OK) return status;
++  snescmd_writebyte(3, HX_B_STAGE);
++  while (!snescmd_readbyte(F->a_stop)) {
++    /* the console's reset: leave at once, so the main loop sees it (a long
++     * press is the way back to the menu, and it only looks between ops) */
++    if (get_snes_reset()) { status = HX_ST_SHORT; break; }
++    status = hx_fmv_step(F);
++    if (status != HX_ST_OK) break;
++    hx_stream_service();                   /* the soundtrack, between records */
++  }
++  hx_fmv_close(F);
 +  snescmd_writebyte(4, HX_B_STAGE);
 +  return status;
++}
++
++/* Op 18, FMVBG: the same clip fields as op 16, but no release. Returns as
++ * soon as the file is open; the run goes on in hx_fmv_bg_service. */
++static uint8_t hx_op_fmvbg(void) {
++  struct hx_fmv_run *F = &hx_fmv_bg;
++  uint8_t status;
++  F->a_used = HX_FMVBG + 0; F->a_stop = HX_FMVBG + 2; F->a_sub = HX_FMVBG + 3;
++  F->a_aseq = HX_FMVBG + 4; F->a_aoff = HX_FMVBG + 8; F->a_done = HX_FMVBG + 12;
++  status = hx_fmv_open(F);
++  snescmd_writebyte(status == HX_ST_OK ? 1 : (0x80 | status), HX_FMVBG + 15);
++  return status;
++}
++
++/* a new game or the menu: no background run survives it */
++static void hx_fmv_bg_end(void) {
++  hx_fmv_close(&hx_fmv_bg);
++}
++
++/* every pass of the main loop: the background run, one record at most */
++static void hx_fmv_bg_service(void) {
++  struct hx_fmv_run *F = &hx_fmv_bg;
++  uint8_t status;
++  if (!F->active) return;
++  if (snescmd_readbyte(F->a_stop)) {
++    hx_fmv_close(F);
++    snescmd_writebyte(2, HX_FMVBG + 15);
++    return;
++  }
++  status = hx_fmv_step(F);
++  if (status != HX_ST_OK) {
++    hx_fmv_close(F);
++    snescmd_writebyte(0x80 | status, HX_FMVBG + 15);
++  }
 +}
 +
 +static void hx422_service(void) {
@@ -1055,6 +1141,7 @@
 +    if (hx_fil_open[0] | hx_fil_open[1]) hx_close_all();
 +    if (hx_lane[0].open) { f_close(&hx_lane[0].fil); hx_lane[0].open = 0; }
 +    if (hx_lane[1].open) { f_close(&hx_lane[1].fil); hx_lane[1].open = 0; }
++    hx_fmv_bg_end();
 +    hx_seq_valid = 0;
 +    return;
 +  }
@@ -1064,7 +1151,7 @@
 +  by_seq = (op == HX_OP_PING || op == HX_OP_LOAD2
 +            || op == HX_OP_SOPEN || op == HX_OP_SCLOSE || op == HX_OP_SPAUSE
 +            || op == HX_OP_WAVINFO || op == HX_OP_SBURST || op == HX_OP_SOPENAT
-+            || op == HX_OP_SOPENTK);
++            || op == HX_OP_SOPENTK || op == HX_OP_FMVBG);
 +
 +  /* Everything but PING runs in a release, and BUSY is its doorbell: the
 +   * 65816 writes it from the WRAM stub, and we answer with DONE, so it is
@@ -1132,6 +1219,9 @@
 +      case HX_OP_FMV:
 +        status = hx_op_fmv();
 +        break;
++      case HX_OP_FMVBG:
++        status = hx_op_fmvbg();
++        break;
 +      case HX_OP_RELEASE:
 +        status = HX_ST_OK;
 +        break;
@@ -1166,6 +1256,7 @@
 +  /* Stream lanes: top up every open ring, a bounded amount a pass. Here,
 +   * after the command, and never instead of the clock below. */
 +  hx_stream_service();
++  hx_fmv_bg_service();                    /* a background FMV: a record at most */
 +
 +  /* Publish the moment the RTC's second changes, checked on every pass,
 +   * so the block's second edge tracks the RTC's to within one pass of
@@ -1195,7 +1286,7 @@
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1657,20 @@
+@@ -481,12 +1748,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

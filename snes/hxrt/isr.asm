@@ -349,6 +349,8 @@ hx_isr_install:
         ; VRAM every single vblank.
         sta.l hx_stage_ready
         sta.l hx_ae_latch
+        sta.l hx_fmvbg_on                ; no FMV under a game yet (fmv.asm): a
+        sta.l hx_fmvbg_on+1              ; stray $5555 refused every hx_fmv_start
         lda #:hx_oam
         sta.l hx_oam_bank
         rep #$20

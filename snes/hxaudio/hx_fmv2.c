@@ -204,8 +204,12 @@ static u16 header(const char *path) {
 
 u16 hx_fmv2_info(const char *path) { return header(path); }
 
-u16 hx_fmv2_play(const char *path, u16 sub, u16 audio) {
-    u16 st, st2;
+/* Everything up to handing the clip to the ARM: the header, the loop's
+ * tables, the PPU and the port, the soundtrack cued, and the command
+ * block's clip fields. Either way: the loop (hx_fmv2_play) or under a game
+ * (hx_fmv_start). */
+u16 hx_fmv2_prep(const char *path, u16 sub, u16 audio) {
+    u16 st;
     u32 frames, recoff, msrc, track;
     u8 *hd0, *hd;
 
@@ -279,6 +283,13 @@ u16 hx_fmv2_play(const char *path, u16 sub, u16 audio) {
     HX_BLK(20) = (u8)sub;                /* the ARM swaps in this subtitle track */
     HX_BLK(21) = 0;                      /* the soundtrack switch count */
     hx_cmd_put32(24, frames);
+    return HX_OK;
+}
+
+u16 hx_fmv2_play(const char *path, u16 sub, u16 audio) {
+    u16 st, st2;
+    st = hx_fmv2_prep(path, sub, audio);
+    if (st) return st;
     st = hx_fv2_run();
 
     for (st2 = 0; st2 < 3; st2++) hx_wait_vblank();      /* the last frame's sound */

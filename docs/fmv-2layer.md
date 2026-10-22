@@ -312,6 +312,47 @@ APU.
      what it had buffered from ~93 ms past the mixer on, so it's heard within ~0.1 s.
    - **`snes/fmv_demo`** (works on the cart): a black menu choosing `fmv200.hxv` or `fmv192.hxv`,
      the controls listed below, live switching while they play.
-   - **Next:** the 200 mode playing *under* a game: `hx_fmv_start`, no release, the firmware's
-     filling as a background service, the window and unblank on two IRQs, and the vblank
-     handler's work (frame count, pads, `hx_oam`) done by the window IRQ.
+   - **The 200 mode under a game** (built 2026-10-22, not yet run on the cart): `hx_fmv_start(path,
+     audio)` returns at once and the game keeps running from PSRAM.
+     - **No release.** Op 18 (FMVBG) opens the clip and returns; the ARM's main loop then tops the
+       ring up a record a pass (op 16's step, factored out), through its own mailbox at `$2BC0`
+       (consumed, stop, subtitle, soundtrack switch, written, state), so the game's other commands
+       can't overwrite it. A new game or the menu closes it.
+     - **Two IRQs a frame** (`fmv.asm`, the loop's work split): line 212 blanks, bursts, flips,
+       then does the vblank handler's work (NMI is off: OAM from `hx_oam`, pads, frame count and
+       `hx_wait_vblank`'s release, ticks), the bookkeeping and the next copy; line 12 unblanks and
+       arms the next window. The handler runs from WRAM through a `jml` trampoline in bank-0 RAM
+       that the core's vector block points to while it plays. The game gets lines 13–212.
+     - **The game's rules:** sprites only (tiles at VRAM `$6000–$7FFF`, palettes in CGRAM 128–255,
+       uploaded before the start, which leaves them alone); no DMA on channels 0–5 or 7; no long
+       `sei`; no releases. `hx_fmv_running`, `hx_fmv_stop`, `hx_fmv_set_audio`.
+     - **`snes/fmv_game`:** a menu of both modes; in 200, a ship on the d-pad and a bouncing ball over the clip, X/Y to
+       add game work, L/R the soundtrack; then lag frames and the video's counts.
+     - The 200 player's VRAM clear had the same `(u32)&zero` bank bug as 192hq's (latent: every
+       word it cleared was overwritten); fixed.
+     - **192hq under a game too** (same `hx_fmv_start(path, sub, audio)`, the mode from the file):
+       the loop split into three IRQs (`fmv2.asm`, `hx_fv2bg_*`): line 208 does the window, the
+       unblank at 16, the siphon's priming to line 36, the pads and frame count, and the
+       housekeeping; lines 176 and 200 switch channel 6 to TM and back for one line. The game gets
+       lines 37–207 less the siphon's HDMA, about 8 ms a frame, and nothing on screen: no sprites,
+       no PPU registers, no DMA or HDMA. The firmware's op 18 was already mode-blind. A window held
+       off past the frame's end restarts the record after a seek (`hx_fv2_stale`); a late TM
+       switch tears that frame (`hx_fv2_tmlate`). `hx_fmv_set_sub` changes the subtitle track.
+       The game owns every button: `fmv_game`'s HQ loop puts the soundtrack on L/R, subtitles on
+       X, a restart (stop + start, as a branch would) on B.
+     - **On the cart (2026-10-22): both modes play under a game, restart and replay work, all 128
+       sprites upload in the 200 mode.** What it took:
+       - `hx_fmvbg_on` sits in bank-0 low RAM, which crt0's clear misses: it came up $5555 and
+         every `hx_fmv_start` was refused. `hx_isr_install` zeroes it.
+       - **The IRQ way in is ~300 dots** (vector, `jml` trampoline, saves, dispatch, mostly at WRAM
+         speed). Timed writes can't be made from the IRQ itself: each IRQ fires early (H 10 for
+         the blank/unblank/window, two lines early for 192hq's TM switches) and the handler waits
+         for the hblank, or polls to the dot. At H 280 the 200 mode's unblank landed in line 13
+         (the top line flickered); one line early, 192hq's TM poll target had often already gone
+         by and it waited a whole frame: 40% of windows lost, and each lost window let HDMA run
+         the siphon again from line 0 (the picture mangled, frames blank, skips to catch up).
+         `hx_fv2_wins` counts the windows: one a frame.
+       - The mailbox clear in a loop (`BG_MBOX(i)`) wrote to a garbage bank (816-tcc), leaving the
+         last clip's stop flag set: a second start closed at once. Cleared byte by byte.
+       - The example's per-frame OAM rewrite of all 128 entries was most of the game's time, and
+         the upload caught it half done: now set once, then only the sprites in use.

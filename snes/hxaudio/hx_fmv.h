@@ -54,6 +54,46 @@ u16 hx_fmv_play(const char *path, u16 sub, u16 audio);   /* HX_OK, or why it cou
 /* The file's mode and tracks, without playing it (also set by
  * hx_fmv_play). HX_OK, or why not. */
 u16 hx_fmv_info(const char *path);
+
+/* ---- either mode UNDER a game ----
+ *
+ * hx_fmv_start plays a clip while the game keeps running, and returns at
+ * once: no release, the ARM fills the ring in the background (op 18), and
+ * timer IRQs do the video, the game's code running in between. The game
+ * reads the pad and decides what every button does (hx_fmv_play's own
+ * controls are only its loop's): another soundtrack (hx_fmv_set_audio) or
+ * subtitle track (hx_fmv_set_sub), a stop, a branch to another clip.
+ *
+ * Game code carries on as usual: hx_wait_vblank() paces it at 60 Hz (the
+ * IRQ does the vblank handler's work while NMI is off: hx_pad_*, the frame
+ * and lag counts), and in the 200 mode hx_oam is uploaded every frame.
+ *
+ *   200    IRQs at lines 212 and 12; the game gets lines 13-212, about
+ *          13 ms a frame. Sprites: their tiles at VRAM $6000-$7FFF (OBSEL
+ *          base 3) and palettes in CGRAM 128-255, put there BEFORE
+ *          hx_fmv_start, which leaves them alone. All 128 are uploaded a
+ *          frame (cart, 2026-10-22); hx_fmv_sprites can trim it to the
+ *          first n, to give a heavy flip window room (the rest keep what
+ *          they had at the start). No DMA on channels 0-5
+ *          or 7; no other VRAM, CGRAM or BG register.
+ *   192hq  IRQs at lines 208, 174 and 198; the game gets about 7 ms a
+ *          frame (lines 37-207, less the siphon's HDMA and the TM polls). Nothing on
+ *          screen but the clip and its subtitles: no sprites, no PPU
+ *          register, no DMA or HDMA at all.
+ * Both: no sei (a late IRQ costs a frame: hx_fmv_stale, hx_fv2_stale /
+ * hx_fv2_tmlate count them); no releases (no asset loads) until it's
+ * stopped; no hx_nmi_set callback, no mice. When hx_fmv_running() drops to
+ * 0 the clip is over (the last frame stays up); call hx_fmv_stop() then,
+ * or any time before to cut it short. Then set the screen up again. The
+ * counts are hx_fmv_* (200) or hx_fv2_* (192hq), as for hx_fmv_play.
+ * Needs firmware 20261022131930+. */
+u16  hx_fmv_start(const char *path, u16 sub, u16 audio);   /* HX_OK, or why it couldn't start */
+u16  hx_fmv_running(void);                        /* 1 while it plays */
+void hx_fmv_stop(void);                           /* after the end, or to cut it short */
+void hx_fmv_set_audio(u16 track);                 /* another soundtrack, from the same moment */
+void hx_fmv_set_sub(u16 track);                   /* 192hq: another subtitle track, or HX_FMV2_SUBS_OFF */
+extern u16 hx_fmv_sprites;                        /* 200: sprites uploaded a frame, set before the start (0 = all 128) */
+#define HX_FMV_SPRITES 128
 #define HX_FMV_200    200
 #define HX_FMV_192HQ  192
 extern u16 hx_fmv_mode;               /* HX_FMV_200 or HX_FMV_192HQ */

@@ -60,7 +60,16 @@ void hx_fmv2_ppu(const u8 *hd);
 /* the stream port: the ring, and a seek to its first record */
 void hx_fmv2_port(u32 ring, u16 nring, u16 stride, u16 len);
 
+/* the header to the command block's clip fields: all of hx_fmv2_play but
+ * the loop, shared with hx_fmv_start */
+u16 hx_fmv2_prep(const char *path, u16 sub, u16 audio);
+
 u16 hx_fv2_run(void);                 /* hxrt/fmv2.asm */
+void hx_fv2bg_begin(void);            /* the engine under a game (hx_fmv_start) */
+void hx_fv2bg_end(void);
+extern u16 hx_fv2_stale;              /* under a game: windows held off past the frame's end */
+extern u16 hx_fv2_tmlate;             /* under a game: subtitle-band switches held off (a torn frame) */
+extern u16 hx_fv2_wins;               /* under a game: windows run, one a frame (fewer: frames lost) */
 
 /* what the last play did (hxrt/fmv2.asm) */
 extern u16 hx_fv2_frames, hx_fv2_spf, hx_fv2_keys, hx_fv2_nring, hx_fv2_prefill;
