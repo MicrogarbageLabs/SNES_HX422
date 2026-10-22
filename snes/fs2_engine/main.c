@@ -211,6 +211,7 @@ int main(void) {
     hx_fv2_test = 1;
     hx_fv2_ring = RING;
     hx_fv2_stride = STRIDE;
+    hx_fv2_tmon = 0x03;                  /* the subtitle band on (BG1 + BG2) */
     p0lo = pops24lo();
     p0hi = FS_POPS2;
     if (st == HX_OK) hx_fv2_run();

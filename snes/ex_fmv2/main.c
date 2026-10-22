@@ -6,7 +6,7 @@
  *  folder, then shows what the player counted:
  *
  *    ST       0 = played; otherwise why not ($44 = no fmv2.hxv,
- *             $10 = not a version 3 two-layer file, $13 = core too old)
+ *             $10 = not a version 3 or 4 two-layer file, $13 = core too old)
  *    FRAMES   frames in the clip
  *    SHOWN    frames flipped: FRAMES, less any skipped
  *    SKIPPED  frames dropped to keep up with the sound: should be 0
@@ -19,7 +19,10 @@
  *    LINES    the most lines each burst (V1, V2, V0) took from line 209
  *    PORT UND the stream port's underruns: must stay 0000
  *
- *    START    play it again (and, while it plays, stop it)
+ *    L / R    choose the subtitle track, or OFF (the file's language tags
+ *             are shown; a clip without tracks has just one)
+ *    SELECT   choose the soundtrack (a language: a full mix each)
+ *    START    play it again with them (and, while it plays, stop it)
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -30,10 +33,27 @@
 #include "build_id.h"
 
 #define K_START  0x1000
+#define K_SELECT 0x2000
+#define K_L      0x0020
+#define K_R      0x0010
 
 #define REG(a)   (*(volatile u8 *)(a))
 
-u16 plays, last_st;
+u16 plays, last_st, sub, aud;
+
+/* the track choice, on rows 21-22 (the screen is on: blank around it) */
+static void tracks(void) {
+    REG(0x002100) = 0x80;
+    tm_print(1, 21, "SUBTITLES                     ");
+    if (sub == HX_FMV2_SUBS_OFF) tm_print(12, 21, "OFF");
+    else { tm_dec2(12, 21, sub); tm_print(15, 21, hx_fmv2_subtag[sub]); }
+    tm_print(20, 21, "OF"); tm_dec2(23, 21, hx_fmv2_nsub);
+    tm_print(1, 22, "SOUNDTRACK                    ");
+    tm_dec2(12, 22, aud); tm_print(15, 22, hx_fmv2_audtag[aud]);
+    tm_print(20, 22, "OF"); tm_dec2(23, 22, hx_fmv2_naudio);
+    tm_print(1, 24, "L R SUBTITLES  SELECT SOUND");
+    REG(0x002100) = 0x0F;
+}
 
 static void screen(void) {
     u16 und;
@@ -85,12 +105,34 @@ int main(void) {
     st = hx_audio_init();
     if (st) { REG(0x002100) = 0x80; tm_print(1, 3, "NEEDS LEAN CORE"); tm_screen_on(); for (;;) ; }
 
+    sub = 0; aud = 0;
     for (;;) {
-        last_st = hx_fmv2_play("fmv2.hxv");
+        last_st = hx_fmv2_play("fmv2.hxv", sub, aud);
         plays++;
         screen();
+        tracks();
         do hx_wait_vblank(); while (hx_pad_held[0] & K_START);   /* a START that quit it */
-        do hx_wait_vblank(); while (!(hx_pad_new[0] & K_START));
+        for (;;) {
+            hx_wait_vblank();
+            if (hx_pad_new[0] & K_START) break;
+            if (hx_pad_new[0] & K_R) {           /* subtitles: 0 .. n-1, then OFF */
+                if (sub == HX_FMV2_SUBS_OFF) sub = 0;
+                else if (sub + 1 >= hx_fmv2_nsub) sub = HX_FMV2_SUBS_OFF;
+                else sub++;
+                tracks();
+            }
+            if (hx_pad_new[0] & K_L) {
+                if (sub == HX_FMV2_SUBS_OFF) sub = hx_fmv2_nsub - 1;
+                else if (sub == 0) sub = HX_FMV2_SUBS_OFF;
+                else sub--;
+                tracks();
+            }
+            if (hx_pad_new[0] & K_SELECT) {      /* soundtracks: 0 .. n-1 */
+                aud++;
+                if (aud >= hx_fmv2_naudio) aud = 0;
+                tracks();
+            }
+        }
     }
     return 0;
 }

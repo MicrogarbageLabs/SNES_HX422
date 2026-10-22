@@ -29,6 +29,7 @@
 
 /* ---- music ---- */
 u16  hx_music_load(const char *path, u32 loop_frame);   /* the head; blocks */
+u16  hx_music_load_at(const char *path, u32 loop_frame, u32 track);  /* another soundtrack in the file, at offset track (0 = its own) */
 u16  hx_music_play(void);       /* from the head, at once; the open runs on */
 u16  hx_music_cue(void);        /* hx_music_play without the key-on */
 u16  hx_music_keys(void);       /* the voices to key on after hx_music_cue */

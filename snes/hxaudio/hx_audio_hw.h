@@ -15,6 +15,7 @@
 #define HX_OP_SCLOSE   11
 #define HX_OP_WAVINFO  13
 #define HX_OP_SOPENAT  15     /* firmware 20261010105227+: SOPEN from a frame */
+#define HX_OP_SOPENTK  17     /* firmware 20261022+: SOPEN of another soundtrack in the file (+28) */
 
 /* the second bus's access timing (G1 onwards) */
 #define HX_SR2_LEN     (*(volatile u8 *)0x003C72)

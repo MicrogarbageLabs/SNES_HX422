@@ -62,15 +62,16 @@ static int pix(const uint8_t *tile, int bpp, int x, int y) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: hx422_fmv2l_play <in.fmv3> [--rgb out.rgb|-] [--pcm out.pcm] [--src src.rgb] [--ppm N out.ppm]\n");
+        fprintf(stderr, "usage: hx422_fmv2l_play <in.fmv3> [--rgb out.rgb|-] [--pcm out.pcm] [--src src.rgb] [--ppm N out.ppm] [--track N]\n");
         return 1;
     }
-    const char *rgbp = NULL, *pcmp = NULL, *srcp = NULL, *ppmp = NULL; int ppmn = -1;
+    const char *rgbp = NULL, *pcmp = NULL, *srcp = NULL, *ppmp = NULL; int ppmn = -1, track = 0;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--rgb") && i + 1 < argc) rgbp = argv[++i];
         else if (!strcmp(argv[i], "--pcm") && i + 1 < argc) pcmp = argv[++i];
         else if (!strcmp(argv[i], "--src") && i + 1 < argc) srcp = argv[++i];
         else if (!strcmp(argv[i], "--ppm") && i + 2 < argc) { ppmn = atoi(argv[++i]); ppmp = argv[++i]; }
+        else if (!strcmp(argv[i], "--track") && i + 1 < argc) track = atoi(argv[++i]);
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 1; }
     }
     FILE *in = fopen(argv[1], "rb"); if (!in) { perror(argv[1]); return 1; }
@@ -81,8 +82,11 @@ int main(int argc, char **argv) {
     unsigned abytes = rd32(hdr + 24), vbytes = rd32(hdr + 28);
     unsigned ntiles = TW * (h / 8), want = 256 + ntiles * 2 + ntiles * 32 + (layers == 2 ? ntiles * 16 : 0);
     int subslot = layers == 2 && h == 192;
-    want += subslot ? SUBBYTES : 0;
-    if (w != W || (h != 192 && h != 200) || (layers != 1 && layers != 2) || vbytes != want) {
+    /* subtitle tracks: 2,016 B each, the rest of the frame (the header has no count) */
+    unsigned ntracks = subslot && vbytes > want ? (vbytes - want) / SUBBYTES : 0;
+    if (subslot) want += SUBBYTES * ntracks;
+    if (subslot && track >= (int)ntracks) { fprintf(stderr, "--track %d: the file has %u subtitle tracks\n", track, ntracks); return 1; }
+    if (w != W || (h != 192 && h != 200) || (layers != 1 && layers != 2) || vbytes != want || (subslot && !ntracks)) {
         fprintf(stderr, "unsupported: %ux%u, %u layers, %u video bytes (want 240x192 or 240x200, 1-2 layers, %u)\n", w, h, layers, vbytes, want);
         return 1;
     }
@@ -110,7 +114,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "frame %u: file truncated\n", f); bad++; break;
         }
         if (pcm) fwrite(abuf, 1, abytes, pcm);
-        const uint8_t *cg = vbuf, *map = vbuf + 256, *chr4 = map + ntiles * 2, *chr2 = chr4 + ntiles * 32, *subc = chr2 + ntiles * 16;
+        const uint8_t *cg = vbuf, *map = vbuf + 256, *chr4 = map + ntiles * 2, *chr2 = chr4 + ntiles * 32, *subc = chr2 + ntiles * 16 + (size_t)SUBBYTES * (unsigned)track;
         int r5[256], g5[256], b5[256];
         for (int i = 0; i < 256; i++) {
             unsigned c = rd16(cg + i * 2);

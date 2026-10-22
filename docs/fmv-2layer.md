@@ -261,3 +261,32 @@ APU.
      to 69) to put a number on the window's margin;
    - confirm the SD stream rate at about 767 KB/s over a long clip (STALLS after the start, UND).
 5. **Subtitle font:** the libass rendering is hard to read at 168×24; a fixed pixel font is planned.
+6. **Subtitle and language tracks** (2026-10-22, `.hxv` header version 4; **they work on
+   the cart**). One file carries up to 8 subtitle tracks and up to 8 soundtracks, one per
+   language; the game picks both at play time: `hx_fmv2_play(path, sub, audio)`, with
+   `HX_FMV2_SUBS_OFF` for no subtitles and anything past the last track meaning the last.
+   `hx_fmv2_info(path)` gives the counts and language tags without playing.
+   - **Subtitle tracks, ARM side.** A file record is the ring record exactly as before, with track
+     0's bitmap in place, then tracks 1–7's bitmaps (2,016 B each), padded to whole sectors. The
+     ARM (op 16) DMAs the ring record as always; for track k > 0 it then reads k's 2,016 B and
+     writes them over the record's two subtitle halves (V1's 1,008 B and V2's 1,008 B) before
+     counting the record written. Unchosen tracks are never read, so SD bandwidth is unchanged.
+     The track is read from command block `+20` before every record, so it can change mid-clip
+     (it shows once the ring has drained, about 0.45 s). The stream port, the ring and the SNES
+     loop don't change. The FPGA could have skipped tracks instead, but only by reading them all
+     off the card and keeping them in the ring, spending the two tightest resources.
+   - **Subtitles off** needs no data: the loop never switches BG2 on (`hx_fv2_tmon` = `$01`).
+   - **All tracks share palette 0's colours 4–15**, fitted over every track, since CGRAM is fixed
+     for the clip whichever track plays.
+   - **Soundtracks are full mixes,** each one contiguous: the default in the WAV's `data` chunk
+     (so the file stays a valid WAV), the rest in chunks `hxa1`–`hxa7`, all the same format and
+     length. `hx_music_load_at` takes a track's file offset (from the static block's table): the
+     head is loaded from there, and op 17 (SOPENTK) streams from there.
+   - **Header version 4:** bytes 224–239 hold the counts, the file record stride (sectors), track
+     1's offset in a file record, and the two halves' offsets and lengths. The static block grows
+     by 96 B: 8 subtitle tags, 8 audio tags (4 B each) and 8 soundtrack offsets; records start at
+     2,560. A one-track file is byte-identical to version 3 apart from those.
+   - **Encoding:** `encode-fmv2l.ps1 -Subs en.srt,ja.srt -SubLang eng,jpn -Audio a:1,fr.wav
+     -AudioLang eng,jpn,fra`. Each soundtrack is cut like the video and brought to the loudness
+     reference on its own. The packer checks every subtitle track through the VRAM model, and
+     that each one is exactly track 0's records with the two halves replaced.

@@ -116,6 +116,10 @@ static const struct { unsigned first, count; } subruns[3] = { { 340, 44 }, { 438
 #define REC_DATA    (2 * SIPHON + 2 * HALF4 + 2 * SUBHALF + QUARTER * 32 + TH * 32 * 2 + 256 + GRAY_SHARED * 16)
 #define REC_BYTES   ((REC_DATA + SECTOR - 1) / SECTOR * SECTOR)
 
+#define MAXTRACKS   8                    /* subtitle tracks, and audio tracks, at most */
+#define SUBTAGS     1728u                /* static block: the language/track table's offset */
+#define STATIC_LEN  (SUBTAGS + 96u)      /* 8 x 4 subtitle tags, 8 x 4 audio tags, 8 x u32 audio offsets */
+
 _Static_assert(2 * SIPHON == GRAY_OWN, "the siphon passes carry the gray's own half");
 _Static_assert(REC_DATA == 38368, "record payload as in docs/fmv-2layer.md");
 _Static_assert(REC_BYTES == 75 * SECTOR, "75 sectors");
@@ -154,6 +158,11 @@ static unsigned sub_tile(int i) {
 
 static void die(const char *m) { fprintf(stderr, "hx422_fmv2l_pack: %s\n", m); exit(1); }
 
+/* The subtitle bitmap's two halves in the record: V1's runs carry bytes
+ * 0-1,007, V2's 1,008-2,015, each contiguous. Another track is the same
+ * record with these two ranges replaced, which is all the ARM does. */
+static unsigned sub_part_off[2], sub_part_len[2];
+
 static unsigned at;                      /* record layout cursor */
 static void add(int phase, int target, int kind, unsigned len, unsigned ve, unsigned vo) {
     if (nruns == MAXRUNS) die("internal: too many runs");
@@ -176,8 +185,11 @@ static void layout(void) {
             for (int r = 0; r < 3; r++) {
                 unsigned rlen = subruns[r].count * 32, lo = b > rb ? b : rb, hi = end < rb + rlen ? end : rb + rlen;
                 if (lo < hi) {
-                    unsigned w = BG2_BASE + subruns[r].first * 16 + (lo - rb) / 2;
+                    unsigned w = BG2_BASE + subruns[r].first * 16 + (lo - rb) / 2, part = ph == V1 ? 0 : 1;
+                    if (!sub_part_len[part]) sub_part_off[part] = at;
+                    if (sub_part_off[part] + sub_part_len[part] != at) die("internal: a subtitle half isn't contiguous");
                     add(ph, T_VRAM, K_SUB, hi - lo, w, w);
+                    sub_part_len[part] += hi - lo;
                 }
                 rb += rlen;
             }
@@ -212,14 +224,18 @@ static void put32(uint8_t *b, uint32_t v) { put16(b, v & 0xFFFF); put16(b + 2, v
 
 /* ---- the clip ---- */
 static uint32_t nframes, rate, abytes;
-static uint8_t *frames;                  /* nframes x BLOCK */
+static uint8_t *frames;                  /* nframes x g_block */
 static uint8_t *audio;                   /* nframes x abytes */
+static unsigned g_ntracks = 1;           /* subtitle tracks in the .fmv3 (1-8) */
+static size_t g_block = BLOCK;           /* its video bytes per frame: BLOCK + 2,016 per track past 1 */
+static unsigned g_track;                 /* the subtitle track records are built with (0 in the file) */
 
-static const uint8_t *cgram_of(uint32_t n) { return frames + (size_t)n * BLOCK; }
+static const uint8_t *cgram_of(uint32_t n) { return frames + (size_t)n * g_block; }
 static const uint8_t *map_of(uint32_t n)   { return cgram_of(n) + 256; }
 static const uint8_t *chr4_of(uint32_t n)  { return map_of(n) + NTILES * 2; }
 static const uint8_t *chr2_of(uint32_t n)  { return chr4_of(n) + NTILES * 32; }
-static const uint8_t *sub_of(uint32_t n)   { return chr2_of(n) + NTILES * 16; }
+static const uint8_t *subk_of(uint32_t n, unsigned k) { return chr2_of(n) + NTILES * 16 + (size_t)SUBT * 32 * k; }
+static const uint8_t *sub_of(uint32_t n)   { return subk_of(n, g_track); }
 static unsigned pal_of(uint32_t n, int t)  { return (rd16(map_of(n) + t * 2) >> 10) & 7; }
 
 static void load(const char *path) {
@@ -231,15 +247,20 @@ static void load(const char *path) {
     nframes = rd32(h + 12); rate = rd32(h + 16); abytes = rd32(h + 24);
     if (w != W || hh != H || layers != 2)
         die("the clip must be 2 layers at 240x192: encode-fmv2l.ps1 -Height 192");
-    if (rd32(h + 28) != BLOCK) die("unexpected video bytes per frame (no subtitle slot?)");
+    /* one subtitle bitmap per track; the header has no count */
+    uint32_t vb = rd32(h + 28);
+    if (vb < BLOCK || (vb - BLOCK) % (SUBT * 32) || (vb - BLOCK) / (SUBT * 32) >= MAXTRACKS)
+        die("unexpected video bytes per frame (no subtitle slot?)");
+    g_block = vb;
+    g_ntracks = 1 + (vb - BLOCK) / (SUBT * 32);
     if (fps != FPS || ch != 2 || bits != 16 || !rate || abytes != rate / FPS * 4) die("audio must be 16-bit stereo at rate/20 per frame");
     if (!nframes) die("no frames");
-    frames = malloc((size_t)nframes * BLOCK);
+    frames = malloc((size_t)nframes * g_block);
     audio  = malloc((size_t)nframes * abytes);
     if (!frames || !audio) die("out of memory");
     for (uint32_t n = 0; n < nframes; n++) {
         if (fread(audio + (size_t)n * abytes, 1, abytes, f) != abytes ||
-            fread(frames + (size_t)n * BLOCK, 1, BLOCK, f) != BLOCK) die("short file");
+            fread(frames + (size_t)n * g_block, 1, g_block, f) != g_block) die("short file");
         for (int t = 0; t < NTILES; t++) {
             unsigned e = rd16(map_of(n) + t * 2);
             if ((e & 0x3FF) != (unsigned)t || (e & 0xE000) || !((e >> 10) & 7))
@@ -376,6 +397,7 @@ static int apply_phase(const uint8_t *rec, uint32_t n, int ph) {
 }
 
 static int self_check(const uint8_t *st, const uint8_t *recs) {
+    shown = UINT32_MAX;                              /* once per subtitle track */
     memset(vram, 0, sizeof vram);                    /* the player clears VRAM first */
     memset(cgram, 0, sizeof cgram);
     for (int i = 0; i < TH * 32; i++) vram[GRAY_MAP + i] = rd16(st + i * 2);
@@ -401,31 +423,98 @@ static int self_check(const uint8_t *st, const uint8_t *recs) {
 /* ---- output ---- */
 static void wr(FILE *f, const void *b, size_t n) { if (fwrite(b, 1, n, f) != n) die("write failed"); }
 
+/* "eng,jpn" -> up to 8 tags of at most 4 bytes, NUL-padded */
+static unsigned tags(const char *s, char out[MAXTRACKS][4]) {
+    unsigned n = 0;
+    while (s && *s && n < MAXTRACKS) {
+        unsigned k = 0;
+        while (*s && *s != ',') { if (k < 4) out[n][k++] = *s; s++; }
+        n++;
+        if (*s == ',') s++;
+    }
+    return n;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 3) { fprintf(stderr, "usage: hx422_fmv2l_pack <in.fmv3> <out.hxv>\n"); return 2; }
+    const char *sublang = NULL, *audlang = NULL, *audp[MAXTRACKS] = { NULL };
+    unsigned naud = 1;                     /* track 0 is the .fmv3's own soundtrack */
+    if (argc < 3) {
+        fprintf(stderr, "usage: hx422_fmv2l_pack <in.fmv3> <out.hxv> [--sublang eng,jpn,...]\n"
+                        "         [--audio lang.pcm]... [--audiolang eng,jpn,...]\n");
+        return 2;
+    }
+    for (int i = 3; i < argc; i++) {
+        if (!strcmp(argv[i], "--sublang") && i + 1 < argc) sublang = argv[++i];
+        else if (!strcmp(argv[i], "--audiolang") && i + 1 < argc) audlang = argv[++i];
+        else if (!strcmp(argv[i], "--audio") && i + 1 < argc) {
+            if (naud == MAXTRACKS) die("at most 8 audio tracks");
+            audp[naud++] = argv[++i];
+        } else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
+    }
     layout();
     load(argv[1]);
+    if (sub_part_len[0] + sub_part_len[1] != SUBT * 32) die("internal: the subtitle halves don't make a bitmap");
 
-    uint8_t st[1536 + 192];
+    /* the static block, and after it the track table */
+    uint8_t st[STATIC_LEN]; memset(st, 0, sizeof st);
     build_static(st);
-    uint8_t *recs = malloc((size_t)nframes * REC_BYTES);
-    if (!recs) die("out of memory");
-    for (uint32_t n = 0; n < nframes; n++) build_record(n, recs + (size_t)n * REC_BYTES);
-    if (!self_check(st, recs)) die("self-check FAILED: nothing written");
+    char subtag[MAXTRACKS][4] = {{0}}, audtag[MAXTRACKS][4] = {{0}};
+    if (tags(sublang, subtag) > g_ntracks) die("--sublang names more tracks than the .fmv3 has");
+    if (tags(audlang, audtag) > naud) die("--audiolang names more tracks than there are");
+    for (unsigned k = 0; k < MAXTRACKS; k++) {
+        memcpy(st + SUBTAGS + k * 4, subtag[k], 4);
+        memcpy(st + SUBTAGS + 32 + k * 4, audtag[k], 4);
+    }
 
-    /* layout */
+    /* the language soundtracks: raw s16le stereo, the same length as track 0 */
+    const uint32_t alen = nframes * abytes;
+    uint8_t *aud[MAXTRACKS] = { audio };
+    for (unsigned k = 1; k < naud; k++) {
+        FILE *f = fopen(audp[k], "rb");
+        if (!f) { perror(audp[k]); return 1; }
+        aud[k] = calloc(alen, 1);
+        if (!aud[k]) die("out of memory");
+        size_t got = fread(aud[k], 1, alen, f);
+        fclose(f);
+        if (got < alen) fprintf(stderr, "  audio track %u is %.2f s short: padded with silence\n", k,
+                                (double)(alen - got) / (rate * 4.0));
+    }
+
+    /* Every subtitle track through the VRAM model. Track 0's records are
+     * the file's; any other must equal track 0's with the two halves
+     * replaced, which is exactly what the ARM does on the cart. */
+    uint8_t *recs = malloc((size_t)nframes * REC_BYTES), *rk = malloc(REC_BYTES);
+    if (!recs || !rk) die("out of memory");
+    for (unsigned k = g_ntracks; k-- > 0; ) {
+        g_track = k;
+        for (uint32_t n = 0; n < nframes; n++) build_record(n, recs + (size_t)n * REC_BYTES);
+        if (!self_check(st, recs)) { fprintf(stderr, "subtitle track %u\n", k); die("self-check FAILED: nothing written"); }
+        if (k) for (uint32_t n = 0; n < nframes; n++) {
+            g_track = 0; build_record(n, rk);
+            memcpy(rk + sub_part_off[0], subk_of(n, k), sub_part_len[0]);
+            memcpy(rk + sub_part_off[1], subk_of(n, k) + sub_part_len[0], sub_part_len[1]);
+            if (memcmp(rk, recs + (size_t)n * REC_BYTES, REC_BYTES)) die("internal: a track isn't its two halves");
+        }
+    }
+    g_track = 0;                           /* recs: track 0, as the file carries them */
+
+    /* layout. A file record is the ring record (track 0 in place) and then
+     * the other tracks' bitmaps, padded to whole sectors. */
+    const uint32_t frec = (REC_BYTES + (g_ntracks - 1) * SUBT * 32 + SECTOR - 1) / SECTOR * SECTOR;
     const uint32_t fmt_off = 12, hxfv_off = fmt_off + 8 + 16;     /* 36 */
     const uint32_t hdr_off = hxfv_off + 8;                       /* 44 */
     const uint32_t st_off = hdr_off + 256;
     const uint32_t rec_off = (st_off + sizeof st + SECTOR - 1) / SECTOR * SECTOR;
-    uint32_t hxfv_len = rec_off + nframes * REC_BYTES - hdr_off;
+    uint32_t hxfv_len = rec_off + nframes * frec - hdr_off;
     const uint32_t data_off = hdr_off + hxfv_len;                /* "data" chunk header */
-    const uint32_t alen = nframes * abytes;
-    const uint32_t riff_len = data_off + 8 + alen + (alen & 1) - 8;
+    uint32_t aoff[MAXTRACKS];              /* each soundtrack's first byte, in the file */
+    for (unsigned k = 0; k < naud; k++) aoff[k] = data_off + 8 + k * (8 + alen + (alen & 1));
+    for (unsigned k = 0; k < MAXTRACKS; k++) put32(st + SUBTAGS + 64 + k * 4, k < naud ? aoff[k] : 0);
+    const uint32_t riff_len = data_off + naud * (8 + alen + (alen & 1)) - 8;
 
     uint8_t hd[256]; memset(hd, 0, sizeof hd);
     memcpy(hd, "HXFV", 4);
-    put16(hd + 4, 3);                      /* version 3: two layers, phase-ordered records */
+    put16(hd + 4, 4);                      /* version 4: 3 + subtitle and audio tracks */
     put16(hd + 6, 256);                    /* header bytes */
     put16(hd + 8, W); put16(hd + 10, H); put16(hd + 12, FPS); put16(hd + 14, 2);   /* layers */
     put32(hd + 16, nframes);
@@ -447,7 +536,16 @@ int main(int argc, char **argv) {
         e[4] = (uint8_t)runs[k].phase; e[5] = (uint8_t)runs[k].target;
         put16(e + 6, runs[k].vmadd[0]); put16(e + 8, runs[k].vmadd[1]);
     }
-    if (74 + nruns * 12 > 240) die("internal: run table overflows the header");   /* room for 13 */
+    if (74 + nruns * 12 > 224) die("internal: run table overflows the header");   /* room for 12 */
+    /* +224: tracks (version 4). The ARM swaps subtitle tracks per record:
+     * track k > 0 is 2,016 B at file record + 38,400 + (k-1) * 2,016, and it
+     * goes over the record's two halves. */
+    hd[224] = (uint8_t)g_ntracks;                               /* subtitle tracks */
+    hd[225] = (uint8_t)naud;                                    /* audio tracks (full mixes) */
+    put16(hd + 226, frec / SECTOR);                             /* file record stride, sectors */
+    put32(hd + 228, REC_BYTES);                                 /* track 1's offset in a file record */
+    put16(hd + 232, sub_part_off[0]); put16(hd + 234, sub_part_len[0]);   /* half A in the record */
+    put16(hd + 236, sub_part_off[1]); put16(hd + 238, sub_part_len[1]);   /* half B */
     /* +240: the PPU. Flip registers per parity, then fixed ones and scrolls. */
     hd[240] = (uint8_t)(BG2_BASE >> 12 << 4 | BG1_EVEN >> 12);  /* BG12NBA even: $62 */
     hd[241] = (uint8_t)(BG2_BASE >> 12 << 4 | BG1_ODD >> 12);   /* odd: $64 */
@@ -476,17 +574,30 @@ int main(int argc, char **argv) {
     put16(b + 20, 4); put16(b + 22, 16); wr(o, b, 24);
     memcpy(b, "hxfv", 4); put32(b + 4, hxfv_len); wr(o, b, 8);
     wr(o, hx, rec_off - hdr_off);
-    wr(o, recs, (size_t)nframes * REC_BYTES);
-    memcpy(b, "data", 4); put32(b + 4, alen); wr(o, b, 8);
-    wr(o, audio, alen);
-    if (alen & 1) wr(o, "", 1);
+    uint8_t *fr = calloc(frec, 1);
+    if (!fr) die("out of memory");
+    for (uint32_t n = 0; n < nframes; n++) {
+        memcpy(fr, recs + (size_t)n * REC_BYTES, REC_BYTES);
+        for (unsigned k = 1; k < g_ntracks; k++) memcpy(fr + REC_BYTES + (k - 1) * SUBT * 32, subk_of(n, k), SUBT * 32);
+        wr(o, fr, frec);
+    }
+    for (unsigned k = 0; k < naud; k++) {  /* "data", then "hxa1".."hxa7" */
+        char id[5] = "data";
+        if (k) { id[0] = 'h'; id[1] = 'x'; id[2] = 'a'; id[3] = (char)('0' + k); }
+        memcpy(b, id, 4); put32(b + 4, alen); wr(o, b, 8);
+        wr(o, aud[k], alen);
+        if (alen & 1) wr(o, "", 1);
+    }
     fclose(o);
 
-    printf("hx422_fmv2l_pack: %u frames (%.2f s), self-check OK\n", nframes, (double)nframes / FPS);
-    printf("  video  %u B/frame (%u sectors) at file %u; %u KB/s at %d fps\n",
-           REC_BYTES, REC_BYTES / SECTOR, rec_off, REC_BYTES * FPS / 1024, FPS);
-    printf("  audio  %u Hz stereo s16, %u frames per video frame, data at file %u\n",
-           rate, rate / FPS, data_off + 8);
+    printf("hx422_fmv2l_pack: %u frames (%.2f s), self-check OK on %u subtitle track%s\n", nframes,
+           (double)nframes / FPS, g_ntracks, g_ntracks == 1 ? "" : "s");
+    printf("  video  %u B/frame (%u sectors; %u in the file with the tracks) at file %u; %u KB/s at %d fps\n",
+           REC_BYTES, REC_BYTES / SECTOR, frec / SECTOR, rec_off, REC_BYTES * FPS / 1024, FPS);
+    printf("  audio  %u Hz stereo s16, %u frames per video frame, %u track%s, data at file %u\n",
+           rate, rate / FPS, naud, naud == 1 ? "" : "s", data_off + 8);
+    for (unsigned k = 0; k < g_ntracks; k++) printf("  subtitle track %u: %.4s\n", k, subtag[k][0] ? subtag[k] : "-");
+    for (unsigned k = 0; k < naud; k++) printf("  audio track %u: %.4s at file %u\n", k, audtag[k][0] ? audtag[k] : "-", aoff[k]);
     printf("  per phase:");
     for (int ph = 0; ph < NPHASE; ph++) printf(" %s %u", phase_name[ph], phase_len[ph]);
     printf("\n");

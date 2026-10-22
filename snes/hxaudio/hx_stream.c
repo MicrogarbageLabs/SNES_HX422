@@ -23,6 +23,7 @@
 hx_wav hx_mus;
 char   hx_mus_path[32];
 u32    hx_mus_loop, hx_mus_head_frames;
+u32    hx_mus_track;                    /* another soundtrack's file offset; 0 = the WAV's own */
 u16    hx_mus_loaded, hx_mus_playing, hx_mus_vol;
 
 static void copy_path(char *to, const char *from) {
@@ -41,12 +42,21 @@ static void music_gains(void) {
 }
 
 u16 hx_music_load(const char *path, u32 loop_frame) {
+    return hx_music_load_at(path, loop_frame, 0UL);
+}
+
+/* track: the file offset of another soundtrack in the same file, with the
+ * WAV's own format and length (an .hxv's language tracks); 0 = the WAV's
+ * data chunk. The head comes from there too. */
+u16 hx_music_load_at(const char *path, u32 loop_frame, u32 track) {
     u16 st;
     u32 fb, head;
     hx_music_stop();
     hx_mus_loaded = 0;
     st = hx_wav_info(path, &hx_mus);
     if (st) return st;
+    hx_mus_track = track;
+    if (track) hx_mus.data_off = track;
     if (hx_mus.fmt != HX_WAV_PCM || hx_mus.bits != 16
         || (hx_mus.channels != 1 && hx_mus.channels != 2)) return HX_ST_FORMAT;
     fb = (u32)hx_mus.channels * 2UL;
@@ -110,7 +120,12 @@ u16 hx_music_cue(void) {
     hx_cmd_put24(11, HX_MRING_BYTES);
     HX_BLK(20) = 0;                               /* frame size from the WAV */
     hx_cmd_put32(24, hx_mus_loop);
-    hx_cmd_submit(HX_OP_SOPEN);
+    if (hx_mus_track) {                           /* another language (firmware 20261022+) */
+        hx_cmd_put32(28, hx_mus_track);
+        hx_cmd_submit(HX_OP_SOPENTK);
+    } else {
+        hx_cmd_submit(HX_OP_SOPEN);
+    }
     hx_mus_playing = 1;
     return HX_OK;
 }

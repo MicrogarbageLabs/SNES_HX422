@@ -98,6 +98,7 @@ hx_fv2_rv      dsw 24                    ;   VRAM word address
 hx_fv2_rl      dsw 24                    ;   bytes
 hx_fv2_sv      dsw 4                     ; [pass*2 + parity] siphon VRAM word (S0, S1)
 hx_fv2_flip    dsw 2                     ; [parity] BG12NBA low, BG34NBA high
+hx_fv2_tmon    dsw 1                     ; TM on the subtitle band: $03 (BG1 + BG2), $01 = subtitles off
 ; ---- results ----
 hx_fv2_shown   dsw 1                     ; frames flipped
 hx_fv2_skipped dsw 1                     ; records skipped to catch up
@@ -335,7 +336,9 @@ f2_src:
         sta.w f2_saddr+2
         lda #$FFFF
         sta.w f2_pad                     ; a button held at the start isn't a press
-        lda #(F2_TS << 8) | F2_TM_ON
+        lda.w hx_fv2_tmon                ; the band's TM (subtitles off: BG1 only)
+        and #$00FF
+        ora #(F2_TS << 8)
         sta.w f2_tmon
         sta.w f2_tmon+2
         lda #(F2_TS << 8) | F2_TM_OFF
@@ -894,7 +897,7 @@ f2_hk_pad:
         brl f2_window
 f2_tm_cpu:
         F2_ATG F2_TMON, F2_HB            ; no HDMA: the CPU, in the hblank
-        lda #F2_TM_ON
+        lda.w hx_fv2_tmon
         sta.w $212C
         F2_ATG F2_TMOFF, F2_HB
         lda #F2_TM_OFF

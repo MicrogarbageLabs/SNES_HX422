@@ -2,7 +2,8 @@
  *  hx_fmv2.h -- two-layer full-motion video: 240x192 at 20 fps, a 4bpp
  *  picture plus a 2bpp gray layer added by colour math, subtitles on BG2,
  *  with its soundtrack, from one .hxv file (tools/hx422_fmv2l_pack.c,
- *  header version 3; docs/fmv-2layer.md).
+ *  header version 3, or 4 with subtitle and language tracks;
+ *  docs/fmv-2layer.md).
  *
  *  hx_fmv2_play takes over the PPU and plays the clip to its end, or until
  *  START is pressed. It blocks: the frame loop runs from WRAM as one long
@@ -20,7 +21,8 @@
  *  line and every sound effect stop and the bank is emptied. The header
  *  and the static block are read into PSRAM at HX_FMV2_HDR first.
  *
- *  Needs core rev 0.36+ and firmware with op 16 (20261013+).
+ *  Needs core rev 0.36+ and firmware with op 16 (20261013+); a subtitle
+ *  track other than 0, or a language soundtrack, needs firmware 20261022+.
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -34,7 +36,18 @@
 #define HX_FMV2_RECS   9              /* 0.45 s of video, 345,600 B, to $7C600 */
 #define HX_FMV2_REC    38400UL        /* record bytes in the file: 75 sectors */
 
-u16 hx_fmv2_play(const char *path);   /* HX_OK, or why it couldn't play */
+/* sub: the subtitle track (0 the default, HX_FMV2_SUBS_OFF for none);
+ * audio: the soundtrack (0 the default). A track past the file's last
+ * plays the last. */
+u16 hx_fmv2_play(const char *path, u16 sub, u16 audio);   /* HX_OK, or why it couldn't play */
+#define HX_FMV2_SUBS_OFF 0xFF
+
+/* The file's tracks, without playing it: fills the counts and the language
+ * tags below (also done by hx_fmv2_play). HX_OK or why not. */
+u16 hx_fmv2_info(const char *path);
+extern u16 hx_fmv2_nsub, hx_fmv2_naudio;   /* tracks: 1-8 each */
+extern char hx_fmv2_subtag[8][5];           /* e.g. "eng", NUL-terminated; "" = untagged */
+extern char hx_fmv2_audtag[8][5];
 
 /* Below: the pieces hx_fmv2_play is made of, for the FS2 engine test. */
 
@@ -51,7 +64,7 @@ u16 hx_fv2_run(void);                 /* hxrt/fmv2.asm */
 
 /* what the last play did (hxrt/fmv2.asm) */
 extern u16 hx_fv2_frames, hx_fv2_spf, hx_fv2_keys, hx_fv2_nring, hx_fv2_prefill;
-extern u16 hx_fv2_test, hx_fv2_stride;
+extern u16 hx_fv2_test, hx_fv2_stride, hx_fv2_tmon;
 extern u32 hx_fv2_ring;
 extern u16 hx_fv2_shown;              /* frames flipped */
 extern u16 hx_fv2_skipped;            /* frames skipped to keep up with the sound */

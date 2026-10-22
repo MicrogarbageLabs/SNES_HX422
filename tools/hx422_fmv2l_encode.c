@@ -29,8 +29,10 @@
  *          | BG1 map N x u16 (tile t = screen tile t, palette in bits 10-12)
  *          | BG1 CHR N x 32 B (4bpp planar)
  *          | BG3 CHR N x 16 B (2bpp planar; layers 2 only); N = 750 at 200, 720 at 192
- *          | subtitle CHR 63 x 32 B (2 layers at 192 only, see below)
+ *          | subtitle CHR 63 x 32 B per track (2 layers at 192 only, see below)
  *    = 25,756 / 37,756 B at 200 (1 / 2 layers), 24,736 / 38,272 B at 192
+ *      (+2,016 B for each subtitle track past the first: readers get the track
+ *      count from +28, the header having no spare field)
  *
  *  ---- subtitles (the cart layout, docs/fmv-2layer.md) ----
  *
@@ -42,6 +44,9 @@
  *  the same in every frame, and the bitmap can land in any vblank).
  *  --subs takes the text pre-rendered as raw RGBA 168x24 frames (encode-fmv2l.ps1
  *  renders .srt/.ass with ffmpeg's libass); alpha < 128 is transparent.
+ *  --subs again adds another track (a language), up to 8. Every track shares
+ *  the one palette, fitted over all of them, because CGRAM 4-15 is fixed for
+ *  the clip whichever track plays. Without --subs there is one blank track.
  *
  *  Build: gcc -std=c11 -Wall -O2 -fopenmp -static tools/hx422_fmv2l_encode.c -o build/hx422_fmv2l_encode.exe
  *  Usage: hx422_fmv2l_encode <in.rgb|-> <out.fmv3> [audio.pcm|none]
@@ -83,6 +88,7 @@
 #define SUBH     24
 #define SUBBYTES (SUBW / TS * SUBH / TS * 32)      /* 2016 */
 #define SUBPOOL  1000000                  /* pixels sampled for the subtitle palette */
+#define SUBTRACKS 8                       /* subtitle tracks (languages), at most */
 
 typedef struct { int r, g, b; } Col;      /* 0..255 */
 typedef struct { int r, g, b; } P5;       /* 0..31  */
@@ -94,6 +100,7 @@ static int g_gray[4] = { 0, 1, 2, 3 };
 static int g_h = 200, g_ntiles = NTMAX;   /* picture height and its tile count (720 at 192) */
 static int g_subslot;                     /* 2 layers at 192: the file carries the subtitle slot */
 static P5  g_subpal[16];                  /* palette 0 as written: 1-3 grays, 4-15 subtitle colors */
+static int g_ntracks = 1;                 /* subtitle tracks written per frame (a blank one without --subs) */
 
 typedef struct {
     Col img[W * HMAX];
@@ -329,7 +336,7 @@ static void encode_frame(Frame *f) {
 static void w16(FILE *o, unsigned v) { fputc(v & 0xFF, o); fputc((v >> 8) & 0xFF, o); }
 static void w32(FILE *o, unsigned v) { w16(o, v & 0xFFFF); w16(o, v >> 16); }
 static unsigned video_bytes(void) {
-    return 256 + g_ntiles * 2 + g_ntiles * 32 + (g_layers == 2 ? g_ntiles * 16 : 0) + (g_subslot ? SUBBYTES : 0);
+    return 256 + g_ntiles * 2 + g_ntiles * 32 + (g_layers == 2 ? g_ntiles * 16 : 0) + (g_subslot ? SUBBYTES * g_ntracks : 0);
 }
 static void header(FILE *o, unsigned nframes) {
     fwrite("FMV3", 1, 4, o);
@@ -349,7 +356,7 @@ static void write_video(FILE *o, const Frame *f, const uint8_t *subchr) {
     for (int t = 0; t < g_ntiles; t++) w16(o, (unsigned)t | (unsigned)(f->tilepal[t] + f->pal0) << 10);
     fwrite(f->chr4, 32, (size_t)g_ntiles, o);
     if (g_layers == 2) fwrite(f->chr2, 16, (size_t)g_ntiles, o);
-    if (g_subslot) fwrite(subchr, 1, SUBBYTES, o);
+    if (g_subslot) fwrite(subchr, 1, (size_t)SUBBYTES * g_ntracks, o);
 }
 
 /* ---- subtitles ---- */
@@ -364,21 +371,26 @@ static int sub_nearest(Col c) {                          /* palette 0 entry 1..1
     }
     return bk;
 }
-/* Fit colors 4-15 to every opaque subtitle pixel in the clip (median cut +
- * Lloyd, with the three grays held fixed as extra choices), then rewind. */
-static void sub_palette(FILE *sf) {
+/* Fit colors 4-15 to every opaque subtitle pixel in the clip, over every
+ * track (median cut + Lloyd, with the three grays held fixed as extra
+ * choices), then rewind them. */
+static void sub_palette(FILE **sf, int nsf) {
     for (int k = 1; k < 4; k++) g_subpal[k] = (P5){ g_gray[k], g_gray[k], g_gray[k] };
     static uint8_t rgba[SUBW * SUBH * 4];
     long nop = 0;
-    while (read_sub(sf, rgba)) for (int i = 0; i < SUBW * SUBH; i++) nop += rgba[i*4 + 3] >= 128;
-    rewind(sf);
+    for (int s = 0; s < nsf; s++) {
+        while (read_sub(sf[s], rgba)) for (int i = 0; i < SUBW * SUBH; i++) nop += rgba[i*4 + 3] >= 128;
+        rewind(sf[s]);
+    }
     if (!nop) return;
     long stride = nop / SUBPOOL + 1, seen = 0; int n = 0;
     Col *pool = malloc(sizeof(Col) * (size_t)(nop / stride + 1));
-    while (read_sub(sf, rgba))
-        for (int i = 0; i < SUBW * SUBH; i++)
-            if (rgba[i*4 + 3] >= 128 && seen++ % stride == 0) pool[n++] = (Col){ rgba[i*4], rgba[i*4 + 1], rgba[i*4 + 2] };
-    rewind(sf);
+    for (int s = 0; s < nsf; s++) {
+        while (read_sub(sf[s], rgba))
+            for (int i = 0; i < SUBW * SUBH; i++)
+                if (rgba[i*4 + 3] >= 128 && seen++ % stride == 0) pool[n++] = (Col){ rgba[i*4], rgba[i*4 + 1], rgba[i*4 + 2] };
+        rewind(sf[s]);
+    }
     Col cen[12]; median_cut(pool, n, 12, cen);
     for (int k = 0; k < 12; k++) g_subpal[k + 4] = to5(cen[k]);
     for (int it = 0; it < COLOR_LLOYD; it++) {
@@ -430,10 +442,10 @@ int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: hx422_fmv2l_encode <in.rgb|-> <out.fmv3> [audio.pcm|none]\n"
                         "         [--layers 1|2] [--height 192|200] [--dither N] [--gray a,b,c] [--total N] [-n N]\n"
-                        "         [--subs subs.rgba]\n");
+                        "         [--subs subs.rgba]...  (one per subtitle track, up to 8)\n");
         return 1;
     }
-    FILE *af = NULL; FILE *sf = NULL; int maxf = 1 << 30, total = 0;
+    FILE *af = NULL; FILE *sf[SUBTRACKS] = { NULL }; int nsf = 0, maxf = 1 << 30, total = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--layers") && i + 1 < argc) g_layers = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dither") && i + 1 < argc) g_dither = atoi(argv[++i]);
@@ -443,7 +455,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--height") && i + 1 < argc) g_h = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--total") && i + 1 < argc) total = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) maxf = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--subs") && i + 1 < argc) { sf = fopen(argv[++i], "rb"); if (!sf) { perror(argv[i]); return 1; } }
+        else if (!strcmp(argv[i], "--subs") && i + 1 < argc) {
+            if (nsf == SUBTRACKS) { fprintf(stderr, "at most %d subtitle tracks\n", SUBTRACKS); return 1; }
+            sf[nsf] = fopen(argv[++i], "rb"); if (!sf[nsf]) { perror(argv[i]); return 1; }
+            nsf++;
+        }
         else if (strcmp(argv[i], "none")) { af = fopen(argv[i], "rb"); if (!af) { perror(argv[i]); return 1; } }
     }
     if (g_layers != 1 && g_layers != 2) { fprintf(stderr, "--layers must be 1 or 2\n"); return 1; }
@@ -451,8 +467,8 @@ int main(int argc, char **argv) {
     g_ntiles = TW * (g_h / TS);
     for (int j = 1; j < 4; j++) if (g_gray[j] < 0 || g_gray[j] > 31) { fprintf(stderr, "gray levels are 0..31\n"); return 1; }
     g_subslot = g_layers == 2 && g_h == 192;
-    if (sf && !g_subslot) { fprintf(stderr, "--subs needs the cart layout: 2 layers at --height 192\n"); return 1; }
-    if (sf) sub_palette(sf);
+    if (nsf && !g_subslot) { fprintf(stderr, "--subs needs the cart layout: 2 layers at --height 192\n"); return 1; }
+    if (nsf) { g_ntracks = nsf; sub_palette(sf, nsf); }
 
     FILE *in;
     if (!strcmp(argv[1], "-")) {
@@ -466,8 +482,8 @@ int main(int argc, char **argv) {
 
     Frame *batch = malloc(sizeof(Frame) * BATCH);
     if (!batch) { fprintf(stderr, "out of memory\n"); return 1; }
-    int nf = 0, nsubf = 0; double msesum = 0, worst = 99;
-    static uint8_t subchr[SUBBYTES];
+    int nf = 0, nsubf[SUBTRACKS] = { 0 }; double msesum = 0, worst = 99;
+    static uint8_t subchr[SUBBYTES * SUBTRACKS];
     for (;;) {
         int nb = 0;
         while (nb < BATCH && nf + nb < maxf && read_frame(in, &batch[nb])) nb++;
@@ -475,7 +491,7 @@ int main(int argc, char **argv) {
         #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < nb; i++) encode_frame(&batch[i]);
         for (int i = 0; i < nb; i++) {
-            nsubf += sub_frame(sf, subchr);
+            for (int s = 0; s < g_ntracks; s++) nsubf[s] += sub_frame(sf[s], subchr + SUBBYTES * s);
             write_audio(o, af); write_video(o, &batch[i], subchr);
             msesum += batch[i].mse; if (psnr(batch[i].mse) < worst) worst = psnr(batch[i].mse);
         }
@@ -485,14 +501,16 @@ int main(int argc, char **argv) {
     }
     fputc('\n', stderr);
     fseek(o, 12, SEEK_SET); w32(o, (unsigned)nf);
-    fclose(o); if (in != stdin) fclose(in); if (af) fclose(af); if (sf) fclose(sf); free(batch);
+    fclose(o); if (in != stdin) fclose(in); if (af) fclose(af); free(batch);
+    for (int s = 0; s < nsf; s++) fclose(sf[s]);
 
     int dith = g_dither >= 0 ? g_dither : (g_layers == 2 ? 4 : 18);
     printf("encoded %d frames -> %s  (%s, dither %d", nf, argv[2], g_layers == 2 ? "2 layers, 7 pal + gray" : "1 layer, 8 pal", dith);
     if (g_layers == 2) printf(", gray %d,%d,%d", g_gray[1], g_gray[2], g_gray[3]);
     printf(")\n  %u+%u B/frame, %.1f s @ %d fps;  mean PSNR %.2f dB (mean-MSE), worst frame %.2f dB\n",
            (unsigned)ABYTES, video_bytes(), nf / (double)FPS, FPS, nf ? psnr(msesum / nf) : 0.0, nf ? worst : 0.0);
-    if (g_subslot && sf) printf("  subtitle slot %d B: text in %d of %d frames\n", SUBBYTES, nsubf, nf);
+    if (g_subslot && nsf)
+        for (int s = 0; s < nsf; s++) printf("  subtitle track %d, %d B: text in %d of %d frames\n", s, SUBBYTES, nsubf[s], nf);
     else if (g_subslot) printf("  subtitle slot %d B: blank (no --subs)\n", SUBBYTES);
     return nf ? 0 : 1;
 }

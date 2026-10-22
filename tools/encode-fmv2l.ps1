@@ -11,6 +11,10 @@
     .\tools\encode-fmv2l.ps1 movie.mp4 -Height 192 -Subs movie.srt              # + subtitles
     .\tools\encode-fmv2l.ps1 movie.mp4 -Height 192 -Subs jp.srt -SubStyle "Fontsize=18"
     .\tools\encode-fmv2l.ps1 movie.mp4 -Gain 0                # soundtrack as is (default: -16 LUFS, peak <= -1 dBTP)
+    .\tools\encode-fmv2l.ps1 movie.mp4 -Height 192 -Subs en.srt,ja.srt -SubLang eng,jpn   # subtitle tracks
+    .\tools\encode-fmv2l.ps1 movie.mp4 -Height 192 -Audio a:1,dub_fr.wav -AudioLang eng,jpn,fra
+                                    # language soundtracks: the input's own audio is track 0;
+                                    # a:N is the input's audio stream N, anything else a file
 
   240x200 (or 240x192 with -Height 192), 20 fps, 44.1 kHz stereo. Layout (tools/hx422_fmv2l_encode.c):
   BG1 4bpp with 7 palettes (CGRAM pal 1-7) + BG3 2bpp with ONE gray palette
@@ -33,10 +37,17 @@
   SRT play size 384x288); -SubStyle adds libass force_style overrides on top
   (e.g. "Fontsize=18" for 12 px kanji, "PrimaryColour=&H00FFFF&"). An .ass
   keeps its own styles (karaoke \k wipes work) unless -SubStyle is given.
+  Several files (comma-separated, up to 8) make several tracks, one per
+  language, sharing one palette; the cart plays one of them, chosen at play
+  time (hx_fmv2_play). Track 0 is the default.
+
+  Language soundtracks (-Audio, up to 7 more): full mixes, each cut like the
+  video and brought to -Loudness on its own. They must cover the clip; a
+  short one is padded with silence. The preview plays track 0.
 
   Output goes to build\fmvenc\ unless -Out names the .fmv3. At -Height 192
   hx422_fmv2l_pack also writes <name>.hxv, the cart file laid out for
-  docs/fmv-2layer.md (there's no player for it yet).
+  docs/fmv-2layer.md, which snes/ex_fmv2 plays.
 
   Needs ffmpeg (PATH, tools\, or MSYS2 mingw64) and MSYS2 mingw64 gcc; the two
   tools are built when missing or out of date.
@@ -51,8 +62,11 @@ param(
   [ValidateSet(192, 200)][int]$Height = 200,   # picture height: 192 is the 2-layer cart layout (docs/fmv-2layer.md)
   [int]$Dither = -1,          # -1: the encoder's default (4 for 2 layers, 18 for 1)
   [string]$Gray = "",         # e.g. 1,2,3 (5-bit gray levels; encoder default 1,2,3)
-  [string]$Subs = "",         # .srt or .ass (needs -Height 192)
+  [string]$Subs = "",         # .srt or .ass, comma-separated for several tracks (needs -Height 192)
+  [string]$SubLang = "",      # their language tags, e.g. eng,jpn (up to 4 characters each)
   [string]$SubStyle = "",     # extra libass force_style, e.g. Fontsize=18
+  [string]$Audio = "",        # more soundtracks, comma-separated: a:N (the input's stream N) or a file
+  [string]$AudioLang = "",    # tags for every soundtrack, the input's own first: eng,jpn,...
   [string]$Gain = "auto",     # soundtrack: "auto" = to -Loudness, a number = dB, "0" = as is
   [double]$Loudness = -16,    # LUFS for "auto": the game music's reference (audio-loudness.ps1)
   [switch]$Compare,
@@ -65,11 +79,21 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path        # tools\
 $repo = Split-Path -Parent $here
 if (-not (Test-Path $Video)) { throw "no such file: $Video" }
 $Video = (Resolve-Path $Video).Path
-if ($Subs -ne "") {
-  if ($Height -ne 192) { throw "-Subs needs -Height 192 (the cart layout)" }
-  if (-not (Test-Path $Subs)) { throw "no such file: $Subs" }
-  $Subs = (Resolve-Path $Subs).Path
-}
+$subList = @($Subs -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+if ($subList.Count -gt 8) { throw "-Subs: at most 8 tracks" }
+if ($subList.Count -and $Height -ne 192) { throw "-Subs needs -Height 192 (the cart layout)" }
+$subList = @($subList | ForEach-Object {
+  if (-not (Test-Path $_)) { throw "no such file: $_" }
+  (Resolve-Path $_).Path
+})
+$audList = @($Audio -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+if ($audList.Count -gt 7) { throw "-Audio: at most 7 more soundtracks" }
+if ($audList.Count -and $Height -ne 192) { throw "-Audio needs -Height 192 (the cart layout)" }
+$audList = @($audList | ForEach-Object {
+  if ($_ -match '^a:\d+$') { $_ }
+  elseif (-not (Test-Path $_)) { throw "no such file: $_" }
+  else { (Resolve-Path $_).Path }
+})
 
 $work = Join-Path $repo "build\fmvenc"
 New-Item -ItemType Directory -Force $work | Out-Null
@@ -141,51 +165,72 @@ $audio = if ((Test-Path $srcPcm) -and (Get-Item $srcPcm).Length -gt 0) { "`"$src
 # reference tools\audio-loudness.ps1 gives the game's music, so a cutscene
 # sits at the game's level; never past -1 dBTP. One gain for the whole
 # clip: its dynamics are kept and nothing clips.
-if ($audio -ne "none" -and $Gain -ne "0") {
+. (Join-Path $here "hx-audio-level.ps1")
+function Set-Level([string]$pcm, [string]$what) {
+  if ($Gain -eq "0") { return }
   $pcmFmt = "-f s16le -ar 44100 -ac 2"
   if ($Gain -eq "auto") {
-    . (Join-Path $here "hx-audio-level.ps1")
-    $lv = Get-HxLevel $srcPcm $pcmFmt
-    $lv.Seconds = (Get-Item $srcPcm).Length / (44100 * 4)   # raw PCM has no duration to report
+    $lv = Get-HxLevel $pcm $pcmFmt
+    $lv.Seconds = (Get-Item $pcm).Length / (44100 * 4)   # raw PCM has no duration to report
     $g = Get-HxGain $lv "music" $Loudness -1.0
     $db = $g.Gain
     $capped = if ($g.Capped) { "; capped by the peak, so it ends at $(Format-HxDb ($lv.I + $db)) LUFS" } else { "" }
-    Write-Host ("  audio {0} LUFS, {1} dBTP: gain {2:+0.0;-0.0} dB to {3} LUFS{4}" -f (Format-HxDb $lv.I), (Format-HxDb $lv.TP), $db, $Loudness, $capped)
+    Write-Host ("  {0}: {1} LUFS, {2} dBTP: gain {3:+0.0;-0.0} dB to {4} LUFS{5}" -f $what, (Format-HxDb $lv.I), (Format-HxDb $lv.TP), $db, $Loudness, $capped)
   } else {
     $db = [double]$Gain
-    Write-Host ("  audio gain {0:+0.0;-0.0} dB" -f $db)
+    Write-Host ("  {0}: gain {1:+0.0;-0.0} dB" -f $what, $db)
   }
   if ([Math]::Abs($db) -ge 0.1) {
-    $gained = "$stem.gain.pcm"
-    Run "ffmpeg -hide_banner -loglevel error -y $pcmFmt -i `"$srcPcm`" -af volume=$([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.00}', $db))dB $pcmFmt `"$gained`""
-    Move-Item -Force $gained $srcPcm
+    $gained = "$pcm.gain"
+    Run "ffmpeg -hide_banner -loglevel error -y $pcmFmt -i `"$pcm`" -af volume=$([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.00}', $db))dB $pcmFmt `"$gained`""
+    Move-Item -Force $gained $pcm
   }
 }
+if ($audio -ne "none") { Set-Level $srcPcm "audio track 0" }
+
+# ---- 1a) language soundtracks: each cut like the video, each to -Loudness ------
+$audArgs = ""
+for ($k = 0; $k -lt $audList.Count; $k++) {
+  $src = $audList[$k]
+  $pcm = "$stem.aud$($k + 1).pcm"
+  $temps += $pcm
+  if ($src -match '^a:(\d+)$') {
+    Run "ffmpeg -hide_banner -loglevel error -y $cut-i `"$Video`" $dur-map 0:a:$($Matches[1]) -vn -ar 44100 -ac 2 -f s16le `"$pcm`""
+  } else {
+    Run "ffmpeg -hide_banner -loglevel error -y $cut-i `"$src`" $dur-vn -ar 44100 -ac 2 -f s16le `"$pcm`""
+  }
+  Set-Level $pcm "audio track $($k + 1)"
+  $audArgs += " --audio `"$pcm`""
+}
+if ($AudioLang -ne "") { $audArgs += " --audiolang $AudioLang" }
 $frames = [int]((Get-Item $srcRgb).Length / (240 * $Height * 3))
 if ($frames -eq 0) { throw "ffmpeg produced no frames" }
 Write-Host "  $frames frames"
 
 # ---- 1b) subtitles -> 168x24 RGBA band ----------------------------------------
 $knobs = ""
-if ($Subs -ne "") {
+for ($k = 0; $k -lt $subList.Count; $k++) {
+  $s = $subList[$k]
   # libass reads the file by name inside a filter string, where drive colons and
   # quotes need escaping: copy it beside the output and run ffmpeg from there
   $outDir = Split-Path -Parent $Out
-  $ext = [IO.Path]::GetExtension($Subs).ToLower()
-  $subCopy = Join-Path $outDir "fmv2l_subs$ext"
-  $subRgba = "$stem.sub.rgba"
-  Copy-Item $Subs $subCopy -Force
+  $ext = [IO.Path]::GetExtension($s).ToLower()
+  $subCopy = Join-Path $outDir "fmv2l_subs$k$ext"
+  $subRgba = "$stem.sub$k.rgba"
+  Copy-Item $s $subCopy -Force
   $temps += @($subCopy, $subRgba)
   $style = if ($ext -eq ".srt") { "MarginV=12,MarginL=58,MarginR=58,Outline=1,Shadow=0" } else { "" }
   if ($SubStyle -ne "") { $style = if ($style -ne "") { "$style,$SubStyle" } else { $SubStyle } }
   $fs = if ($style -ne "") { ":force_style='$style'" } else { "" }
   $vf = "color=c=black@0:s=240x192:r=20,format=rgba,setpts=PTS+$Start/TB," +
-        "subtitles=fmv2l_subs${ext}:alpha=1$fs,crop=168:24:36:160"
+        "subtitles=fmv2l_subs$k${ext}:alpha=1$fs,crop=168:24:36:160"
   Write-Host ""
-  Write-Host "== subtitles ($([IO.Path]::GetFileName($Subs))) =="
+  Write-Host "== subtitles, track $k ($([IO.Path]::GetFileName($s))) =="
   Run "cd /d `"$outDir`" && ffmpeg -hide_banner -loglevel error -y -f lavfi -i `"$vf`" -frames:v $frames -f rawvideo -pix_fmt rgba `"$subRgba`""
   $knobs += " --subs `"$subRgba`""
 }
+$packArgs = $audArgs
+if ($SubLang -ne "") { $packArgs += " --sublang $SubLang" }
 
 # ---- 2) encode ---------------------------------------------------------------
 if ($Dither -ge 0) { $knobs += " --dither $Dither" }
@@ -196,7 +241,7 @@ Run "`"$enc`" `"$srcRgb`" `"$Out`" $audio --layers 2 --height $Height --total $f
 if ($Height -eq 192) {
   Write-Host ""
   Write-Host "== pack (cart layout) =="
-  Run "`"$packer`" `"$Out`" `"$stem.hxv`""
+  Run "`"$packer`" `"$Out`" `"$stem.hxv`"$packArgs"
 }
 
 # ---- 3) decode through the PPU model -> preview -------------------------------

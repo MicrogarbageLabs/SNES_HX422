@@ -23,7 +23,7 @@ extern u16 hx_fv2_sv[4], hx_fv2_flip[2];
 extern hx_wav hx_mus;                    /* hx_stream.c */
 
 #define HD        44u                    /* the header: RIFF 12 + "fmt " 24 + chunk 8 */
-#define HD_LOAD   2048UL                 /* header + static block (ends at 2,028) */
+#define HD_LOAD   2560UL                 /* header + static block (ends at 2,124; version 3 at 2,028) */
 #define SIPHON    4096u                  /* the loop's siphon pass (fmv2.asm) */
 
 #define REG(a)    (*(volatile u8 *)(a))
@@ -160,35 +160,74 @@ void hx_fmv2_port(u32 ring, u16 nring, u16 stride, u16 len) {
     FS(14) = 1;                          /* clear the underrun count and the low-water mark */
 }
 
-u16 hx_fmv2_play(const char *path) {
-    u16 st, maps;
-    u32 frames, recoff, msrc;
-    u8 *hd0, *hd;
+u16 hx_fmv2_nsub, hx_fmv2_naudio;
+char hx_fmv2_subtag[8][5], hx_fmv2_audtag[8][5];
+static u16 maps;                         /* the static block, from the file's start */
 
-    hx_fv2_shown = 0; hx_fv2_skipped = 0; hx_fv2_stalls = 0;
-    hx_fv2_waits = 0; hx_fv2_quit = 0; hx_fv2_late = 0; hx_fv2_sipmiss = 0;
+/* Read the header and static block into PSRAM and check them: the format
+ * the loop plays, and the tracks (version 4) into hx_fmv2_nsub/naudio and
+ * the tags. HX_OK or why not. */
+static u16 header(const char *path) {
+    u16 v, k, j, tbl;
+    u8 *hd0, *hd;
     hd0 = (u8 *)0x400000UL;              /* = HX_FMV2_HDR; assigned here, not in a static */
     hd = hd0 + HD;
-
+    hx_fmv2_nsub = 0; hx_fmv2_naudio = 0;
     if (!hx_sig_ok || hx_core_rev < 36) return HX_ST_CORE;
     hx_music_stop();                     /* waits for anything still running */
     hx_cmd_wait();
     if (hx_load(path, HX_FMV2_HDR, HD_LOAD)) return hx_cmd_status;
 
+    v = rd16(hd + 4);
     if (hd0[36] != 'h' || hd0[37] != 'x' || hd0[38] != 'f' || hd0[39] != 'v'
         || hd[0] != 'H' || hd[1] != 'X' || hd[2] != 'F' || hd[3] != 'V'
-        || rd16(hd + 4) != 3 || rd16(hd + 8) != 240 || rd16(hd + 10) != 192
+        || (v != 3 && v != 4) || rd16(hd + 8) != 240 || rd16(hd + 10) != 192
         || rd16(hd + 12) != 20 || rd16(hd + 14) != 2
         || rd32(hd + 20) != HX_FMV2_REC
         || hd[246] != 16 || hd[247] != 24) return HX_ST_FORMAT;   /* the loop's lines */
+    maps = (u16)rd32(hd + 28);
+    tbl = (v == 4) ? 1824 : 1728;        /* version 4 adds the track table */
+    if (maps + tbl > (u16)HD_LOAD) return HX_ST_FORMAT;
+    for (k = 0; k < 8; k++)
+        for (j = 0; j < 5; j++) { hx_fmv2_subtag[k][j] = 0; hx_fmv2_audtag[k][j] = 0; }
+    if (v == 3) { hx_fmv2_nsub = 1; hx_fmv2_naudio = 1; return HX_OK; }
+    hx_fmv2_nsub = hd[224];
+    hx_fmv2_naudio = hd[225];
+    if (hx_fmv2_nsub < 1 || hx_fmv2_nsub > 8 || hx_fmv2_naudio < 1 || hx_fmv2_naudio > 8) return HX_ST_FORMAT;
+    for (k = 0; k < 8; k++)
+        for (j = 0; j < 4; j++) {
+            hx_fmv2_subtag[k][j] = (char)hd0[maps + 1728 + k * 4 + j];
+            hx_fmv2_audtag[k][j] = (char)hd0[maps + 1760 + k * 4 + j];
+        }
+    return HX_OK;
+}
+
+u16 hx_fmv2_info(const char *path) { return header(path); }
+
+u16 hx_fmv2_play(const char *path, u16 sub, u16 audio) {
+    u16 st, st2;
+    u32 frames, recoff, msrc, track;
+    u8 *hd0, *hd;
+
+    hx_fv2_shown = 0; hx_fv2_skipped = 0; hx_fv2_stalls = 0;
+    hx_fv2_waits = 0; hx_fv2_quit = 0; hx_fv2_late = 0; hx_fv2_sipmiss = 0;
+    hd0 = (u8 *)0x400000UL;
+    hd = hd0 + HD;
+    st = header(path);
+    if (st) return st;
     frames = rd32(hd + 16);
     if (!frames || frames > 65000UL) return HX_ST_FORMAT;
     recoff = rd32(hd + 24);
     if (recoff & 511) return HX_ST_FORMAT;
-    maps = (u16)rd32(hd + 28);           /* the static block, from the file's start */
-    if (maps + 1728 > (u16)HD_LOAD) return HX_ST_FORMAT;
     st = hx_fmv2_runs(hd);
     if (st) return st;
+
+    /* the tracks: past the last plays the last */
+    if (sub != HX_FMV2_SUBS_OFF && sub >= hx_fmv2_nsub) sub = hx_fmv2_nsub - 1;
+    if (audio >= hx_fmv2_naudio) audio = hx_fmv2_naudio - 1;
+    track = 0;                           /* 0 = the WAV's own data chunk */
+    if (audio) track = rd32(hd0 + maps + 1792 + audio * 4);
+    hx_fv2_tmon = (sub == HX_FMV2_SUBS_OFF) ? 0x01 : 0x03;   /* off: BG2 never on */
 
     hx_fv2_frames = (u16)frames;
     hx_fv2_spf = (u16)rd32(hd + 36);
@@ -206,8 +245,9 @@ u16 hx_fmv2_play(const char *path) {
     hx_keyoff(0xFFFC);
     hx_bank_reset();
 
-    /* the soundtrack: the same file's data chunk, through the music lane */
-    st = hx_music_load(path, HX_NO_LOOP);
+    /* the soundtrack: the same file's data chunk (or a language's), through
+     * the music lane */
+    st = hx_music_load_at(path, HX_NO_LOOP, track);
     if (st) return st;
     if (hx_mus.rate != rd32(hd + 32) || hx_mus.channels != 2) return HX_ST_FORMAT;
     st = hx_music_cue();
@@ -229,10 +269,11 @@ u16 hx_fmv2_play(const char *path) {
     hx_cmd_put24(8, HX_FMV2_RING);
     hx_cmd_put24(11, HX_FMV2_REC);
     HX_BLK(19) = HX_FMV2_RECS;
+    HX_BLK(20) = (u8)sub;                /* the ARM swaps in this subtitle track */
     hx_cmd_put32(24, frames);
     st = hx_fv2_run();
 
-    for (maps = 0; maps < 3; maps++) hx_wait_vblank();   /* the last frame's sound */
+    for (st2 = 0; st2 < 3; st2++) hx_wait_vblank();      /* the last frame's sound */
     hx_music_stop();
     hx_cmd_wait();
     return st;
