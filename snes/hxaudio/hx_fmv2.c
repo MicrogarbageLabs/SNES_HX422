@@ -1,0 +1,239 @@
+/* ============================================================
+ *  hx_fmv2.c -- the two-layer FMV player's setup: read the .hxv header
+ *  (version 3), set the PPU and the stream port up for the clip, cue the
+ *  soundtrack, and hand over to the frame loop in hxrt/fmv2.asm.
+ *
+ *  The header (tools/hx422_fmv2l_pack.c) lists every run: where it sits in
+ *  the record, its target, and its VRAM address for each parity. Those go
+ *  straight into the loop's tables, so nothing about the VRAM plan is
+ *  repeated here. What the loop does fix (its lines, the 4,096-byte siphon
+ *  passes) is checked against the header.
+ *
+ *  Public domain (CC0). No warranty.
+ * ============================================================ */
+
+#include "hx_audio.h"
+#include "hx_audio_hw.h"
+#include "hx_fmv2.h"
+
+/* hxrt/fmv2.asm: the loop's tables */
+extern u16 hx_fv2_rn[6], hx_fv2_rt[24], hx_fv2_rv[24], hx_fv2_rl[24];
+extern u16 hx_fv2_sv[4], hx_fv2_flip[2];
+
+extern hx_wav hx_mus;                    /* hx_stream.c */
+
+#define HD        44u                    /* the header: RIFF 12 + "fmt " 24 + chunk 8 */
+#define HD_LOAD   2048UL                 /* header + static block (ends at 2,028) */
+#define SIPHON    4096u                  /* the loop's siphon pass (fmv2.asm) */
+
+#define REG(a)    (*(volatile u8 *)(a))
+#define REGW(a)   (*(volatile u16 *)(a))
+
+static u16 rd16(const u8 *b) { return (u16)b[0] | ((u16)b[1] << 8); }
+static u32 rd32(const u8 *b) { return (u32)rd16(b) | ((u32)rd16(b + 2) << 16); }
+
+static u16 payload;                      /* the record's bytes before its padding */
+
+/* one general DMA on channel 7 (A to B): setup only, before the loop */
+/* The clears read one zero byte. It lives in bank-0 low RAM (fmv2.asm):
+ * 816-tcc's (u32)& sign-extends the low address instead of taking the bank,
+ * so a byte in $7E:2000+ came out as $00:2xxx, open bus, and the "clear"
+ * filled VRAM with noise (the striped blank subtitle tile on the cart). */
+extern u16 hx_fv2_zero;
+static void dma7(u8 mode, u8 breg, u32 src, u16 len) {
+    REG(0x004370) = mode;
+    REG(0x004371) = breg;
+    REGW(0x004372) = (u16)src;
+    REG(0x004374) = (u8)(src >> 16);
+    REGW(0x004375) = len;
+    REG(0x00420B) = 0x80;
+}
+
+u16 hx_fmv2_runs(const u8 *hd) {
+    u16 k, n, ph, last, b, p, i, len, at, sv;
+    const u8 *e;
+
+    for (i = 0; i < 6; i++) hx_fv2_rn[i] = 0;
+    sv = 0;
+    n = rd16(hd + 72);
+    if (n == 0 || n > 13) return HX_ST_FORMAT;
+    at = 0;
+    last = 0;
+    for (k = 0; k < n; k++) {
+        e = hd + 74 + k * 12;
+        len = rd16(e + 2);
+        ph = e[4];
+        /* contiguous and in the order they're used: the port reads on */
+        if (rd16(e) != at || ph < last || ph > 5 || e[5] > 1 || len == 0) return HX_ST_FORMAT;
+        at += len;
+        last = ph;
+        if (ph == 0 || ph == 2) {        /* S0, S1: one run, the loop's pass */
+            if (e[5] || len != SIPHON) return HX_ST_FORMAT;
+            for (p = 0; p < 2; p++) hx_fv2_sv[ph + p] = rd16(e + 6 + p * 2);
+            sv |= ph ? 2 : 1;
+        } else if (ph == 4) {            /* S2 carries nothing */
+            return HX_ST_FORMAT;
+        } else {                         /* V1, V2, V0 */
+            b = ph >> 1;                 /* 1 -> 0, 3 -> 1, 5 -> 2 */
+            for (p = 0; p < 2; p++) {
+                i = hx_fv2_rn[b * 2 + p];
+                if (i >= 4) return HX_ST_FORMAT;
+                hx_fv2_rt[(b * 2 + p) * 4 + i] = e[5];
+                hx_fv2_rv[(b * 2 + p) * 4 + i] = rd16(e + 6 + p * 2);
+                hx_fv2_rl[(b * 2 + p) * 4 + i] = len;
+                hx_fv2_rn[b * 2 + p] = i + 1;
+            }
+        }
+    }
+    if (sv != 3 || !hx_fv2_rn[4] || at > (u16)HX_FMV2_REC) return HX_ST_FORMAT;
+    payload = at;
+    for (p = 0; p < 2; p++) hx_fv2_flip[p] = (u16)hd[240 + p] | ((u16)hd[242 + p] << 8);
+    return HX_OK;
+}
+
+/* Each BG scroll register takes two writes, low then high. A macro on a
+ * constant address: through a helper taking the address as a u16, 816-tcc
+ * built the pointer's bank from the value, and the scrolls never reached the
+ * PPU (the picture sat 16 lines high and 8 px left on the cart). */
+#define SCROLL(a, v) do { REG(a) = (u8)(v); REG(a) = (u8)((v) >> 8); } while (0)
+
+void hx_fmv2_ppu(const u8 *hd) {
+    u32 zsrc;
+    u16 v;
+    hx_fv2_zero = 0;
+    zsrc = (u32)&hx_fv2_zero;            /* below $2000: the sign extension gives bank 0 */
+
+    REG(0x002100) = 0x80;
+    REG(0x00420C) = 0;                   /* no HDMA */
+    REG(0x002105) = 0x01;                /* mode 1, BG3 at the back */
+    REG(0x002106) = 0;
+    REG(0x002107) = hd[244];             /* BG1 and BG2 share the map */
+    REG(0x002108) = hd[244];
+    REG(0x002109) = hd[245];
+    REG(0x00210B) = hd[240];             /* the even frame's bases */
+    REG(0x00210C) = hd[242];
+    v = rd16(hd + 248);
+    SCROLL(0x00210D, v);                   /* BG1 */
+    SCROLL(0x002111, v);                   /* BG3 */
+    v = rd16(hd + 250);
+    SCROLL(0x00210E, v);
+    SCROLL(0x002112, v);
+    v = rd16(hd + 252);
+    SCROLL(0x00210F, v);                 /* BG2: the subtitle band */
+    v = rd16(hd + 254);
+    SCROLL(0x002110, v);
+    REG(0x00212C) = 0x01;                /* main: BG1 (BG2 only on the band) */
+    REG(0x00212D) = 0x04;                /* sub: BG3, added to BG1 */
+    /* the side columns: window 1 is x 8-247; outside it the main screen is
+     * black and there's no colour math */
+    REG(0x002123) = 0; REG(0x002124) = 0;
+    REG(0x002125) = 0x20;
+    REG(0x002126) = 8; REG(0x002127) = 247;
+    REG(0x00212E) = 0; REG(0x00212F) = 0;
+    REG(0x002130) = 0x52;                /* black outside; math inside; add the sub screen */
+    REG(0x002131) = 0x01;                /* add, on BG1 only */
+    REG(0x002132) = 0xE0;                /* fixed colour black (the sub backdrop) */
+    REG(0x002133) = 0;
+
+    REG(0x002115) = 0x80;                /* all 64 KB of VRAM: zero */
+    REGW(0x002116) = 0;
+    dma7(0x09, 0x18, zsrc, 0);
+    REG(0x002121) = 0;                   /* CGRAM: black */
+    dma7(0x08, 0x22, zsrc, 512);
+}
+
+#define FS(o)     REG(0x003C40 + (o))
+
+void hx_fmv2_port(u32 ring, u16 nring, u16 stride, u16 len) {
+    u32 end;
+    u16 i;
+    end = (u32)nring * stride;
+    end += ring;
+    FS(0) = (u8)ring; FS(1) = (u8)(ring >> 8); FS(2) = (u8)(ring >> 16);
+    FS(3) = (u8)end;  FS(4) = (u8)(end >> 8);  FS(5) = (u8)(end >> 16);
+    FS(6) = (u8)stride; FS(7) = (u8)(stride >> 8);
+    FS(8) = (u8)len;    FS(9) = (u8)(len >> 8);
+    FS(13) = 0;                          /* GRANT 0: nothing starts until the loop says */
+    FS(10) = (u8)ring; FS(11) = (u8)(ring >> 8);
+    FS(12) = (u8)(ring >> 16);           /* the seek */
+    for (i = 0; i < 1000; i++) if (!(FS(14) & 0x02)) break;
+    FS(14) = 1;                          /* clear the underrun count and the low-water mark */
+}
+
+u16 hx_fmv2_play(const char *path) {
+    u16 st, maps;
+    u32 frames, recoff, msrc;
+    u8 *hd0, *hd;
+
+    hx_fv2_shown = 0; hx_fv2_skipped = 0; hx_fv2_stalls = 0;
+    hx_fv2_waits = 0; hx_fv2_quit = 0; hx_fv2_late = 0; hx_fv2_sipmiss = 0;
+    hd0 = (u8 *)0x400000UL;              /* = HX_FMV2_HDR; assigned here, not in a static */
+    hd = hd0 + HD;
+
+    if (!hx_sig_ok || hx_core_rev < 36) return HX_ST_CORE;
+    hx_music_stop();                     /* waits for anything still running */
+    hx_cmd_wait();
+    if (hx_load(path, HX_FMV2_HDR, HD_LOAD)) return hx_cmd_status;
+
+    if (hd0[36] != 'h' || hd0[37] != 'x' || hd0[38] != 'f' || hd0[39] != 'v'
+        || hd[0] != 'H' || hd[1] != 'X' || hd[2] != 'F' || hd[3] != 'V'
+        || rd16(hd + 4) != 3 || rd16(hd + 8) != 240 || rd16(hd + 10) != 192
+        || rd16(hd + 12) != 20 || rd16(hd + 14) != 2
+        || rd32(hd + 20) != HX_FMV2_REC
+        || hd[246] != 16 || hd[247] != 24) return HX_ST_FORMAT;   /* the loop's lines */
+    frames = rd32(hd + 16);
+    if (!frames || frames > 65000UL) return HX_ST_FORMAT;
+    recoff = rd32(hd + 24);
+    if (recoff & 511) return HX_ST_FORMAT;
+    maps = (u16)rd32(hd + 28);           /* the static block, from the file's start */
+    if (maps + 1728 > (u16)HD_LOAD) return HX_ST_FORMAT;
+    st = hx_fmv2_runs(hd);
+    if (st) return st;
+
+    hx_fv2_frames = (u16)frames;
+    hx_fv2_spf = (u16)rd32(hd + 36);
+    hx_fmv2_ppu(hd);                     /* uses the header: before the ring overwrites it */
+    msrc = HX_FMV2_HDR;                  /* 816-tcc drops the bank of HDR + maps in one expression */
+    msrc += maps;
+    REGW(0x002116) = 0x7C00;             /* BG3's map: position p -> tile p */
+    dma7(0x01, 0x18, msrc, 1536);
+    REGW(0x002116) = 0x7B00;             /* BG2's subtitle rows */
+    dma7(0x01, 0x18, msrc + 1536UL, 192);
+
+    /* the ring goes over the voice ring and the SFX bank: everything but the
+     * music stops, and the bank's sounds are gone */
+    hx_line_stop();
+    hx_keyoff(0xFFFC);
+    hx_bank_reset();
+
+    /* the soundtrack: the same file's data chunk, through the music lane */
+    st = hx_music_load(path, HX_NO_LOOP);
+    if (st) return st;
+    if (hx_mus.rate != rd32(hd + 32) || hx_mus.channels != 2) return HX_ST_FORMAT;
+    st = hx_music_cue();
+    if (st) return st;
+    st = hx_cmd_wait();                  /* the open, with its ring filled */
+    if (st) { hx_music_stop(); return st; }
+
+    hx_fmv2_port(HX_FMV2_RING, HX_FMV2_RECS, (u16)HX_FMV2_REC, payload);
+    hx_fv2_ring = HX_FMV2_RING;
+    hx_fv2_nring = HX_FMV2_RECS;
+    hx_fv2_stride = (u16)HX_FMV2_REC;
+    hx_fv2_prefill = HX_FMV2_RECS;       /* a full ring before frame 0 */
+    if (hx_fv2_prefill > hx_fv2_frames) hx_fv2_prefill = hx_fv2_frames;
+    hx_fv2_keys = hx_music_keys();
+    hx_fv2_test = 0;
+
+    hx_cmd_path(path);
+    hx_cmd_put32(4, recoff);
+    hx_cmd_put24(8, HX_FMV2_RING);
+    hx_cmd_put24(11, HX_FMV2_REC);
+    HX_BLK(19) = HX_FMV2_RECS;
+    hx_cmd_put32(24, frames);
+    st = hx_fv2_run();
+
+    for (maps = 0; maps < 3; maps++) hx_wait_vblank();   /* the last frame's sound */
+    hx_music_stop();
+    hx_cmd_wait();
+    return st;
+}

@@ -1,0 +1,67 @@
+/* ============================================================
+ *  hx_fmv2.h -- two-layer full-motion video: 240x192 at 20 fps, a 4bpp
+ *  picture plus a 2bpp gray layer added by colour math, subtitles on BG2,
+ *  with its soundtrack, from one .hxv file (tools/hx422_fmv2l_pack.c,
+ *  header version 3; docs/fmv-2layer.md).
+ *
+ *  hx_fmv2_play takes over the PPU and plays the clip to its end, or until
+ *  START is pressed. It blocks: the frame loop runs from WRAM as one long
+ *  release (hxrt/fmv2.asm) while the ARM streams the records into a ring
+ *  on the second bus and the soundtrack into the music lane. Every video
+ *  byte reaches VRAM through the stream port (core rev 0.36). The
+ *  soundtrack is the clock; frames that fall two behind are skipped.
+ *
+ *  What it leaves: VRAM, CGRAM and the BG and colour-math registers are
+ *  the clip's, the last frame is on screen, NMI is back as it was, and the
+ *  music voices are stopped. Set the screen up again afterwards.
+ *
+ *  As with hx_fmv_play: the music lane is used, the ring goes over the
+ *  voice ring and the SFX bank on the second bus ($28000 up), so a voice
+ *  line and every sound effect stop and the bank is emptied. The header
+ *  and the static block are read into PSRAM at HX_FMV2_HDR first.
+ *
+ *  Needs core rev 0.36+ and firmware with op 16 (20261013+).
+ *
+ *  Public domain (CC0). No warranty.
+ * ============================================================ */
+#ifndef HX_FMV2_H
+#define HX_FMV2_H
+
+#include "hx_stream.h"
+
+#define HX_FMV2_HDR    0x400000UL     /* PSRAM: the header and static block, read once */
+#define HX_FMV2_RING   0x28000UL      /* second bus: the ring */
+#define HX_FMV2_RECS   9              /* 0.45 s of video, 345,600 B, to $7C600 */
+#define HX_FMV2_REC    38400UL        /* record bytes in the file: 75 sectors */
+
+u16 hx_fmv2_play(const char *path);   /* HX_OK, or why it couldn't play */
+
+/* Below: the pieces hx_fmv2_play is made of, for the FS2 engine test. */
+
+/* the header's run table (hd = the 256-byte "HXFV" header) into the
+ * frame loop's tables; HX_OK or HX_ST_FORMAT */
+u16 hx_fmv2_runs(const u8 *hd);
+/* forced blank: VRAM and CGRAM zeroed, mode 1, BG1-3, colour math and the
+ * side columns' window, the scrolls from the header */
+void hx_fmv2_ppu(const u8 *hd);
+/* the stream port: the ring, and a seek to its first record */
+void hx_fmv2_port(u32 ring, u16 nring, u16 stride, u16 len);
+
+u16 hx_fv2_run(void);                 /* hxrt/fmv2.asm */
+
+/* what the last play did (hxrt/fmv2.asm) */
+extern u16 hx_fv2_frames, hx_fv2_spf, hx_fv2_keys, hx_fv2_nring, hx_fv2_prefill;
+extern u16 hx_fv2_test, hx_fv2_stride;
+extern u32 hx_fv2_ring;
+extern u16 hx_fv2_shown;              /* frames flipped */
+extern u16 hx_fv2_skipped;            /* frames skipped to keep up with the sound */
+extern u16 hx_fv2_stalls;             /* pictures with no siphon: the record wasn't in yet */
+extern u16 hx_fv2_waits;              /* windows held back for the sound */
+extern u16 hx_fv2_quit;               /* 1 = START ended it */
+extern u16 hx_fv2_timeout;            /* 1 = the ARM never posted DONE */
+extern u16 hx_fv2_late;               /* bursts past line 16: the top lines black that frame */
+extern u16 hx_fv2_sipmiss;            /* siphons dropped: a burst ran past line 33 */
+extern u16 hx_fv2_vmax[3];            /* V1, V2, V0: most lines a burst took from line 209 */
+extern u16 hx_fv2_seeks;
+
+#endif

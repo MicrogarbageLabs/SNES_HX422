@@ -1,8 +1,9 @@
 # Two-layer FMV: VRAM and DMA plan
 
-Status: **design agreed 2026-10-21, not built.** This replaces the single-layer 4bpp FMV
+Status: **plays on the cart (2026-10-22).** This replaces the single-layer 4bpp FMV
 (tag `fmv-player`) with a 4bpp picture plus a 2bpp grayscale layer added by colour math, with
-subtitles as a streamed bitmap. Nothing in the encoder, packer or player implements it yet.
+subtitles as a streamed bitmap. Encoder, packer, stream port (core rev 0.36) and player are built;
+see the work list for what's left.
 
 ## The shape
 
@@ -107,10 +108,11 @@ writes BG12NBA and BG34NBA together with the flip data.
 - **BG2 scroll:** sets where the text sits on screen. Its vertical scroll puts map rows 24–26 on
   the text lines. Video map entries have priority 0 and subtitle entries priority 1, so in mode 1
   the text draws over the picture.
-- **BG2 on/off:** BG2 is off at the top of every refresh. One HDMA write to TM turns it on at the
-  first text line, and a second turns it off after the band, unless the band ends at the bottom
-  of the picture. Without that second write, BG2 would display rows 27–31, which hold tile data,
-  as a map. These writes take a channel from the siphon on those lines, a few bytes each.
+- **BG2 on/off:** BG2 is off at the top of every refresh. TM turns it on in line 176's hblank
+  and off in line 200's, so it shows only map rows 24–26 (lines 177–200). Without the second
+  write, BG2 would display rows 27–31, which hold tile data, as a map. As built: on a refresh with
+  a siphon, channel 6 makes those two writes (see the player below); without one, the CPU writes
+  TM in those hblanks itself.
 
 ## CGRAM
 
@@ -228,11 +230,34 @@ APU.
        the end returning `$00` as counted underruns, and a seek across the ring wrap. The pop
        counter moved by exactly the bytes read in every test, and the FIFO never fell more than
        2 bytes below full, even at full DMA speed.
-3. **Player:**
-   - siphon HDMA tables, with the TM writes for BG2 on the text lines;
-   - the 70-line window;
-   - BG2/BG3 setup and colour math;
-   - reworked WRAM buffers, so siphon sources can be read during display.
+3. **Player.** **Done 2026-10-22:** `snes/hxrt/fmv2.asm` (the frame loop, from WRAM, one long
+   release), `snes/hxaudio/hx_fmv2.c` (header, PPU, port, soundtrack), `snes/ex_fmv2` (the
+   example ROM, plays `fmv2.hxv`). No firmware change: op 16 takes any sector-sized record.
+   The ring is 9 records of 38,400 B at `$28000`.
+   - **HDMA is off in the window.** All 8 channels belong to the siphon, and the vblank burst
+     must cross line 0, where HDMA reloads every enabled channel from its registers: a channel the
+     burst was using would read its "table" from the port. So the window (line 208's hblank to
+     line 16's) runs with `HDMAEN` 0 and one general DMA per run on channel 0. That also avoids
+     DMA/HDMA collisions, which can hang a revision-1 CPU.
+   - **The channels are started by hand.** In lines 17–34 the CPU writes each channel's table
+     address, line counter and indirect address, then sets `HDMAEN` at line 35. Each channel
+     starts with a one-line dummy entry that reads work RAM: real hardware, like bsnes, skips the
+     transfer on the line HDMA is switched on (the cart showed the dummy's target tile untouched),
+     and the dummy makes either behaviour give the same stream.
+   - **The siphon is lines 36–207,** every channel indirect: ch0 `$80` and ch7 `$0F` from runs in
+     low WRAM, ch1–6 mode 5 from the port. Channels end on lines 207 (1–2), 206 (3–4) and 205
+     (5–6), so a pass is exactly 4,096 B. Channel 6's entries on lines 176 and 200 read TM/TS from
+     work RAM; the CPU switches its target from `$2118` to `$212C` and back a full line either side.
+   - **FS2** (`snes/fs2_engine`) runs the loop for 60 records of known data (the self-test's address
+     hash) and checks every run of the last two records in VRAM and CGRAM, and the exact pop count.
+     **It passes on the cart.**
+   - **Cart, 2026-10-22: the clip plays,** picture, gray layer, sound and subtitles, with the
+     side columns black. Two 816-tcc traps were behind the first runs' faults: a helper taking a
+     register address as a `u16` built the pointer's bank from the value (no scroll reached the
+     PPU), and `(u32)&var` sign-extends the address instead of taking the bank (the VRAM clear read
+     open bus, which showed in the never-written blank subtitle tile).
 4. **Cart checks:**
-   - measure the 70-line vblank window;
-   - confirm the SD stream rate at about 767 KB/s.
+   - record the bursts' line counts (the end screen's LINES: V1, V2, V0 from line 209; in time up
+     to 69) to put a number on the window's margin;
+   - confirm the SD stream rate at about 767 KB/s over a long clip (STALLS after the start, UND).
+5. **Subtitle font:** the libass rendering is hard to read at 168×24; a fixed pixel font is planned.
