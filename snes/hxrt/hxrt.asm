@@ -100,7 +100,6 @@ hx_init:
 
         plp
         jsl hx_release_init             ; put the release stub in WRAM
-        jsl hx_engine_init              ; and the copy engine's stub
 
         ; The ISR block arrived with core rev 0.3 (T4). On an older core
         ; NMI stays off and hx_wait_vblank polls the vblank flag.

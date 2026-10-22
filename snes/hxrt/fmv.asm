@@ -6,12 +6,14 @@
 ;
 ;    ARM      keeps a ring of whole records on the second bus (the 512 KB
 ;             SRAM; core rev 0.32) filled from the card by SD DMA (op 16,
-;             FMV), and the soundtrack's stream ring topped up
-;    copier   moves one part (8,704 B) of a record from there into the DMA
-;             window ($3C15 = 1: its source is the second bus). Not PSRAM:
+;             FMV), and the soundtrack's stream ring topped up. Not PSRAM:
 ;             full-rate PSRAM traffic shows on the video (cart, 2026-10-13)
-;    65816    DMAs the window into VRAM in each extended vblank, then
-;             starts the copy of the next part
+;    port     the stream port (core rev 0.36, hx_fstream.v) reads the ring
+;             in order into its FIFO and hands it out a byte per read at
+;             $33:6000, as for 192hq: the 65816 grants it the records the
+;             ARM has finished and seeks it past skipped ones
+;    65816    DMAs one part of a record from the port into VRAM in each
+;             extended vblank (version 5 files: the parts back to back)
 ;
 ;  A record is one frame in three parts, one per vblank. Parts 0 and 1
 ;  fill the hidden buffer's own slots; part 2 is the shared slot, the
@@ -25,19 +27,19 @@
 ;  line 212's hblank marks the start of the force-blanked window, which
 ;  runs through vblank to line 12's hblank: the unblank waits for it
 ;  even when the DMA ends sooner, since lines above the picture would
-;  show black-tile rows, i.e. the frame's colour 0. The next part's copy
-;  starts inside the window too (just after the DMA, which ends by
-;  line 2): the copier's PSRAM burst shows as a faint line on the
-;  picture, so the unblank comes after it. Nothing vectors: I is set
-;  and the loop polls TIMEUP, since it has nothing else to do. NMI is off while it plays.
+;  show black-tile rows, i.e. the frame's colour 0. Nothing vectors: I is
+;  set and the loop polls TIMEUP, since it has nothing else to do. NMI is
+;  off while it plays.
 ;
 ;  DMA channels, all from one trigger:
 ;    0  VRAM address for the tiles (2 B from fv_vm)
-;    1  the third's tiles, $30:6000, 8,000 B to $2118/9
+;    1  the third's tiles, the port (fixed), 8,000 B to $2118/9
 ;    2  VRAM address for the hidden map's high bytes (fv_vm+2)
-;    3  the high bytes, $31:6000, to $2119 (VMAIN $80)
+;    3  the high bytes, the port, to $2119 (VMAIN $80)
 ;    4  CGRAM address 0                       part 2 only
-;    5  the palette, 256 B after the high bytes  part 2 only
+;    5  the palette, the port, 256 B          part 2 only
+;  The port reads on, so the channels take the part's bytes in their order:
+;  tiles, high bytes, palette, as the record holds them.
 ;  Channels 6-7 are free: OAM, for subtitles.
 ;
 ;  The command block while it plays (see the firmware's hx_op_fmv):
@@ -53,8 +55,7 @@
 .DEFINE HX_OP_FMV     16
 .DEFINE HX_BUSY       $A5
 .DEFINE HX_DONE       $5A
-.DEFINE FV_REC_BYTES  26112
-.DEFINE FV_PART_BYTES 8704
+.DEFINE FV_REC_BYTES  25088              ; a record in the ring (49 sectors; the port reads 25,056)
 .DEFINE FV_TILE_BYTES 8000
 .DEFINE FV_BOTTOM     212                ; last picture line: blank from 213
 .DEFINE FV_TOP        12                 ; unblank in its hblank: line 13 is row 0
@@ -89,7 +90,6 @@ hx_fmv_quit    dsw 1                     ; 1 = START ended it
 hx_fmv_timeout dsw 1                     ; 1 = the ARM never posted DONE
 hx_fmv_endv    dsw 1                     ; latest line a window's DMA ended on (0-212)
 hx_fmv_late    dsw 1                     ; windows whose DMA ran past FV_TOP
-hx_fmv_cbusy   dsw 1                     ; unblanks with the copy still running
 hx_fmv_ublate  dsw 1                     ; unblanks that came after line 12 (top lines black)
 hx_fmv_ubmax   dsw 1                     ; the latest line one came on
 hx_fmv_stale   dsw 1                     ; windows skipped: the timer flag was stale (a pass overran)
@@ -98,8 +98,9 @@ hx_fmv_stalev  dsw 1                     ; the latest line a stale flag was foun
 fv_n       dsw 1                         ; record being uploaded
 fv_part    dsw 1                         ; its next part, 0-2
 fv_slot    dsw 1                         ; its ring slot
-fv_rec     dsb 4                         ; its PSRAM address
-fv_staged  dsw 1                         ; 1 = its part's copy has been started
+fv_rec     dsb 4                         ; its address on the second bus
+fv_staged  dsw 1                         ; 1 = its record is in the ring: its next part can go
+fv_sbase   dsw 1                         ; the record the port was last seeked to
 fv_arm     dsw 1                         ; channel mask for the next window
 fv_fired   dsw 1                         ; 1 = this window's DMA ran
 fv_used    dsw 1                         ; records consumed
@@ -113,8 +114,6 @@ fv_pad     dsw 1                         ; last pad state
 fv_vm      dsw 2                         ; DMA sources: the two VRAM addresses
 fv_zero    dsw 1                         ; DMA source: CGRAM address 0
 fv_v       dsw 1                         ; V when the DMA ended
-fv_wb      dsw 1                         ; the window the next copy fills (0/1)
-fv_rb      dsw 1                         ; the window the armed part is in
 ; ---- the background engine (hx_fmv_start) ----
 hx_fmvbg_on    dsw 1                     ; 1 while it runs (hx_fmv_running)
 hx_fmv_oamlo   dsw 1                     ; the sprites it uploads a frame (hx_fmv_start): low table bytes
@@ -228,9 +227,7 @@ _fv_adv\@:
 .ENDM
 
 ; ---- end the window (A 8 bit, DB 0): wait for line 12's hblank and
-;      unblank. Called once the next part's copy has been started, so
-;      the copier's PSRAM burst falls in the blank: while the picture
-;      is up it shows as a faint line (seen on the cart) ----
+;      unblank ----
 .MACRO FV_UNBLANK
         ; measure (F2): was the picture already due? Lines 13-211 here mean
         ; the work before this unblank ran into the picture, so its top lines
@@ -275,13 +272,6 @@ _fv_ub_h1\@:
 _fv_ub_h2\@:
         bit.w $4212                      ; ...and into the next, or the rest
         bvc _fv_ub_h2\@                  ; of the line shows garbage
-        lda.w $3C13                      ; is the copy still running?
-        lsr a
-        bcc _fv_ub_go\@
-        rep #$20
-        inc.w hx_fmv_cbusy
-        sep #$20
-_fv_ub_go\@:
         lda #$0F
         sta.w $2100
 .ENDM
@@ -300,8 +290,6 @@ fv_src:
         plb
         lda #HX_BUSY
         sta.w $2B0E                      ; parked: the ARM may take the bus
-        lda #1
-        sta.w $3C15                      ; the copier reads the second bus
 
         rep #$20
 .accu 16
@@ -321,8 +309,7 @@ fv_src:
         stz.w fv_rd
         stz.w fv_rd+2
         stz.w fv_zero
-        stz.w fv_wb
-        stz.w fv_rb
+        stz.w fv_sbase
         stz.w hx_fmv_shown
         stz.w hx_fmv_skipped
         stz.w hx_fmv_stalls
@@ -331,7 +318,6 @@ fv_src:
         stz.w hx_fmv_timeout
         stz.w hx_fmv_endv
         stz.w hx_fmv_late
-        stz.w hx_fmv_cbusy
         stz.w hx_fmv_ublate
         stz.w hx_fmv_ubmax
         stz.w hx_fmv_stale
@@ -351,30 +337,32 @@ fv_src:
         lda #$16
         sta.w $4301
         stz.w $4304
-        lda #$01                         ; 1: tiles to $2118/9
+        lda #$09                         ; 1: tiles to $2118/9, from the port (fixed)
         sta.w $4310
         lda #$18
         sta.w $4311
-        lda #$30
+        lda #$33
         sta.w $4314
         lda #$01                         ; 2: $2116/7
         sta.w $4320
         lda #$16
         sta.w $4321
         stz.w $4324
-        stz.w $4330                      ; 3: one register, $2119
+        lda #$08                         ; 3: one register, $2119, the port
+        sta.w $4330
         lda #$19
         sta.w $4331
-        lda #$31
+        lda #$33
         sta.w $4334
         stz.w $4340                      ; 4: $2121
         lda #$21
         sta.w $4341
         stz.w $4344
-        stz.w $4350                      ; 5: $2122
+        lda #$08                         ; 5: $2122, the port
+        sta.w $4350
         lda #$22
         sta.w $4351
-        lda #$31
+        lda #$33
         sta.w $4354
         lda #$80
         sta.w $2115                      ; VRAM +1 after $2119
@@ -434,12 +422,6 @@ fv_open:
 .accu 8                                  ; so it goes in the blank too
         lda.w fv_arm
         beq fv_unblank
-        lda.w $3C13                      ; the copy must be done (it takes
-        lsr a                            ; ~0.5 ms, a frame ago); if not,
-        bcs fv_late                      ; this part waits a window
-        lda.w fv_rb
-        sta.w $3C16                      ; read the window its copy filled
-        lda.w fv_arm
         sta.w $420B                      ; the CPU halts for the DMA
         lda #1
         sta.w fv_fired
@@ -458,13 +440,6 @@ fv_open:
         sta.w $2107                      ; BG1SC: the hidden map
         lda.w hx_fmv_flip+1,x
         sta.w $210B                      ; BG12NBA: the hidden tiles
-        bra fv_unblank
-fv_late:
-        rep #$20
-.accu 16
-        inc.w hx_fmv_stalls
-        sep #$20
-.accu 8
 fv_unblank:
         lda.w fv_fired                   ; where did the DMA end? lines
         beq fv_unb_ok                    ; 213-261 are vblank: in time
@@ -590,6 +565,19 @@ fv_skip:
         FV_ADVANCE
         inc.w hx_fmv_skipped
         inc.w hx_fmv_skipped
+        lda.w fv_n                       ; the port: on to the new record
+        sta.w fv_sbase
+        sep #$20
+.accu 8
+        stz.w $3C4D                      ; GRANT 0 while the seek lands
+        lda.w fv_rec
+        sta.w $3C4A
+        lda.w fv_rec+1
+        sta.w $3C4B
+        lda.w fv_rec+2
+        sta.w $3C4C                      ; the seek (it empties the FIFO)
+        rep #$20
+.accu 16
 fv_noclock:
 
         ; ---- finished, or the ARM gave up ----
@@ -611,8 +599,18 @@ fv_noclock:
         cmp.w $2B0F
         bne -
         sta.w fv_wr
+        lda.w fv_wr                      ; the port may fetch what the ARM has
+        sec                              ; finished, counted from the last seek
+        sbc.w fv_sbase                   ; (8 bits: the port's count wraps too)
+        bcs +
+        lda #0
++       sep #$20
+.accu 8
+        sta.w $3C4D
+        rep #$20
+.accu 16
 
-        ; ---- stage the next part ----
+        ; ---- the next part: its record must be in the ring ----
         lda.w fv_staged
         beq +
         brl fv_arming
@@ -622,41 +620,6 @@ fv_noclock:
         sbc.w fv_n
         beq fv_nodata                    ; not in the ring yet
         bmi fv_nodata
-        lda.w fv_rec                     ; source = record + part * 8,704
-        sta.w fv_tmp
-        lda.w fv_rec+2
-        sta.w fv_tmp+2
-        ldx.w fv_part
-        beq +
--       lda.w fv_tmp
-        clc
-        adc #FV_PART_BYTES
-        sta.w fv_tmp
-        lda.w fv_tmp+2
-        adc #0
-        sta.w fv_tmp+2
-        dex
-        bne -
-+       lda.w fv_wb                      ; ping-pong (rev 0.33): fill the
-        sta.w fv_rb                      ; window the last DMA didn't read
-        asl a
-        ora #$0001                       ; and the source is the second bus
-        sep #$20
-.accu 8
-        sta.w $3C15
-        rep #$20
-.accu 16
-        lda.w fv_wb
-        eor #$0001
-        sta.w fv_wb
-        lda.w fv_tmp
-        sta.w $3C10                      ; source low, middle
-        sep #$20
-.accu 8
-        lda.w fv_tmp+2
-        sta.w $3C12                      ; high: the copy starts
-        rep #$20
-.accu 16
         lda #1
         sta.w fv_staged
         bra fv_arming
@@ -677,7 +640,7 @@ fv_arming:
 .accu 16
         lda.w fv_arm
         beq +
-        brl fv_pad_read                  ; already armed (a late copy)
+        brl fv_pad_read                  ; already armed
 +       lda.w fv_part
         cmp #2
         bne fv_go
@@ -742,9 +705,7 @@ fv_go:
         sta.w $4342
         lda #1
         sta.w $4345
-        lda.w hx_fmv_mlen+4              ; the palette follows the map bytes
-        clc
-        adc #$6000
+        lda #$6000                       ; the palette: the port reads on
         sta.w $4352
         lda #256
         sta.w $4355
@@ -836,11 +797,7 @@ fv_end:
         sta.w $2100                      ; no longer blanked a frame, showed garbage
         lda #1
         sta.w $2B1E                      ; stop: the ARM finishes its record
--       lda.w $3C13                      ; let a copy running finish
-        lsr a
-        bcs -
-        stz.w $3C15                      ; the copier's source: PSRAM again
-        stz.w $3C16                      ; and window 0 for everyone
+        stz.w $3C4D                      ; the port: GRANT 0
         ldy #40                          ; ~15 s for DONE
 fv_d_outer:
         ldx #0
@@ -898,7 +855,7 @@ fv_src_end:
 ;        flip; then what the vblank handler would do (NMI is off while a
 ;        clip plays): OAM from hx_oam, the pads, the frame count and
 ;        hx_wait_vblank's release, the tick latch; then the bookkeeping
-;        and the next part's copy
+;        and the port's grant
 ;    IRQ B, line 12's hblank   unblank; arm the next window's DMA
 ;
 ;  The game gets lines 13-212. Its rules while a clip runs: no sei for
@@ -972,8 +929,7 @@ hx_fmvbg_begin:
         stz.w fv_rd
         stz.w fv_rd+2
         stz.w fv_zero
-        stz.w fv_wb
-        stz.w fv_rb
+        stz.w fv_sbase
         stz.w hx_fmv_shown
         stz.w hx_fmv_skipped
         stz.w hx_fmv_stalls
@@ -993,38 +949,38 @@ hx_fmvbg_begin:
         stz.w FB_MBOX                    ; nothing consumed yet
         sep #$20
 .accu 8
-        lda #1
-        sta.w $3C15                      ; the copier reads the second bus
         ; the channels' fixed fields, as the loop sets them
         lda #$01
         sta.w $4300
         lda #$16
         sta.w $4301
         stz.w $4304
-        lda #$01
+        lda #$09
         sta.w $4310
         lda #$18
         sta.w $4311
-        lda #$30
+        lda #$33
         sta.w $4314
         lda #$01
         sta.w $4320
         lda #$16
         sta.w $4321
         stz.w $4324
-        stz.w $4330
+        lda #$08
+        sta.w $4330
         lda #$19
         sta.w $4331
-        lda #$31
+        lda #$33
         sta.w $4334
         stz.w $4340
         lda #$21
         sta.w $4341
         stz.w $4344
-        stz.w $4350
+        lda #$08
+        sta.w $4350
         lda #$22
         sta.w $4351
-        lda #$31
+        lda #$33
         sta.w $4354
         lda #$80
         sta.w $2115
@@ -1168,12 +1124,6 @@ fb_w_open:
 .accu 8
         lda.w fv_arm
         beq fb_w_vbl
-        lda.w $3C13                      ; the copy must be done
-        lsr a
-        bcs fb_w_late
-        lda.w fv_rb
-        sta.w $3C16                      ; read the window its copy filled
-        lda.w fv_arm
         sta.w $420B                      ; the burst; the CPU halts for it
         lda #1
         sta.w fv_fired
@@ -1192,13 +1142,6 @@ fb_w_open:
         sta.w $2107
         lda.w hx_fmv_flip+1,x
         sta.w $210B
-        bra fb_w_vbl
-fb_w_late:
-        rep #$20
-.accu 16
-        inc.w hx_fmv_stalls
-        sep #$20
-.accu 8
 
         ; ---- the vblank handler's work: OAM, the pads, the frame ----
 fb_w_vbl:
@@ -1377,6 +1320,19 @@ fb_skip:
         FV_ADVANCE
         inc.w hx_fmv_skipped
         inc.w hx_fmv_skipped
+        lda.w fv_n                       ; the port: on to the new record
+        sta.w fv_sbase
+        sep #$20
+.accu 8
+        stz.w $3C4D                      ; GRANT 0 while the seek lands
+        lda.w fv_rec
+        sta.w $3C4A
+        lda.w fv_rec+1
+        sta.w $3C4B
+        lda.w fv_rec+2
+        sta.w $3C4C                      ; the seek (it empties the FIFO)
+        rep #$20
+.accu 16
 fb_noclock:
 
         ; ---- finished, or the ARM gave up: stop after the unblank ----
@@ -1402,8 +1358,18 @@ fb_running:
         cmp.w FB_MBOX+12
         bne -
         sta.w fv_wr
+        lda.w fv_wr                      ; the port may fetch what the ARM has
+        sec                              ; finished, counted from the last seek
+        sbc.w fv_sbase                   ; (8 bits: the port's count wraps too)
+        bcs +
+        lda #0
++       sep #$20
+.accu 8
+        sta.w $3C4D
+        rep #$20
+.accu 16
 
-        ; ---- stage the next part: the copier fills a window from the ring ----
+        ; ---- the next part: its record must be in the ring ----
         lda.w fv_staged
         beq +
         brl fb_w_next
@@ -1412,41 +1378,6 @@ fb_running:
         sbc.w fv_n
         beq fb_nodata                    ; not in the ring yet
         bmi fb_nodata
-        lda.w fv_rec                     ; source = record + part * 8,704
-        sta.w fv_tmp
-        lda.w fv_rec+2
-        sta.w fv_tmp+2
-        ldx.w fv_part
-        beq +
--       lda.w fv_tmp
-        clc
-        adc #FV_PART_BYTES
-        sta.w fv_tmp
-        lda.w fv_tmp+2
-        adc #0
-        sta.w fv_tmp+2
-        dex
-        bne -
-+       lda.w fv_wb                      ; ping-pong: fill the window the
-        sta.w fv_rb                      ; last burst didn't read
-        asl a
-        ora #$0001                       ; and the source is the second bus
-        sep #$20
-.accu 8
-        sta.w $3C15
-        rep #$20
-.accu 16
-        lda.w fv_wb
-        eor #$0001
-        sta.w fv_wb
-        lda.w fv_tmp
-        sta.w $3C10                      ; source low, middle
-        sep #$20
-.accu 8
-        lda.w fv_tmp+2
-        sta.w $3C12                      ; high: the copy starts
-        rep #$20
-.accu 16
         lda #1
         sta.w fv_staged
         bra fb_w_next
@@ -1528,16 +1459,16 @@ fb_u_end:
 .accu 8
         brl fb_out
 
-        ; ---- arm the next window (its part is staged) ----
+        ; ---- arm the next window (its record is in the ring) ----
 fb_arming:
         rep #$20
 .accu 16
         lda.w fv_arm
         beq +
-        brl fb_b_next                    ; already armed (a late copy)
+        brl fb_b_next                    ; already armed
 +       lda.w fv_staged
         bne +
-        brl fb_b_next                    ; nothing staged yet
+        brl fb_b_next                    ; its record isn't in yet
 +       lda.w fv_part
         cmp #2
         bne fb_go
@@ -1602,9 +1533,7 @@ fb_go:
         sta.w $4342
         lda #1
         sta.w $4345
-        lda.w hx_fmv_mlen+4              ; the palette follows the map bytes
-        clc
-        adc #$6000
+        lda #$6000                       ; the palette: the port reads on
         sta.w $4352
         lda #256
         sta.w $4355

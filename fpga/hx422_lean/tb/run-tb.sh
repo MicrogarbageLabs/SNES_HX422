@@ -18,7 +18,6 @@ ACTOR=../../cores/actor
 file_for() {
   case $1 in
     mcu) echo "mcu_cmd.v" ;;
-    stage2) echo "hx_sram2.v" ;;   # the arbiter, under the copier's bench
     ae2)    echo "hx_sram2.v" ;;   # the arbiter, under the actor engine's bench
     fs2)    echo "hx_sram2.v" ;;   # the arbiter, under the stream port's bench
     *)   echo "hx_$1.v" ;;
@@ -27,7 +26,6 @@ file_for() {
 
 tb_for() {
   case $1 in
-    stage2) echo "hx_stage_tb.v" ;;
     ae2)    echo "hx_ae_if_tb.v" ;;
     fs2)    echo "hx_fstream_tb.v" ;;
     *)      echo "hx_$1_tb.v" ;;
@@ -37,8 +35,6 @@ tb_for() {
 srcs_for() {
   case $1 in
     sram2)     echo "../hx_sram2.v sram_model.v" ;;
-    stage)     echo "../hx_stage.v ../hx_sram2.v sram_model.v" ;;
-    stage2)    echo "../hx_stage.v ../hx_sram2.v sram_model.v" ;;
     fstream|fs2) echo "../hx_fstream.v ../hx_sram2.v sram_model.v" ;;
     mix)       echo "../hx_mix.v ../hx_sram2.v sram_model.v" ;;
     mcu)       echo "../mcu_cmd.v ../clk_test.v" ;;
@@ -60,7 +56,7 @@ mkdir -p mix_s3
 mkdir -p mix_s4
 ./mix_ref scene 4 mix_s4
 
-for m in sys stage sram2 mix dac mcu mul fstream; do
+for m in sys sram2 mix dac mcu mul fstream; do
   iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
   vvp -n "hx_${m}_sim" | grep -E "^(PASS|FAIL)"
   vvp -n "hx_${m}_sim" | grep -q "^PASS" || { echo "TB FAIL: hx_$m"; exit 1; }
@@ -110,38 +106,8 @@ mutant sys "tick bytes read live"       's/dout = snap\[/dout = ticks[/'
 mutant sys "reset does not disarm"      "s/      armed <= 1'b0;\$/      armed <= armed;/"
 mutant sys "flag lost if the clock died first (the rev 0.3 cart bug)" "s/if (armed) armed_at_reset <= 1'b1;/armed_at_reset <= armed;/"
 # T6: the arbiter
-# F1: the staging copier
-mutant stage "copy stops one word early"                "s#if (cnt == WORDS - 13'd1) busy_r#if (cnt == WORDS - 13'd2) busy_r#"
-mutant stage "copy runs one word long"                  "s#if (cnt == WORDS - 13'd1) busy_r#if (cnt == WORDS) busy_r#"
-mutant stage "PSRAM byte lanes swapped"                 "s#wd_e   <= rom_data_in;#wd_e   <= {rom_data_in[7:0], rom_data_in[15:8]};#"
-mutant stage "SNES byte select swapped"                 "s#dout = addr_lo\[0\] ? win_q\[7:0\] : win_q\[15:8\];#dout = addr_lo[0] ? win_q[15:8] : win_q[7:0];#"
-mutant stage "source high byte ignored"                 "s#cur    <= {din, r_mid, r_lo\[7:1\]};#cur    <= {8'd0, r_mid, r_lo[7:1]};#"
-mutant stage "source not stepped"                       "s#cur    <= cur + 23'd1;##"
-mutant stage "second bank's window never decodes"       "s#assign stage_hit = win0 | win1;#assign stage_hit = win0;#"
-mutant stage "second bank's window not limited to 512 B" "s#(addr_q\[15:9\]  == 7'b0110000)#(addr_q[15:13] == 3'b011)#"
-mutant stage "bank bit dropped from the window address" "s#wire \[12:0\] wa_s = {addr_lo\[16\], addr_lo\[12:1\]};#wire [12:0] wa_s = {1'b0, addr_lo[12:1]};#"
-mutant stage "window ignores the bank number"           "s#(addr_q\[21:16\] == 6'h30) \& ##"
-mutant stage "ignores the SD DMA seizing the bus"       "s#end else if (blocked) begin#end else if (1'b0) begin#"
-mutant stage "starts outside a slot"                    "s#if (slot \& ~blocked) begin#if (~blocked) begin#"
-mutant stage "a start while busy restarts"              "s#if (~busy_r) begin#if (1'b1) begin#"
-mutant stage "retries not counted"                      "s#retries <= retries + 8'd1;##"
-# F2 (rev 0.32): the copier reading the second bus
-mutant stage "bus-2 byte pair swapped"                  "s#wd_e <= {hold, b2_rdata};#wd_e <= {b2_rdata, hold};#"
-mutant stage "source select ignored"                    "s#src2   <= r_src2;#src2   <= 1'b0;#"
-mutant stage "source followed live, not taken at the start" "s#assign b2_req  = busy_r \& src2;#assign b2_req  = busy_r \& r_src2;#"
-mutant stage "bus-2 address not stepped"                "s#cur2 <= cur2 + 19'd1;##"
-mutant stage "bus-2 start loses bit 0"                  "s#cur2   <= {din\[2:0\], r_mid, r_lo};#cur2   <= {din[2:0], r_mid, r_lo[7:1], 1'b0};#"
-mutant stage "bus-2 copy stops one word early"          "s#          if (cnt == WORDS - 13'd1) busy_r <= 1'b0;\$#          if (cnt == WORDS - 13'd2) busy_r <= 1'b0;#"
-# (inverting copier/mixer priority is an equivalent mutant: the copier's want
-# drops on its ack clock, where the mixer is granted, so either way the mixer
-# waits at most one copier access)
-mutant stage2 "copier granted over an access in flight"  "s#wire g_st = ~x_busy \& #wire g_st = #"
-mutant stage2 "copier ack carries a stale byte"         "s#st_ack <= 1'b1; st_rdata <= ram_din;#st_ack <= 1'b1;#"
-# rev 0.33: two windows
-mutant stage "copy ignores its window select"           "s#wbank  <= r_wbank;#wbank  <= 1'b0;#"
-mutant stage "SNES read select ignored"                 "s#wire \[15:0\] win_q = r_rbank ? win_q1 : win_q0;#wire [15:0] win_q = win_q0;#"
-mutant stage "a copy writes both windows"               "s#if (we_e \& ~wb_e) wram0#if (we_e) wram0#"
-mutant stage "window select followed live"              "s#          wb_e <= wbank;#          wb_e <= r_wbank;#"
+# (F1-F2: the staging copier and its arbiter client had mutants here until rev
+# 0.37 removed the copier; both FMV modes read the stream port, below)
 # rev 0.36: the FMV stream port
 mutant fstream "a read pops as it starts, not as it ends"   "s#wire pop    = rd_end \& armed \& head_v;#wire pop    = rd_start \& data_hit \& head_v;#"
 mutant fstream "every read pops, not just the port's"       "s#if (rd_start \& data_hit) armed <= 1'b1;#if (rd_start) armed <= 1'b1;#"

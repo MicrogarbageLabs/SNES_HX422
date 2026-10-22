@@ -432,6 +432,10 @@ out to match: tiles at 0-7,999, the map bytes and palette at 8,192, so record = 
 sectors. Runtime: `hx_stage_fetch`, `hx_stage_setup`; the old `hx_copy`/`hx_fill`/`hx_engine_*`
 calls and the T5/T6 ROMs are gone (history, tag `leancore-base`). Cart test: F1 in `bringup.md`.
 
+**Removed at rev 0.37** (2026-10-22): both FMV modes read the ring through the stream port
+(`hx_fstream.v`, rev 0.36), so the copier and its 18 M9K went: 33 of 56 M9K in use after.
+[fmv-2layer.md](fmv-2layer.md) has the details.
+
 ## Gates
 
 Each gate closes with a test ROM, or with co-sim plus mutants, as T0–T9 did.

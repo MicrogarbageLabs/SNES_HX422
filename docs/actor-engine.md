@@ -89,7 +89,8 @@ PSRAM:
 The camera, OBSEL and options are taken at GO, so the next frame's can be written straight after.
 The latches are explicit writes because the lean core can't see vblank: the NMI writes LATCH OAM
 just before its DMA, and the game writes LATCH RESULTS before reading them. The engine reads the
-second bus as one more client of `hx_sram2`, below the staging copier.
+second bus as one more client of `hx_sram2`, below the staging copier (whose client is idle
+since rev 0.37 removed the copier).
 
 ## A frame
 

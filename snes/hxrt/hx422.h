@@ -110,42 +110,10 @@ extern u32 hx_vblank_ticks;           /* the count at the latest vblank */
 
 u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for ms */
 
-/* ---- staging copier (F1, core rev 0.31) ----
- *  Copies one fixed 8,704-byte block from PSRAM into the DMA window:
- *  window bytes 0-8191 at $30:6000-7FFF, 8192-8703 at $31:6000-61FF (a DMA
- *  can't cross a bank). The source's bit 0 is ignored. The SNES side of
- *  the window is read-only; the copier never writes PSRAM.
- *
- *  It takes the PSRAM bus for each access, so the 65816 must be off PSRAM
- *  while it runs: hx_stage_fetch parks it in WRAM until the copy is done
- *  (~0.5 ms). A player running from WRAM can drive the registers itself:
- *  write the source low/mid, then the high byte to start, and poll busy.
- *
- *  To overlap copies with a card read: hx_stage_setup, then any file
- *  operation. The release stub copies over and over until the read is
- *  done; hx_rel_copies says how many ran.
- *
- *  Replaces the T5 copy engine (hx_copy, hx_fill, the scratch; cores
- *  0.5-0.27, git tag leancore-base).
- */
-void hx_stage_fetch(u32 src);
-void hx_stage_setup(u32 src);
-extern u8  hx_rel_copy;
-extern u16 hx_rel_copies;
-extern u8  hx_stage_stuck;     /* 1 = a copy never reported finished */
-
-#define HX_STAGE_SRC     ((volatile u8 *)0x003C10)    /* low, mid, high (starts) */
-#define HX_STAGE_BUSY    (*(volatile u8 *)0x003C13)   /* bit 0 */
-#define HX_STAGE_RETRIES (*(volatile u8 *)0x003C14)   /* SD DMA interruptions, wraps */
-#define HX_STAGE_MEM     ((volatile u8 *)0x306000)    /* window bytes 0-8191 */
-#define HX_STAGE_MEM2    ((volatile u8 *)0x316000)    /* window bytes 8192-8703 */
-#define HX_STAGE_BYTES   8704
-
-/* DMAs len bytes from the window's first bank ($30:6000 + stage_off) into
- * VRAM at the next vblank, release or no release. Uses DMA channel 0 (the
- * handler's OAM upload uses channel 7); a game's own HDMA must leave both
- * alone. */
-void hx_stage_upload(u16 vram_word, u16 stage_off, u16 len);
+/* (The staging copier, F1 -- hx_stage_fetch, hx_stage_setup and
+ * hx_stage_upload, cores 0.31-0.36 -- is gone with rev 0.37: both FMV modes
+ * read the stream port. The vblank handler's staged upload is still there,
+ * from PSRAM or WRAM: the text layer's shadow mode uses it.) */
 
 /* ---- actor engine (T14, core rev 0.34; docs/actor-engine.md) ----
  *  128 actors: depth sort, fair per-line flicker, the 544-byte OAM image,

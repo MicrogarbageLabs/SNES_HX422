@@ -33,7 +33,8 @@ extern hx_wav hx_mus;                    /* hx_stream.c */
 
 #define HD        44u                    /* the header: RIFF 12 + "fmt " 24 + chunk 8 */
 #define HD_LOAD   4352UL                 /* header + both maps (maps end at 4268) */
-#define REC_BYTES 26112UL
+#define REC_BYTES 25088UL                /* a record in the file and the ring: 49 sectors */
+#define PAY_BYTES 25056u                 /* what the stream port reads of it */
 
 #define REG(a)    (*(volatile u8 *)(a))
 #define REGW(a)   (*(volatile u16 *)(a))
@@ -135,7 +136,8 @@ static u16 tracks200(void) {
     return HX_OK;
 }
 
-/* the header's version: 2 = the 200 mode, 3/4 = 192hq (hx_fmv2.c) */
+/* the header's version: 5 = the 200 mode, 3/4 = 192hq (hx_fmv2.c). (2 was
+ * the 200 mode for the staging copier, which is gone: re-encode those.) */
 static u16 version(const char *path) {
     hd = (u8 *)0x400000UL;               /* = HX_FMV_HDR; assigned here, not in a static */
     if (hx_load(path, HX_FMV_HDR, 512UL)) return 0;
@@ -147,12 +149,12 @@ static u16 version(const char *path) {
 u16 hx_fmv_info(const char *path) {
     u16 v, st, k, j;
     hx_fmv_mode = 0; hx_fmv_nsub = 0; hx_fmv_naudio = 0;
-    if (!hx_sig_ok || hx_core_rev < 33) return HX_ST_CORE;
+    if (!hx_sig_ok || hx_core_rev < 36) return HX_ST_CORE;   /* the stream port, both modes */
     hx_music_stop();
     hx_cmd_wait();
     v = version(path);
     if (v == 0) return hx_cmd_status;
-    if (v == 2) {
+    if (v == 5) {
         if (hx_load(path, HX_FMV_HDR, HD_LOAD)) return hx_cmd_status;
         hx_fmv_mode = HX_FMV_200;
         return tracks200();
@@ -185,8 +187,8 @@ static u16 prep200(const char *path, u16 audio, u16 bg) {
 
     if (hd[36] != 'h' || hd[37] != 'x' || hd[38] != 'f' || hd[39] != 'v'
         || hd[HD] != 'H' || hd[HD + 1] != 'X' || hd[HD + 2] != 'F' || hd[HD + 3] != 'V'
-        || rd16(HD + 4) != 2 || rd16(HD + 8) != 240 || rd16(HD + 10) != 200
-        || rd32(HD + 20) != REC_BYTES || rd16(HD + 74) != 8704) return HX_ST_FORMAT;
+        || rd16(HD + 4) != 5 || rd16(HD + 8) != 240 || rd16(HD + 10) != 200
+        || rd32(HD + 20) != REC_BYTES || rd16(HD + 74) != PAY_BYTES) return HX_ST_FORMAT;
     p_frames = rd32(HD + 16);
     if (!p_frames || p_frames > 65000UL) return HX_ST_FORMAT;
     p_recoff = rd32(HD + 24);
@@ -229,6 +231,9 @@ static u16 prep200(const char *path, u16 audio, u16 bg) {
     st = hx_cmd_wait();                  /* the open, with its ring filled */
     if (st) { hx_music_stop(); return st; }
 
+    /* the stream port reads the ring for the loop (core rev 0.36), as for
+     * 192hq: each record's 25,056 B, the sector pad skipped */
+    hx_fmv2_port(HX_FMV_RING, HX_FMV_RECS, (u16)REC_BYTES, PAY_BYTES);
     hx_fmv_ring = HX_FMV_RING;
     hx_fmv_nring = HX_FMV_RECS;
     hx_fmv_prefill = HX_FMV_RECS;        /* a full ring before frame 0 */
@@ -328,9 +333,7 @@ void hx_fmv_stop(void) {
     } else {
         hx_fmvbg_end();                           /* at the next window, in its blank: the engine off, NMI back */
         BG_MBOX(2) = 1;
-        while (REG(0x003C13) & 1) ;               /* let a copy running finish */
-        REG(0x003C15) = 0;                        /* the copier's source: PSRAM again */
-        REG(0x003C16) = 0;
+        REG(0x003C4D) = 0;                        /* the port: GRANT 0 */
     }
     for (i = 0; i < 120 && BG_MBOX(15) == 1; i++) hx_wait_vblank();   /* the ARM has closed it: a new start can follow */
     hx_music_stop();

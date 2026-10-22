@@ -29,8 +29,8 @@
 //
 //  Bus 2 (lean-audio): the 512 KB 8-bit SRAM, through hx_sram2.v. The 65816
 //  never sees it (rev 0.27 removed the window); the SD DMA, the ARM's SPI
-//  bursts, the mixer, the staging copier, the actor engine (rev 0.34), a
-//  self-test and a checksum engine share it. Stock left these pins undriven.
+//  bursts, the mixer, the FMV stream port (rev 0.36), the actor engine
+//  (rev 0.34), a self-test and a checksum engine share it. Stock left these pins undriven.
 //
 //  Signature: $2800-$2807 (banks $00-$3F/$80-$BF) read
 //      'H' 'X' '4' '2' '2' <rev major> <rev minor> $A5
@@ -102,7 +102,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd36;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd37;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -120,6 +120,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd36;   // 0.9 cycle stealing (failed on har
                                             // 0.34 the actor engine (T14): table $3400, regs $3C20, OAM/results $32:6000
                                             // 0.35 the hardware multiplier: 16x16 -> 32, unsigned and signed, regs $3C30
                                             // 0.36 FMV stream port: Bus-2 ring -> 2 KB FIFO, port $33:6000, regs $3C40
+                                            // 0.37 the staging copier removed (18 M9K): both FMV modes use the port
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -346,21 +347,12 @@ wire MCU_WR_HIT = |(STATE & (ST_MCU_WR_ADDR | ST_MCU_WR_END));
 wire MCU_RD_HIT = |(STATE & (ST_MCU_RD_ADDR | ST_MCU_RD_END));
 wire MCU_HIT    = MCU_WR_HIT | MCU_RD_HIT;
 
-// The staging copier (F1) reads PSRAM a word at a time. Declared here
-// because the MCU slot machine below has to see it: the two never overlap,
-// and the MCU keeps priority (the copier only starts with no MCU access
-// running or pending, and the MCU only starts with the copier idle).
-wire        STG_ACTIVE;
-wire [23:0] STG_ADDR;
-
-// PSRAM address mux (stock MK3 wiring): SD DMA > copier > MCU slot > SNES.
+// PSRAM address mux (stock MK3 wiring): SD DMA > MCU slot > SNES.
 // The two chips interleave on address bit 1 (ROM_ADDR22 picks the chip).
-wire ROM_ADDR0  = SD_DMA_TO_ROM ? MCU_ADDR[0]    : STG_ACTIVE ? 1'b0
-                : MCU_HIT ? ROM_ADDRr[0]    : MAPPED_ADDR[0];
-wire ROM_ADDR22 = SD_DMA_TO_ROM ? MCU_ADDR[1]    : STG_ACTIVE ? STG_ADDR[1]
-                : MCU_HIT ? ROM_ADDRr[1]    : MAPPED_ADDR[1];
-assign ROM_ADDR = SD_DMA_TO_ROM ? MCU_ADDR[23:2] : STG_ACTIVE ? STG_ADDR[23:2]
-                : MCU_HIT ? ROM_ADDRr[23:2] : MAPPED_ADDR[23:2];
+// (Revs 0.31-0.36 had the staging copier between the SD DMA and the MCU.)
+wire ROM_ADDR0  = SD_DMA_TO_ROM ? MCU_ADDR[0]    : MCU_HIT ? ROM_ADDRr[0]    : MAPPED_ADDR[0];
+wire ROM_ADDR22 = SD_DMA_TO_ROM ? MCU_ADDR[1]    : MCU_HIT ? ROM_ADDRr[1]    : MAPPED_ADDR[1];
+assign ROM_ADDR = SD_DMA_TO_ROM ? MCU_ADDR[23:2] : MCU_HIT ? ROM_ADDRr[23:2] : MAPPED_ADDR[23:2];
 
 reg free_strobe = 0;
 always @(posedge CLK2) begin
@@ -403,7 +395,7 @@ always @(posedge CLK2) begin
   case (STATE)
     ST_IDLE: begin
       STATE <= ST_IDLE;
-      if ((free_slot | SNES_DEADr) & ~STG_ACTIVE) begin
+      if (free_slot | SNES_DEADr) begin
         if (MCU_RD_PENDr) begin
           STATE <= ST_MCU_RD_ADDR;
           ST_MEM_DELAYr <= ROM_CYCLE_LEN;
@@ -445,61 +437,20 @@ wire SNES_WR_ROM = ROM_HIT & IS_WRITABLE & ~SNES_WRITE;
 wire [7:0] ROM_DOUT = SD_DMA_TO_ROM ? MCU_DOUT
                     : SNES_WR_ROM   ? SNES_DATA
                     : MCU_DOUT;
-// The copier only reads, so while it owns the bus nothing drives PSRAM data
-// and the write strobe stays high: a SNES write that lands in a copy (the
-// 65816 should be in WRAM) is dropped rather than written at the copier's
-// address.
 wire ROM_DRIVE = SD_DMA_TO_ROM ? ~MCU_WRITE_1
-               : STG_ACTIVE ? 1'b0
                : (SNES_WR_ROM | MCU_WR_HIT);
 
 assign ROM_DATA[7:0]  = (ROM_ADDR0 & ROM_DRIVE)  ? ROM_DOUT : 8'bZ;
 assign ROM_DATA[15:8] = (~ROM_ADDR0 & ROM_DRIVE) ? ROM_DOUT : 8'bZ;
 
 assign ROM_WE = SD_DMA_TO_ROM ? MCU_WRITE
-              : STG_ACTIVE ? 1'b1
               : (ROM_HIT & IS_WRITABLE & SNES_CPU_CLK) ? SNES_WRITE
               : MCU_WE_HIT ? 1'b0
               : 1'b1;
 
-// Byte lanes: one for a byte access, both for the copier's words.
-assign ROM_BHE = STG_ACTIVE ? 1'b0 : ROM_ADDR0;
-assign ROM_BLE = STG_ACTIVE ? 1'b0 : ~ROM_ADDR0;
-
-// ---- staging copier (F1): PSRAM -> the 8.5 KB DMA window at $30:6000 --------
-// The lean successor of the T5 engine (removed at rev 0.28, tag
-// leancore-base): one direction, a fixed length, no PSRAM writes. It takes
-// the bus for each access, as T5 did, so the 65816 runs from WRAM while it
-// copies; cycle stealing under a PSRAM-executing CPU failed on this cart at
-// rev 0.7-0.9.
-wire       STG_HIT, STG_REG_HIT, STG_BUSY;
-// rev 0.32: it can read the second bus instead (the FMV ring, F2)
-wire       STG_B2_REQ, STG_B2_ACK;
-wire [18:0] STG_B2_ADDR;
-wire [7:0] STG_B2_RDATA;
-wire [7:0] stg_dout;
-wire       STG_SLOT = (STATE == ST_IDLE) & ~MCU_RD_PENDr & ~MCU_WR_PENDr;
-
-hx_stage #(.CYCLE_LEN(ROM_CYCLE_LEN)) stage (
-  .clk(CLK2),
-  .addr_q(ADDR_q),
-  .addr_lo(SNES_ADDR[16:0]),
-  .wr_end(SNES_WR_end),
-  .din(SNES_DATA),
-  .stage_hit(STG_HIT),
-  .reg_hit(STG_REG_HIT),
-  .dout(stg_dout),
-  .slot(STG_SLOT),
-  .blocked(SD_DMA_TO_ROM),
-  .active(STG_ACTIVE),
-  .psram_addr(STG_ADDR),
-  .rom_data_in(ROM_DATA),
-  .busy(STG_BUSY),
-  .b2_req(STG_B2_REQ),
-  .b2_addr(STG_B2_ADDR),
-  .b2_ack(STG_B2_ACK),
-  .b2_rdata(STG_B2_RDATA)
-);
+// Byte lanes: one per byte access.
+assign ROM_BHE = ROM_ADDR0;
+assign ROM_BLE = ~ROM_ADDR0;
 
 // ---- system block (T4): ISR/vector BRAM, armed intercept, tick counter ------
 wire       SYS_HIT, VEC_HIT, SYS_ARMED;
@@ -552,10 +503,10 @@ hx_sram2 sram2 (
   .mx_addr(MX_ADDR),
   .mx_ack(MX_ACK),
   .mx_rdata(MX_RDATA),
-  .st_req(STG_B2_REQ),
-  .st_addr(STG_B2_ADDR),
-  .st_ack(STG_B2_ACK),
-  .st_rdata(STG_B2_RDATA),
+  .st_req(1'b0),                  // the staging copier's client (revs 0.32-0.36): idle
+  .st_addr(19'd0),
+  .st_ack(),
+  .st_rdata(),
   .fs_req(FS_B2_REQ),
   .fs_addr(FS_B2_ADDR),
   .fs_ack(FS_B2_ACK),
@@ -673,7 +624,6 @@ hx_dac dac (
 assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
                                : CMD_HIT ? snescmd_dout
                                : (SYS_HIT | VEC_HIT) ? sys_dout
-                               : (STG_HIT | STG_REG_HIT) ? stg_dout
                                : SR2_REG_HIT ? sr2_dout
                                : MIX_HIT ? mix_dout
                                : AE_HIT ? ae_dout
@@ -684,7 +634,7 @@ assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
 
 // transceiver enable (active low): on for cartridge accesses and our
 // register windows, off otherwise so we never fight WRAM or the PPU
-assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | STG_HIT | STG_REG_HIT | SR2_REG_HIT | MIX_HIT | AE_HIT | MUL_HIT | FS_HIT | FS_REG_HIT) & ReadOrWrite_r) ? 1'b0
+assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | SR2_REG_HIT | MIX_HIT | AE_HIT | MUL_HIT | FS_HIT | FS_REG_HIT) & ReadOrWrite_r) ? 1'b0
                        : (SNES_ROMSEL | (SNES_READ & SNES_WRITE));
 // direction: 1 = FPGA -> SNES, only while the SNES reads
 assign SNES_DATABUS_DIR = ~SNES_READ;

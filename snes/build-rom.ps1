@@ -5,7 +5,6 @@
     .\snes\build-rom.ps1 -Project t2_load
     .\snes\build-rom.ps1 -Project t3_files
     .\snes\build-rom.ps1 -Project t4_vblank
-    .\snes\build-rom.ps1 -Project f1_stage     # F1: the staging copier, core 0.31 (+ f1data.bin)
     .\snes\build-rom.ps1 -Project g0_sram2     # lean-audio G0: the second bus
     .\snes\build-rom.ps1 -Project g1_sdload    # lean-audio G1: SD -> the second bus (+ g1data.bin)
     .\snes\build-rom.ps1 -Project g2_mix       # lean-audio G2: the mixer sound board (+ g2sfx.bin)
@@ -39,7 +38,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "f1_stage", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort", "a2_flicker", "a3_collide", "m1_mul", "fs1_stream", "fs2_engine", "fmv_demo", "fmv_game")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort", "a2_flicker", "a3_collide", "m1_mul", "fs1_stream", "fs2_engine", "fmv_demo", "fmv_game")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
 )
@@ -135,7 +134,7 @@ try {
     }
 
     # ---- runtime assembly ----
-    foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "engine", "apu", "fmv", "fmv2", "actor")) {
+    foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "apu", "fmv", "fmv2", "actor")) {
         $o = "$obj\$a.obj"
         Step "assembling $a.asm"
         Invoke-Tool $wla @("-d", "-s", "-x", "-I", $rt, "-o", $o, "$rt\$a.asm") "wla-65816"
@@ -147,7 +146,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "f1_stage" = "hx422_f1"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "ex_fmv" = "hx422_exfmv"; "game_skeleton" = "hx422_game"; "a1_sort" = "hx422_a1"; "a2_flicker" = "hx422_a2"; "a3_collide" = "hx422_a3"; "m1_mul" = "hx422_m1"; "fs1_stream" = "hx422_fs1"; "fs2_engine" = "hx422_fs2"; "fmv_demo" = "hx422_fmvdemo"; "fmv_game" = "hx422_fmvgame" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "ex_fmv" = "hx422_exfmv"; "game_skeleton" = "hx422_game"; "a1_sort" = "hx422_a1"; "a2_flicker" = "hx422_a2"; "a3_collide" = "hx422_a3"; "m1_mul" = "hx422_m1"; "fs1_stream" = "hx422_fs1"; "fs2_engine" = "hx422_fs2"; "fmv_demo" = "hx422_fmvdemo"; "fmv_game" = "hx422_fmvgame" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"
@@ -244,19 +243,6 @@ try {
         for ($i = 0; $i -lt 16; $i++) { $e[0x2001 + $i] = [byte](0xA0 + $i) }
         [IO.File]::WriteAllBytes((Join-Path $repo "$sd\t3out_expected.bin"), $e)
         Step "wrote $sd\t3in.bin and t3out_expected.bin ($n bytes each)"
-    }
-
-    # ---- F1's file, read from the card while the copier runs. Byte
-    # b*65536 + j is ((j*11 + 5 + b*29) xor (j >> 8)) & $FF, the ROM's fpat().
-    if ($Project -eq "f1_stage") {
-        $n = 262144
-        $d = New-Object byte[] $n
-        for ($i = 0; $i -lt $n; $i++) {
-            $b = $i -shr 16; $j = $i -band 0xFFFF
-            $d[$i] = [byte](((($j * 11) + 5 + $b * 29) -bxor ($j -shr 8)) -band 0xFF)
-        }
-        [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "f1data.bin")), $d)
-        Step "wrote f1data.bin ($n bytes)"
     }
 
     # ---- G1's file: 512 KB, loaded whole into the second bus. Byte i is

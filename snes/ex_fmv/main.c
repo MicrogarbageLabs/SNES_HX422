@@ -104,7 +104,7 @@ static void screen(void) {
         tm_print(1, 12, "QUIT");     tm_hex8(12, 12, hx_fmv_quit);
         tm_print(1, 13, "LATE");     tm_hex16(12, 13, hx_fmv_late);
         tm_print(1, 14, "ENDV");     tm_hex16(12, 14, hx_fmv_endv);
-        tm_print(1, 15, "CBUSY");    tm_hex16(12, 15, hx_fmv_cbusy);
+        tm_print(1, 15, "PORT UND"); tm_hex16(12, 15, und);
     }
     tm_print(1, 19, "START PLAYS FMV HXV");
     tm_screen_on();

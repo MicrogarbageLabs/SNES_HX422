@@ -856,6 +856,9 @@ finished line into silence instead (see the architecture doc, "End of a line").
 
 ## Running F1, the staging copier (lean core rev 0.31)
 
+**Retired at rev 0.37 (2026-10-22):** the copier is gone from the core and the F1 ROM from the
+build; both FMV modes read the stream port ([fmv-2layer.md](fmv-2layer.md)). Kept as history.
+
 **Status: PASSED on the cart 2026-10-12** (ROM build 1012 1712, core rev 0.31). F1 is the FMV player's data path: the
 copier (`fpga/hx422_lean/hx_stage.v`) reads one fixed 8,704-byte block from PSRAM into a DMA
 window, `$30:6000-7FFF` + `$31:6000-61FF`. The 65816 writes the next part's source address
@@ -914,6 +917,7 @@ the bank, and the game reloads its sounds after the clip. Each SNES frame the lo
    consumed, and if a part is armed and its copy has finished, fires one DMA: tiles, map high bytes, and
    for part 2 the palette, then the flip (BG1SC, BG12NBA);
 2. starts the copy of the next part ($3C15 = 1: the copier reads the second bus), once its record is in
+   (until rev 0.37: the 200 mode now reads the ring through the stream port, as 192hq does)
    the ring;
 3. unblanks in line 12's hblank, whenever the DMA ended, since the lines above the picture are black-tile
    rows that would show the frame's colour 0;

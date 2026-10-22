@@ -300,7 +300,8 @@ APU.
      frame rate are no-ops and its audio is ours.
    - **200 soundtracks:** `hx422_fmvpack.c` writes `hxa1`–`hxa7` like the 192hq packer; the count is
      header byte 116, a 64-byte table (tags, offsets) sits after the maps. Still version 2, inside
-     what the player already loads: an older player plays track 0.
+     what the player already loads: an older player plays track 0. (Version 5 since rev 0.37,
+     below.)
    - **Playing:** `hx_fmv_play(path, sub, audio)` reads the header and plays either mode;
      `hx_fmv_info(path)` gives the mode, track counts and tags. `snes/ex_fmv` plays `fmv.hxv` in
      either mode with the track menu (`ex_fmv2` folded into it).
@@ -376,3 +377,21 @@ APU.
          Unblanked, the letterbox lines nothing blanks any more showed garbage; blanked mid-picture,
          a 200 stop tore. The 200 stop now ends at the engine's next window, like 192hq's, and the
          blocking 200 loop waits for line 212. A game turns the screen back on with its own.
+   - **The 200 mode on the stream port; the staging copier removed (core rev 0.37, 2026-10-22).**
+     John asked for fewer M9K. The copier's two 8,704 B windows were 18 of the core's 50 M9K, and
+     only the 200 mode used them. Now both modes read the ring through `hx_fstream`:
+     - **Header version 5** (`hx422_fmvpack.c`): the three parts back to back in the order the
+       burst reads them (tiles, then the map high bytes, then part 2's palette), no copier padding:
+       25,056 B a record, 49 sectors with the pad (51 before), 490 KB/s. The self-check replays each
+       record as the port hands it out and checks the three windows take exactly the payload.
+       Version-2 files no longer play: re-encode them (`encode-hxv.ps1 -Mode 200`).
+     - **Both 200 engines** DMA channels 1, 3 and 5 from the port (`$33:6000`, fixed), grant it
+       what the ARM has finished each pass, and seek it on a skip; a part goes once its record is
+       in. `hx_fmv2_port` sets it up for both modes. Firmware unchanged.
+     - **The core:** `hx_stage.v` gone, the PSRAM path back to the stock wiring (SD DMA > MCU >
+       SNES), its `hx_sram2` client tied idle. **33 of 56 M9K** (50 before), 10,065 LE (10,648),
+       worst slack +0.106 ns. Gone with it: `hx_stage_fetch` / `hx_stage_setup` / `hx_stage_upload`,
+       the release stub's copy loop, `engine.asm`, the F1 test ROM, `ex_music`'s copier test, and
+       the copier's bench and mutants. The vblank handler's staged upload (PSRAM or WRAM sources)
+       stays: the text layer's shadow mode uses it.
+     - On the cart: both modes play on rev 0.36 with the new player, then on rev 0.37.

@@ -3,7 +3,7 @@
  *  (tools/encode-hxv.ps1 -Mode 200|192hq):
  *
  *    200    240x200, 20 fps, one 4bpp layer, leaving room for sprites
- *           (tools/hx422_fmvpack.c, header version 2; this file's player)
+ *           (tools/hx422_fmvpack.c, header version 5; this file's player)
  *    192hq  240x192, 20 fps, 4bpp + a 2bpp gray layer, subtitles
  *           (hx_fmv2.h; header version 3/4)
  *
@@ -28,16 +28,17 @@
  *
  *  It uses the music lane (hx_music_*), so any song stops. The video ring
  *  is on the second bus, over the voice ring and the SFX bank ($28000 up,
- *  HX_FMV_RECS records of 26,112 B): a playing voice line and every sound
+ *  HX_FMV_RECS records of 25,088 B): a playing voice line and every sound
  *  effect stop, the bank is emptied (hx_bank_reset), and the game reloads
  *  its sounds afterwards. During a clip, sound effects come from the SNES's
  *  own APU. The header and maps are read into PSRAM at HX_FMV_HDR first.
  *
- *  Why the second bus: full-rate PSRAM traffic (the SD DMA filling the ring,
- *  the copier reading it) shows on the video as faint bands; the second
- *  bus's doesn't (cart, 2026-10-13).
+ *  Why the second bus: full-rate PSRAM traffic (the SD DMA filling the ring)
+ *  shows on the video as faint bands; the second bus's doesn't (cart,
+ *  2026-10-13). Both modes read the ring through the stream port (core rev
+ *  0.36, hx_fstream.v); the 200 mode's staging copier is gone.
  *
- *  Needs core rev 0.33+ (the staging copier reading the second bus, two windows)
+ *  Needs core rev 0.36+ (the stream port, for both modes)
  *  and firmware with op 16 writing it there (20261013+).
  *
  *  Public domain (CC0). No warranty.
@@ -49,8 +50,8 @@
 #include "hx_fmv2.h"                  /* the 192hq player, and HX_FMV2_SUBS_OFF */
 
 #define HX_FMV_HDR    0x400000UL      /* PSRAM: the header and maps, read once */
-#define HX_FMV_RING   0x28000UL       /* second bus: the ring, to $7AE00 */
-#define HX_FMV_RECS   13              /* 0.65 s of video, 339,456 B */
+#define HX_FMV_RING   0x28000UL       /* second bus: the ring, to $77A00 */
+#define HX_FMV_RECS   13              /* 0.65 s of video, 326,144 B */
 
 /* Either mode, chosen by the file. sub: the subtitle track (192hq only;
  * 0 the default, HX_FMV2_SUBS_OFF for none); audio: the soundtrack (0 the
@@ -119,7 +120,6 @@ extern u16 hx_fmv_waits;              /* flip windows held back for the sound */
 extern u16 hx_fmv_quit;               /* 1 = START ended it */
 extern u16 hx_fmv_endv;               /* latest line a window's DMA ended on (0 = all in vblank) */
 extern u16 hx_fmv_late;               /* windows whose DMA ran past line 12: top lines lost */
-extern u16 hx_fmv_cbusy;              /* unblanks with the copy still running: its burst may show */
 extern u16 hx_fmv_ublate;             /* unblanks after line 12: the top lines black that frame */
 extern u16 hx_fmv_ubmax;              /* the latest line one came on */
 extern u16 hx_fmv_stale;              /* windows skipped: a pass overran line 212 */
