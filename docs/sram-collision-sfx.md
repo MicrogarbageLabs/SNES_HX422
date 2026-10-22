@@ -131,11 +131,14 @@ keeps a WAV's codec; a `-Kind sfx` option to convert to IMA ADPCM would make it 
 void hx_frame(void);              /* the release (if needed), pads, APU queue; call once a frame */
 void hx_apu_cmd(u8 port, u8 val); /* queued, sent by hx_frame: SPC700 sound triggers */
 
-/* ---- the data region: load by pointer ---- */
-u32  hx_data_load(const char *path, u32 offset, u16 len);   /* SD file -> SRAM now; returns the address */
-u32  hx_data_copy(u32 psram_src, u16 len);                  /* PSRAM -> SRAM at the next hx_frame */
-void hx_data_mark(void), hx_data_release(void), hx_data_reset(void);  /* the stack, as hx_bank_* */
+/* ---- the data region: the 65816 places everything ---- */
+#define HX_DATA_BASE  0x39000UL                             /* the region the game manages */
+#define HX_DATA_END   0x80000UL                             /* (exclusive): the rings sit below */
+u16  hx_data_load(const char *path, u32 offset, u16 len, u32 sram_dst);  /* SD file -> SRAM now */
+void hx_data_copy(u32 psram_src, u32 sram_dst, u16 len);    /* PSRAM -> SRAM at the next hx_frame */
 u16  hx_data_pending(void);                                 /* copies not done yet */
+u32  hx_data_alloc(u16 len);                                /* optional: the stack, as hx_bank_* today */
+void hx_data_mark(void), hx_data_release(void), hx_data_reset(void);
 
 /* ---- collision ---- */
 void hx_actor_mask(u16 actor, u32 frame);   /* an actor's frame descriptor (bytes 4-6 of its slot) */
@@ -143,7 +146,10 @@ void hx_collide(u16 on);                    /* off: GO draws OAM only ($3C21 bit
 
 /* ---- sound effects from PSRAM ---- */
 typedef struct { u32 at, len, head; u16 head_len, rate, fmt, align; } hx_psfx;
-u16  hx_psfx_load(const char *path, hx_psfx *s);           /* the WAV into PSRAM, its head into the data region */
+typedef struct { u32 len; u16 head_len, rate, fmt, align, resident; } hx_psfx_info_t;
+u16  hx_psfx_info(const char *path, hx_psfx_info_t *i);    /* sizes from the WAV header (WAVINFO), no load */
+u16  hx_psfx_head_bytes(u16 fmt, u16 rate, u16 align);     /* the same head size, without the card */
+u16  hx_psfx_load(const char *path, u32 psram_dst, u32 head_dst, hx_psfx *s);   /* where the game says */
 u16  hx_psfx_play(const hx_psfx *s, u16 gain, s16 pan);    /* a free PSRAM voice, or 0 */
 void hx_psfx_stop(u16 voice);
 ```
@@ -151,9 +157,20 @@ void hx_psfx_stop(u16 voice);
 - `hx_data_copy` queues: the copy happens in the next `hx_frame()`'s release, after the SFX
   refills, as far as the time allows; bigger copies take several frames, or a longer release when
   the game asks (`hx_data_flush()`, for a level load).
-- `hx_psfx_load` puts the whole sound in PSRAM (LOAD, one release) and its first ~2 frames in the
-  data region (LOAD2, no release; or a mover copy from PSRAM). `head_len` is the whole sound when
-  it's that short. Loading 100 is part of an area load, like the masks.
+- **The 65816 manages the arenas** (John, 2026-10-22): every load takes the destination the game
+  chose, and nothing in the runtime allocates on its own. The stack allocator stays as an optional
+  helper. The only rule: the game's allocations stay inside `HX_DATA_BASE`-`HX_DATA_END`; the
+  stream and SFX rings below are the runtime's.
+- **Sizes come first, so the game can place things.** `hx_psfx_info` reads the WAV header only
+  (WAVINFO, no release) and gives the PSRAM length and the head length; `resident` is set when the
+  whole sound fits its head (it then needs no PSRAM space and no feeder). The head is ~2 frames of
+  the sound rounded up to a whole ADPCM block, so the feeder always continues at a block start; that
+  makes it a pure function of format, rate and block size, so `hx_psfx_head_bytes` gives it with no
+  card access. The asset tool can also emit a manifest (a C header of every sound's PSRAM and head
+  sizes, and every mask set's size) for arenas planned at build time.
+- `hx_psfx_load` puts the whole sound in PSRAM at `psram_dst` (LOAD, one release) and its head at
+  `head_dst` in the data region (LOAD2, no release). Loading 100 is part of an area load, like the
+  masks.
 - Masks are made by the asset tool as now (frame descriptors); the game loads a set and points its
   actors at them, frame by frame, with `hx_actor_mask`.
 - Resident SFX in the SRAM (`hx_sfx_load` / the bank) stay, for games that don't want the release.
