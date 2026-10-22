@@ -131,7 +131,11 @@ void hx_fmv2_ppu(const u8 *hd) {
     REG(0x002126) = 8; REG(0x002127) = 247;
     REG(0x00212E) = 0; REG(0x00212F) = 0;
     REG(0x002130) = 0x52;                /* black outside; math inside; add the sub screen */
-    REG(0x002131) = 0x01;                /* add, on BG1 only */
+    /* add, on BG1 and the backdrop: the encoder pairs its black (colour 0,
+     * transparent, so the backdrop) with a gray as freely as any other
+     * colour (hx422_fmv2l_encode.c, and the preview, model BG1 + backdrop).
+     * BG1 alone left those pixels pure black: sparse dots in the dark areas */
+    REG(0x002131) = 0x21;
     REG(0x002132) = 0xE0;                /* fixed colour black (the sub backdrop) */
     REG(0x002133) = 0;
 

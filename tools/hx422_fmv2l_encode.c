@@ -50,7 +50,7 @@
  *
  *  Build: gcc -std=c11 -Wall -O2 -fopenmp -static tools/hx422_fmv2l_encode.c -o build/hx422_fmv2l_encode.exe
  *  Usage: hx422_fmv2l_encode <in.rgb|-> <out.fmv3> [audio.pcm|none]
- *           [--layers 1|2] [--height 192|200] [--dither N] [--gray a,b,c] [--total N] [-n N]
+ *           [--layers 1|2] [--height 192|200] [--dither N] [--gray a,b,c] [--black N] [--total N] [-n N]
  *           [--subs subs.rgba]
  *         input = raw RGB24 240xH frames; audio = s16le stereo 44.1 kHz.
  *  (tools/encode-fmv2l.ps1 runs the whole thing.)
@@ -139,11 +139,19 @@ static void tile_pixels(const Frame *f, int t, Col *dst) {
         for (int x = 0; x < TS; x++) dst[n++] = f->img[(ty + y) * W + tx + x];
 }
 
-/* nearest displayable (main i, sub j) to target t in palette p */
+/* nearest displayable (main i, sub j) to target t in palette p. The black
+ * slot (main 0, so black + a gray) only for a target that is dark itself:
+ * where a tile's palette has nothing dark enough, black + gray 3 came out
+ * nearest for single pixels inside green and brown, and a neutral gray in a
+ * coloured area reads as a black hole (sparse dots, a new place each frame,
+ * on the cart) */
+static int g_black = -1;                 /* --black N: the slot for targets up to N (8-bit, every channel); -1 = the top gray's level, 255 = always */
 static long best_pair(const Frame *f, int p, Col t, int *bi, int *bj) {
     int nj = g_layers == 2 ? 4 : 1;
     long best = -1; int Bi = 0, Bj = 0;
-    for (int i = 0; i < 16; i++)
+    int lim = g_black >= 0 ? g_black : e8(g_gray[3]);   /* 24 at the default grays: 0 dots, -0.02 dB (BBB, 10 s) */
+    int i0 = (t.r > lim || t.g > lim || t.b > lim) ? 1 : 0;
+    for (int i = i0; i < 16; i++)
         for (int j = 0; j < nj; j++) {
             long d = cdist(disp(f->mainp[p][i], f->sub[j]), t);
             if (best < 0 || d < best) { best = d; Bi = i; Bj = j; }
@@ -441,7 +449,7 @@ static double psnr(double mse) { return mse <= 0 ? 99.0 : 10.0 * log10(255.0 * 2
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: hx422_fmv2l_encode <in.rgb|-> <out.fmv3> [audio.pcm|none]\n"
-                        "         [--layers 1|2] [--height 192|200] [--dither N] [--gray a,b,c] [--total N] [-n N]\n"
+                        "         [--layers 1|2] [--height 192|200] [--dither N] [--gray a,b,c] [--black N] [--total N] [-n N]\n"
                         "         [--subs subs.rgba]...  (one per subtitle track, up to 8)\n");
         return 1;
     }
@@ -449,6 +457,7 @@ int main(int argc, char **argv) {
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--layers") && i + 1 < argc) g_layers = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dither") && i + 1 < argc) g_dither = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--black") && i + 1 < argc) g_black = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--gray") && i + 1 < argc) {
             if (sscanf(argv[++i], "%d,%d,%d", &g_gray[1], &g_gray[2], &g_gray[3]) != 3) { fprintf(stderr, "--gray wants a,b,c\n"); return 1; }
         }
