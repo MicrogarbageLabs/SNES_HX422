@@ -1,0 +1,242 @@
+<#
+  encode-fmv2l.ps1 -- TWO-LAYER FMV test pipeline: a video in, an .fmv3 and a
+  watchable preview out.
+
+    .\tools\encode-fmv2l.ps1 movie.mp4                        # whole video
+    .\tools\encode-fmv2l.ps1 movie.mp4 -Seconds 20 -Start 60  # 20 s from 1:00
+    .\tools\encode-fmv2l.ps1 movie.mp4 -Seconds 20 -Compare   # + A/B vs today's 4bpp
+    .\tools\encode-fmv2l.ps1 movie.mp4 -Dither 0 -Gray 2,4,6  # encoder knobs
+    .\tools\encode-fmv2l.ps1 movie.mp4 -Play                  # open the preview after
+    .\tools\encode-fmv2l.ps1 movie.mp4 -Height 192            # 240x192, the 2-layer cart size
+    .\tools\encode-fmv2l.ps1 movie.mp4 -Height 192 -Subs movie.srt              # + subtitles
+    .\tools\encode-fmv2l.ps1 movie.mp4 -Height 192 -Subs jp.srt -SubStyle "Fontsize=18"
+    .\tools\encode-fmv2l.ps1 movie.mp4 -Gain 0                # soundtrack as is (default: -16 LUFS, peak <= -1 dBTP)
+
+  240x200 (or 240x192 with -Height 192), 20 fps, 44.1 kHz stereo. Layout (tools/hx422_fmv2l_encode.c):
+  BG1 4bpp with 7 palettes (CGRAM pal 1-7) + BG3 2bpp with ONE gray palette
+  (CGRAM 0-3) for every tile, added by color math.
+
+  Steps:
+    1) ffmpeg -> 240xH RGB24 source + s16le PCM (temp files)
+    2) hx422_fmv2l_encode -> <name>.fmv3
+    3) hx422_fmv2l_play decodes it through a PPU model (checks the file and
+       prints PSNR against the source) -> <name>.preview.mp4, 4x nearest, with
+       the soundtrack taken back out of the .fmv3
+    -Compare also encodes the production layout (1 layer, 8 palettes, dither
+    18) and writes <name>.compare.mp4: source | 1 layer | 2 layers, 3x.
+
+  Subtitles (-Height 192 only; the file always carries the slot, blank without
+  -Subs): ffmpeg's libass draws the .srt/.ass on a transparent 240x192 canvas,
+  timed to the same -Start, and the 168x24 band at x 36, y 160 goes to the
+  encoder. Text outside that band is cut off. An .srt gets a default style
+  that wraps inside the band, two lines of ~10 px text (Fontsize 16 at the
+  SRT play size 384x288); -SubStyle adds libass force_style overrides on top
+  (e.g. "Fontsize=18" for 12 px kanji, "PrimaryColour=&H00FFFF&"). An .ass
+  keeps its own styles (karaoke \k wipes work) unless -SubStyle is given.
+
+  Output goes to build\fmvenc\ unless -Out names the .fmv3. At -Height 192
+  hx422_fmv2l_pack also writes <name>.hxv, the cart file laid out for
+  docs/fmv-2layer.md (there's no player for it yet).
+
+  Needs ffmpeg (PATH, tools\, or MSYS2 mingw64) and MSYS2 mingw64 gcc; the two
+  tools are built when missing or out of date.
+
+  Public domain (CC0). No warranty.
+#>
+param(
+  [Parameter(Position = 0, Mandatory = $true)][string]$Video,
+  [string]$Out = "",
+  [double]$Seconds = 0,
+  [double]$Start = 0,
+  [ValidateSet(192, 200)][int]$Height = 200,   # picture height: 192 is the 2-layer cart layout (docs/fmv-2layer.md)
+  [int]$Dither = -1,          # -1: the encoder's default (4 for 2 layers, 18 for 1)
+  [string]$Gray = "",         # e.g. 1,2,3 (5-bit gray levels; encoder default 1,2,3)
+  [string]$Subs = "",         # .srt or .ass (needs -Height 192)
+  [string]$SubStyle = "",     # extra libass force_style, e.g. Fontsize=18
+  [string]$Gain = "auto",     # soundtrack: "auto" = to -Loudness, a number = dB, "0" = as is
+  [double]$Loudness = -16,    # LUFS for "auto": the game music's reference (audio-loudness.ps1)
+  [switch]$Compare,
+  [switch]$Play,
+  [switch]$KeepTemp
+)
+$ErrorActionPreference = "Stop"
+
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path        # tools\
+$repo = Split-Path -Parent $here
+if (-not (Test-Path $Video)) { throw "no such file: $Video" }
+$Video = (Resolve-Path $Video).Path
+if ($Subs -ne "") {
+  if ($Height -ne 192) { throw "-Subs needs -Height 192 (the cart layout)" }
+  if (-not (Test-Path $Subs)) { throw "no such file: $Subs" }
+  $Subs = (Resolve-Path $Subs).Path
+}
+
+$work = Join-Path $repo "build\fmvenc"
+New-Item -ItemType Directory -Force $work | Out-Null
+if ($Out -eq "") { $Out = Join-Path $work ([IO.Path]::GetFileNameWithoutExtension($Video) + ".fmv3") }
+$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
+New-Item -ItemType Directory -Force (Split-Path -Parent $Out) | Out-Null
+$stem = [IO.Path]::Combine((Split-Path -Parent $Out), [IO.Path]::GetFileNameWithoutExtension($Out))
+
+# mingw gcc needs a space-free TMP (the user's %TEMP% has a space in it)
+$tmp = Join-Path $env:SystemDrive "mgtmp"
+New-Item -ItemType Directory -Force $tmp | Out-Null
+$env:TMP = $tmp; $env:TEMP = $tmp; $env:TMPDIR = $tmp
+if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+  $mingw = "C:\msys64\mingw64\bin"
+  if (Test-Path (Join-Path $mingw "gcc.exe")) { $env:PATH = "$mingw;C:\msys64\usr\bin;$env:PATH" }
+}
+if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+  $found = @($here, "C:\msys64\mingw64\bin") | Where-Object { Test-Path (Join-Path $_ "ffmpeg.exe") } | Select-Object -First 1
+  if (-not $found) { throw "ffmpeg not found: put ffmpeg.exe in $here (or on PATH)" }
+  $env:PATH = "$found;$env:PATH"
+}
+
+function Build-Tool($name, [string[]]$flags = @()) {
+  $src = Join-Path $here "$name.c"
+  $exe = Join-Path $repo "build\$name.exe"
+  if (-not (Test-Path $exe) -or (Get-Item $src).LastWriteTime -gt (Get-Item $exe).LastWriteTime) {
+    if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) { throw "$name.exe needs building and there's no gcc (MSYS2 mingw64)" }
+    Write-Host "building $name ..."
+    gcc -std=c11 -Wall -O2 @flags -o $exe $src -lm
+    if ($LASTEXITCODE -ne 0) { throw "$name didn't build" }
+  }
+  return $exe
+}
+$enc  = Build-Tool "hx422_fmv2l_encode" @("-fopenmp", "-static")
+$player = Build-Tool "hx422_fmv2l_play"
+$packer = Build-Tool "hx422_fmv2l_pack"
+
+# cmd.exe carries the binary pipes (PowerShell's pipeline corrupts them); full
+# path, so a PATH without cmd can't pop the "select an app" dialog.
+$comspec = if ($env:ComSpec) { $env:ComSpec } else { Join-Path $env:SystemRoot "system32\cmd.exe" }
+function Run([string]$line) {
+  # judge by exit code only: under "Stop", any stderr text (the encoder's
+  # progress) becomes a terminating error once the output is redirected
+  $ErrorActionPreference = "Continue"
+  & $comspec /c $line
+  if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $line" }
+}
+function TryRun([string]$line) {        # same, but a failure is the caller's to handle
+  $ErrorActionPreference = "Continue"
+  & $comspec /c $line
+  return $LASTEXITCODE
+}
+
+$cut = ""
+if ($Start -gt 0)   { $cut += "-ss $Start " }
+$dur = if ($Seconds -gt 0) { "-t $Seconds " } else { "" }
+$srcRgb = "$stem.src.rgb"; $srcPcm = "$stem.src.pcm"
+$temps = @($srcRgb, $srcPcm)
+
+# ---- 1) source frames + audio ------------------------------------------------
+Write-Host "== source (240x$Height, 20 fps, 44.1 kHz stereo) =="
+Run "ffmpeg -hide_banner -loglevel error -y $cut-i `"$Video`" $dur-vf scale=240:${Height},fps=20 -f rawvideo -pix_fmt rgb24 `"$srcRgb`""
+$null = TryRun "ffmpeg -hide_banner -loglevel error -y $cut-i `"$Video`" $dur-vn -ar 44100 -ac 2 -f s16le `"$srcPcm`""
+$audio = if ((Test-Path $srcPcm) -and (Get-Item $srcPcm).Length -gt 0) { "`"$srcPcm`"" } else { Write-Host "  (no audio track: silent)"; "none" }
+
+# The soundtrack's level: films mix quiet scenes far down (Big Buck Bunny's
+# 1:00-1:30 peaks at -11.6 dBFS once 5.1 is folded to stereo), and the cart
+# plays it as it comes. "auto" brings the clip to -Loudness LUFS, the same
+# reference tools\audio-loudness.ps1 gives the game's music, so a cutscene
+# sits at the game's level; never past -1 dBTP. One gain for the whole
+# clip: its dynamics are kept and nothing clips.
+if ($audio -ne "none" -and $Gain -ne "0") {
+  $pcmFmt = "-f s16le -ar 44100 -ac 2"
+  if ($Gain -eq "auto") {
+    . (Join-Path $here "hx-audio-level.ps1")
+    $lv = Get-HxLevel $srcPcm $pcmFmt
+    $lv.Seconds = (Get-Item $srcPcm).Length / (44100 * 4)   # raw PCM has no duration to report
+    $g = Get-HxGain $lv "music" $Loudness -1.0
+    $db = $g.Gain
+    $capped = if ($g.Capped) { "; capped by the peak, so it ends at $(Format-HxDb ($lv.I + $db)) LUFS" } else { "" }
+    Write-Host ("  audio {0} LUFS, {1} dBTP: gain {2:+0.0;-0.0} dB to {3} LUFS{4}" -f (Format-HxDb $lv.I), (Format-HxDb $lv.TP), $db, $Loudness, $capped)
+  } else {
+    $db = [double]$Gain
+    Write-Host ("  audio gain {0:+0.0;-0.0} dB" -f $db)
+  }
+  if ([Math]::Abs($db) -ge 0.1) {
+    $gained = "$stem.gain.pcm"
+    Run "ffmpeg -hide_banner -loglevel error -y $pcmFmt -i `"$srcPcm`" -af volume=$([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.00}', $db))dB $pcmFmt `"$gained`""
+    Move-Item -Force $gained $srcPcm
+  }
+}
+$frames = [int]((Get-Item $srcRgb).Length / (240 * $Height * 3))
+if ($frames -eq 0) { throw "ffmpeg produced no frames" }
+Write-Host "  $frames frames"
+
+# ---- 1b) subtitles -> 168x24 RGBA band ----------------------------------------
+$knobs = ""
+if ($Subs -ne "") {
+  # libass reads the file by name inside a filter string, where drive colons and
+  # quotes need escaping: copy it beside the output and run ffmpeg from there
+  $outDir = Split-Path -Parent $Out
+  $ext = [IO.Path]::GetExtension($Subs).ToLower()
+  $subCopy = Join-Path $outDir "fmv2l_subs$ext"
+  $subRgba = "$stem.sub.rgba"
+  Copy-Item $Subs $subCopy -Force
+  $temps += @($subCopy, $subRgba)
+  $style = if ($ext -eq ".srt") { "MarginV=12,MarginL=58,MarginR=58,Outline=1,Shadow=0" } else { "" }
+  if ($SubStyle -ne "") { $style = if ($style -ne "") { "$style,$SubStyle" } else { $SubStyle } }
+  $fs = if ($style -ne "") { ":force_style='$style'" } else { "" }
+  $vf = "color=c=black@0:s=240x192:r=20,format=rgba,setpts=PTS+$Start/TB," +
+        "subtitles=fmv2l_subs${ext}:alpha=1$fs,crop=168:24:36:160"
+  Write-Host ""
+  Write-Host "== subtitles ($([IO.Path]::GetFileName($Subs))) =="
+  Run "cd /d `"$outDir`" && ffmpeg -hide_banner -loglevel error -y -f lavfi -i `"$vf`" -frames:v $frames -f rawvideo -pix_fmt rgba `"$subRgba`""
+  $knobs += " --subs `"$subRgba`""
+}
+
+# ---- 2) encode ---------------------------------------------------------------
+if ($Dither -ge 0) { $knobs += " --dither $Dither" }
+if ($Gray -ne "")  { $knobs += " --gray $Gray" }
+Write-Host ""
+Write-Host "== encode, 2 layers =="
+Run "`"$enc`" `"$srcRgb`" `"$Out`" $audio --layers 2 --height $Height --total $frames$knobs"
+if ($Height -eq 192) {
+  Write-Host ""
+  Write-Host "== pack (cart layout) =="
+  Run "`"$packer`" `"$Out`" `"$stem.hxv`""
+}
+
+# ---- 3) decode through the PPU model -> preview -------------------------------
+function Decode($fmv3, $rgbOut, $pcmOut) {
+  Run "`"$player`" `"$fmv3`" --src `"$srcRgb`" --rgb `"$rgbOut`" --pcm `"$pcmOut`""
+}
+$dec2 = "$stem.dec2.rgb"; $decPcm = "$stem.dec.pcm"; $temps += @($dec2, $decPcm)
+Write-Host ""
+Write-Host "== decode (PPU model) =="
+Decode $Out $dec2 $decPcm
+
+$raw = "-f rawvideo -pix_fmt rgb24 -s 240x$Height -r 20"
+$pcmIn = "-f s16le -ar 44100 -ac 2"
+$x264 = "-c:v libx264 -crf 12 -preset medium -pix_fmt yuv420p -c:a aac -b:a 192k -shortest"
+$preview = "$stem.preview.mp4"
+Run "ffmpeg -hide_banner -loglevel error -y $raw -i `"$dec2`" $pcmIn -i `"$decPcm`" -vf scale=960:$($Height * 4):flags=neighbor $x264 `"$preview`""
+Write-Host "preview: $preview"
+
+if ($Compare) {
+  $out1 = "$stem.1layer.fmv3"; $dec1 = "$stem.dec1.rgb"; $pcm1 = "$stem.dec1.pcm"; $temps += @($dec1, $pcm1)
+  Write-Host ""
+  Write-Host "== encode, 1 layer (production layout) =="
+  Run "`"$enc`" `"$srcRgb`" `"$out1`" $audio --layers 1 --height $Height --total $frames"
+  Decode $out1 $dec1 $pcm1
+  $cmp = "$stem.compare.mp4"
+  $fc = "[0][1][2]hstack=inputs=3,scale=2160:$($Height * 3):flags=neighbor," +
+        "drawtext=text='source':x=10:y=10:fontcolor=white:box=1:boxcolor=black@0.6," +
+        "drawtext=text='1 layer x8 pal':x=730:y=10:fontcolor=white:box=1:boxcolor=black@0.6," +
+        "drawtext=text='2 layers 7 pal + gray':x=1450:y=10:fontcolor=white:box=1:boxcolor=black@0.6[v]"
+  $rc = TryRun "ffmpeg -hide_banner -loglevel error -y $raw -i `"$srcRgb`" $raw -i `"$dec1`" $raw -i `"$dec2`" $pcmIn -i `"$decPcm`" -filter_complex `"$fc`" -map [v] -map 3:a $x264 `"$cmp`""
+  if ($rc -ne 0) {            # an ffmpeg built without drawtext/fontconfig: no labels
+    $fc = "[0][1][2]hstack=inputs=3,scale=2160:$($Height * 3):flags=neighbor[v]"
+    Run "ffmpeg -hide_banner -loglevel error -y $raw -i `"$srcRgb`" $raw -i `"$dec1`" $raw -i `"$dec2`" $pcmIn -i `"$decPcm`" -filter_complex `"$fc`" -map [v] -map 3:a $x264 `"$cmp`""
+    Write-Host "  (left to right: source | 1 layer | 2 layers)"
+  }
+  Write-Host "compare: $cmp"
+}
+
+if (-not $KeepTemp) { foreach ($t in $temps) { if (Test-Path $t) { Remove-Item $t } } }
+
+Write-Host ""
+Write-Host "done: $Out"
+if ($Play) { Invoke-Item $(if ($Compare) { "$stem.compare.mp4" } else { $preview }) }
