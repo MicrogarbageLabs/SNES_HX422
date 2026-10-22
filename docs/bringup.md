@@ -136,7 +136,10 @@ far the ARM got: `01` BUSY seen, `02` file open, `03` DMA starting, `04` DMA fin
 closed. After the load it also prints `BYTES`, the count the ARM reported, in hex.
 
 While parked, the stub shows its state in the **backdrop colour**. It writes CGRAM from WRAM,
-so this works even while PSRAM is gone:
+so this works even while PSRAM is gone. Since 2026-10-22 the first two (dark blue, black) are
+**off unless the ROM sets `hx_rel_show = 1`** after `hx_init`: in a game they flashed on every
+release with the screen up (an FMV start flashed blue twice), and each cost up to two frames'
+wait for a vblank. The two halt colours always show.
 
 | Backdrop | Meaning |
 |---|---|

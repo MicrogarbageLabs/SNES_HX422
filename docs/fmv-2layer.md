@@ -333,8 +333,9 @@ APU.
      - **192hq under a game too** (same `hx_fmv_start(path, sub, audio)`, the mode from the file):
        the loop split into three IRQs (`fmv2.asm`, `hx_fv2bg_*`): line 208 does the window, the
        unblank at 16, the siphon's priming to line 36, the pads and frame count, and the
-       housekeeping; lines 176 and 200 switch channel 6 to TM and back for one line. The game gets
-       lines 37–207 less the siphon's HDMA, about 8 ms a frame, and nothing on screen: no sprites,
+       housekeeping; IRQs at lines 174 and 198 poll to lines 176 and 200 and switch channel 6 to
+       TM and back for one line. The game gets lines 37–207 less the siphon's HDMA and those
+       polls, about 7 ms a frame, and nothing on screen: no sprites,
        no PPU registers, no DMA or HDMA. The firmware's op 18 was already mode-blind. A window held
        off past the frame's end restarts the record after a seek (`hx_fv2_stale`); a late TM
        switch tears that frame (`hx_fv2_tmlate`). `hx_fmv_set_sub` changes the subtitle track.
@@ -356,3 +357,22 @@ APU.
          last clip's stop flag set: a second start closed at once. Cleared byte by byte.
        - The example's per-frame OAM rewrite of all 128 entries was most of the game's time, and
          the upload caught it half done: now set once, then only the sprites in use.
+     - **192hq's sparse black dots (cart, 2026-10-22; 821f7ad).** Two causes, both fixed:
+       - The player added the gray to BG1 only (CGADSUB `$2131 = $01`), but the encoder and the
+         preview model BG1 + backdrop: a pixel given black (colour 0, transparent) + a gray showed
+         pure black. Now `$21`.
+       - The encoder picked black + gray 3, a neutral (24,24,24), for single pixels inside
+         green and brown where a tile's palette had nothing dark enough. The black slot is now kept
+         for targets no brighter than the top gray (`--black N` to change it): dark dots 874 → 7
+         on the 30 s test clip, −0.02 dB. Count them with the preview's `--rgb` output: dark
+         pixels among clearly brighter neighbours, outside the subtitle band (its outlines are
+         meant to be black).
+     - **Clean starts and ends (cart, 2026-10-22; 148cc49).**
+       - Both players and `hx_fmv_start` blank the screen at a vblank before anything else. The
+         header and soundtrack opens are releases, and the release stub painted the backdrop blue
+         while parked, with the game's screen still up: two blue flashes and garbage. The stub's
+         parked colour is now off unless `hx_rel_show` is set ([bringup.md](bringup.md)).
+       - Every end leaves the screen force-blanked, the blank landing at the picture's bottom.
+         Unblanked, the letterbox lines nothing blanks any more showed garbage; blanked mid-picture,
+         a 200 stop tore. The 200 stop now ends at the engine's next window, like 192hq's, and the
+         blocking 200 loop waits for line 212. A game turns the screen back on with its own.

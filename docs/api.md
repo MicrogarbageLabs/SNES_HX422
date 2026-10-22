@@ -189,7 +189,8 @@ FMV overlay, a loading animation, or anything else that doesn't touch PSRAM.
 
 - **The routine has to be WRAM-resident,** assembled for its WRAM address and copied there before
   the release. Compiled C lives in ROM, so it can't run.
-- **The release stub calls it once per frame.** `hx_fmv()` takes it as an argument.
+- **The release stub calls it once per frame.** (The FMV player was going to take one; it went the
+  other way: `hx_fmv_start` needs no release, so the game's own code runs under a clip.)
 - **It can reach** WRAM (including `hx_oam` and the pad and mouse variables the handler fills), the
   FPGA registers (mixer voices, math unit, tick counter) and BRAM (the scratch, the job list).
 - **It can't reach** PSRAM, anything in ROM, or the file API.
@@ -445,9 +446,16 @@ typedef struct {
 } hx_blit;
 void hx_scale_rotate(const hx_blit *b);
 
-/* FMV: runs until the clip ends or a button is pressed.
-   overlay is a WRAM-resident routine called once per frame during the release, or 0 */
-u16  hx_fmv(const char *path, u16 flags, void (*overlay)(void));
+/* FMV (built: hxaudio/hx_fmv.h, docs/fmv-2layer.md). One .hxv in either mode, 200 (sprites
+   free) or 192hq (a gray layer and subtitles), chosen by the file.
+   hx_fmv_play blocks to the end (START quits); hx_fmv_start plays it UNDER the game, which
+   keeps its loop (hx_wait_vblank, pads, and in the 200 mode hx_oam) and owns every button. */
+u16  hx_fmv_play(const char *path, u16 sub, u16 audio);
+u16  hx_fmv_start(const char *path, u16 sub, u16 audio);
+u16  hx_fmv_running(void);
+void hx_fmv_stop(void);
+void hx_fmv_set_audio(u16 track);          /* another soundtrack, from the same moment */
+void hx_fmv_set_sub(u16 track);            /* 192hq: another subtitle track, or HX_FMV2_SUBS_OFF */
 ```
 
 `hx_sfx_play`'s `sample` points at a loaded sound effect: the asset tool's small header (length,
@@ -464,7 +472,7 @@ loop point, rate) followed by mono sample data. That keeps the call to three arg
 | T5 | `hx_copy`, `hx_fill`, `hx_vram`, `hx_cgram`, the handler's staged uploads, and the 2 KB BRAM scratch (`HX_SCRATCH`) |
 | T8 | `hx_load_sfx`, `hx_sfx_play`, `hx_voice_evict`, `hx_voice_mix`, `hx_mix_update`, and segment chains |
 | T9 | `hx_load_stream`, `hx_load_2ch`, `hx_stream_link`, `hx_stream_ring`, `hx_music`, `hx_music_stop` |
-| T10 | `hx_fmv` with its WRAM overlay hook, and the release-safe subset (`hx_w_*`) |
+| T10 | FMV, as built: `hx_fmv_play`, and under a game `hx_fmv_start` / `running` / `stop` / `set_audio` / `set_sub` ([fmv-2layer.md](fmv-2layer.md)); the release-safe subset (`hx_w_*`) |
 | T11 | `hx_collide`, `hx_contacts` |
 | T12 | The metatile fetcher; its shape is settled then |
 | T13 | The math macros: `HX_SIN`, `HX_COS`, `HX_ATAN2`, `HX_MAG`, plus rotate, multiply and divide ([math-unit.md](math-unit.md)) |

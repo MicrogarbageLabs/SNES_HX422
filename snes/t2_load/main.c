@@ -52,6 +52,7 @@ int main(void) {
     tm_print(1, 4, "LEAN CORE REV");
     tm_dec2(15, 4, hx_core_rev);
 
+    hx_rel_show = 1;                     /* the stub's parked colours (bringup.md): this test reads them */
     tm_screen_on();
 
     /* Step 1, an empty release: park in WRAM and come back, with the ARM
