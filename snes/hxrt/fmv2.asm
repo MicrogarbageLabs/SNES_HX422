@@ -1014,10 +1014,8 @@ f2_end:
         lda #F2_TM_OFF
         sta.w $212C
         lda #$80
-        sta.w $2100
-        F2_AT F2_TOP, F2_HB              ; the last frame stays up
-        lda #$0F
-        sta.w $2100
+        sta.w $2100                      ; left blanked: the letterbox lines,
+                                         ; no longer blanked a frame, showed garbage
         lda.w hx_fv2_test
         beq +
         brl f2_e_irq
@@ -1334,7 +1332,7 @@ hx_fv2bg_begin:
 ;  void hx_fv2bg_end(void)
 ;
 ;  Stops the engine (hx_fmv_stop): it's asked to, and does it at the next
-;  window, so the frame on screen stays up (a frame, at most). If it never
+;  window, in its blank (a frame, at most), which it leaves on. If it never
 ;  gets there, it's stopped here.
 ; ---------------------------------------------------------------
 hx_fv2bg_end:
@@ -1358,6 +1356,8 @@ fc_e_inner:
         dey
         bne fc_e_outer
         sei
+        lda #$80
+        sta.l $002100                    ; blanked, as at a clip's end
         lda #0
         sta.l $00420C
         lda #F2_TM_OFF
@@ -2048,21 +2048,14 @@ fc_to_window:
         brl fc_out
 
 ; ===================== the end =====================
-; the window, blanked, HDMA off: the last frame comes back on at line 16,
-; and the engine stops there
+; the window, blanked, HDMA off: the engine stops here and the screen stays
+; blanked (unblanked, the letterbox lines nothing blanks any more showed
+; garbage until the game's next screen)
 .accu 8
 fc_ending:
         lda #F2_TM_OFF
         sta.w $212C
-        lda #3
-        sta.w fc_phase
-        FC_TIMER F2_TOP, F2_HE
-        brl fc_out
 fc_unend:
--       bit.w $4212
-        bvc -
-        lda #$0F
-        sta.w $2100
         lda.l hx_nmitimen                ; NMI and its vblank handler back
         sta.w $4200
         lda.w $4211

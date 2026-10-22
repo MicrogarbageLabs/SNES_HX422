@@ -54,6 +54,7 @@
 .RAMSECTION ".hx_release_vars" BANK 0 SLOT 1
 hx_stub        dsb 384                  ; the spin stub, copied here at init
 hx_rel_timeout dsb 1                     ; 1 = the watchdog fired
+hx_rel_show    dsb 1                     ; 1 = paint the backdrop blue while parked (bring-up); 0 by default
 hx_nmitimen    dsb 1                     ; $4200 shadow ($4200 is write-only)
 hx_rel_copy    dsb 1                     ; 1 = the stub runs staging copies too (F1)
 hx_rel_copies  dsw 1                     ; how many it ran (hx_stage_setup zeroes it)
@@ -103,6 +104,7 @@ hx_release_init:
         bne -
         lda #0
         sta.l hx_rel_timeout
+        sta.l hx_rel_show                ; no parked colour unless a test asks
         sta.l hx_nmitimen
         plp
         rtl
@@ -166,8 +168,11 @@ hx_stub_cbusy:
         cmp #HX_DONE
         bne hx_stub_gocopy
 hx_stub_nocopy:
+        lda.l hx_rel_show                ; the parked colour, if asked for
+        beq +
         ldx #COL_PARKED
         STUB_COLOUR
++
 
         ldy #40                          ; watchdog, about 15 seconds
 hx_st_outer:
@@ -225,8 +230,11 @@ hx_st_forever:
 hx_st_back:
         sep #$20
 .accu 8
+        lda.l hx_rel_show
+        beq +
         ldx #COL_BACK
         STUB_COLOUR
++
         rtl
 hx_stub_end:
 

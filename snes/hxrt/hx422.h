@@ -55,6 +55,7 @@ extern u8 hx_cmd_status;       /* 0 = OK, 1 = timed out, 2 = the ARM reported an
 u16 hx_load(const char *path, u32 dst, u32 len);   /* 0 = OK */
 u16 hx_release_test(void);     /* an empty release: park and return, 0 = OK */
 extern u8 hx_rel_timeout;      /* 1 = the ARM never posted DONE */
+extern u8 hx_rel_show;         /* 1 = releases paint the backdrop blue while parked (bring-up tests); 0 at boot */
 
 /* ---- file handles (T3) ----
  *  Two slots, 0 and 1. Each call is one release, so it blocks. Paths

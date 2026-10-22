@@ -16,8 +16,14 @@
  *  ring and the soundtrack into the music lane. The soundtrack is the
  *  clock; frames that fall two behind are skipped.
  *
+ *  Both players (and hx_fmv_start) blank the screen first, at a vblank, so
+ *  nothing shows from the call to the clip's first frame: the releases
+ *  before the PPU setup would otherwise flash the backdrop (release.asm
+ *  paints it while parked). A clip that can't start leaves it blanked.
+ *
  *  What it leaves: VRAM, CGRAM and the BG registers are the clip's, the
- *  last frame is on screen, NMI is back as it was, and the music voices
+ *  screen is force-blanked (black: unblanked, the letterbox lines showed
+ *  garbage), NMI is back as it was, and the music voices
  *  are stopped. Set the screen up again afterwards.
  *
  *  It uses the music lane (hx_music_*), so any song stops. The video ring
@@ -83,7 +89,7 @@ u16 hx_fmv_info(const char *path);
  * Both: no sei (a late IRQ costs a frame: hx_fmv_stale, hx_fv2_stale /
  * hx_fv2_tmlate count them); no releases (no asset loads) until it's
  * stopped; no hx_nmi_set callback, no mice. When hx_fmv_running() drops to
- * 0 the clip is over (the last frame stays up); call hx_fmv_stop() then,
+ * 0 the clip is over (the screen blanked, as hx_fmv_play leaves it); call hx_fmv_stop() then,
  * or any time before to cut it short. Then set the screen up again. The
  * counts are hx_fmv_* (200) or hx_fv2_* (192hq), as for hx_fmv_play.
  * Needs firmware 20261022131930+. */

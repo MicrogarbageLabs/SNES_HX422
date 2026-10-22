@@ -256,8 +256,19 @@ static u16 play200(const char *path, u16 audio) {
     return st;
 }
 
+/* Both players start by blanking the screen, at a vblank: the header and the
+ * soundtrack's open are releases, and a release's stub paints the backdrop
+ * (release.asm, COL_PARKED blue) while it's parked, so with the game's
+ * screen still up a clip opened with blue flashes and the old picture's VRAM
+ * changing under it. Nothing shows from here to the clip's first frame. */
+static void blank(void) {
+    hx_wait_vblank();
+    REG(0x002100) = 0x80;
+}
+
 u16 hx_fmv_play(const char *path, u16 sub, u16 audio) {
     u16 st;
+    blank();
     st = hx_fmv_info(path);
     if (st) return st;
     if (hx_fmv_mode == HX_FMV_192HQ) return hx_fmv2_play(path, sub, audio);
@@ -275,6 +286,7 @@ u16 hx_fmv_sprites;                      /* 0 = HX_FMV_SPRITES */
 u16 hx_fmv_start(const char *path, u16 sub, u16 audio) {
     u16 st, i;
     if (hx_fmvbg_on) return HX_ST_BADSTRM;        /* one at a time */
+    blank();
     st = hx_fmv_info(path);
     if (st) return st;
     /* consumed 0, no stop, track switches 0. Each by a constant address: a
@@ -310,11 +322,11 @@ u16 hx_fmv_running(void) { return hx_fmvbg_on; }
 void hx_fmv_stop(void) {
     u16 i;
     if (bg_mode == HX_FMV_192HQ) {
-        hx_fv2bg_end();                           /* at the next window: the frame stays up */
+        hx_fv2bg_end();                           /* at the next window, in its blank */
         BG_MBOX(2) = 1;                           /* the ARM closes the clip */
         REG(0x003C4D) = 0;                        /* the port: GRANT 0 */
     } else {
-        if (hx_fmvbg_on) hx_fmvbg_end();          /* stopped early: the engine off, NMI back */
+        hx_fmvbg_end();                           /* at the next window, in its blank: the engine off, NMI back */
         BG_MBOX(2) = 1;
         while (REG(0x003C13) & 1) ;               /* let a copy running finish */
         REG(0x003C15) = 0;                        /* the copier's source: PSRAM again */

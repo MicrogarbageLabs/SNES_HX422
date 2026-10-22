@@ -292,6 +292,8 @@ u16 hx_fmv2_prep(const char *path, u16 sub, u16 audio) {
 
 u16 hx_fmv2_play(const char *path, u16 sub, u16 audio) {
     u16 st, st2;
+    hx_wait_vblank();                    /* blanked first: the header's release paints the backdrop (hx_fmv.c) */
+    REG(0x002100) = 0x80;
     st = hx_fmv2_prep(path, sub, audio);
     if (st) return st;
     st = hx_fv2_run();

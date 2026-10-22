@@ -820,7 +820,20 @@ fv_quit:
 fv_end:
         sep #$20
 .accu 8
-        FV_UNBLANK                       ; the last frame stays up
+        rep #$20                         ; at the picture's bottom (a START
+.accu 16                                 ; quit lands mid-picture: blanked
+        lda #FV_HTIME                    ; there, it tore)
+        sta.w $4207
+        lda #FV_BOTTOM
+        sta.w $4209
+        sep #$20
+.accu 8
+        lda.w $4211
+        lda.w $4211
+-       lda.w $4211
+        bpl -
+        lda #$80                         ; left blanked: the letterbox lines,
+        sta.w $2100                      ; no longer blanked a frame, showed garbage
         lda #1
         sta.w $2B1E                      ; stop: the ARM finishes its record
 -       lda.w $3C13                      ; let a copy running finish
@@ -1050,7 +1063,7 @@ hx_fmvbg_begin:
 ; ---------------------------------------------------------------
 ;  void hx_fmvbg_end(void)
 ;
-;  Stops the engine early (hx_fmv_stop): the timer off, NMI and its
+;  Stops the engine (hx_fmv_stop), at its next window, blanked: the timer off, NMI and its
 ;  vblank handler back, the IRQ vector as it was. The engine does the
 ;  same itself at a clip's end.
 ; ---------------------------------------------------------------
@@ -1058,7 +1071,27 @@ hx_fmvbg_end:
         php
         sep #$20
 .accu 8
-        sei
+        rep #$10
+.index 16
+        ; asked to: the engine ends at its next window, blanked at the
+        ; picture's bottom (blanked here, mid-picture, it tore)
+        lda.l hx_fmvbg_on
+        beq fb_e_done
+        lda #1
+        sta.l fb_end
+        ldy #16                          ; ~3 s
+fb_e_outer:
+        ldx #0
+fb_e_inner:
+        lda.l hx_fmvbg_on
+        beq fb_e_done
+        dex
+        bne fb_e_inner
+        dey
+        bne fb_e_outer
+        sei                              ; it never got there: stopped here
+        lda #$80
+        sta.l $002100
         lda.l hx_nmitimen
         sta.l $004200
         lda.l $004211
@@ -1068,6 +1101,7 @@ hx_fmvbg_end:
         sta.l FB_VEC
         lda #0
         sta.l hx_fmvbg_on
+fb_e_done:
         plp
         rtl
 
@@ -1431,6 +1465,10 @@ fb_w_next:
 ; ===================== IRQ B: the unblank =====================
 .accu 8
 fb_unblank:
+        lda.w fb_end
+        beq +
+        brl fb_u_end                     ; over: it stays blanked
++
         ; the IRQ comes early in line 12: wait for its hblank, so the write
         ; lands there and not ~150 dots on, in line 13 (the first picture
         ; line flickered: H 280 plus the latency is past the line's end)
@@ -1473,10 +1511,11 @@ fb_u_now:
         sep #$20
 .accu 8
 fb_u_ok:
-        lda.w fb_end
-        beq fb_arming
-        ; the clip is over: the last frame stays up, the engine stops and
-        ; the vblank handler (NMI) is back
+        bra fb_arming
+        ; the clip is over: the screen stays blanked (once the engine stops,
+        ; nothing blanks the letterbox lines and they show garbage), the
+        ; engine stops and the vblank handler (NMI) is back
+fb_u_end:
         lda.l hx_nmitimen
         sta.w $4200
         lda.w $4211

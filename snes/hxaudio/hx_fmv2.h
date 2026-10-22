@@ -13,7 +13,7 @@
  *  soundtrack is the clock; frames that fall two behind are skipped.
  *
  *  What it leaves: VRAM, CGRAM and the BG and colour-math registers are
- *  the clip's, the last frame is on screen, NMI is back as it was, and the
+ *  the clip's, the screen is force-blanked (black), NMI is back as it was, and the
  *  music voices are stopped. Set the screen up again afterwards.
  *
  *  As with hx_fmv_play: the music lane is used, the ring goes over the
