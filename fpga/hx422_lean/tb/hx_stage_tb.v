@@ -51,6 +51,7 @@ module hx_stage_tb;
     .mw_we(1'b0), .mw_addr(19'd0), .mw_data(8'd0),
     .mx_req(mx_req), .mx_addr(mx_addr), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
     .st_req(b2_req), .st_addr(b2_addr), .st_ack(b2_ack), .st_rdata(b2_rdata),
+    .fs_req(1'b0), .fs_addr(19'd0), .fs_ack(), .fs_rdata(),
     .ae_req(1'b0), .ae_addr(19'd0), .ae_ack(), .ae_rdata(),
     .ram_addr(ram_addr), .ram_dout(ram_dout), .ram_drive(ram_drive),
     .ram_we_n(ram_we_n), .ram_oe_n(ram_oe_n), .ram_din(dq));

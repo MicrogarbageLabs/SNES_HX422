@@ -102,7 +102,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd35;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd36;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -119,6 +119,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd35;   // 0.9 cycle stealing (failed on har
                                             // 0.33 two staging windows ($3C15 bit 1 fills, $3C16 reads): ping-pong
                                             // 0.34 the actor engine (T14): table $3400, regs $3C20, OAM/results $32:6000
                                             // 0.35 the hardware multiplier: 16x16 -> 32, unsigned and signed, regs $3C30
+                                            // 0.36 FMV stream port: Bus-2 ring -> 2 KB FIFO, port $33:6000, regs $3C40
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -157,6 +158,7 @@ reg  [23:0] ADDR_q;          always @(posedge CLK2) ADDR_q <= SNES_ADDR_early;
 
 wire SNES_WR_end      = (SNES_WRITEr[6:1] == 6'b000001);
 wire SNES_RD_start    = (SNES_READr[6:1]  == 6'b111110);
+wire SNES_RD_end      = (SNES_READr[6:1]  == 6'b000001);   // rev 0.36: the stream port pops here
 wire SNES_cycle_start = (SNES_CPU_CLKr[6:1] == 6'b000001);
 wire SNES_cycle_end   = (SNES_CPU_CLKr[6:1] == 6'b111110);
 wire SNES_WRITE       = SNES_WRITEr[2] & SNES_WRITEr[1];
@@ -528,6 +530,9 @@ wire [7:0] MX_RDATA;
 wire       AE_B2_REQ, AE_B2_ACK;
 wire [18:0] AE_B2_ADDR;
 wire [7:0] AE_B2_RDATA;
+wire       FS_B2_REQ, FS_B2_ACK;
+wire [18:0] FS_B2_ADDR;
+wire [7:0] FS_B2_RDATA;
 
 hx_sram2 sram2 (
   .clk(CLK2),
@@ -551,6 +556,10 @@ hx_sram2 sram2 (
   .st_addr(STG_B2_ADDR),
   .st_ack(STG_B2_ACK),
   .st_rdata(STG_B2_RDATA),
+  .fs_req(FS_B2_REQ),
+  .fs_addr(FS_B2_ADDR),
+  .fs_ack(FS_B2_ACK),
+  .fs_rdata(FS_B2_RDATA),
   .ae_req(AE_B2_REQ),
   .ae_addr(AE_B2_ADDR),
   .ae_ack(AE_B2_ACK),
@@ -582,6 +591,28 @@ hx_ae_if actor (
   .b2_addr(AE_B2_ADDR),
   .b2_ack(AE_B2_ACK),
   .b2_rdata(AE_B2_RDATA)
+);
+
+// ---- the FMV stream port (rev 0.36): the two-layer FMV's ring, read in order --
+// Data port $33:6000-$7FFF (any read pops the next byte), registers
+// $3C40-$3C58 (hx_fstream.v).
+wire       FS_HIT, FS_REG_HIT;
+wire [7:0] fs_dout;
+
+hx_fstream fstream (
+  .clk(CLK2),
+  .addr_q(ADDR_q),
+  .rd_start(SNES_RD_start),
+  .rd_end(SNES_RD_end),
+  .wr_end(SNES_WR_end),
+  .din(SNES_DATA),
+  .data_hit(FS_HIT),
+  .reg_hit(FS_REG_HIT),
+  .dout(fs_dout),
+  .b2_req(FS_B2_REQ),
+  .b2_addr(FS_B2_ADDR),
+  .b2_ack(FS_B2_ACK),
+  .b2_rdata(FS_B2_RDATA)
 );
 
 // ---- the hardware multiplier (rev 0.35): $3C30-$3C3B -----------------------
@@ -647,12 +678,13 @@ assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
                                : MIX_HIT ? mix_dout
                                : AE_HIT ? ae_dout
                                : MUL_HIT ? mul_dout
+                               : (FS_HIT | FS_REG_HIT) ? fs_dout
                                : (ROM_ADDR0 ? ROM_DATA[7:0] : ROM_DATA[15:8]))
                               : 8'bZ;
 
 // transceiver enable (active low): on for cartridge accesses and our
 // register windows, off otherwise so we never fight WRAM or the PPU
-assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | STG_HIT | STG_REG_HIT | SR2_REG_HIT | MIX_HIT | AE_HIT | MUL_HIT) & ReadOrWrite_r) ? 1'b0
+assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | STG_HIT | STG_REG_HIT | SR2_REG_HIT | MIX_HIT | AE_HIT | MUL_HIT | FS_HIT | FS_REG_HIT) & ReadOrWrite_r) ? 1'b0
                        : (SNES_ROMSEL | (SNES_READ & SNES_WRITE));
 // direction: 1 = FPGA -> SNES, only while the SNES reads
 assign SNES_DATABUS_DIR = ~SNES_READ;

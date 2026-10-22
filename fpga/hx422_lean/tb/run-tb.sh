@@ -20,6 +20,7 @@ file_for() {
     mcu) echo "mcu_cmd.v" ;;
     stage2) echo "hx_sram2.v" ;;   # the arbiter, under the copier's bench
     ae2)    echo "hx_sram2.v" ;;   # the arbiter, under the actor engine's bench
+    fs2)    echo "hx_sram2.v" ;;   # the arbiter, under the stream port's bench
     *)   echo "hx_$1.v" ;;
   esac
 }
@@ -28,6 +29,7 @@ tb_for() {
   case $1 in
     stage2) echo "hx_stage_tb.v" ;;
     ae2)    echo "hx_ae_if_tb.v" ;;
+    fs2)    echo "hx_fstream_tb.v" ;;
     *)      echo "hx_$1_tb.v" ;;
   esac
 }
@@ -37,6 +39,7 @@ srcs_for() {
     sram2)     echo "../hx_sram2.v sram_model.v" ;;
     stage)     echo "../hx_stage.v ../hx_sram2.v sram_model.v" ;;
     stage2)    echo "../hx_stage.v ../hx_sram2.v sram_model.v" ;;
+    fstream|fs2) echo "../hx_fstream.v ../hx_sram2.v sram_model.v" ;;
     mix)       echo "../hx_mix.v ../hx_sram2.v sram_model.v" ;;
     mcu)       echo "../mcu_cmd.v ../clk_test.v" ;;
     ae_if|ae2) echo "../hx_ae_if.v $ACTOR/hx_actor.v $ACTOR/hx_ae_sweep.v $ACTOR/hx_ae_ram.v ../hx_sram2.v sram_model.v" ;;
@@ -57,7 +60,7 @@ mkdir -p mix_s3
 mkdir -p mix_s4
 ./mix_ref scene 4 mix_s4
 
-for m in sys stage sram2 mix dac mcu mul; do
+for m in sys stage sram2 mix dac mcu mul fstream; do
   iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
   vvp -n "hx_${m}_sim" | grep -E "^(PASS|FAIL)"
   vvp -n "hx_${m}_sim" | grep -q "^PASS" || { echo "TB FAIL: hx_$m"; exit 1; }
@@ -139,6 +142,21 @@ mutant stage "copy ignores its window select"           "s#wbank  <= r_wbank;#wb
 mutant stage "SNES read select ignored"                 "s#wire \[15:0\] win_q = r_rbank ? win_q1 : win_q0;#wire [15:0] win_q = win_q0;#"
 mutant stage "a copy writes both windows"               "s#if (we_e \& ~wb_e) wram0#if (we_e) wram0#"
 mutant stage "window select followed live"              "s#          wb_e <= wbank;#          wb_e <= r_wbank;#"
+# rev 0.36: the FMV stream port
+mutant fstream "a read pops as it starts, not as it ends"   "s#wire pop    = rd_end \& armed \& head_v;#wire pop    = rd_start \& data_hit \& head_v;#"
+mutant fstream "every read pops, not just the port's"       "s#if (rd_start \& data_hit) armed <= 1'b1;#if (rd_start) armed <= 1'b1;#"
+mutant fstream "padding fetched as payload"                 "s#left    <= r_len;#left    <= r_stride;#"
+mutant fstream "the ring never wraps"                       "s#(rec + {3'd0, r_stride} >= r_end) ? r_base : ##"
+mutant fstream "fetching ignores GRANT"                     "s#if ((started != r_grant) \& (r_len != 16'd0)) begin#if (r_len != 16'd0) begin#"
+mutant fstream "a seek doesn't wait for the fetch in flight" "s#wire flush  = seek_pend \& ~req;#wire flush  = seek_pend;#"
+mutant fstream "the FIFO can overfill"                      "s#(mcnt < DEPTH - 2)#(1'b1)#"
+mutant fstream "an empty read returns the stale head"       "s#if (data_hit) dout = head_v ? head : 8'h00;#if (data_hit) dout = head;#"
+mutant fstream "underruns not counted"                      "s#if (und_n != 16'hFFFF) und_n <= und_n + 16'd1;##"
+mutant fstream "the port is only \$6000-\$6FFF"               "s#(addr_q\[15:13\] == 3'b011);#(addr_q[15:12] == 4'h6);#"
+mutant fstream "the port ignores the bank number"           "s#(addr_q\[21:16\] == 6'h33) \& ##"
+mutant fstream "pops not counted"                           "s#pops <= pops + 24'd1;##"
+mutant fs2 "stream port granted over an access in flight"   "s#wire g_fs = ~x_busy \& #wire g_fs = #"
+mutant fs2 "stream port ack carries a stale byte"           "s#fs_ack <= 1'b1; fs_rdata <= ram_din;#fs_ack <= 1'b1;#"
 # G0: the second bus
 mutant sram2 "hash ignores A15-A8, so a stuck A9 aliases unseen"  's#a19\[7:0\] ^ a19\[15:8\] ^#a19[7:0] ^#'
 mutant sram2 "WE falls with the address (no setup)"               "s#we_n_r <= 1'b1;                       // clock 0#we_n_r <= 1'b0;                       // clock 0#"

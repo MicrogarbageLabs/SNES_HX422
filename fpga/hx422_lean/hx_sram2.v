@@ -19,13 +19,15 @@
 //    the mixer        (G2) sample reads.
 //    the copier       (F2, rev 0.32) hx_stage reading the FMV ring, a byte
 //                     at a time, when nothing above wants the bus.
+//    the stream port  (rev 0.36) hx_fstream filling its FIFO from the
+//                     two-layer FMV ring, when nothing above wants the bus.
 //    the actor engine (T14, rev 0.34) hx_ae_if's descriptor and mask reads,
 //                     when nothing above wants the bus.
 //    the self-test    (G0) bring-up: walks the chip at a chosen access length.
 //
 //  Arbitration: the FIFO goes first when it holds two or more bytes, the
-//  mixer next, then a lone FIFO byte, then the copier, then the actor
-//  engine, then the self-test.
+//  mixer next, then a lone FIFO byte, then the copier, then the stream
+//  port, then the actor engine, then the self-test.
 //  A mixer read takes L+1 clocks, in which at most one SD byte can arrive,
 //  so the FIFO never passes three entries; an overflow is counted anyway.
 //
@@ -111,6 +113,12 @@ module hx_sram2 #(
   output reg        st_ack = 1'b0,
   output reg  [7:0] st_rdata = 8'd0,
 
+  // ---- the FMV stream port (rev 0.36): the same handshake ----
+  input             fs_req,
+  input      [18:0] fs_addr,
+  output reg        fs_ack = 1'b0,
+  output reg  [7:0] fs_rdata = 8'd0,
+
   // ---- the actor engine (T14, rev 0.34): the same handshake ----
   input             ae_req,
   input      [18:0] ae_addr,
@@ -138,7 +146,7 @@ module hx_sram2 #(
   reg  [3:0] r_len  = 4'd7;
 
   // ---- the access machine --------------------------------------------------
-  localparam C_SD = 3'd0, C_MX = 3'd1, C_BI = 3'd2, C_CK = 3'd3, C_ST = 3'd4, C_AE = 3'd5;
+  localparam C_SD = 3'd0, C_MX = 3'd1, C_BI = 3'd2, C_CK = 3'd3, C_ST = 3'd4, C_AE = 3'd5, C_FS = 3'd6;
   reg        x_busy = 1'b0;
   reg  [2:0] x_who;
   reg        x_we;
@@ -236,13 +244,15 @@ module hx_sram2 #(
   // ---- arbitration ---------------------------------------------------------
   wire mx_want = mx_req & ~mx_ack;
   wire st_want = st_req & ~st_ack;
+  wire fs_want = fs_req & ~fs_ack;
   wire ae_want = ae_req & ~ae_ack;
   wire g_sd = ~x_busy & ((f_cnt >= 3'd2) | ((f_cnt != 3'd0) & ~mx_want));
   wire g_mx = ~x_busy & ~g_sd & mx_want;
   wire g_st = ~x_busy & ~g_sd & ~g_mx & st_want;
-  wire g_ae = ~x_busy & ~g_sd & ~g_mx & ~st_want & ae_want;
-  wire g_bi = ~x_busy & ~g_sd & ~g_mx & ~st_want & ~ae_want & bi_req;
-  wire g_ck = ~x_busy & ~g_sd & ~g_mx & ~st_want & ~ae_want & ~bi_req & ck_req;
+  wire g_fs = ~x_busy & ~g_sd & ~g_mx & ~st_want & fs_want;
+  wire g_ae = ~x_busy & ~g_sd & ~g_mx & ~st_want & ~fs_want & ae_want;
+  wire g_bi = ~x_busy & ~g_sd & ~g_mx & ~st_want & ~fs_want & ~ae_want & bi_req;
+  wire g_ck = ~x_busy & ~g_sd & ~g_mx & ~st_want & ~fs_want & ~ae_want & ~bi_req & ck_req;
 
   // ---- SD instruments ------------------------------------------------------
   reg [23:0] sd_bytes = 24'd0;
@@ -255,6 +265,7 @@ module hx_sram2 #(
     sd_act_q <= sd_active;
     mx_ack   <= 1'b0;
     st_ack   <= 1'b0;
+    fs_ack   <= 1'b0;
     ae_ack   <= 1'b0;
     bi_ack   <= 1'b0;
     ck_ack   <= 1'b0;
@@ -284,7 +295,7 @@ module hx_sram2 #(
     end
 
     // one access at a time
-    if (g_sd | g_mx | g_st | g_ae | g_bi | g_ck) begin
+    if (g_sd | g_mx | g_st | g_fs | g_ae | g_bi | g_ck) begin
       x_busy <= 1'b1;
       c      <= 4'd0;
       we_n_r <= 1'b1;                       // clock 0: address out, WE high
@@ -301,6 +312,10 @@ module hx_sram2 #(
         x_who  <= C_ST;
         x_we   <= 1'b0;
         x_addr <= st_addr;
+      end else if (g_fs) begin
+        x_who  <= C_FS;
+        x_we   <= 1'b0;
+        x_addr <= fs_addr;
       end else if (g_ae) begin
         x_who  <= C_AE;
         x_we   <= 1'b0;
@@ -324,6 +339,7 @@ module hx_sram2 #(
         we_n_r <= 1'b1;
         if (x_who == C_MX) begin mx_ack <= 1'b1; mx_rdata <= ram_din; end
         if (x_who == C_ST) begin st_ack <= 1'b1; st_rdata <= ram_din; end
+        if (x_who == C_FS) begin fs_ack <= 1'b1; fs_rdata <= ram_din; end
         if (x_who == C_AE) begin ae_ack <= 1'b1; ae_rdata <= ram_din; end
         if (x_who == C_BI) begin bi_ack <= 1'b1; bi_rdata <= ram_din; end
         if (x_who == C_CK) begin ck_ack <= 1'b1; ck_rdata <= ram_din; end

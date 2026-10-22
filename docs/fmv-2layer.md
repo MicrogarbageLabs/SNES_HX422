@@ -180,11 +180,54 @@ APU.
 
 ## Work list
 
-1. **Encoder:** extend `tools/hx422_fmv2l_encode.c` (the 2-layer quality probe from 2026-10-19):
-   - a 240×192 option;
-   - never assign BG1 palette 0;
-   - a subtitle input rendered to the 168×24 bitmap.
+1. **Encoder:** extend `tools/hx422_fmv2l_encode.c` (the 2-layer quality probe from 2026-10-19).
+   **Done 2026-10-21:**
+   - `--height 192` (`-Height 192` in `tools/encode-fmv2l.ps1`); 33.06 dB on Big Buck Bunny against
+     33.10 at 200;
+   - BG1 palette 0 is never assigned (it already wasn't);
+   - subtitles: `-Subs file.srt|.ass` renders the text with ffmpeg's libass at 240×192 and crops
+     the 168×24 band at x 36, y 160. At 192 with 2 layers the `.fmv3` always carries the 2,016 B
+     slot, blank without `-Subs`. Colours 4–15 are one palette fitted to the whole clip, so they
+     never change mid-clip and the bitmap can land in any vblank. ASS karaoke (`\kf`) gives the
+     colour wipe. `hx422_fmv2l_play` draws the band in its preview.
 2. **Packer:** lay each frame out by phase (V0, V1, V2, siphon) into `.hxv` records.
+   **Done 2026-10-21:** `tools/hx422_fmv2l_pack.c` (run by `encode-fmv2l.ps1 -Height 192`).
+   - **Record n holds frame n,** in the order it's used while frame n−1 is on screen:
+     S0, V1, S1, V2, (S2 empty), V0 with the flip. That's 38,368 B, padded to 75 sectors
+     (38,400 B, 750 KB/s).
+   - **The siphon passes carry 4,096 B each,** not 4,608 + 3,584. That leaves 512 B a pass for
+     the TM-write lines.
+   - **The subtitle lands with frame n's record,** one or two refreshes before frame n's flip.
+   - **Frames only need their parity,** so the player can skip them in pairs.
+   - **The header (version 3, 256 B)** lists all 12 DMA runs (record offset, length, phase, VMADD
+     for each parity), the flip and fixed registers, and the scrolls. The static block holds the
+     gray map and the BG2 layout.
+   - **The packer replays its output through a VRAM model** and refuses to write unless every
+     check passes: the frame on screen after every phase, each subtitle, and no siphon or V1/V2
+     write to a word the frame on screen reads. Eight deliberately broken layouts all fail it.
+   - **Transport: the stream port** (decided 2026-10-21, core rev 0.36, `fpga/hx422_lean/hx_fstream.v`).
+     The staging copier's 8,704 B window can't carry the bigger parts, and doubling a whole refresh
+     in BRAM would take about 30 M9K. WRAM staging was rejected: it needs a long general DMA during
+     display every refresh, which halts the 65816 and overlaps the siphon HDMA.
+     - **How it works:** the stream port reads the ring on the second bus in record order into a
+       2 KB FIFO (2 M9K). Every SNES read of `$33:6000–$7FFF` returns the next byte.
+     - **Vblank:** the vblank DMA reads the port in fixed-address mode.
+     - **Siphon:** its six data channels use indirect HDMA with pointers into the port. HDMA reads
+       them in channel order, 4 bytes each per line, which is the gray data's own order.
+     - **The 65816 never moves video data.**
+     - **Flow control:** the SNES grants whole records once the ARM has written them (`GRANT`).
+       A skip is a `SEEK`. The port skips each record's sector padding by itself.
+     - **Bench:** 11,000 bytes through a 3-slot ring with the real arbiter, a busy mixer and SD
+       blocks at twice the real rate. The FIFO never fell below 1,925 bytes while records were
+       granted ahead.
+     - **Build:** 10,648 LE, 50 of 56 M9K, setup slack +1.24 ns at 96 MHz.
+     - **Cart (2026-10-22, `snes/fs1_stream`): FS1 PASS.** Using the player's ring (8 × 38,400 B
+       from `$28000`, filled with the self-test's address hash), every byte arrived in VRAM
+       correctly in all five tests: a fixed-address DMA of a whole record, a DMA stepping through
+       `$6000–$7FFF`, the indirect HDMA siphon (24 B a line for 12 frames, screen on), 16 reads past
+       the end returning `$00` as counted underruns, and a seek across the ring wrap. The pop
+       counter moved by exactly the bytes read in every test, and the FIFO never fell more than
+       2 bytes below full, even at full DMA speed.
 3. **Player:**
    - siphon HDMA tables, with the TM writes for BG2 on the text lines;
    - the 70-line window;

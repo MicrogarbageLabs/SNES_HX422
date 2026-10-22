@@ -518,6 +518,7 @@ set_global_assignment -name VERILOG_FILE hx_mix.v
 set_global_assignment -name VERILOG_FILE hx_dac.v
 set_global_assignment -name VERILOG_FILE hx_ae_if.v
 set_global_assignment -name VERILOG_FILE hx_mul.v
+set_global_assignment -name VERILOG_FILE hx_fstream.v
 set_global_assignment -name VERILOG_FILE hx_actor.v
 set_global_assignment -name VERILOG_FILE hx_ae_sweep.v
 set_global_assignment -name VERILOG_FILE hx_ae_ram.v
