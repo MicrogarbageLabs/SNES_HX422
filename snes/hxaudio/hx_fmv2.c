@@ -228,6 +228,13 @@ u16 hx_fmv2_play(const char *path, u16 sub, u16 audio) {
     track = 0;                           /* 0 = the WAV's own data chunk */
     if (audio) track = rd32(hd0 + maps + 1792 + audio * 4);
     hx_fv2_tmon = (sub == HX_FMV2_SUBS_OFF) ? 0x01 : 0x03;   /* off: BG2 never on */
+    /* the loop changes both on the fly (L/R, Up/Down): it needs the counts
+     * and every soundtrack's file offset */
+    hx_fv2_sub = sub; hx_fv2_nsub = hx_fmv2_nsub;
+    hx_fv2_aud = audio; hx_fv2_naud = hx_fmv2_naudio;
+    for (st = 0; st < 8; st++) hx_fv2_aoff[st] = 0;
+    if (hx_fmv2_naudio > 1)
+        for (st = 0; st < hx_fmv2_naudio; st++) hx_fv2_aoff[st] = rd32(hd0 + maps + 1792 + st * 4);
 
     hx_fv2_frames = (u16)frames;
     hx_fv2_spf = (u16)rd32(hd + 36);
@@ -270,6 +277,7 @@ u16 hx_fmv2_play(const char *path, u16 sub, u16 audio) {
     hx_cmd_put24(11, HX_FMV2_REC);
     HX_BLK(19) = HX_FMV2_RECS;
     HX_BLK(20) = (u8)sub;                /* the ARM swaps in this subtitle track */
+    HX_BLK(21) = 0;                      /* the soundtrack switch count */
     hx_cmd_put32(24, frames);
     st = hx_fv2_run();
 

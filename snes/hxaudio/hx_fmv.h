@@ -1,10 +1,18 @@
 /* ============================================================
- *  hx_fmv.h -- full-motion video: 240x200 at 20 fps with its soundtrack,
- *  from one .hxv file (tools/hx422_fmvpack.c).
+ *  hx_fmv.h -- full-motion video from one .hxv file, in either mode
+ *  (tools/encode-hxv.ps1 -Mode 200|192hq):
  *
- *  hx_fmv_play takes over the PPU and plays the clip to its end, or until
- *  START is pressed. It blocks: the frame loop runs from WRAM as one long
- *  release (hxrt/fmv.asm), while the ARM streams the video into a PSRAM
+ *    200    240x200, 20 fps, one 4bpp layer, leaving room for sprites
+ *           (tools/hx422_fmvpack.c, header version 2; this file's player)
+ *    192hq  240x192, 20 fps, 4bpp + a 2bpp gray layer, subtitles
+ *           (hx_fmv2.h; header version 3/4)
+ *
+ *  hx_fmv_play reads the header and plays either. A game needs nothing
+ *  else; hx_fmv_info says which mode a file is and what tracks it has.
+ *
+ *  The 200 player takes over the PPU and plays the clip to its end, or
+ *  until START is pressed. It blocks: the frame loop runs from WRAM as one
+ *  long release (hxrt/fmv.asm), while the ARM streams the video into a
  *  ring and the soundtrack into the music lane. The soundtrack is the
  *  clock; frames that fall two behind are skipped.
  *
@@ -32,15 +40,32 @@
 #define HX_FMV_H
 
 #include "hx_stream.h"
+#include "hx_fmv2.h"                  /* the 192hq player, and HX_FMV2_SUBS_OFF */
 
 #define HX_FMV_HDR    0x400000UL      /* PSRAM: the header and maps, read once */
 #define HX_FMV_RING   0x28000UL       /* second bus: the ring, to $7AE00 */
 #define HX_FMV_RECS   13              /* 0.65 s of video, 339,456 B */
 
-u16 hx_fmv_play(const char *path);    /* HX_OK, or why it couldn't play */
+/* Either mode, chosen by the file. sub: the subtitle track (192hq only;
+ * 0 the default, HX_FMV2_SUBS_OFF for none); audio: the soundtrack (0 the
+ * default). A track past the file's last plays the last. */
+u16 hx_fmv_play(const char *path, u16 sub, u16 audio);   /* HX_OK, or why it couldn't play */
 
-/* what the last play did */
+/* The file's mode and tracks, without playing it (also set by
+ * hx_fmv_play). HX_OK, or why not. */
+u16 hx_fmv_info(const char *path);
+#define HX_FMV_200    200
+#define HX_FMV_192HQ  192
+extern u16 hx_fmv_mode;               /* HX_FMV_200 or HX_FMV_192HQ */
+extern u16 hx_fmv_nsub;               /* subtitle tracks: 0 in the 200 mode, else 1-8 */
+extern u16 hx_fmv_naudio;             /* soundtracks: 1-8 */
+extern char hx_fmv_subtag[8][5];      /* language tags, NUL-terminated; "" = untagged */
+extern char hx_fmv_audtag[8][5];
+
+/* What the last play did. The 200 mode's counts are below; 192hq's are
+ * hx_fv2_* (hx_fmv2.h). */
 extern u16 hx_fmv_frames;             /* frames in the clip */
+extern u16 hx_fmv_aud;                /* the soundtrack it ended on (Up/Down change it while it plays) */
 extern u16 hx_fmv_shown;              /* frames flipped */
 extern u16 hx_fmv_skipped;            /* frames skipped to keep up with the sound */
 extern u16 hx_fmv_stalls;             /* windows with no part ready to go up */

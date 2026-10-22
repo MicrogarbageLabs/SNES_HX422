@@ -28,7 +28,7 @@
 
 .DEFINE TM_MAP_W $0000
 .DEFINE TM_CHR_W $1000
-.DEFINE TM_GLYPHS 37
+.DEFINE TM_GLYPHS 42
 .DEFINE TM_SHADOW $FF0000                ; the shadow tilemap, 2 KB of PSRAM
 
 .BASE $00
@@ -382,10 +382,11 @@ tm_putc_vram:
         pla
         rts
 
-; ASCII -> tile: space 0, 0-9 1..10, A-Z 11..36, anything else a space.
+; ASCII -> tile: space 0, 0-9 1..10, A-Z 11..36, > (an arrow) 37, - 38, . 39,
+; : 40, / 41; anything else a space.
 tm_char_to_tile:
         cmp #'0'
-        bcc @space
+        bcc @punct
         cmp #'9'+1
         bcs @alpha
         sec
@@ -394,13 +395,33 @@ tm_char_to_tile:
         adc #1
         rts
 @alpha: cmp #'A'
-        bcc @space
+        bcc @punct
         cmp #'Z'+1
         bcs @space
         sec
         sbc #'A'
         clc
         adc #11
+        rts
+@punct: cmp #'>'
+        bne +
+        lda #37
+        rts
++       cmp #'-'
+        bne +
+        lda #38
+        rts
++       cmp #'.'
+        bne +
+        lda #39
+        rts
++       cmp #':'
+        bne +
+        lda #40
+        rts
++       cmp #'/'
+        bne @space
+        lda #41
         rts
 @space: lda #0
         rts
@@ -426,7 +447,7 @@ tm_hexdigit:
 ++      jmp tm_putc                     ; its rts returns to our caller
 
 ; ---------------------------------------------------------------
-;  8x8 1bpp font: space, 0-9, A-Z
+;  8x8 1bpp font: space, 0-9, A-Z, an arrow, - . : /
 ; ---------------------------------------------------------------
 tm_font:
     .db $00,$00,$00,$00,$00,$00,$00,$00   ; space
@@ -466,5 +487,10 @@ tm_font:
     .db $66,$66,$3C,$18,$3C,$66,$66,$00   ; X
     .db $66,$66,$3C,$18,$18,$18,$18,$00   ; Y
     .db $7E,$06,$0C,$18,$30,$60,$7E,$00   ; Z
+    .db $40,$70,$7C,$7F,$7C,$70,$40,$00   ; > (an arrow)
+    .db $00,$00,$00,$7E,$00,$00,$00,$00   ; -
+    .db $00,$00,$00,$00,$00,$18,$18,$00   ; .
+    .db $00,$18,$18,$00,$18,$18,$00,$00   ; :
+    .db $02,$06,$0C,$18,$30,$60,$40,$00   ; /
 
 .ENDS

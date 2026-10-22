@@ -60,6 +60,8 @@
 .DEFINE FV_TOP        12                 ; unblank in its hblank: line 13 is row 0
 .DEFINE FV_HTIME      280                ; in hblank
 .DEFINE FV_K_START    $1000
+.DEFINE FV_K_UP       $0800
+.DEFINE FV_K_DOWN     $0400
 
 .BASE $00
 .RAMSECTION ".hx_fmv_vars" BANK 0 SLOT 1
@@ -74,6 +76,9 @@ hx_fmv_vmm     dsw 6                     ; [parity*3 + part] VRAM word, map byte
 hx_fmv_mlen    dsw 3                     ; [part] map bytes
 hx_fmv_flip    dsw 2                     ; [parity] BG1SC low, BG12NBA high
 hx_fmv_keys    dsw 1                     ; voices to key on with frame 0
+hx_fmv_aud     dsw 1                     ; the soundtrack playing: set by C, Up/Down change it
+hx_fmv_naud    dsw 1                     ; soundtracks in the file
+hx_fmv_aoff    dsb 32                    ; [track] its file offset (u32)
 ; ---- results ----
 hx_fmv_shown   dsw 1                     ; frames flipped
 hx_fmv_skipped dsw 1                     ; records skipped to catch up
@@ -748,13 +753,54 @@ fv_pad_read:
         eor #$FFFF
         stx.w fv_pad
         and.w fv_pad                     ; newly pressed
+        sta.w fv_tmp                     ; (free here)
         and #FV_K_START
+        beq +
+        brl fv_quit
++
+        ; ---- Up / Down: the soundtrack, on the fly (a game's language) ----
+        lda.w hx_fmv_naud
+        cmp #2
+        bcc fv_pad_done
+        lda.w fv_tmp
+        and #FV_K_UP
+        beq +
+        lda.w hx_fmv_aud
+        inc a
+        cmp.w hx_fmv_naud
+        bcc fv_aud_set
+        lda #0
+        bra fv_aud_set
++       lda.w fv_tmp
+        and #FV_K_DOWN
+        beq fv_pad_done
+        lda.w hx_fmv_aud
         bne +
+        lda.w hx_fmv_naud
++       dec a
+fv_aud_set:
+        sta.w hx_fmv_aud
+        asl a
+        asl a
+        tax
+        lda.w hx_fmv_aoff,x              ; its file offset -> +4..7
+        sta.w $2B04
+        lda.w hx_fmv_aoff+2,x
+        sta.w $2B06
+        sep #$20
+.accu 8
+        lda.w $2B15
+        inc a
+        sta.w $2B15                      ; +21 bumped: the ARM moves the soundtrack
+        rep #$20
+.accu 16
+fv_pad_done:
         sep #$20
 .accu 8
         brl fv_loop
 .accu 16
-+       lda #1
+fv_quit:
+        lda #1
         sta.w hx_fmv_quit
 
 ; ===================== the end =====================

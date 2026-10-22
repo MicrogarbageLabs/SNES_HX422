@@ -65,6 +65,8 @@ u16 hx_fv2_run(void);                 /* hxrt/fmv2.asm */
 /* what the last play did (hxrt/fmv2.asm) */
 extern u16 hx_fv2_frames, hx_fv2_spf, hx_fv2_keys, hx_fv2_nring, hx_fv2_prefill;
 extern u16 hx_fv2_test, hx_fv2_stride, hx_fv2_tmon;
+extern u16 hx_fv2_sub, hx_fv2_nsub, hx_fv2_aud, hx_fv2_naud;   /* the tracks playing; L/R and Up/Down change them */
+extern u32 hx_fv2_aoff[8];
 extern u32 hx_fv2_ring;
 extern u16 hx_fv2_shown;              /* frames flipped */
 extern u16 hx_fv2_skipped;            /* frames skipped to keep up with the sound */

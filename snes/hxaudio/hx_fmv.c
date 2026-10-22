@@ -14,9 +14,12 @@
 #include "hx_audio.h"
 #include "hx_audio_hw.h"
 #include "hx_fmv.h"
+#include "hx_fmv2.h"
 
 /* hxrt/fmv.asm */
 extern u16 hx_fmv_spf, hx_fmv_nring, hx_fmv_prefill, hx_fmv_keys;
+extern u16 hx_fmv_aud, hx_fmv_naud;     /* the soundtrack playing (Up/Down change it) */
+extern u32 hx_fmv_aoff[8];
 extern u32 hx_fmv_ring;
 extern u16 hx_fmv_vmt[6], hx_fmv_vmm[6], hx_fmv_mlen[3], hx_fmv_flip[2];
 extern u16 hx_fmv_timeout;
@@ -96,18 +99,84 @@ static void ppu_setup(u16 maps) {
     REG(0x00210E) = (u8)i; REG(0x00210E) = (u8)(i >> 8);
 }
 
-u16 hx_fmv_play(const char *path) {
+/* ---- which mode, and its tracks ---- */
+u16 hx_fmv_mode, hx_fmv_nsub, hx_fmv_naudio;
+char hx_fmv_subtag[8][5], hx_fmv_audtag[8][5];
+
+static void clear_tags(void) {
+    u16 k, j;
+    for (k = 0; k < 8; k++)
+        for (j = 0; j < 5; j++) { hx_fmv_subtag[k][j] = 0; hx_fmv_audtag[k][j] = 0; }
+}
+
+/* A 200 file's soundtracks: header +116 (0 in files made before them = 1),
+ * the table at +118 (tags, then file offsets). Needs the header loaded. */
+static u16 tracks200(void) {
+    u16 k, j, tbl;
+    clear_tags();
+    hx_fmv_nsub = 0;                     /* the 200 mode has no subtitle layer */
+    hx_fmv_naudio = hd[HD + 116];
+    if (!hx_fmv_naudio) { hx_fmv_naudio = 1; return HX_OK; }
+    if (hx_fmv_naudio > 8) return HX_ST_FORMAT;
+    tbl = (u16)rd32(HD + 118);
+    if (tbl + 64 > (u16)HD_LOAD) return HX_ST_FORMAT;
+    for (k = 0; k < 8; k++)
+        for (j = 0; j < 4; j++) hx_fmv_audtag[k][j] = (char)hd[tbl + k * 4 + j];
+    return HX_OK;
+}
+
+/* the header's version: 2 = the 200 mode, 3/4 = 192hq (hx_fmv2.c) */
+static u16 version(const char *path) {
+    hd = (u8 *)0x400000UL;               /* = HX_FMV_HDR; assigned here, not in a static */
+    if (hx_load(path, HX_FMV_HDR, 512UL)) return 0;
+    if (hd[36] != 'h' || hd[37] != 'x' || hd[38] != 'f' || hd[39] != 'v'
+        || hd[HD] != 'H' || hd[HD + 1] != 'X' || hd[HD + 2] != 'F' || hd[HD + 3] != 'V') return 1;
+    return rd16(HD + 4);
+}
+
+u16 hx_fmv_info(const char *path) {
+    u16 v, st, k, j;
+    hx_fmv_mode = 0; hx_fmv_nsub = 0; hx_fmv_naudio = 0;
+    if (!hx_sig_ok || hx_core_rev < 33) return HX_ST_CORE;
+    hx_music_stop();
+    hx_cmd_wait();
+    v = version(path);
+    if (v == 0) return hx_cmd_status;
+    if (v == 2) {
+        if (hx_load(path, HX_FMV_HDR, HD_LOAD)) return hx_cmd_status;
+        hx_fmv_mode = HX_FMV_200;
+        return tracks200();
+    }
+    if (v != 3 && v != 4) return HX_ST_FORMAT;
+    st = hx_fmv2_info(path);
+    if (st) return st;
+    hx_fmv_mode = HX_FMV_192HQ;
+    hx_fmv_nsub = hx_fmv2_nsub;
+    hx_fmv_naudio = hx_fmv2_naudio;
+    for (k = 0; k < 8; k++)
+        for (j = 0; j < 5; j++) { hx_fmv_subtag[k][j] = hx_fmv2_subtag[k][j]; hx_fmv_audtag[k][j] = hx_fmv2_audtag[k][j]; }
+    return HX_OK;
+}
+
+static u16 play200(const char *path, u16 audio);
+
+u16 hx_fmv_play(const char *path, u16 sub, u16 audio) {
+    u16 st;
+    st = hx_fmv_info(path);
+    if (st) return st;
+    if (hx_fmv_mode == HX_FMV_192HQ) return hx_fmv2_play(path, sub, audio);
+    return play200(path, audio);
+}
+
+/* the 200 mode: one 4bpp layer (tools/hx422_fmvpack.c); hx_fmv_info has
+ * just loaded and checked the version and the soundtracks */
+static u16 play200(const char *path, u16 audio) {
     u16 st, p, v, maps;
-    u32 frames, recoff;
+    u32 frames, recoff, track;
 
     hx_fmv_frames = 0; hx_fmv_shown = 0; hx_fmv_skipped = 0;
     hx_fmv_stalls = 0; hx_fmv_waits = 0; hx_fmv_quit = 0;
     hd = (u8 *)0x400000UL;               /* = HX_FMV_HDR; assigned here, not in a static */
-
-    if (!hx_sig_ok || hx_core_rev < 33) return HX_ST_CORE;
-    hx_music_stop();                     /* waits for anything still running */
-    hx_cmd_wait();
-    if (hx_load(path, HX_FMV_HDR, HD_LOAD)) return hx_cmd_status;
 
     if (hd[36] != 'h' || hd[37] != 'x' || hd[38] != 'f' || hd[39] != 'v'
         || hd[HD] != 'H' || hd[HD + 1] != 'X' || hd[HD + 2] != 'F' || hd[HD + 3] != 'V'
@@ -138,8 +207,16 @@ u16 hx_fmv_play(const char *path) {
     hx_keyoff(0xFFFC);
     hx_bank_reset();
 
-    /* the soundtrack: the same file's data chunk, through the music lane */
-    st = hx_music_load(path, HX_NO_LOOP);
+    /* the soundtrack: the same file's data chunk, or a language's (a track
+     * past the last plays the last), through the music lane */
+    if (audio >= hx_fmv_naudio) audio = hx_fmv_naudio - 1;
+    track = 0;
+    if (audio) track = rd32((u16)rd32(HD + 118) + 32 + audio * 4);
+    hx_fmv_aud = audio; hx_fmv_naud = hx_fmv_naudio;      /* for the loop's Up/Down */
+    for (p = 0; p < 8; p++) hx_fmv_aoff[p] = 0;
+    if (hx_fmv_naudio > 1)
+        for (p = 0; p < hx_fmv_naudio; p++) hx_fmv_aoff[p] = rd32((u16)rd32(HD + 118) + 32 + p * 4);
+    st = hx_music_load_at(path, HX_NO_LOOP, track);
     if (st) return st;
     if (hx_mus.rate != rd32(HD + 32) || hx_mus.channels != 2) return HX_ST_FORMAT;
     st = hx_music_cue();
@@ -158,6 +235,7 @@ u16 hx_fmv_play(const char *path) {
     hx_cmd_put24(8, HX_FMV_RING);
     hx_cmd_put24(11, REC_BYTES);
     HX_BLK(19) = HX_FMV_RECS;
+    HX_BLK(21) = 0;                      /* the soundtrack switch count */
     hx_cmd_put32(24, frames);
     st = hx_fmv_run();
 

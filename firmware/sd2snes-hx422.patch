@@ -12,7 +12,7 @@
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 --- a/src/main.c
 +++ b/src/main.c
-@@ -54,6 +54,1096 @@
+@@ -54,6 +54,1182 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -835,7 +835,10 @@
 + *   +28..29  SNES -> ARM: records consumed (every part copied out)
 + *   +30      SNES -> ARM: non-zero = stop
 + *   +20      SNES -> ARM: subtitle track (0 = the record's own, $FF = none;
-+ *            past the last is the last), read before every record
++ *            past the last is the last), read before every record; a
++ *            change also rewrites the records already in the ring
++ *   +21      SNES -> ARM: bumped to switch the soundtrack (lane 0) to the
++ *            track at file offset +4..7 (read once at the start, free after)
 + *   +15..17  ARM -> SNES: records written
 + *
 + * Record n goes to slot n mod size; it is written only once the player has
@@ -853,6 +856,7 @@
 +#define HX_B_FMV_USED  (HX_CMD_BLOCK + 28)
 +#define HX_B_FMV_STOP  (HX_CMD_BLOCK + 30)
 +#define HX_B_FMV_SUB   (HX_CMD_BLOCK + 20)
++#define HX_B_FMV_ASEQ  (HX_CMD_BLOCK + 21)
 +static FIL hx_fmv_fil;
 +
 +/* the version 4 header's track fields, or one track if it has none */
@@ -883,6 +887,67 @@
 +    hx_fmv_trk.nsub = 1, hx_fmv_trk.fstride = rec;    /* not a layout we can trust */
 +}
 +
++/* Put subtitle track k (0 = the record's own) into the ring record at dst,
++ * whose file record starts at at. Track 0 is read back out of the file
++ * record's two halves; any other from the tracks after the record. */
++static FRESULT hx_fmv_put_sub(uint32_t at, uint32_t dst, uint32_t k) {
++  uint32_t n = hx_fmv_trk.alen + hx_fmv_trk.blen;
++  UINT br;
++  FRESULT fr;
++  hx_offload_off();
++  if (k == 0) {
++    fr = f_lseek(&hx_fmv_fil, at + hx_fmv_trk.aoff);
++    if (fr == FR_OK) fr = f_read(&hx_fmv_fil, hx_sbuf, hx_fmv_trk.alen, &br);
++    if (fr == FR_OK && br == hx_fmv_trk.alen) fr = f_lseek(&hx_fmv_fil, at + hx_fmv_trk.boff);
++    if (fr == FR_OK) fr = f_read(&hx_fmv_fil, hx_sbuf + hx_fmv_trk.alen, hx_fmv_trk.blen, &br);
++  } else {
++    fr = f_lseek(&hx_fmv_fil, at + hx_fmv_trk.toff + (k - 1) * n);
++    if (fr == FR_OK) fr = f_read(&hx_fmv_fil, hx_sbuf, n, &br);
++  }
++  if (fr != FR_OK) return fr;
++  hx_sram2_write(dst + hx_fmv_trk.aoff, hx_sbuf, hx_fmv_trk.alen);
++  hx_sram2_write(dst + hx_fmv_trk.boff, hx_sbuf + hx_fmv_trk.alen, hx_fmv_trk.blen);
++  return FR_OK;
++}
++
++/* Another soundtrack of the same file, from the same moment: lane ln's
++ * stream moves to the track at file offset noff (same format and length),
++ * and what it had already buffered from MARGIN frames past the mixer's
++ * read position on is rewritten from the new track, so the switch is
++ * heard within ~0.1 s instead of a ring later. Not for looped lanes. */
++#define HX_RETARGET_MARGIN 4096u   /* frames: 93 ms at 44.1 kHz, the rewrite's head start */
++static void hx_lane_retarget(int ln, uint32_t noff) {
++  struct hx_lane *L = &hx_lane[ln];
++  uint32_t size, f, end;
++  UINT br;
++  if (!L->open || L->loop_pos != HX_NO_LOOP || noff == L->data_off) return;
++  hx_lane_fill(ln, 0);                       /* the mixer's position, now */
++  size = L->data_end - L->data_off;
++  L->pos = noff + (L->pos - L->data_off);
++  L->data_off = noff;
++  L->data_end = noff + size;
++  if (L->data_end > f_size(&L->fil)) L->data_end = f_size(&L->fil);
++  if (L->pos > L->data_end) L->pos = L->data_end;
++  ff_sd_offload = 0;
++  /* the frames already in the ring, ahead of the margin */
++  f = L->rd_u + HX_RETARGET_MARGIN;
++  if (f < L->start) f = L->start;          /* still in the head: the ring is all ahead */
++  end = L->wr_u;
++  while (f < end && !L->ended) {
++    uint32_t slot = ((f - L->start) % L->ring_frames) * L->fb;
++    uint32_t n = (end - f) * L->fb, from = L->pos - (end - f) * L->fb;
++    if (n > L->ring_bytes - slot) n = L->ring_bytes - slot;
++    if (n > HX_SBUF) n = HX_SBUF;
++    n -= n % L->fb;
++    if (!n) break;
++    if (f_lseek(&L->fil, from) != FR_OK || f_read(&L->fil, hx_sbuf, n, &br) != FR_OK || br != n) break;
++    hx_sram2_write(L->ring_base + slot, hx_sbuf, n);
++    f += n / L->fb;
++  }
++  f_lseek(&L->fil, L->pos);                  /* refills go on from the new track */
++  printf("hx422 stream %d -> track at %lu\n", ln, noff);
++}
++
 +static uint8_t hx_op_fmv(void) {
 +  uint32_t off  = snescmd_readlong(HX_B_OFF);
 +  uint32_t ring = hx_rd24(HX_B_ADDR);
@@ -890,6 +955,7 @@
 +  uint32_t nring = snescmd_readbyte(HX_B_SLOT);
 +  uint32_t total = snescmd_readlong(HX_B_SIZE);
 +  uint32_t written = 0, used, last_used = 0, done;
++  uint8_t last_sub, last_aseq;
 +  tick_t moved = getticks();
 +  uint8_t status = HX_ST_OK;
 +  FRESULT fr;
@@ -906,8 +972,11 @@
 +         hx_path, off, total, ring, nring, rec, hx_fmv_trk.nsub);
 +  hx_wr24(0, HX_B_DONE);
 +  snescmd_writebyte(3, HX_B_STAGE);
++  last_sub = snescmd_readbyte(HX_B_FMV_SUB);
++  last_aseq = snescmd_readbyte(HX_B_FMV_ASEQ);
 +
 +  while (!snescmd_readbyte(HX_B_FMV_STOP)) {
++    uint8_t s;
 +    /* the console's reset: leave at once, so the main loop sees it (a long
 +     * press is the way back to the menu, and it only looks between ops) */
 +    if (get_snes_reset()) { status = HX_ST_SHORT; break; }
@@ -919,6 +988,27 @@
 +    else if (getticks() - moved > 10 * HZ) { status = HX_ST_SHORT; break; }
 +
 +    if (used > written) used = written;    /* a stale count: clips stay under 65,536 frames */
++
++    /* the player changed the subtitle track: the records already in the
++     * ring get it too, so it shows in a frame or two, not a ring later */
++    s = snescmd_readbyte(HX_B_FMV_SUB);
++    if (s != last_sub) {
++      uint32_t r;
++      last_sub = s;
++      if (hx_fmv_trk.nsub > 1 && s != 0xff) {
++        if (s >= hx_fmv_trk.nsub) s = hx_fmv_trk.nsub - 1;
++        for (r = used; r < written; r++) {
++          fr = hx_fmv_put_sub(off + r * hx_fmv_trk.fstride, ring + (r % nring) * rec, s);
++          if (fr != FR_OK) break;
++        }
++      }
++    }
++    /* ... or the soundtrack: +4..7 its file offset, then +21 bumped */
++    s = snescmd_readbyte(HX_B_FMV_ASEQ);
++    if (s != last_aseq) {
++      last_aseq = s;
++      hx_lane_retarget(0, snescmd_readlong(HX_B_OFF));
++    }
 +
 +    if (written < total && written - used < nring) {
 +      uint32_t dst = ring + (written % nring) * rec;
@@ -938,13 +1028,9 @@
 +      if (done < rec) { status = fr != FR_OK ? (HX_ST_FAT | fr) : HX_ST_SHORT; break; }
 +      /* another subtitle track: its bitmap over the record's two halves */
 +      if (hx_fmv_trk.nsub > 1 && sub != 0 && sub != 0xff) {
-+        uint32_t n = hx_fmv_trk.alen + hx_fmv_trk.blen;
 +        if (sub >= hx_fmv_trk.nsub) sub = hx_fmv_trk.nsub - 1;
-+        fr = f_lseek(&hx_fmv_fil, at + hx_fmv_trk.toff + (sub - 1) * n);
-+        if (fr == FR_OK) fr = f_read(&hx_fmv_fil, hx_sbuf, n, &br);
-+        if (fr != FR_OK || br != n) { status = fr != FR_OK ? (HX_ST_FAT | fr) : HX_ST_SHORT; break; }
-+        hx_sram2_write(dst + hx_fmv_trk.aoff, hx_sbuf, hx_fmv_trk.alen);
-+        hx_sram2_write(dst + hx_fmv_trk.boff, hx_sbuf + hx_fmv_trk.alen, hx_fmv_trk.blen);
++        fr = hx_fmv_put_sub(at, dst, sub);
++        if (fr != FR_OK) { status = HX_ST_FAT | fr; break; }
 +      }
 +      written++;
 +      hx_wr24(written, HX_B_DONE);         /* only once the whole record is in */
@@ -1109,7 +1195,7 @@
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1571,20 @@
+@@ -481,12 +1657,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

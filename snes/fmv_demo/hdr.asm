@@ -1,10 +1,17 @@
 ; ============================================================
-;  hdr.asm — ROM header and vectors for the hxaudio two-layer FMV example.
+;  hdr.asm — ROM header and vectors for the FMV demo.
 ;
-;  Same shape as the T1 header: the compiler emits `.include "hdr.asm"`
-;  into every C file's assembly, so this is the one object carrying the
-;  .SNESHEADER and the vector tables. Map $31 + carttype $E3 is what the
-;  firmware matches to load /sd2snes/fpga_hx422.bi3.
+;  The compiler emits `.include "hdr.asm"` at the top of every C file's
+;  assembly, so this is the one object that carries the .SNESHEADER and
+;  the vector tables. Everything else includes memmap.asm instead.
+;
+;  The lean core needs map $31 (HiROM + FastROM) and cart type $E3:
+;  that pair is what the HX-422 firmware matches to load
+;  /sd2snes/fpga_hx422.bi3.
+;
+;  NMI and IRQ point at return-only stubs in crt0.asm. They are used
+;  only until hx_init arms the FPGA's BRAM vector table at T4; RESET
+;  always comes from ROM.
 ;
 ;  Public domain (CC0). No warranty.
 ; ============================================================
@@ -15,7 +22,7 @@
   ID "SNES"
 
   ;    "123456789012345678901"  ; exactly 21 bytes
-  NAME "HX422 EX FMV2        "
+  NAME "HX422 FMV DEMO       "
 
   HIROM
   FASTROM

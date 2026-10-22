@@ -290,3 +290,28 @@ APU.
      -AudioLang eng,jpn,fra`. Each soundtrack is cut like the video and brought to the loudness
      reference on its own. The packer checks every subtitle track through the VRAM model, and
      that each one is exactly track 0's records with the two halves replaced.
+7. **One entry each side, both modes** (2026-10-22). `.hxv` is one file type for two FMV modes;
+   the header's version says which (2 = the 200 mode, 3/4 = 192hq).
+   - **Encoding:** `tools/encode-hxv.ps1 movie.mp4 -Mode 200|192hq`. Both modes take `-Seconds`,
+     `-Start`, `-Audio`/`-AudioLang` (language soundtracks) and the loudness reference; subtitles
+     are 192hq only (the 200 mode leaves room for sprites instead). The 200 mode gets `-Start` and
+     the levelled soundtrack without changing the HX-421 encoder: the clip is cut to a lossless
+     240×200, 20 fps intermediate carrying the levelled audio, so that encoder's own scale and
+     frame rate are no-ops and its audio is ours.
+   - **200 soundtracks:** `hx422_fmvpack.c` writes `hxa1`–`hxa7` like the 192hq packer; the count is
+     header byte 116, a 64-byte table (tags, offsets) sits after the maps. Still version 2, inside
+     what the player already loads: an older player plays track 0.
+   - **Playing:** `hx_fmv_play(path, sub, audio)` reads the header and plays either mode;
+     `hx_fmv_info(path)` gives the mode, track counts and tags. `snes/ex_fmv` plays `fmv.hxv` in
+     either mode with the track menu (`ex_fmv2` folded into it).
+   - **Live switching, both modes:** while a clip plays, L/R change the subtitle track (192hq) and
+     Up/Down the soundtrack. The loop writes the choice to the command block (`+20` the subtitle
+     track; `+4..7` a soundtrack's file offset, then `+21` bumped); op 16 checks between records.
+     A subtitle change also rewrites the records already in the ring, so it shows in a frame or
+     two; a soundtrack change moves lane 0 to the same moment of the other track and rewrites
+     what it had buffered from ~93 ms past the mixer on, so it's heard within ~0.1 s.
+   - **`snes/fmv_demo`** (works on the cart): a black menu choosing `fmv200.hxv` or `fmv192.hxv`,
+     the controls listed below, live switching while they play.
+   - **Next:** the 200 mode playing *under* a game: `hx_fmv_start`, no release, the firmware's
+     filling as a background service, the window and unblank on two IRQs, and the vblank
+     handler's work (frame count, pads, `hx_oam`) done by the window IRQ.

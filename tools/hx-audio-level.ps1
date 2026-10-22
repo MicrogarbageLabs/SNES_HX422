@@ -54,6 +54,57 @@ function Get-HxGain($lv, [string]$kind, [double]$Target, [double]$Ceiling) {
   return @{ Gain = $g; Capped = $false; Why = "loudness" }
 }
 
+# ---- FMV soundtracks (tools\encode-fmv2l.ps1, tools\encode-hxv.ps1) ----
+
+function Invoke-HxCmd([string]$line) {      # cmd.exe, judged by its exit code
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try { & $script:HxComspec /c $line } finally { $ErrorActionPreference = $prev }
+  if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $line" }
+}
+
+# A soundtrack as raw s16le 44.1 kHz stereo, cut like the video ($cut and
+# $dur are "-ss S " / "-t T " or ""): $src "" = the video's own audio,
+# "a:N" = its audio stream N, anything else a file. Returns $false when
+# the video has no audio (only for $src "").
+function Get-HxPcm([string]$video, [string]$src, [string]$cut, [string]$dur, [string]$pcm) {
+  if ($src -eq "") {
+    $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    try { & $script:HxComspec /c "ffmpeg -hide_banner -loglevel error -y $cut-i `"$video`" $dur-vn -ar 44100 -ac 2 -f s16le `"$pcm`"" }
+    finally { $ErrorActionPreference = $prev }
+    return (Test-Path $pcm) -and (Get-Item $pcm).Length -gt 0
+  }
+  if ($src -match '^a:(\d+)$') {
+    Invoke-HxCmd "ffmpeg -hide_banner -loglevel error -y $cut-i `"$video`" $dur-map 0:a:$($Matches[1]) -vn -ar 44100 -ac 2 -f s16le `"$pcm`""
+  } else {
+    Invoke-HxCmd "ffmpeg -hide_banner -loglevel error -y $cut-i `"$src`" $dur-vn -ar 44100 -ac 2 -f s16le `"$pcm`""
+  }
+  return $true
+}
+
+# One gain for the whole soundtrack: $gain "auto" = to $loudness LUFS (as
+# the game's music), never past -1 dBTP; a number = dB; "0" = as is.
+function Set-HxPcmLevel([string]$pcm, [string]$gain, [double]$loudness, [string]$what) {
+  if ($gain -eq "0") { return }
+  $fmt = "-f s16le -ar 44100 -ac 2"
+  if ($gain -eq "auto") {
+    $lv = Get-HxLevel $pcm $fmt
+    $lv.Seconds = (Get-Item $pcm).Length / (44100 * 4)   # raw PCM has no duration to report
+    $g = Get-HxGain $lv "music" $loudness -1.0
+    $db = $g.Gain
+    $capped = if ($g.Capped) { "; capped by the peak, so it ends at $(Format-HxDb ($lv.I + $db)) LUFS" } else { "" }
+    Write-Host ("  {0}: {1} LUFS, {2} dBTP: gain {3:+0.0;-0.0} dB to {4} LUFS{5}" -f $what, (Format-HxDb $lv.I), (Format-HxDb $lv.TP), $db, $loudness, $capped)
+  } else {
+    $db = [double]$gain
+    Write-Host ("  {0}: gain {1:+0.0;-0.0} dB" -f $what, $db)
+  }
+  if ([Math]::Abs($db) -ge 0.1) {
+    $vol = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.00}', $db)
+    Invoke-HxCmd "ffmpeg -hide_banner -loglevel error -y $fmt -i `"$pcm`" -af volume=${vol}dB $fmt `"$pcm.gain`""
+    Move-Item -Force "$pcm.gain" $pcm
+  }
+}
+
 function Format-HxDb([double]$v) {
   if ([double]::IsNegativeInfinity($v)) { return "-inf" }
   return [string]::Format([Globalization.CultureInfo]::InvariantCulture, "{0:0.0}", $v)

@@ -156,8 +156,8 @@ $temps = @($srcRgb, $srcPcm)
 # ---- 1) source frames + audio ------------------------------------------------
 Write-Host "== source (240x$Height, 20 fps, 44.1 kHz stereo) =="
 Run "ffmpeg -hide_banner -loglevel error -y $cut-i `"$Video`" $dur-vf scale=240:${Height},fps=20 -f rawvideo -pix_fmt rgb24 `"$srcRgb`""
-$null = TryRun "ffmpeg -hide_banner -loglevel error -y $cut-i `"$Video`" $dur-vn -ar 44100 -ac 2 -f s16le `"$srcPcm`""
-$audio = if ((Test-Path $srcPcm) -and (Get-Item $srcPcm).Length -gt 0) { "`"$srcPcm`"" } else { Write-Host "  (no audio track: silent)"; "none" }
+. (Join-Path $here "hx-audio-level.ps1")
+$audio = if (Get-HxPcm $Video "" $cut $dur $srcPcm) { "`"$srcPcm`"" } else { Write-Host "  (no audio track: silent)"; "none" }
 
 # The soundtrack's level: films mix quiet scenes far down (Big Buck Bunny's
 # 1:00-1:30 peaks at -11.6 dBFS once 5.1 is folded to stereo), and the cart
@@ -165,28 +165,7 @@ $audio = if ((Test-Path $srcPcm) -and (Get-Item $srcPcm).Length -gt 0) { "`"$src
 # reference tools\audio-loudness.ps1 gives the game's music, so a cutscene
 # sits at the game's level; never past -1 dBTP. One gain for the whole
 # clip: its dynamics are kept and nothing clips.
-. (Join-Path $here "hx-audio-level.ps1")
-function Set-Level([string]$pcm, [string]$what) {
-  if ($Gain -eq "0") { return }
-  $pcmFmt = "-f s16le -ar 44100 -ac 2"
-  if ($Gain -eq "auto") {
-    $lv = Get-HxLevel $pcm $pcmFmt
-    $lv.Seconds = (Get-Item $pcm).Length / (44100 * 4)   # raw PCM has no duration to report
-    $g = Get-HxGain $lv "music" $Loudness -1.0
-    $db = $g.Gain
-    $capped = if ($g.Capped) { "; capped by the peak, so it ends at $(Format-HxDb ($lv.I + $db)) LUFS" } else { "" }
-    Write-Host ("  {0}: {1} LUFS, {2} dBTP: gain {3:+0.0;-0.0} dB to {4} LUFS{5}" -f $what, (Format-HxDb $lv.I), (Format-HxDb $lv.TP), $db, $Loudness, $capped)
-  } else {
-    $db = [double]$Gain
-    Write-Host ("  {0}: gain {1:+0.0;-0.0} dB" -f $what, $db)
-  }
-  if ([Math]::Abs($db) -ge 0.1) {
-    $gained = "$pcm.gain"
-    Run "ffmpeg -hide_banner -loglevel error -y $pcmFmt -i `"$pcm`" -af volume=$([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.00}', $db))dB $pcmFmt `"$gained`""
-    Move-Item -Force $gained $pcm
-  }
-}
-if ($audio -ne "none") { Set-Level $srcPcm "audio track 0" }
+if ($audio -ne "none") { Set-HxPcmLevel $srcPcm $Gain $Loudness "audio track 0" }
 
 # ---- 1a) language soundtracks: each cut like the video, each to -Loudness ------
 $audArgs = ""
@@ -194,12 +173,8 @@ for ($k = 0; $k -lt $audList.Count; $k++) {
   $src = $audList[$k]
   $pcm = "$stem.aud$($k + 1).pcm"
   $temps += $pcm
-  if ($src -match '^a:(\d+)$') {
-    Run "ffmpeg -hide_banner -loglevel error -y $cut-i `"$Video`" $dur-map 0:a:$($Matches[1]) -vn -ar 44100 -ac 2 -f s16le `"$pcm`""
-  } else {
-    Run "ffmpeg -hide_banner -loglevel error -y $cut-i `"$src`" $dur-vn -ar 44100 -ac 2 -f s16le `"$pcm`""
-  }
-  Set-Level $pcm "audio track $($k + 1)"
+  $null = Get-HxPcm $Video $src $cut $dur $pcm
+  Set-HxPcmLevel $pcm $Gain $Loudness "audio track $($k + 1)"
   $audArgs += " --audio `"$pcm`""
 }
 if ($AudioLang -ne "") { $audArgs += " --audiolang $AudioLang" }

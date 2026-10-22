@@ -77,6 +77,10 @@
 .DEFINE F2_HE         40                 ; an H early in the line
 .DEFINE F2_SCRATCH    $7FA0              ; VRAM: BG2 tiles 506-511, never shown
 .DEFINE F2_K_START    $1000
+.DEFINE F2_K_UP       $0800
+.DEFINE F2_K_DOWN     $0400
+.DEFINE F2_K_L        $0020
+.DEFINE F2_K_R        $0010
 .DEFINE F2_TM_OFF     $01                ; BG1
 .DEFINE F2_TM_ON      $03                ; BG1 + BG2 (the subtitle band)
 .DEFINE F2_TS         $04                ; BG3, added to BG1
@@ -99,6 +103,11 @@ hx_fv2_rl      dsw 24                    ;   bytes
 hx_fv2_sv      dsw 4                     ; [pass*2 + parity] siphon VRAM word (S0, S1)
 hx_fv2_flip    dsw 2                     ; [parity] BG12NBA low, BG34NBA high
 hx_fv2_tmon    dsw 1                     ; TM on the subtitle band: $03 (BG1 + BG2), $01 = subtitles off
+hx_fv2_sub     dsw 1                     ; the subtitle track playing ($FF off): set by C, L/R change it
+hx_fv2_nsub    dsw 1                     ; subtitle tracks in the file
+hx_fv2_aud     dsw 1                     ; the soundtrack playing: set by C, Up/Down change it
+hx_fv2_naud    dsw 1                     ; soundtracks in the file
+hx_fv2_aoff    dsb 32                    ; [track] its file offset (u32)
 ; ---- results ----
 hx_fv2_shown   dsw 1                     ; frames flipped
 hx_fv2_skipped dsw 1                     ; records skipped to catch up
@@ -869,12 +878,96 @@ f2_hk_pad:
         eor #$FFFF
         stx.w f2_pad
         and.w f2_pad                     ; newly pressed
+        sta.w f2_cnt                     ; (free outside the window)
         and #F2_K_START
         beq +
         lda #1
         sta.w hx_fv2_quit
         brl f2_end
 +
+        ; ---- L / R: the subtitle track, 0 .. n-1 then off, on the fly ----
+        lda.w f2_cnt
+        and #F2_K_R
+        beq f2_pad_nor
+        lda.w hx_fv2_sub
+        cmp #$00FF
+        bne +
+        lda #0                           ; off -> track 0
+        bra f2_sub_set
++       inc a
+        cmp.w hx_fv2_nsub
+        bcc f2_sub_set
+        lda #$00FF                       ; past the last -> off
+        bra f2_sub_set
+f2_pad_nor:
+        lda.w f2_cnt
+        and #F2_K_L
+        beq f2_pad_aud
+        lda.w hx_fv2_sub
+        cmp #$00FF
+        bne +
+        lda.w hx_fv2_nsub                ; off -> the last
+        dec a
+        bra f2_sub_set
++       cmp #0
+        bne +
+        lda #$00FF                       ; track 0 -> off
+        bra f2_sub_set
++       dec a
+f2_sub_set:
+        sta.w hx_fv2_sub
+        sep #$20
+.accu 8
+        sta.w $2B14                      ; the ARM swaps the ring's subtitles to it
+        rep #$20
+.accu 16
+        cmp #$00FF
+        beq +
+        lda #F2_TM_ON
+        bra ++
++       lda #F2_TM_OFF                   ; off: BG2 never on
+++      sta.w hx_fv2_tmon
+        ora #(F2_TS << 8)
+        sta.w f2_tmon                    ; channel 6's TM bytes
+        sta.w f2_tmon+2
+        ; ---- Up / Down: the soundtrack, on the fly ----
+f2_pad_aud:
+        lda.w hx_fv2_naud
+        cmp #2
+        bcc f2_pad_done
+        lda.w f2_cnt
+        and #F2_K_UP
+        beq +
+        lda.w hx_fv2_aud
+        inc a
+        cmp.w hx_fv2_naud
+        bcc f2_aud_set
+        lda #0
+        bra f2_aud_set
++       lda.w f2_cnt
+        and #F2_K_DOWN
+        beq f2_pad_done
+        lda.w hx_fv2_aud
+        bne +
+        lda.w hx_fv2_naud
++       dec a
+f2_aud_set:
+        sta.w hx_fv2_aud
+        asl a
+        asl a
+        tax
+        lda.w hx_fv2_aoff,x              ; its file offset -> +4..7
+        sta.w $2B04
+        lda.w hx_fv2_aoff+2,x
+        sta.w $2B06
+        sep #$20
+.accu 8
+        lda.w $2B15
+        inc a
+        sta.w $2B15                      ; +21 bumped: the ARM moves the soundtrack
+        rep #$20
+.accu 16
+f2_pad_done:
         ; ---- the subtitle band's TM writes ----
         sep #$20
 .accu 8

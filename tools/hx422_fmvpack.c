@@ -14,6 +14,9 @@
  *    "fmt "   PCM, the clip's rate, 2 channels, 16 bits
  *    "hxfv"   the video (below)
  *    "data"   the soundtrack, as one contiguous stream
+ *    "hxa1".. more soundtracks (--audio: languages, full mixes, the same
+ *             format and length), up to "hxa7"; the header's table says
+ *             where each starts
  *
  *  The firmware's stream open (WAVINFO/SOPEN) walks the chunks and skips
  *  "hxfv", so the soundtrack plays from this file through a lean-audio
@@ -59,6 +62,8 @@
  *    +0    header, 128 B (struct below), little-endian
  *    +128  even map, 2048 B (32x32 entries, complete)
  *    +2176 odd map, 2048 B
+ *    +4224 the soundtrack table, 64 B: 8 language tags of 4 B (NUL-padded),
+ *          then 8 u32 file offsets (header +116 says how many are used)
  *    pad to a sector boundary in the FILE, then the records
  *
  *  All offsets in the header are absolute file offsets. Records are sector
@@ -70,7 +75,7 @@
  *  overwritten early). Nothing is written unless every frame checks.
  *
  *  Build: gcc -std=c11 -Wall -O2 tools/hx422_fmvpack.c -o build/hx422_fmvpack.exe
- *  Usage: hx422_fmvpack <in.fmv> <out.hxv>
+ *  Usage: hx422_fmvpack <in.fmv> <out.hxv> [--audio lang.pcm]... [--audiolang eng,jpn,...]
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -284,8 +289,34 @@ static int self_check(const uint8_t *maps /* even, odd */, const uint8_t *recs) 
 /* ---- output ---- */
 static void wr(FILE *f, const void *b, size_t n) { if (fwrite(b, 1, n, f) != n) die("write failed"); }
 
+#define MAXTRACKS 8                     /* soundtracks (languages), at most */
+
+/* "eng,jpn" -> up to 8 tags of at most 4 bytes, NUL-padded */
+static unsigned tags(const char *s, char out[MAXTRACKS][4]) {
+    unsigned n = 0;
+    while (s && *s && n < MAXTRACKS) {
+        unsigned k = 0;
+        while (*s && *s != ',') { if (k < 4) out[n][k++] = *s; s++; }
+        n++;
+        if (*s == ',') s++;
+    }
+    return n;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 3) { fprintf(stderr, "usage: hx422_fmvpack <in.fmv> <out.hxv>\n"); return 2; }
+    const char *audlang = NULL, *audp[MAXTRACKS] = { NULL };
+    unsigned naud = 1;                     /* track 0 is the clip's own soundtrack */
+    if (argc < 3) {
+        fprintf(stderr, "usage: hx422_fmvpack <in.fmv> <out.hxv> [--audio lang.pcm]... [--audiolang eng,jpn,...]\n");
+        return 2;
+    }
+    for (int i = 3; i < argc; i++) {
+        if (!strcmp(argv[i], "--audiolang") && i + 1 < argc) audlang = argv[++i];
+        else if (!strcmp(argv[i], "--audio") && i + 1 < argc) {
+            if (naud == MAXTRACKS) die("at most 8 soundtracks");
+            audp[naud++] = argv[++i];
+        } else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
+    }
     load(argv[1]);
 
     uint8_t maps[4096];
@@ -296,16 +327,41 @@ int main(int argc, char **argv) {
     for (uint32_t n = 0; n < nframes; n++) build_record(n, recs + (size_t)n * REC_BYTES);
     if (!self_check(maps, recs)) die("self-check FAILED: nothing written");
 
-    /* layout */
+    /* the language soundtracks: raw s16le stereo, the same length as track 0 */
+    const uint32_t alen = nframes * abytes;
+    uint8_t *aud[MAXTRACKS] = { audio };
+    char audtag[MAXTRACKS][4] = {{0}};
+    if (tags(audlang, audtag) > naud) die("--audiolang names more tracks than there are");
+    for (unsigned k = 1; k < naud; k++) {
+        FILE *f = fopen(audp[k], "rb");
+        if (!f) { perror(audp[k]); return 1; }
+        aud[k] = calloc(alen, 1);
+        if (!aud[k]) die("out of memory");
+        size_t got = fread(aud[k], 1, alen, f);
+        fclose(f);
+        if (got < alen) fprintf(stderr, "  audio track %u is %.2f s short: padded with silence\n", k,
+                                (double)(alen - got) / (rate * 4.0));
+    }
+
+    /* layout. After the two maps, the soundtrack table (64 B): 8 language
+     * tags of 4 B, then 8 file offsets; inside the 4,352 B players load,
+     * and the records still start at the same sector. */
     const uint32_t fmt_off = 12, hxfv_off = fmt_off + 8 + 16;     /* 36 */
     const uint32_t hdr_off = hxfv_off + 8;                       /* 44 */
     const uint32_t maps_off = hdr_off + 128;
-    const uint32_t rec_off = (maps_off + 4096 + SECTOR - 1) / SECTOR * SECTOR;
+    const uint32_t tbl_off = maps_off + 4096;
+    const uint32_t rec_off = (tbl_off + 64 + SECTOR - 1) / SECTOR * SECTOR;
     uint32_t hxfv_len = rec_off + nframes * REC_BYTES - hdr_off;
     hxfv_len += hxfv_len & 1;                                    /* word-pad (it's even anyway) */
     const uint32_t data_off = hdr_off + hxfv_len;                /* "data" chunk header */
-    const uint32_t alen = nframes * abytes;
-    const uint32_t riff_len = data_off + 8 + alen + (alen & 1) - 8;
+    uint32_t aoff[MAXTRACKS];              /* each soundtrack's first byte, in the file */
+    for (unsigned k = 0; k < naud; k++) aoff[k] = data_off + 8 + k * (8 + alen + (alen & 1));
+    uint8_t tbl[64]; memset(tbl, 0, sizeof tbl);
+    for (unsigned k = 0; k < MAXTRACKS; k++) {
+        memcpy(tbl + k * 4, audtag[k], 4);
+        put32(tbl + 32 + k * 4, k < naud ? aoff[k] : 0);
+    }
+    const uint32_t riff_len = data_off + naud * (8 + alen + (alen & 1)) - 8;
 
     uint8_t hd[128]; memset(hd, 0, sizeof hd);
     memcpy(hd, "HXFV", 4);
@@ -342,6 +398,11 @@ int main(int argc, char **argv) {
         e[9] = (uint8_t)(base_of(p) >> 12);         /* BG12NBA, BG1 nibble: 4K-word units */
     }
     put16(hd + 112, HOFS); put16(hd + 114, VOFS);
+    /* +116: soundtracks (languages, full mixes; 0 in files from before them
+     * means 1), their table at +118. Still version 2: a player that knows
+     * nothing of them plays track 0, the "data" chunk, as always. */
+    hd[116] = (uint8_t)naud;
+    put32(hd + 118, tbl_off);
 
     FILE *o = fopen(argv[2], "wb");
     if (!o) { perror(argv[2]); return 1; }
@@ -353,19 +414,25 @@ int main(int argc, char **argv) {
     memcpy(b, "hxfv", 4); put32(b + 4, hxfv_len); wr(o, b, 8);
     wr(o, hd, 128);
     wr(o, maps, 4096);
+    wr(o, tbl, sizeof tbl);
     { static const uint8_t z[SECTOR] = {0}; long at = ftell(o); wr(o, z, rec_off - (uint32_t)at); }
     wr(o, recs, (size_t)nframes * REC_BYTES);
     { long at = ftell(o); if ((uint32_t)at != data_off) { static const uint8_t z[2] = {0}; wr(o, z, data_off - (uint32_t)at); } }
-    memcpy(b, "data", 4); put32(b + 4, alen); wr(o, b, 8);
-    wr(o, audio, alen);
-    if (alen & 1) wr(o, "", 1);
+    for (unsigned k = 0; k < naud; k++) {  /* "data", then "hxa1".."hxa7" */
+        char id[5] = "data";
+        if (k) { id[0] = 'h'; id[1] = 'x'; id[2] = 'a'; id[3] = (char)('0' + k); }
+        memcpy(b, id, 4); put32(b + 4, alen); wr(o, b, 8);
+        wr(o, aud[k], alen);
+        if (alen & 1) wr(o, "", 1);
+    }
     fclose(o);
 
     printf("hx422_fmvpack: %u frames (%.2f s), self-check OK\n", nframes, (double)nframes / FPS);
     printf("  video  %u B/frame (51 sectors, 3 copier parts) at file %u; %u KB/s at %d fps\n",
            REC_BYTES, rec_off, REC_BYTES * FPS / 1024, FPS);
-    printf("  audio  %u Hz stereo s16, %u frames per video frame, data at file %u\n",
-           rate, rate / FPS, data_off + 8);
+    printf("  audio  %u Hz stereo s16, %u frames per video frame, %u track%s, data at file %u\n",
+           rate, rate / FPS, naud, naud == 1 ? "" : "s", data_off + 8);
+    for (unsigned k = 0; k < naud; k++) printf("  audio track %u: %.4s at file %u\n", k, audtag[k][0] ? audtag[k] : "-", aoff[k]);
     printf("  vblank DMA bytes: %u / %u / %u (+ OAM in the player)\n", THIRD * 32 + ROWS_V0 * 32,
            THIRD * 32 + ROWS_V1 * 32, THIRD * 32 + ROWS_V2 * 32 + 256);
     return 0;
