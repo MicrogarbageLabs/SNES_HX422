@@ -113,7 +113,7 @@ try {
     $lib = "snes\hxaudio"
     $cfiles = @(@{ c = "$src\main.c"; name = "main"; hdr = $src })
     if ($Project -like "ex_*" -or $Project -like "a?_*" -or $Project -eq "game_skeleton" -or $Project -eq "fs2_engine" -or $Project -eq "fmv_demo" -or $Project -eq "fmv_game") {
-        foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_fmv", "hx_fmv2")) {
+        foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_frame", "hx_fmv", "hx_fmv2")) {
             $cfiles += @{ c = "$lib\$l.c"; name = $l; hdr = "$lib\asmhdr" }
         }
     }

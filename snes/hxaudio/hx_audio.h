@@ -5,6 +5,7 @@
  *    hx_bank.h    the second bus's layout and its SFX bank (the arena)
  *    hx_sfx.h     sound effects, voices, pitch, volume and pan
  *    hx_stream.h  music (head + ring) and voice lines (from any frame)
+ *    hx_frame.h   the frame calls, the data region's loads and copies, collision
  *
  *  Needs core rev 0.30+ and firmware 20261010105227+ (voice lines from a
  *  frame). Call hx_audio_init once, after hx_apu_init: the console keeps
@@ -16,6 +17,7 @@
 #define HX_AUDIO_H
 
 #include "hx_stream.h"
+#include "hx_frame.h"
 
 u16 hx_audio_init(void);        /* HX_OK, or HX_ST_CORE on the wrong core */
 

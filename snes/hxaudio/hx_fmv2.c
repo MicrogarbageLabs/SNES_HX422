@@ -258,7 +258,7 @@ u16 hx_fmv2_prep(const char *path, u16 sub, u16 audio) {
      * music stops, and the bank's sounds are gone */
     hx_line_stop();
     hx_keyoff(0xFFFC);
-    hx_bank_reset();
+    hx_data_reset();                     /* and the copies still queued into it */
 
     /* the soundtrack: the same file's data chunk (or a language's), through
      * the music lane */

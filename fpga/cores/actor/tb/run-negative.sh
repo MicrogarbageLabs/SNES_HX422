@@ -130,6 +130,7 @@ mutant $S "row stride ignored"                 's/fa   <= fbase + {9.d0, {4.d0, 
 mutant $S "box-only rows empty"                's/if (fbox) frow <= ~64.d0;//'
 mutant $S "contact list capped at 255"         's/if (listed\[8\]) begin/if (listed == 9'"'"'d255) begin/'
 mutant $S "touched bytes not cleared"          's/if (cc < 10.d128) begin res_we <= 1.b1;/if (1'"'"'b0) begin res_we <= 1'"'"'b1;/'
+mutant $A "no-collision option ignored"        's/ \& (tcm != 8.d0) \& ~opts_l\[2\];/ \& (tcm != 8'"'"'d0);/'
 mutant $S "pair bits not cleared"              's/ht_we <= 1.b1; ht_wa <= cc;/ht_we <= 1'"'"'b0; ht_wa <= cc;/'
 # Not here: flipping RESULTS READY on the clock the last header byte is
 # written rather than the clock after. Equivalent: that byte is reserved and

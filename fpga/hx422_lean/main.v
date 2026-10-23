@@ -103,7 +103,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd38;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd39;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -123,6 +123,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd38;   // 0.9 cycle stealing (failed on har
                                             // 0.36 FMV stream port: Bus-2 ring -> 2 KB FIFO, port $33:6000, regs $3C40
                                             // 0.37 the staging copier removed (18 M9K): both FMV modes use the port
                                             // 0.38 the mover: PSRAM -> Bus 2 straight through, regs $3C10 (no M9K)
+                                            // 0.39 actor engine option bit 2: no collision (GO only draws)
 
 wire CLK2;
 wire DCM_RST = 1'b0;

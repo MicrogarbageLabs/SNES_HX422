@@ -1,7 +1,8 @@
 # Cart SRAM for collision and audio; PSRAM sound effects; the frame routine
 
-Status: **design, agreed with John 2026-10-22. Nothing here is built yet.** It comes before the
-metatile fetcher.
+Status: **design, agreed with John 2026-10-22; the frame reshaped into three calls 2026-10-23.**
+Step 1 (the mover) is built and cart-passed (core rev 0.38); step 2 (the frame calls and the data
+region) is built and cart-passed (core rev 0.39). It comes before the metatile fetcher.
 
 ## The idea
 
@@ -19,33 +20,42 @@ The change:
 - **Sound effects live in PSRAM,** loaded once, as many as the game wants, **each with a short
   head in the SRAM** (John, 2026-10-22), so a play starts at once: the mixer plays the head while
   the feeder brings the rest from PSRAM into the voice's SRAM ring a frame at a time.
-- **A short release once a frame, when something needs it.** PSRAM is only the FPGA's while the
-  65816 is off it. A fixed WRAM routine runs for those few hundred microseconds: it starts the
-  mover, reads the pads, sends the frame's queued SPC700 commands, waits for the mover, and returns
-  to the main loop.
+- **A short release at the start of each frame, when something needs it.** PSRAM is only the
+  FPGA's while the 65816 is off it, so everything that reads PSRAM goes there together: the
+  mover's audio refills and copies, and later the metatile fetcher (it reads the PSRAM metatile
+  map). Under 1 ms of the logic's time.
 
 ## The frame
 
+Three calls, with options (John, 2026-10-23). The actors are moved to their new places at the end
+of a frame; everything the next frame's logic reads (collision results, fetched metatiles)
+describes those locked-in places.
+
 ```
- vblank      NMI: OAM from the actor engine (or hx_oam), the frame count, the pads latch
- hx_frame()  the release, ~200-300 us: WRAM routine
-               - starts the mover: the SFX voices' refills, then queued loads
-               - reads the pads, sends the APU command queue to $2140-$2143
-               - waits for the mover, returns to PSRAM
- logic       the game's frame; it reads last frame's collision results
- GO          hx_actor_go(): the engine copies the table, draws OAM, then collides
-             (0.4-13 ms, alongside the game and through the next NMI)
+ vblank            NMI: OAM from the actor engine (or hx_oam), the frame count, the pads
+ hx_frame_begin()  the PSRAM work, in one short release (only if there is some):
+                     - the mover: the SFX voices' refills (step 3), then queued copies,
+                       up to the frame's budget (4 KB by default, ~310 us)
+                     - the metatile fetcher, if on (later): the tiles under the actors
+                   then the APU ports, and last frame's collision results latched
+ logic             the game's frame: reads the results, moves the actors
+ hx_frame_end()    GO, asynchronous: the engine copies the table, sorts, draws OAM,
+                   then collides if collision is on (0.4-13 ms, through the vblank wait
+                   and the NMI); the results are for the next frame's logic
  hx_wait_vblank()
 ```
 
-- **Collision needs no release.** The actor engine reads only the SRAM, so it runs alongside the
-  game from GO, as it does now; its results arrive a frame later. *Enabling collision* is a new
-  options bit (`$3C21` bit 2: skip the sweep, so GO only draws OAM; today GO always does both),
-  and per actor it's already there: an actor whose collide byte (slot byte 9) is 0 pairs with
-  nothing. The release is for PSRAM traffic only: SFX refills and loads.
-- **No PSRAM voices and no queued load: no release.** `hx_frame()` then only reads the pads and
-  flushes the APU queue, from PSRAM, with no release. A game that doesn't use PSRAM SFX pays
-  nothing.
+- **Collision runs at the end, needs no release,** and is optional. The actor engine reads only
+  the SRAM, so it runs alongside the vblank wait. `hx_collide(0)` sets `$3C21` bit 2 (core rev
+  0.39): every collide byte is read as 0, GO only draws, and the results still come, with no
+  contacts. Per actor it's already there: a collide byte (slot byte 9) of 0 pairs with nothing.
+- **`hx_frame_begin` returns `HX_FB_RESULTS`** when the last GO's collision finished and its
+  results are now latched in `HX_AE_RES`. A collide still running (many actors) leaves the last
+  latched results in place and the bit clear, so the logic never reads half-written results.
+- **`hx_frame_end` waits for the engine to be idle,** since GO is ignored while busy. It comes
+  just before the vblank wait, so the wait costs nothing unless the collide overran a frame.
+- **No PSRAM work: no release.** `hx_frame_begin` then only writes the APU ports and latches the
+  results. A game that doesn't use PSRAM SFX or copies pays nothing.
 - **A lag frame** (logic over budget) skips one release: the SFX rings hold several frames for that
   (below). Two in a row may underrun a voice, which the mixer counts and plays as silence.
 
@@ -137,20 +147,23 @@ keeps a WAV's codec; a `-Kind sfx` option to convert to IMA ADPCM would make it 
 
 ```c
 /* ---- the frame ---- */
-void hx_frame(void);              /* the release (if needed), pads, APU queue; call once a frame */
-void hx_apu_cmd(u8 port, u8 val); /* queued, sent by hx_frame: SPC700 sound triggers */
+u16  hx_frame_begin(void);        /* the PSRAM work, APU ports, results latch: HX_FB_RESULTS / PENDING / STUCK */
+void hx_frame_end(void);          /* GO: sort, OAM, then collide (if on); asynchronous */
+void hx_frame_budget(u16 bytes);  /* copy bytes per hx_frame_begin; 0 = 4 KB */
+void hx_apu_cmd(u16 port, u16 val);   /* the latest value per port, written by hx_frame_begin */
 
 /* ---- the data region: the 65816 places everything ---- */
 #define HX_DATA_BASE  0x39000UL                             /* the region the game manages */
 #define HX_DATA_END   0x80000UL                             /* (exclusive): the rings sit below */
-u16  hx_data_load(const char *path, u32 offset, u16 len, u32 sram_dst);  /* SD file -> SRAM now */
-void hx_data_copy(u32 psram_src, u32 sram_dst, u16 len);    /* PSRAM -> SRAM at the next hx_frame */
+u16  hx_data_load(const char *path, u32 offset, u32 len, u32 sram_dst);  /* SD file -> SRAM now (LOAD2) */
+u16  hx_data_copy(u32 psram_src, u32 sram_dst, u16 len);    /* queued (8 deep) for hx_frame_begin; 0 = full */
 u16  hx_data_pending(void);                                 /* copies not done yet */
-u32  hx_data_alloc(u16 len);                                /* optional: the stack, as hx_bank_* today */
-void hx_data_mark(void), hx_data_release(void), hx_data_reset(void);
+void hx_data_flush(void);                                   /* all of them now: a level load */
+u32  hx_data_alloc(u16 len);                                /* optional: the stack (hx_bank_*), 0 = full */
+u32  hx_data_mark(void); void hx_data_release(u32 mark); void hx_data_reset(void);
 
 /* ---- collision ---- */
-void hx_actor_mask(u16 actor, u32 frame);   /* an actor's frame descriptor (bytes 4-6 of its slot) */
+#define hx_actor_mask(actor, frame) ...    /* an actor's frame descriptor (bytes 4-6 of its slot) */
 void hx_collide(u16 on);                    /* off: GO draws OAM only ($3C21 bit 2, new) */
 
 /* ---- sound effects from PSRAM ---- */
@@ -163,8 +176,8 @@ u16  hx_psfx_play(const hx_psfx *s, u16 gain, s16 pan);    /* a free PSRAM voice
 void hx_psfx_stop(u16 voice);
 ```
 
-- `hx_data_copy` queues: the copy happens in the next `hx_frame()`'s release, after the SFX
-  refills, as far as the time allows; bigger copies take several frames, or a longer release when
+- `hx_data_copy` queues: the copy happens in the next `hx_frame_begin()`'s release, after the SFX
+  refills, up to the frame's budget; bigger copies take several frames, or one longer release when
   the game asks (`hx_data_flush()`, for a level load).
 - **The 65816 manages the arenas** (John, 2026-10-22): every load takes the destination the game
   chose, and nothing in the runtime allocates on its own. The stack allocator stays as an optional
@@ -188,9 +201,9 @@ void hx_psfx_stop(u16 voice);
 
 | Part | Change |
 |---|---|
-| FPGA | the mover + feeder (new, `$3C10`); the mixer's per-voice guard on W7; the actor engine's skip-the-sweep option bit; core rev 0.38 |
+| FPGA | the mover (rev 0.38) + feeder (`$3C10`); the mixer's per-voice guard on W7; the actor engine's no-collision option bit (rev 0.39) |
 | `mix_ref.c` | the per-voice guard, first; the mixer stays bit-exact to it |
-| Runtime | `hx_frame` and its WRAM routine, the APU queue, `hx_data_*`, `hx_psfx_*`, `hx_actor_mask` / `hx_collide`; `hx_bank_*` becomes the data region's allocator |
+| Runtime | `hx_frame_begin` / `hx_frame_end`, the APU ports, `hx_data_*`, `hx_psfx_*`, `hx_actor_mask` / `hx_collide`; `hx_bank_*` becomes the data region's allocator |
 | Firmware | none: SD -> SRAM is LOAD2 (op 9), SD -> PSRAM is LOAD (op 2) |
 | FMV | the players also stop the PSRAM voices; games reload masks after a clip |
 
@@ -199,13 +212,15 @@ void hx_psfx_stop(u16 voice);
 1. **The mover, by itself (DONE, rev 0.38, cart-passed 2026-10-23):** RTL, bench and mutants; a test ROM that copies known PSRAM blocks into
    the SRAM in a short release, checks them (the SRAM checksum engine, op 15) and **measures the
    rate** on the cart. That number sizes everything else.
-2. **`hx_frame` and the data region:** the WRAM routine, the APU queue, `hx_data_*`; masks loaded
-   from PSRAM and from SD into the data region, actors pointed at them (`a3_collide` reworked as the
-   example).
+2. **The frame calls and the data region (DONE, core rev 0.39, cart-passed 2026-10-23):** `hx_frame_begin` /
+   `hx_frame_end` (`hxaudio/hx_frame.c`), the APU ports, `hx_data_*`, `hx_collide`,
+   `hx_actor_mask`; the SFX bank's stack now starts at `$39000`, the data region. `a3_collide`
+   is the example: one copy of its masks loaded from SD, one copied from PSRAM by the mover over
+   several frames, both summed on the FPGA, START switches between them, Y turns collision off.
 3. **The feeder and PSRAM SFX:** the per-voice guard in `mix_ref.c` and `hx_mix.v`, the feeder
    table, `hx_psfx_*`; an example with 12 ADPCM voices firing under load, and lag frames forced to
    show the slack.
-4. **The FMV players** stop the PSRAM voices; docs; `game_skeleton` uses `hx_frame`.
+4. **The FMV players** stop the PSRAM voices; docs; `game_skeleton` uses the frame calls.
 
 ## Open, with the defaults chosen
 

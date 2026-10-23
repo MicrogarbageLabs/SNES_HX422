@@ -14,6 +14,14 @@
  *    SELECT    2x2 cells (HX_AE_OPT_COARSE): contacts snap to even pixels
  *    X         hide the player: not drawn, still collides
  *    B held    player mask 0: collides with nothing
+ *    START     switch the actors to the other copy of the masks
+ *    Y         collision off / on (hx_collide; core rev 0.39)
+ *
+ *  The masks live in the data region twice (docs/sram-collision-sfx.md,
+ *  step 2): set A loaded straight from the card (hx_data_load), set B
+ *  copied from the PSRAM copy by the mover (hx_data_copy), 256 bytes a
+ *  frame so it takes several frames. The two are summed on the FPGA and
+ *  must match. The frame is hx_frame_begin / logic / hx_frame_end.
  *
  *  The top row: ring (a hole: inside it is no contact), diagonal bar
  *  (its box overlaps a lot more than the bar), box-only square. The
@@ -21,7 +29,7 @@
  *  enemies, and enemies don't collide with enemies); a dot; a grey ring
  *  with mask 0, which nothing ever hits.
  *
- *  Needs core rev 0.34+ and a3frames.bin on the card (build-rom.ps1).
+ *  Needs core rev 0.39+ and a3frames.bin on the card (build-rom.ps1).
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -29,6 +37,7 @@
 #include "hx422.h"
 #include "hx_audio.h"
 #include "build_id.h"
+#include "b2sum.h"
 
 #define REG_OBSEL   (*(volatile u8 *)0x002101)
 #define REG_VMAIN   (*(volatile u8 *)0x002115)
@@ -39,7 +48,9 @@
 #define REG_TM      (*(volatile u8 *)0x00212C)
 
 #define K_B      0x8000
+#define K_Y      0x4000
 #define K_SELECT 0x2000
+#define K_START  0x1000
 #define K_UP     0x0800
 #define K_DOWN   0x0400
 #define K_LEFT   0x0200
@@ -83,6 +94,9 @@ u8 touched[N_ACT];
 u16 ca[N_CUR], cb[N_CUR];
 s16 cx[N_CUR], cy[N_CUR];
 u32 frame_at, fa;
+u32 set_a, set_b;                       /* the two copies in the data region */
+u16 use_b, b_done, b_frames, collide, sums_ok, fb;
+u16 sa1, sa2, sb1, sb2;
 u16 g_off, g_size, g_st, g_box;         /* the frame being drawn */
 
 /* ---- sprite graphics, from the masks in PSRAM ---- */
@@ -167,8 +181,7 @@ static void sprites_setup(void) {
 /* actor k shows shape s: frame, tile, size */
 static void set_shape(u16 a, u16 s) {
     fa = frame_at + (coarse ? coff[s] : poff[s]);
-    hx_act[a].frame = (u16)fa;
-    hx_act[a].frame_hi = (u8)(fa >> 16);
+    hx_actor_mask(a, fa);
     hx_act[a].tile = sh_tile[s];
     hx_act[a].size = (sh_size[s] == 32) ? 1 : 0;
 }
@@ -197,9 +210,8 @@ static void actors_setup(void) {
     shapes_write();
 }
 
-/* last frame's results */
+/* last frame's results, latched by hx_frame_begin */
 static void results_read(void) {
-    HX_AE_CMD = HX_AE_LATCH_RES;
     rframe = HX_AE_RES[0] | (HX_AE_RES[1] << 8);
     ncont = HX_AE_RES[2] | (HX_AE_RES[3] << 8);
     stat = HX_AE_RES[4];
@@ -226,7 +238,31 @@ static void table_write(void) {
         hx_act[CUR0 + k].y = cy[k];
         hx_act[CUR0 + k].flags = HX_AE_F_ACTIVE | 3;   /* in front of everything */
     }
-    HX_AE_OPTS = coarse ? HX_AE_OPT_COARSE : 0;
+    /* the coarse bit only: hx_collide owns the no-collision bit */
+    HX_AE_OPTS = (HX_AE_OPTS & ~HX_AE_OPT_COARSE) | (coarse ? HX_AE_OPT_COARSE : 0);
+}
+
+/* both copies summed on the FPGA: they must hold the same bytes */
+static void sums_check(void) {
+    b2_sum(set_a, A3_LEN);
+    sa1 = b2_s1; sa2 = b2_s2;
+    b2_sum(set_b, A3_LEN);
+    sb1 = b2_s1; sb2 = b2_s2;
+    sums_ok = (sa1 == sb1 && sa2 == sb2);
+}
+
+static void data_line(void) {
+    tm_print(1, 12, use_b ? "SET B" : "SET A");
+    tm_print(7, 12, "COPY");
+    if (b_done) { tm_dec2(12, 12, b_frames > 99 ? 99 : b_frames); tm_print(15, 12, "FR"); }
+    else tm_print(12, 12, "...  ");
+    tm_print(18, 12, "COLLIDE");
+    tm_print(26, 12, collide ? "ON " : "OFF");
+    if (b_done) {
+        tm_print(1, 13, sums_ok ? "SUMS OK  " : "SUMS BAD ");
+        tm_hex16(10, 13, sa1); tm_hex16(15, 13, sa2);
+        tm_hex16(20, 13, sb1); tm_hex16(25, 13, sb2);
+    }
 }
 
 static void shape_name(void) {
@@ -270,17 +306,20 @@ int main(void) {
     tm_print(1, 1, "A3 COLLIDE");
     tm_print(22, 1, HX_BUILD);
 
-    if (!hx_sig_ok || hx_core_rev < 34) {
+    if (!hx_sig_ok || hx_core_rev < 39) {
         tm_screen_on();
-        tm_print(1, 3, "NEEDS CORE REV 0.34+   REV");
+        tm_print(1, 3, "NEEDS CORE REV 0.39+   REV");
         tm_hex8(28, 3, hx_core_rev);
         halt();
     }
     /* the loads first, right after boot (a load late in boot has failed,
        bringup.md); then the sprites from the PSRAM copy */
     st = hx_audio_init();                               /* second-bus timing, the bank */
-    if (!st) st = hx_bank_load("a3frames.bin", 0, A3_LEN, &frame_at);
+    set_a = hx_data_alloc(A3_LEN);                      /* the game places both copies */
+    set_b = hx_data_alloc(A3_LEN);
+    if (!st) st = hx_data_load("a3frames.bin", 0, A3_LEN, set_a);
     if (!st) st = hx_asset_load("a3frames.bin", A3_PSRAM, A3_LEN);
+    frame_at = set_a;
     if (st) {
         tm_screen_on();
         tm_print(1, 3, "A3FRAMES.BIN LOAD FAILED ST");
@@ -324,13 +363,29 @@ int main(void) {
     tm_print(1, 4, "PLAYER X      Y      TOUCH");
     tm_print(1, 5, "SHAPE      COARSE    HID");
     tm_print(1, 6, "CONTACT  A  B   X    Y");
-    tm_print(1, 24, "DPAD MOVE  A FAST  LR SHAPE");
-    tm_print(1, 25, "SELECT COARSE  X HIDE  B NO MASK");
+    tm_print(1, 23, "DPAD MOVE  A FAST  LR SHAPE");
+    tm_print(1, 24, "SELECT COARSE  X HIDE  B NO MASK");
+    tm_print(1, 25, "START MASK SET  Y COLLIDE");
     tm_print(1, 26, "RED HIT  CROSS CONTACT");
+
+    /* set B: the PSRAM copy into the data region by the mover, a few
+       frames' worth at 256 bytes a frame */
+    collide = 1;
+    hx_frame_budget(256);
+    hx_data_copy(A3_PSRAM, set_b, A3_LEN);
 
     for (;;) {
         hx_wait_vblank();
-        results_read();
+        fb = hx_frame_begin();
+        if (fb & HX_FB_RESULTS) results_read();
+        if (!b_done) {
+            b_frames++;
+            if (!hx_data_pending()) {
+                b_done = 1;
+                hx_frame_budget(0);
+                sums_check();
+            }
+        }
 
         held = hx_pad_held[0];
         nw = hx_pad_new[0];
@@ -347,8 +402,17 @@ int main(void) {
         if (nw & K_R) { ps = ps < 5 ? ps + 1 : 0; shapes_write(); }
         if (nw & K_SELECT) { coarse ^= 1; shapes_write(); }
         if (nw & K_X) hidden ^= 1;
+        if ((nw & K_START) && b_done) {
+            use_b ^= 1;
+            frame_at = use_b ? set_b : set_a;
+            shapes_write();
+            sums_check();
+        }
+        if (nw & K_Y) { collide ^= 1; hx_collide(collide); }
         table_write();
-        HX_AE_CMD = HX_AE_GO;                           /* the frame's logic is done */
+        hx_frame_end();                                 /* the frame's logic is done: GO */
+        data_line();
+        if (fb & HX_FB_STUCK) tm_print(1, 14, "MOVER STUCK");
 
         tm_dec2(10, 3, ncont > 99 ? 99 : ncont);
         tm_hex8(19, 3, stat);

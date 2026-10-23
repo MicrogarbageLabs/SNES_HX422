@@ -1056,16 +1056,17 @@ objects emit, so globals started with whatever WRAM held (`$55` after power-on),
 pending, sequence and status among them. crt0 now clears all of `$7E:2000-$FFFF`. A2 still retries
 once and prints the block (rows 10-11) if a first load fails.
 
-## Running A3, the collider (lean core rev 0.34+)
+## Running A3, the collider (lean core rev 0.39+ since step 2)
 
-**Status: passed on the cart (2026-10-19): everything collides but the mask-0 ring.**
+**Status: passed on the cart (2026-10-19, rev 0.34): everything collides but the mask-0 ring.**
+**Step 2 rework passed on the cart (2026-10-23, rev 0.39): COPY 03 FR, SUMS OK; Y clears every contact and brings them back; Start flips SET A / SET B with the same collisions on both.**
 
 ```
 .\snes\build-rom.ps1 -Project a3_collide
 ```
 
 Copy `build\sd\hx422\hx422_a3.sfc` and `a3frames.bin` (700 bytes: seven shapes, each as a pixel frame
-and a 2×2-cell frame) to the same folder, with the rev 0.34+ core.
+and a 2×2-cell frame) to the same folder, with the rev 0.39+ core (`build\sd\sd2snes\fpga_hx422.bi3`).
 
 A green player (draw group 2, so always drawn above the shapes) among seven shapes. Every sprite is drawn from the mask bits the engine collides
 with: the ROM loads `a3frames.bin` onto the second bus for the engine and into PSRAM for the
@@ -1080,6 +1081,23 @@ white cross marks each of the first four contacts.
 | Select | 2×2 cells (`HX_AE_OPT_COARSE`) |
 | X | hide the player: not drawn, still collides |
 | B held | player mask 0: collides with nothing |
+| Start | the actors switch to the other copy of the masks (set A / set B) |
+| Y | collision off / on (`hx_collide`, options bit 2) |
+
+**Step 2 (docs/sram-collision-sfx.md):** the masks sit in the data region twice, both placed by
+the ROM with `hx_data_alloc`. Set A comes straight from the card (`hx_data_load`, LOAD2); set B is
+copied from the PSRAM copy by the mover (`hx_data_copy`), 256 bytes a frame. The loop is
+`hx_frame_begin` / logic / `hx_frame_end`. Row 12-13:
+
+| Shows | Pass |
+|---|---|
+| `SET A` / `SET B` | which copy the actors use; Start flips it once the copy is done |
+| `COPY 03 FR` | set B took three frames (700 bytes at 256 a frame) |
+| `COLLIDE ON` / `OFF` | Y. Off: nothing turns red, no crosses, CONTACTS 00, RES still counts up |
+| `SUMS OK` and four sums | both copies summed on the FPGA: set A's two sums equal set B's |
+| `MOVER STUCK` | only on a failure |
+
+Everything in the tables below must look the same on set B as on set A.
 
 What the golden model says for the orb (X and Y as the HUD shows them, contacts as `A B X Y`):
 

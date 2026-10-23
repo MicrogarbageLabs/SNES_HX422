@@ -196,6 +196,7 @@ void hx_ae_oam(u16 on);                /* 1: vblanks upload the engine's OAM; 0:
 #define HX_AE_RES_READY  0x08
 #define HX_AE_OPT_ONSCREEN_SLIVERS 0x01   /* options: count on-screen slivers only */
 #define HX_AE_OPT_COARSE           0x02   /* collide on 2x2-pixel cells: masks, w, h in cells */
+#define HX_AE_OPT_NO_COLLIDE       0x04   /* core rev 0.39: GO only draws (hx_collide(0)) */
 
 /* ---- hardware multiplier (core rev 0.35) ----
  *  16 x 16 -> 32, unsigned and signed at once. No start bit, no busy flag:

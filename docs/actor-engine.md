@@ -80,7 +80,7 @@ PSRAM:
 | `$32:6800-6E87` | R | the results (1,672 bytes) as at the last LATCH RESULTS (also at `$B2`) |
 | `$3C20` | W | command, any bits at once: bit 0 GO (ignored while busy), bit 1 CLEAR (idle only; wins over GO), bit 2 LATCH OAM, bit 3 LATCH RESULTS |
 | `$3C20` | R | status: bit 0 BUSY, bit 1 TAKEN, bit 2 OAM READY, bit 3 RESULTS READY. The two ready bits belong to the last GO: cleared when it's taken, set as each half finishes |
-| `$3C21` | R/W | options: bit 0 count on-screen slivers only; bit 1 collide on 2×2-pixel cells |
+| `$3C21` | R/W | options: bit 0 count on-screen slivers only; bit 1 collide on 2×2-pixel cells; bit 2 no collision (core rev 0.39: every collide byte read as 0, so GO only draws; the results still come, with no contacts) |
 | `$3C22` | R/W | OBSEL: the value the game wrote to `$2101`, so the engine knows each size in pixels |
 | `$3C24-$3C27` | R/W | camera x, y (signed, low byte first) |
 | `$3C28-$3C29` | R/W | the leave-out counter CLEAR loads |

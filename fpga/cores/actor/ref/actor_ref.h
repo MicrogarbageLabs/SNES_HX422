@@ -99,6 +99,7 @@
 /* HxAeRegs.opts */
 #define HX_AE_OPT_ONSCREEN_SLIVERS 0x01u
 #define HX_AE_OPT_COARSE           0x02u   /* collide on 2x2-pixel cells */
+#define HX_AE_OPT_NO_COLLIDE       0x04u   /* every collide byte read as 0: GO only draws */
 
 /* Results (block RAM, SNES-readable):
  *    0-1   frame number (counts runs, from 1)

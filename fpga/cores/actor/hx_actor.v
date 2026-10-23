@@ -55,7 +55,8 @@ module hx_actor (
   input      [15:0] cam_x,
   input      [15:0] cam_y,
   input       [7:0] obsel,           // what the game wrote to $2101
-  input       [7:0] opts,            // bit 0: count on-screen slivers only; bit 1: collide on 2x2 cells
+  input       [7:0] opts,            // bit 0: count on-screen slivers only; bit 1: collide on 2x2 cells;
+                                     //   bit 2: no collision (every collide byte read as 0)
   input             go,              // one clock; ignored while busy
   input             clear,           // one clock, idle only: stamps 0, frame 0,
   input      [15:0] clear_drops,     //   leave-out counter = clear_drops
@@ -160,7 +161,7 @@ reg  [6:0]  sw, sh, wc, hc;
 reg         elig;
 reg  [3:0]  sliv;
 wire        t_act = tfl[7];
-wire        t_col = tfl[7] & (tcm != 8'd0);
+wire        t_col = tfl[7] & (tcm != 8'd0) & ~opts_l[2];   // option bit 2: nobody collides
 
 // ---- the table: two byte banks so the copy reads 16-bit words --------------------------
 reg  [10:0] ca;                // copy address; word ca-1 is written as word ca is read

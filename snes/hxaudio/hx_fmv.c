@@ -212,7 +212,7 @@ static u16 prep200(const char *path, u16 audio, u16 bg) {
      * music stops, and the bank's sounds are gone */
     hx_line_stop();
     hx_keyoff(0xFFFC);
-    hx_bank_reset();
+    hx_data_reset();                     /* and the copies still queued into it */
 
     /* the soundtrack: the same file's data chunk, or a language's (a track
      * past the last plays the last), through the music lane */

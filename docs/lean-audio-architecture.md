@@ -442,6 +442,12 @@ M9K: core 10,376 LE, 33 M9K, slack +0.14 ns. Step 1 of
 [sram-collision-sfx.md](sram-collision-sfx.md); cart test MV1 in `bringup.md`: 13.17 MB/s under
 the mixer's heaviest load, ~3.9 KB in 300 us.
 
+**Rev 0.39** (2026-10-23): the actor engine's options bit 2, no collision (every collide byte read
+as 0, so GO only draws): `hx_collide`. With it, step 2 of
+[sram-collision-sfx.md](sram-collision-sfx.md): `hx_frame_begin` / `hx_frame_end`, the data
+region (`hx_data_*`, the bank's stack now from `$39000`). Core 10,391 LE, slack +0.137 ns. Cart
+test: A3 in `bringup.md`.
+
 ## Gates
 
 Each gate closes with a test ROM, or with co-sim plus mutants, as T0–T9 did.

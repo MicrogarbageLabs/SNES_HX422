@@ -51,7 +51,7 @@ void hx_ae_load_box(const uint8_t *table, const uint8_t *mem2, uint8_t opts, uns
 
     b->active   = (e[7] & HX_AE_F_ACTIVE) != 0;
     b->layer    = e[8] & 7u;
-    b->cmask    = e[9];
+    b->cmask    = (opts & HX_AE_OPT_NO_COLLIDE) ? 0 : e[9];
     b->w        = m2(mem2, fp);
     b->h        = m2(mem2, fp + 1);
     b->x        = (int16_t)(le16(e)     + (int8_t)m2(mem2, fp + 3));
