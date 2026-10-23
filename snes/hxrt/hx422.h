@@ -115,6 +115,21 @@ u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for m
  * read the stream port. The vblank handler's staged upload is still there,
  * from PSRAM or WRAM: the text layer's shadow mode uses it.) */
 
+/* ---- the mover (core rev 0.38; docs/sram-collision-sfx.md) ----
+ *  Copies PSRAM into the cart SRAM (the second bus), parked in a WRAM
+ *  routine for the few hundred microseconds it takes: a short release with
+ *  no ARM round trip. A PSRAM byte address is the SNES's ($40:0000 is
+ *  0x400000, $C0:0000 is 0x000000); the length rounds down to even and the
+ *  source's bit 0 is ignored. The game's own IRQ handler must not run from
+ *  PSRAM during a move (the vblank handler is kept off it).
+ */
+void hx_move(u32 psram_src, u32 sram_dst, u16 len);
+extern u8 hx_move_stuck;       /* 1 = the last move never reported finished */
+#define HX_MV_BUSY     (*(volatile u8 *)0x003C18)   /* bit 0 */
+#define HX_MV_RETRIES  (*(volatile u8 *)0x003C19)   /* PSRAM reads the SD DMA interrupted, wraps */
+#define HX_MV_MOVED    (*(volatile u16 *)0x003C1A)  /* bytes the last move wrote */
+#define HX_MV_CLOCKS   ((volatile u8 *)0x003C1C)    /* 4 bytes: 96 MHz clocks the last move took */
+
 /* ---- actor engine (T14, core rev 0.34; docs/actor-engine.md) ----
  *  128 actors: depth sort, fair per-line flicker, the 544-byte OAM image,
  *  pixel collision. Masks and frame descriptors live on the second bus.

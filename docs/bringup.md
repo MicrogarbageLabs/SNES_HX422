@@ -1120,3 +1120,31 @@ done on the 65816:
 | `RANDOM OK / FAIL` | OK counts up by 64 a frame, FAIL stays `0000` |
 | `256 MULS, US IN HEX` | microseconds for 256 multiplies: `HW` the registers, `C` the compiler's 32-bit multiply, `SHIFT ADD` the checker's own |
 | `LAST BAD` | only on a failure: which view (1 unsigned, 2 signed, 3/4 unsigned >> 8 / >> 16, 5/6 signed), A, B, then what the hardware gave and what it should |
+
+## Running MV1, the mover (lean core rev 0.38+)
+
+**Status: passed on the cart (2026-10-23): ALL OK, RETRIES 00; 13.15-13.71 MB/s, MIX16K 13.17.**
+
+```
+.\tools\build-fpga.ps1
+.\snes\build-rom.ps1 -Project mv1_mover
+```
+
+Copy `build\sd\sd2snes\fpga_hx422.bi3` (rev 0.38) and `build\sd\hx422\hx422_mv1.sfc`. No data
+files. The ROM writes a pattern into PSRAM `$41:0000` (32 KB), moves blocks of it into the SRAM's
+data region (`$39000`) with `hx_move` at access length 5, and checks each with the checksum
+engine against the same sum done on the 65816 ([sram-collision-sfx.md](sram-collision-sfx.md)):
+
+| Row | What |
+|---|---|
+| `512`, `4K`, `16K` | plain moves; `16K` starts 100 bytes into the pattern |
+| `ODDDST` | 4 KB to an odd SRAM address |
+| `ODDLEN` | 101 bytes asked, 100 moved |
+| `MIX 4K`, `MIX16K` | the same with all 16 mixer voices keyed on (gain 0), 16-bit stereo: the mixer's heaviest load |
+
+Each row: `CLOCKS` (96 MHz) the move took, `MB/S`, `KB300` the bytes it would move in 300 us;
+under it `OK`/`BAD`, the bytes moved, the SRAM's sum and the wanted one. Pass: every row `OK` and
+`ALL OK`; `RETRIES` counts SD DMA cut-ins (00 here, as nothing loads).
+
+A first build failed every row: `SRC + off` (a 24-bit constant plus a `u16`) lost its bank in
+816-tcc, so the mover copied PSRAM `$000000` (the ROM). The callers now pass the whole address.

@@ -436,6 +436,12 @@ calls and the T5/T6 ROMs are gone (history, tag `leancore-base`). Cart test: F1 
 (`hx_fstream.v`, rev 0.36), so the copier and its 18 M9K went: 33 of 56 M9K in use after.
 [fmv-2layer.md](fmv-2layer.md) has the details.
 
+**Added at rev 0.38** (2026-10-23): **the mover** (`hx_mover.v`, registers `$3C10-$3C1F`),
+PSRAM -> second bus straight through, a write client of `hx_sram2` in the copier's old slot. No
+M9K: core 10,376 LE, 33 M9K, slack +0.14 ns. Step 1 of
+[sram-collision-sfx.md](sram-collision-sfx.md); cart test MV1 in `bringup.md`: 13.17 MB/s under
+the mixer's heaviest load, ~3.9 KB in 300 us.
+
 ## Gates
 
 Each gate closes with a test ROM, or with co-sim plus mutants, as T0–T9 did.

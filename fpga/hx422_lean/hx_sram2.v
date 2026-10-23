@@ -17,8 +17,9 @@
 //                     the bus for a whole 512-byte block (43 us -- longer than
 //                     two mixer frames).
 //    the mixer        (G2) sample reads.
-//    the copier       (F2, rev 0.32) hx_stage reading the FMV ring, a byte
-//                     at a time, when nothing above wants the bus.
+//    the mover        (rev 0.38) hx_mover WRITING bytes it read from PSRAM
+//                     (the copier's old slot, revs 0.32-0.36), when nothing
+//                     above wants the bus.
 //    the stream port  (rev 0.36) hx_fstream filling its FIFO from the
 //                     two-layer FMV ring, when nothing above wants the bus.
 //    the actor engine (T14, rev 0.34) hx_ae_if's descriptor and mask reads,
@@ -26,7 +27,7 @@
 //    the self-test    (G0) bring-up: walks the chip at a chosen access length.
 //
 //  Arbitration: the FIFO goes first when it holds two or more bytes, the
-//  mixer next, then a lone FIFO byte, then the copier, then the stream
+//  mixer next, then a lone FIFO byte, then the mover, then the stream
 //  port, then the actor engine, then the self-test.
 //  A mixer read takes L+1 clocks, in which at most one SD byte can arrive,
 //  so the FIFO never passes three entries; an overflow is counted anyway.
@@ -64,7 +65,7 @@
 //           bits 2:0 the deepest it has been
 //    +8     R live: bit 0 an access in flight, bits 3:1 FIFO depth, bit 4 the
 //           mixer requesting, bit 5 the self-test, bit 6 the checksum running,
-//           bit 7 the copier requesting
+//           bit 7 the mover requesting
 //
 //  Checksum, $3CB0-$3CBF (Fletcher-16x2: s1 += byte, s2 += s1, both mod
 //  65,536, from 0; firmware op 15 computes the same over a file):
@@ -107,11 +108,12 @@ module hx_sram2 #(
   output reg        mx_ack = 1'b0,
   output reg  [7:0] mx_rdata = 8'd0,
 
-  // ---- the staging copier (F2, rev 0.32): the same handshake as the mixer ----
-  input             st_req,
-  input      [18:0] st_addr,
-  output reg        st_ack = 1'b0,
-  output reg  [7:0] st_rdata = 8'd0,
+  // ---- the mover (rev 0.38): a WRITE client, the same handshake; the byte
+  //      is taken at the grant, so hold it with req until the ack ----
+  input             mv_req,
+  input      [18:0] mv_addr,
+  input       [7:0] mv_data,
+  output reg        mv_ack = 1'b0,
 
   // ---- the FMV stream port (rev 0.36): the same handshake ----
   input             fs_req,
@@ -146,7 +148,7 @@ module hx_sram2 #(
   reg  [3:0] r_len  = 4'd7;
 
   // ---- the access machine --------------------------------------------------
-  localparam C_SD = 3'd0, C_MX = 3'd1, C_BI = 3'd2, C_CK = 3'd3, C_ST = 3'd4, C_AE = 3'd5, C_FS = 3'd6;
+  localparam C_SD = 3'd0, C_MX = 3'd1, C_BI = 3'd2, C_CK = 3'd3, C_MV = 3'd4, C_AE = 3'd5, C_FS = 3'd6;
   reg        x_busy = 1'b0;
   reg  [2:0] x_who;
   reg        x_we;
@@ -243,16 +245,16 @@ module hx_sram2 #(
 
   // ---- arbitration ---------------------------------------------------------
   wire mx_want = mx_req & ~mx_ack;
-  wire st_want = st_req & ~st_ack;
+  wire mv_want = mv_req & ~mv_ack;
   wire fs_want = fs_req & ~fs_ack;
   wire ae_want = ae_req & ~ae_ack;
   wire g_sd = ~x_busy & ((f_cnt >= 3'd2) | ((f_cnt != 3'd0) & ~mx_want));
   wire g_mx = ~x_busy & ~g_sd & mx_want;
-  wire g_st = ~x_busy & ~g_sd & ~g_mx & st_want;
-  wire g_fs = ~x_busy & ~g_sd & ~g_mx & ~st_want & fs_want;
-  wire g_ae = ~x_busy & ~g_sd & ~g_mx & ~st_want & ~fs_want & ae_want;
-  wire g_bi = ~x_busy & ~g_sd & ~g_mx & ~st_want & ~fs_want & ~ae_want & bi_req;
-  wire g_ck = ~x_busy & ~g_sd & ~g_mx & ~st_want & ~fs_want & ~ae_want & ~bi_req & ck_req;
+  wire g_mv = ~x_busy & ~g_sd & ~g_mx & mv_want;
+  wire g_fs = ~x_busy & ~g_sd & ~g_mx & ~mv_want & fs_want;
+  wire g_ae = ~x_busy & ~g_sd & ~g_mx & ~mv_want & ~fs_want & ae_want;
+  wire g_bi = ~x_busy & ~g_sd & ~g_mx & ~mv_want & ~fs_want & ~ae_want & bi_req;
+  wire g_ck = ~x_busy & ~g_sd & ~g_mx & ~mv_want & ~fs_want & ~ae_want & ~bi_req & ck_req;
 
   // ---- SD instruments ------------------------------------------------------
   reg [23:0] sd_bytes = 24'd0;
@@ -264,7 +266,7 @@ module hx_sram2 #(
     sd_we_q  <= sd_we_n;
     sd_act_q <= sd_active;
     mx_ack   <= 1'b0;
-    st_ack   <= 1'b0;
+    mv_ack   <= 1'b0;
     fs_ack   <= 1'b0;
     ae_ack   <= 1'b0;
     bi_ack   <= 1'b0;
@@ -295,7 +297,7 @@ module hx_sram2 #(
     end
 
     // one access at a time
-    if (g_sd | g_mx | g_st | g_fs | g_ae | g_bi | g_ck) begin
+    if (g_sd | g_mx | g_mv | g_fs | g_ae | g_bi | g_ck) begin
       x_busy <= 1'b1;
       c      <= 4'd0;
       we_n_r <= 1'b1;                       // clock 0: address out, WE high
@@ -308,10 +310,11 @@ module hx_sram2 #(
         x_who  <= C_MX;
         x_we   <= 1'b0;
         x_addr <= mx_addr;
-      end else if (g_st) begin
-        x_who  <= C_ST;
-        x_we   <= 1'b0;
-        x_addr <= st_addr;
+      end else if (g_mv) begin
+        x_who  <= C_MV;
+        x_we   <= 1'b1;
+        x_addr <= mv_addr;
+        x_data <= mv_data;
       end else if (g_fs) begin
         x_who  <= C_FS;
         x_we   <= 1'b0;
@@ -338,7 +341,7 @@ module hx_sram2 #(
         c      <= 4'd0;
         we_n_r <= 1'b1;
         if (x_who == C_MX) begin mx_ack <= 1'b1; mx_rdata <= ram_din; end
-        if (x_who == C_ST) begin st_ack <= 1'b1; st_rdata <= ram_din; end
+        if (x_who == C_MV) mv_ack <= 1'b1;
         if (x_who == C_FS) begin fs_ack <= 1'b1; fs_rdata <= ram_din; end
         if (x_who == C_AE) begin ae_ack <= 1'b1; ae_rdata <= ram_din; end
         if (x_who == C_BI) begin bi_ack <= 1'b1; bi_rdata <= ram_din; end
@@ -425,7 +428,7 @@ module hx_sram2 #(
         4'h5: dout = sd_last[15:8];
         4'h6: dout = {5'd0, sd_last[18:16]};
         4'h7: dout = {f_ovf, 4'd0, f_max};
-        4'h8: dout = {st_req, ck_run, busy, mx_req, f_cnt, x_busy};
+        4'h8: dout = {mv_req, ck_run, busy, mx_req, f_cnt, x_busy};
         default: dout = 8'h00;
       endcase
     end else if (pgB) begin

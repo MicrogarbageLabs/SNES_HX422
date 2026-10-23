@@ -20,6 +20,7 @@ file_for() {
     mcu) echo "mcu_cmd.v" ;;
     ae2)    echo "hx_sram2.v" ;;   # the arbiter, under the actor engine's bench
     fs2)    echo "hx_sram2.v" ;;   # the arbiter, under the stream port's bench
+    mv2)    echo "hx_sram2.v" ;;   # the arbiter, under the mover's bench
     *)   echo "hx_$1.v" ;;
   esac
 }
@@ -28,6 +29,7 @@ tb_for() {
   case $1 in
     ae2)    echo "hx_ae_if_tb.v" ;;
     fs2)    echo "hx_fstream_tb.v" ;;
+    mv2)    echo "hx_mover_tb.v" ;;
     *)      echo "hx_$1_tb.v" ;;
   esac
 }
@@ -36,6 +38,7 @@ srcs_for() {
   case $1 in
     sram2)     echo "../hx_sram2.v sram_model.v" ;;
     fstream|fs2) echo "../hx_fstream.v ../hx_sram2.v sram_model.v" ;;
+    mover|mv2) echo "../hx_mover.v ../hx_sram2.v sram_model.v" ;;
     mix)       echo "../hx_mix.v ../hx_sram2.v sram_model.v" ;;
     mcu)       echo "../mcu_cmd.v ../clk_test.v" ;;
     ae_if|ae2) echo "../hx_ae_if.v $ACTOR/hx_actor.v $ACTOR/hx_ae_sweep.v $ACTOR/hx_ae_ram.v ../hx_sram2.v sram_model.v" ;;
@@ -56,7 +59,7 @@ mkdir -p mix_s3
 mkdir -p mix_s4
 ./mix_ref scene 4 mix_s4
 
-for m in sys sram2 mix dac mcu mul fstream; do
+for m in sys sram2 mix dac mcu mul fstream mover; do
   iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
   vvp -n "hx_${m}_sim" | grep -E "^(PASS|FAIL)"
   vvp -n "hx_${m}_sim" | grep -q "^PASS" || { echo "TB FAIL: hx_$m"; exit 1; }
@@ -108,6 +111,23 @@ mutant sys "flag lost if the clock died first (the rev 0.3 cart bug)" "s/if (arm
 # T6: the arbiter
 # (F1-F2: the staging copier and its arbiter client had mutants here until rev
 # 0.37 removed the copier; both FMV modes read the stream port, below)
+# rev 0.38: the PSRAM -> second-bus mover
+mutant mover "length's bit 0 kept (writes one byte too many)" "s#wleft  <= {r_len\[15:1\], 1'b0};#wleft  <= r_len;#"
+mutant mover "the word's bytes swapped"                  "s#assign b2_data    = half ? fb0\[7:0\] : fb0\[15:8\];#assign b2_data    = half ? fb0[15:8] : fb0[7:0];#"
+mutant mover "destination not stepped"                   "s#dcur  <= dcur + 19'd1;##"
+mutant mover "source not stepped"                        "s#cur    <= cur + 23'd1;##"
+mutant mover "ignores the SD DMA seizing the bus"        "s#end else if (blocked) begin#end else if (1'b0) begin#"
+mutant mover "starts outside a slot"                     "s#\& slot \& ~blocked) begin#\& ~blocked) begin#"
+mutant mover "a start while busy restarts"               "s#din\[0\] \& ~busy_r \&#din[0] \&#"
+mutant mover "reads ahead past its buffer"               "s#(fcnt != 2'd2 | pop)#(1'b1)#"
+mutant mover "pops a word on its even byte"              "s#wire pop   = b2_ack \& half;#wire pop   = b2_ack;#"
+mutant mover "push and pop together loses a word"        "s#if (fcnt == 2'd1) fb0 <= rom_data_in;#if (fcnt == 2'd1) ;#"
+mutant mover "a zero length goes busy"                   "s#\& (r_len\[15:1\] != 15'd0)##"
+mutant mover "source high byte ignored"                  "s#4'h2: r_src\[23:16\] <= din;#4'h2: ;#"
+mutant mover "retries not counted"                       "s#retries <= retries + 8'd1;##"
+mutant mover "decode ignores A22"                        "s#assign reg_hit = sysbank \& #assign reg_hit = #"
+mutant mv2   "mover granted over the mixer"              "s#wire g_mx = ~x_busy \& ~g_sd \& mx_want;#wire g_mx = ~x_busy \& ~g_sd \& mx_want \& ~mv_want;#"
+mutant mv2   "mover's byte not taken at the grant"       "s#        x_data <= mv_data;##"
 # rev 0.36: the FMV stream port
 mutant fstream "a read pops as it starts, not as it ends"   "s#wire pop    = rd_end \& armed \& head_v;#wire pop    = rd_start \& data_hit \& head_v;#"
 mutant fstream "every read pops, not just the port's"       "s#if (rd_start \& data_hit) armed <= 1'b1;#if (rd_start) armed <= 1'b1;#"
@@ -211,7 +231,7 @@ mutant ae_if "status TAKEN is not busy"                  "s#{4'd0, res_rdy, oam_
 mutant ae_if "CLEAR ignored"                             "s#clear     <= cmd_wr \& din\[1\];#clear     <= 1'b0;#"
 mutant ae2   "actor ack carries a stale byte"            "s#ae_ack <= 1'b1; ae_rdata <= ram_din;#ae_ack <= 1'b1;#"
 mutant ae2   "actor granted over an access in flight"    "s#wire g_ae = ~x_busy \& #wire g_ae = #"
-mutant ae2   "actor reads the copier's address"          "s#x_addr <= ae_addr;#x_addr <= st_addr;#"
+mutant ae2   "actor reads the mover's address"           "s#x_addr <= ae_addr;#x_addr <= mv_addr;#"
 MARGS=""
 
 # rev 0.35: the hardware multiplier

@@ -34,10 +34,11 @@ module hx_ae_if_tb;
 
   // ---- the second bus: the real arbiter, a timed SRAM, and two clients
   // above the engine that ask at random ----
-  reg         mx_req = 0, st_req = 0;
-  reg  [18:0] mx_addr = 19'd0, st_addr = 19'd0;
-  wire        mx_ack, st_ack;
-  wire  [7:0] mx_rdata, st_rdata;
+  reg         mx_req = 0, mv_req = 0;
+  reg  [18:0] mx_addr = 19'd0, mv_addr = 19'd0;
+  reg   [7:0] mv_data = 8'd0;
+  wire        mx_ack, mv_ack;
+  wire  [7:0] mx_rdata;
   wire [18:0] ram_addr;
   wire  [7:0] ram_dout, dq;
   wire        ram_drive, ram_we_n, ram_oe_n;
@@ -47,7 +48,7 @@ module hx_ae_if_tb;
     .sd_active(1'b0), .sd_addr(19'd0), .sd_data(8'd0), .sd_we_n(1'b1),
     .mw_we(1'b0), .mw_addr(19'd0), .mw_data(8'd0),
     .mx_req(mx_req), .mx_addr(mx_addr), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
-    .st_req(st_req), .st_addr(st_addr), .st_ack(st_ack), .st_rdata(st_rdata),
+    .mv_req(mv_req), .mv_addr(mv_addr), .mv_data(mv_data), .mv_ack(mv_ack),
     .fs_req(1'b0), .fs_addr(19'd0), .fs_ack(), .fs_rdata(),
     .ae_req(ae_req), .ae_addr(ae_addr), .ae_ack(ae_ack), .ae_rdata(ae_rdata),
     .ram_addr(ram_addr), .ram_dout(ram_dout), .ram_drive(ram_drive),
@@ -61,8 +62,14 @@ module hx_ae_if_tb;
     rc <= rc * 16'd25173 + 16'd13849;
     if (mx_ack) mx_req <= 1'b0;
     else if (~mx_req && rc[9:7] == 3'd3) begin mx_req <= 1'b1; mx_addr <= {rc[14:0], 4'd0}; end
-    if (st_ack) st_req <= 1'b0;
-    else if (~st_req && rc[12:10] == 3'd5) begin st_req <= 1'b1; st_addr <= {rc[3:0], rc[15:1]}; end
+    // the mover (rev 0.38) competes as a WRITER: it writes back the byte
+    // already there, so the traffic is real but the engine's data never changes
+    if (mv_ack) mv_req <= 1'b0;
+    else if (~mv_req && rc[12:10] == 3'd5) begin
+      mv_req  <= 1'b1;
+      mv_addr <= {rc[3:0], rc[15:1]};
+      mv_data <= mem.mem[{rc[3:0], rc[15:1]}];
+    end
   end
 
   // the engine's port contract: req and addr held until ack

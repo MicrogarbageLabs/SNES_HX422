@@ -79,17 +79,24 @@ One small engine, **PSRAM -> SRAM**, straight through: it reads a PSRAM word and
 bytes into the SRAM as one more `hx_sram2` client. No block-RAM window (unlike the staging copier
 removed at rev 0.37), so no M9K beyond a small job table.
 
-- **Rate (estimate, to measure):** the SRAM is 8 bits wide, ~13 MB/s at the core's access length,
-  less what the mixer and the streams' SD writes take: ~11 MB/s. PSRAM reads, 16 bits at a time,
-  run faster (~18 MB/s measured on the old copier), so the SRAM sets the pace: **~3.3 KB in
-  300 us.**
+- **Rate, measured on the cart (rev 0.38, 2026-10-23, `hx422_mv1.sfc`):** 13.15-13.71 MB/s at
+  access length 5, and **13.17 MB/s with all 16 mixer voices reading 16-bit stereo** (the mixer's
+  heaviest load): **~3.9 KB in 300 us.** The estimate was ~11 MB/s (~3.3 KB). The bench, at the
+  SRAM model's floor of 6 and with a lighter mixer, gives 10.2 MB/s. The SRAM sets the pace: PSRAM
+  reads, 16 bits at a time, run faster.
 - **It runs only in a release,** started by the 65816's WRAM routine with a register write and
   polled for done, no ARM round trip (the ARM's release handshake costs a pass of its main loop).
   The MCU keeps priority on PSRAM, as it did over the copier; an SD DMA into PSRAM only happens in
   the ARM's own releases, never in this one.
-- **Registers at `$3C10-$3C1F`** (the copier's old page): start, busy, bytes moved, the job count,
-  retries. **Jobs** come from a small table (one M9K): the SFX voices' refill entries, which it
-  works out itself, then any queued loads `{PSRAM source, SRAM destination, length}`.
+- **Registers at `$3C10-$3C1F`** (the copier's old page), as built at rev 0.38: one job at a time.
+  `+0..2` PSRAM source (bit 0 ignored), `+3..5` SRAM destination (19 bits), `+6..7` length (bit 0
+  ignored; 0 moves nothing), `+8` W bit 0 start (ignored while busy) / R bit 0 busy, `+9` retries
+  (SD DMA cut-ins), `+A..B` bytes moved, `+C..F` 96 MHz clocks the last job took. A two-word
+  read-ahead buffer, no M9K. On the bus it's the client after the mixer and the lone FIFO byte
+  (the copier's old slot). Runtime: `hx_move(src, dst, len)` (`hxrt/mover.asm`), which parks the
+  65816 in a 40-byte WRAM routine until done.
+- **Jobs (step 3):** a small table (one M9K) of the SFX voices' refill entries, which it works out
+  itself, then any queued loads `{PSRAM source, SRAM destination, length}`.
 
 ### The SFX feeder (part of the mover)
 
@@ -117,9 +124,11 @@ reads past what has arrived.
 
 | Format | Per voice per frame | Voices |
 |---|---|---|
-| 4-bit IMA ADPCM (the mixer decodes it, rev 0.30) | ~185 B | 12 (in ~200 us) |
-| 8-bit PCM | ~370 B | ~8 |
-| 16-bit PCM | ~735 B | ~4 |
+| 4-bit IMA ADPCM (the mixer decodes it, rev 0.30) | ~185 B | 12 (in ~170 us) |
+| 8-bit PCM | ~370 B | ~10 |
+| 16-bit PCM | ~735 B | ~5 |
+
+(At the measured 13.17 MB/s.)
 
 ADPCM is the recommendation for sound effects. The asset tool (`tools/audio-loudness.ps1`) already
 keeps a WAV's codec; a `-Kind sfx` option to convert to IMA ADPCM would make it the default.
@@ -187,7 +196,7 @@ void hx_psfx_stop(u16 voice);
 
 ## Order of work
 
-1. **The mover, by itself:** RTL, bench and mutants; a test ROM that copies known PSRAM blocks into
+1. **The mover, by itself (DONE, rev 0.38, cart-passed 2026-10-23):** RTL, bench and mutants; a test ROM that copies known PSRAM blocks into
    the SRAM in a short release, checks them (the SRAM checksum engine, op 15) and **measures the
    rate** on the cart. That number sizes everything else.
 2. **`hx_frame` and the data region:** the WRAM routine, the APU queue, `hx_data_*`; masks loaded
@@ -204,5 +213,5 @@ void hx_psfx_stop(u16 voice);
   yes. A game could force it every frame for steady timing.
 - **FMV overwrites the data region;** the game reloads after a clip. Default: yes.
 - **SFX format:** ADPCM recommended; PCM allowed with fewer voices per release.
-- **The real rate** comes from step 1: if it's well under ~11 MB/s, the release grows or the voice
-  count shrinks.
+- **The real rate** came from step 1: 13.17 MB/s under full mixer load, above the ~11 MB/s the
+  design assumed, so the 300 us release and 12 voices stand with margin.

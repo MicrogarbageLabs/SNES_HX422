@@ -52,7 +52,7 @@ module hx_mix_tb;
     .sd_active(1'b0), .sd_addr(19'd0), .sd_data(8'd0), .sd_we_n(1'b1),
     .mw_we(1'b0), .mw_addr(19'd0), .mw_data(8'd0),
     .mx_req(mx_req), .mx_addr(mx_addr), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
-    .st_req(1'b0), .st_addr(19'd0), .st_ack(), .st_rdata(),
+    .mv_req(1'b0), .mv_addr(19'd0), .mv_data(8'd0), .mv_ack(),
     .fs_req(1'b0), .fs_addr(19'd0), .fs_ack(), .fs_rdata(),
     .ae_req(1'b0), .ae_addr(19'd0), .ae_ack(), .ae_rdata(),
     .ram_addr(ram_addr), .ram_dout(ram_dout), .ram_drive(ram_drive),
