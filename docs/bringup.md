@@ -1167,31 +1167,36 @@ under it `OK`/`BAD`, the bytes moved, the SRAM's sum and the wanted one. Pass: e
 A first build failed every row: `SRC + off` (a 24-bit constant plus a `u16`) lost its bank in
 816-tcc, so the mover copied PSRAM `$000000` (the ROM). The callers now pass the whole address.
 
-## Running SF1, sound handles and the bank kept over an FMV (lean core rev 0.43+)
+## Running SF1, sound handles, loops and the bank kept over an FMV (lean core rev 0.44+)
 
 **History:** PS1 (revs 0.40-0.42) played these sounds from PSRAM through a feeder; on the cart rev
 0.42 passed (storm UNDER 00, OVR 00, FEED US max 807 us, PLAY US `54` / `0117`; commit `f722149`).
 John then dropped play-from-PSRAM (2026-10-24): an FMV is the only thing that wipes the cart SRAM,
 and a PSRAM copy of the bank, put back after the clip, does the same job for none of the
-feeder's cost. The handles stayed. **Rev 0.43 not yet run.**
+feeder's cost. The handles stayed. Rev 0.44 adds loops to them: a loop end, a repeat count and
+stop by handle. **Passed on the cart 2026-10-24:** the Y ramp's counted loop (two drops,
+then on to the end); L a steady tone, a silent IMA loop seam, stopped at once by `HX_SFX_STOP`;
+START BANK SUM BAD after the wipe, OK after the restore; storm OVR 00, PLAY US `0116` (278 us,
+as rev 0.42) with the music running; LAG 0001 over many presses.
 
 ```
 .\tools\build-fpga.ps1
 .\snes\build-rom.ps1 -Project sf1_handles
 ```
 
-Copy `build\sd\sd2snes\fpga_hx422.bi3` (rev 0.43), `build\sd\hx422\hx422_sf1.sfc` and, from the same
-folder, `sf1sw16.wav`, `sf1ramp8.wav`, `g2bone.wav`, `g2bpcm8.wav` and `g3song.wav`. The four
-sounds are loaded with `hx_sfx_load_kept` (each file into PSRAM, its audio copied into the bank,
-both remembered) and put in handles 0-3 (`hx_sfx_set`); a play is one store, `HX_SFX_PLAY(h)`.
+Copy `build\sd\sd2snes\fpga_hx422.bi3` (rev 0.44), `build\sd\hx422\hx422_sf1.sfc` and, from the same
+folder, `sf1sw16.wav`, `sf1ramp8.wav`, `g2bone.wav`, `g2bpcm8.wav`, `g2bloop.wav` and `g3song.wav`.
+The five sounds are loaded with `hx_sfx_load_kept` (each file into PSRAM, its audio copied into the bank,
+both remembered) and put in handles 0-4 (`hx_sfx_set`, `hx_sfx_set_loop`); a play is one store,
+`HX_SFX_PLAY(h)`, and so is a stop, `HX_SFX_STOP(h)`.
 
 | Button | Plays |
 |---|---|
 | A | the sweep: 16-bit 44.1 kHz, 1.5 s, 200 Hz to 4 kHz |
 | B | the arpeggio: `g2bone.wav`, IMA ADPCM 22 kHz (the record's block align) |
-| Y | the ramp: 8-bit 22 kHz, 2 s, a rising tone |
+| Y | the ramp (8-bit 22 kHz, 2 s, rising) with a counted loop: 0.5-1.0 s two more times, then on to the end. It climbs, drops back twice, then climbs all the way and stops by itself |
 | X | the blip: `g2bpcm8.wav`, 8-bit 11 kHz |
-| L | the sweep by `hx_sfx_play` (the slow C path): must sound the same as A |
+| L | loop on / off: `g2bloop.wav` (IMA) looping from frame 3,333 until stopped; the next press is `HX_SFX_STOP(4)`. The seam must be silent, and it must stop at once |
 | R | music on / off (`g3song.wav`, the stream lane) |
 | Select | a storm: 12 plays at once (4 sweeps, 4 arpeggios, 4 ramps, panned across) |
 | Start | "an FMV": the sounds stop, the whole bank is overwritten and `hx_data_reset` runs, as the players do; the next press restores it (`hx_bank_restore`) |
@@ -1207,6 +1212,7 @@ both remembered) and put in handles 0-3 (`hx_sfx_set`); a play is one store, `HX
 | `RESTORE US` | how long `hx_bank_restore` took: about 14 ms for this bank (~190 KB at ~13 MB/s) |
 | `MOVER STUCK` | must never appear |
 
-By ear: no clicks, repeats or gaps, music or not, storm or not; L and A identical; after a restore
+By ear: no clicks, repeats or gaps, music or not, storm or not; the Y ramp's two drops and its
+end; the L loop seamless, and silent at the second press; after a restore
 everything sounds as it did before the wipe (and garbage, or nothing, while it is wiped is fine:
 the buttons do nothing then).

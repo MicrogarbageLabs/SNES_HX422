@@ -254,7 +254,13 @@ void hx_psfx_stop(u16 voice);
    kept copy. Removed: the feeder, the feed state, the own-guard voices, the mover's job port,
    `hx_psfx_*` and the rings at `$2D000` (the data region starts there again: 332 KB). Kept: the
    256 handles, now for resident sounds (voices 3-15; record words 4-7 reserved for loop, pitch
-   and an envelope), `HX_SFX_PLAY` / `hx_sfx_play_at`, and `hx_vw` in assembly. Test ROM SF1. So
+   and an envelope), `HX_SFX_PLAY` / `hx_sfx_play_at`, and `hx_vw` in assembly. Test ROM SF1.
+   **Loops (rev 0.44, John 2026-10-24, "do loop and repeat count first"):** a plain voice's W6
+   holds a loop end (0 = the length) and a repeat count (0 = until stopped, n = n more times,
+   then on to the length: an intro, a loop and a tail); W8 [31:24] the repeats left. A record's
+   H0 bit 26, H4 {repeats, loop start} and H5 the loop end carry them; `hx_sfx_set_loop`.
+   `$3C64`, stop by handle: every voice a play of that handle started (and the 65816 hasn't keyed
+   on since) is keyed off, `HX_SFX_STOP(h)`. Next: the pitch override, then the envelope. So
    **3b (ADPCM through the ring) is not needed**: resident ADPCM always played.
    (**3b**, as planned:
    IMA ADPCM through the head and ring.) Originally: the per-voice guard in `mix_ref.c` and `hx_mix.v`, the feeder

@@ -129,6 +129,7 @@ static u16 start(const hx_sfx *s, u32 loop, u32 loop_from, u16 vol, s16 pan) {
     hx_vw(v, 3, s->step);
     hx_vw(v, 4, hx_gains(vol, pan));
     hx_vw(v, 5, s->block_align);
+    hx_vw(v, 6, 0UL);                   /* loop to the end, until stopped (a handle's play may have left repeats) */
     hx_keyon((u16)(1u << v));
     return v;
 }
@@ -168,20 +169,32 @@ static void hword(u32 w) {
     HX_TG_D3 = (u8)(w >> 24);
 }
 
-void hx_sfx_set(u16 handle, const hx_sfx *s, u16 vol, s16 pan) {
+static void set_rec(u16 handle, const hx_sfx *s, u16 vol, s16 pan, u32 loop, u32 h4, u32 h5) {
     if (vol > 511) vol = 511;
     if (pan < -128) pan = -128;
     if (pan > 127) pan = 127;
     HX_TG_HANDLE = (u8)handle;
     HX_TG_WORD = 0;
-    hword(s->at | s->flags);                            /* H0 base, format */
+    hword(s->at | s->flags | loop);                     /* H0 base, format, loop */
     hword(s->frames | (s->block_align << 19));          /* H1 length, block align */
     hword((u32)vol << 20);                              /* H2 volume */
     hword(s->step | ((u32)((u8)pan) << 20));            /* H3 step, pan */
-    hword(0UL);                                         /* H4-H7 reserved */
+    hword(h4);                                          /* H4 {repeats, loop start} */
+    hword(h5);                                          /* H5 loop end */
+    hword(0UL);                                         /* H6-H7 reserved */
     hword(0UL);
-    hword(0UL);
-    hword(0UL);
+}
+
+void hx_sfx_set(u16 handle, const hx_sfx *s, u16 vol, s16 pan) {
+    set_rec(handle, s, vol, pan, 0UL, 0UL, 0UL);
+}
+
+void hx_sfx_set_loop(u16 handle, const hx_sfx *s, u16 vol, s16 pan,
+                     u32 loop_from, u32 loop_to, u16 repeats) {
+    u32 h4;
+    if (repeats > 255) repeats = 255;
+    h4 = ((u32)repeats << 24) | (loop_from & 0x7FFFFUL);
+    set_rec(handle, s, vol, pan, HX_W0_LOOP, h4, loop_to & 0x7FFFFUL);
 }
 
 u16 hx_sfx_voice(void) {

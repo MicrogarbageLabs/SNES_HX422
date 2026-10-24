@@ -25,6 +25,13 @@
  *  hx_sfx_dropped()). A handle can be set again at any time. hx_sfx_play
  *  is the slow way (C on the 65816, ~1 ms in 816-tcc) for one-offs.
  *
+ *  LOOPS (core rev 0.44): hx_sfx_set_loop gives a handle a loop, from frame
+ *  loop_from to loop_to (0 = the end), and a repeat count: HX_SFX_FOREVER
+ *  loops until stopped; n plays the loop n more times, then goes on past
+ *  loop_to to the end of the sound (an intro, a loop, a tail) and ends by
+ *  itself. HX_SFX_STOP(h) stops every voice a play of handle h started, in
+ *  one store (a voice the 65816 started itself since is left alone).
+ *
  *  KEPT sounds: hx_sfx_load_kept loads the file into PSRAM (the game picks
  *  where: hx_wav_info's data_off + size bytes, even), copies its audio
  *  into the bank and remembers both, so hx_bank_restore puts it back after
@@ -75,6 +82,7 @@ typedef struct {
     u8 play;                    /* +0 W play this handle; R the voice it got, $FF none */
     u8 vol_lo, vol_hi;          /* +1/+2 the volume override (the high write arms it) */
     u8 pan;                     /* +3 the pan override (arms it) */
+    u8 stop;                    /* +4 W stop this handle's voices (rev 0.44) */
 } hx_tg_regs;
 extern volatile hx_tg_regs hx_tg;
 
@@ -82,6 +90,10 @@ extern volatile hx_tg_regs hx_tg;
 #define HX_SFX_VOL(v)     (hx_tg.vol_lo = (u8)(v), hx_tg.vol_hi = (u8)((v) >> 8))   /* next play only, 0-511 */
 #define HX_SFX_PAN(p)     (hx_tg.pan = (u8)(p))                         /* next play only, -128..127 */
 #define hx_sfx_play_at(h, v, p)  (HX_SFX_VOL(v), HX_SFX_PAN(p), HX_SFX_PLAY(h))   /* four stores */
+#define HX_SFX_STOP(h)    (hx_tg.stop = (u8)(h))                        /* one store (rev 0.44) */
+#define HX_SFX_FOREVER    0     /* hx_sfx_set_loop's repeats: until stopped */
+void hx_sfx_set_loop(u16 handle, const hx_sfx *s, u16 vol, s16 pan,
+                     u32 loop_from, u32 loop_to, u16 repeats);   /* rev 0.44; loop_to 0 = the end */
 u16  hx_sfx_voice(void);        /* the voice the last HX_SFX_PLAY got, or HX_NO_VOICE */
 u16  hx_sfx_dropped(void);      /* plays with no voice free (saturating at $FF) */
 void hx_sfx_dropped_clear(void);

@@ -14,14 +14,19 @@
  *    W1  length in frames      W2  loop start frame
  *    W3  step[19:0], 4.16 fixed, under 4.0
  *    W4  gain left [8:0], gain right [24:16]; 256 = unity
+ *    W6  (a looping voice, rev 0.44) loop end frame[18:0], 0 = the length;
+ *        repeats[31:24]: 0 = loop until stopped, n = n more times through
+ *        the loop, then on past the loop end to the length (the tail)
  *  State words the mixer keeps:
- *    W8  frac[15:0]   W9 next frame to fetch, nf[19:0]
+ *    W8  frac[15:0]; [31:24] the repeats left (keyon: W6's)
+ *        W9 next frame to fetch, nf[19:0]
  *    W10 {p1, p0}     W11 {p3, p2}       (taps, signed 16-bit)
  *
  *  One pass per output frame (46.875 kHz). For each voice in order:
  *    keyon:  active; frac = nf = taps = 0; fetch 3 (no phase step)
  *    else if active: {c, frac} = frac + step.frac; fetch step.int + c
- *    a fetch: if loop and nf >= len, nf = loop start. Sample = 0 if nf >= len,
+ *    a fetch: if loop and nf >= loop end and (repeats == 0 or left != 0),
+ *      nf = loop start, and left-- if repeats != 0. Sample = 0 if nf >= len,
  *      else the byte(s) at base + (nf << (w16 + stereo)): 16-bit is
  *      {byte+1, byte}, signed; 8-bit is {byte ^ $80, $00} -- UNSIGNED, as a
  *      WAV stores it (rev 0.30; signed before). Shift it in at p3; nf++.
@@ -43,7 +48,8 @@
  *  A loop can start at any sample: a looping voice saves W13/W14 to W12/W15
  *  each time it is about to decode sample `loop start` (the first time is
  *  the one that matters), and its loop jump restores them.
- *    if not loop and nf >= len + 3: the voice has ended -- inactive, no mix.
+ *    if (not loop, or repeats != 0 and left == 0) and nf >= len + 3: the
+ *      voice has ended -- inactive, no mix.
  *    t = frac >> 8; wa = ROM[t], wb = (t == 0) ? 0 : ROM[256 - t]
  *    v = (p0*wa.w0 + p1*wa.w1 + p2*wb.w1 + p3*wb.w0) >> 14
  *    mixL += (v * gl) >> 8;  mixR += (v * gr) >> 8   (24 bits; 16 voices at
@@ -73,24 +79,29 @@
  *  HANDLES (rev 0.41; resident sounds only from rev 0.43, $3C60-$3C6F): 256
  *  sound records the 65816 writes once; a play is one write of the handle's
  *  number. Record words:
- *    H0  base[18:0]; bit 24 16-bit; bit 29 IMA ADPCM
+ *    H0  base[18:0]; bit 24 16-bit; bit 26 loop; bit 29 IMA ADPCM
  *    H1  length in frames[18:0]; block align[31:19] (ADPCM)
  *    H2  default volume[28:20]
  *    H3  step[19:0]; default pan[27:20], signed
- *    H4-H7  (reserved: loop, pitch, envelope)
+ *    H4  loop start[18:0]; repeats[31:24] (W6's: 0 = until stopped) (rev 0.44)
+ *    H5  loop end[18:0], 0 = the length (rev 0.44)
+ *    H6-H7  (reserved: pitch, envelope)
  *  A play takes the lowest voice of 3-15 that is neither active nor keyed
  *  on yet; none free: the play is dropped (counted, saturating) and the
  *  result is $FF. The volume and pan are the record's, or the overrides
  *  written since the last play (each its own, used once). Gains, the balance
  *  law of hx_gains: centre both sides vol; pan > 0 left = vol * (128 - pan)
  *  >> 7; pan < 0 right = vol * (128 + pan) >> 7. Then the voice's words:
- *  W0 = base | fmt; W1 = length; W2 = 0; W3 = step; W4 = gains; W5 = block
- *  align; W6 = W7 = 0; and the voice is keyed on (the next pass) and its
- *  handle recorded. (Revs 0.40-0.42 also played sounds from PSRAM: own-guard
+ *  W0 = base | fmt | loop; W1 = length; W2 = loop start; W3 = step; W4 =
+ *  gains; W5 = block align; W6 = {repeats, loop end}; W7 = 0; and the
+ *  voice is keyed on (the next pass) and its handle recorded (a key-on the
+ *  65816 writes forgets it). (Revs 0.40-0.42 also played sounds from PSRAM: own-guard
  *  stream voices and a feed pass. Removed in rev 0.43.)
  *    +0  W play handle d; R the voice the last play got, $FF if dropped
  *    +1/+2  W volume override, low then bit 8 (the second write arms it)
  *    +3  W pan override (arms it)
+ *    +4  W stop handle d: every voice a play of d started (and nothing has
+ *        keyed on since) is keyed off, as a keyoff mask (rev 0.44)
  *    +7  R plays dropped; W clears
  *    +8  W handle, +9 W word (0-7), +A..+C W data bytes 0-2, +D W byte 3:
  *        writes the word, then the next (word 7 -> the next handle's 0)
@@ -133,6 +144,7 @@ static uint32_t lane_wr[2], lane_rd[2], lane_wlat[2];
 static int lane_under[2];
 static uint32_t htab[256][8];
 static uint8_t vhand[16], tg_last = 0xFF;
+static uint16_t vhand_ok;               /* voices whose vhand is a play's (rev 0.44) */
 static int dropped, tg_volo_on, tg_pano_on, tg_h, tg_w;
 static uint32_t tg_volo, tg_lat[3];
 static int8_t tg_pano;
@@ -229,12 +241,15 @@ static void pass(int16_t *outl, int16_t *outr) {
         uint32_t len = c[1] & 0x7FFFF, ls = c[2] & 0x7FFFF, step = c[3] & 0xFFFFF;
         int loop = (c[0] >> 26) & 1, stream = (c[0] >> 27) & 1, adpcm = (c[0] >> 29) & 1;
         uint32_t frac = c[8] & 0xFFFF, nf = c[9] & 0xFFFFF;
+        uint32_t le = c[6] & 0x7FFFF, reps = (c[6] >> 24) & 0xFF, left = (c[8] >> 24) & 0xFF;
+        if (le == 0) le = len;
         int ph = (c[8] >> 16) & 1;
         uint32_t rp = c[12] & 0x7FFFF;
         int16_t p[4] = { (int16_t)c[10], (int16_t)(c[10] >> 16), (int16_t)c[11], (int16_t)(c[11] >> 16) };
         if (keyon) {
             active |= 1u << v;
             frac = 0; nf = 0; ph = 0; rp = 0; memset(p, 0, sizeof p);
+            left = reps;
             c[13] = 0; c[14] = c[0] & 0x7FFFF;
             n = 3;
         } else {
@@ -250,8 +265,9 @@ static void pass(int16_t *outl, int16_t *outr) {
                 p[3] = smp;
                 continue;
             }
-            if (loop && nf >= len) {
+            if (loop && nf >= le && (reps == 0 || left != 0)) {
                 nf = ls;
+                if (reps) left--;
                 if (adpcm) { c[13] = c[12]; c[14] = c[15]; }   /* the loop start's decoder state */
             }
             if (adpcm) {
@@ -261,7 +277,7 @@ static void pass(int16_t *outl, int16_t *outr) {
                 p[3] = fetch(c, nf);
             nf = (nf + 1) & 0xFFFFF;
         }
-        if (!stream && !loop && nf >= len + 3) { active &= ~(1u << v); continue; }
+        if (!stream && (!loop || (reps && !left)) && nf >= len + 3) { active &= ~(1u << v); continue; }
         int t = frac >> 8;
         int64_t w0a = rom_w0[t], w1a = rom_w1[t];
         int64_t w0b = t ? rom_w0[256 - t] : 0, w1b = t ? rom_w1[256 - t] : 0;
@@ -270,7 +286,7 @@ static void pass(int16_t *outl, int16_t *outr) {
         int64_t gl = c[4] & 0x1FF, gr = (c[4] >> 16) & 0x1FF;
         mixl += (vv * gl) >> 8;
         mixr += (vv * gr) >> 8;
-        c[8] = frac | ((uint32_t)ph << 16);
+        c[8] = frac | ((uint32_t)ph << 16) | (left << 24);
         c[9] = nf;
         if (stream) c[12] = rp;
         if (stream) lane_rd[(c[0] >> 28) & 1] = nf;
@@ -298,16 +314,17 @@ static void trigger(int h) {
     if (pan > 0) gl = (vol * (uint32_t)(128 - pan)) >> 7;
     if (pan < 0) gr = (vol * (uint32_t)(128 + pan)) >> 7;
     uint32_t *c = cfg[v];
-    c[0] = (H[0] & 0x7FFFF) | (H[0] & ((1u << 24) | (1u << 29)));
+    c[0] = (H[0] & 0x7FFFF) | (H[0] & ((1u << 24) | (1u << 26) | (1u << 29)));
     c[1] = H[1] & 0x7FFFF;
-    c[2] = 0;
+    c[2] = H[4] & 0x7FFFF;
     c[3] = H[3] & 0xFFFFF;
     c[4] = (gl & 0x1FF) | ((gr & 0x1FF) << 16);
     c[5] = H[1] >> 19;
-    c[6] = 0;
+    c[6] = (H[5] & 0x7FFFF) | (H[4] & 0xFF000000u);
     c[7] = 0;
     pend_on |= (uint16_t)(1u << v);
     vhand[v] = (uint8_t)h;
+    vhand_ok |= (uint16_t)(1u << v);
     tg_last = (uint8_t)v;
 }
 
@@ -338,6 +355,10 @@ static void treg(int a, int d) {
     case 0x1: tg_volo = (tg_volo & 0x100) | (uint32_t)d; break;
     case 0x2: tg_volo = (tg_volo & 0xFF) | ((uint32_t)(d & 1) << 8); tg_volo_on = 1; break;
     case 0x3: tg_pano = (int8_t)d; tg_pano_on = 1; break;
+    case 0x4:                         /* stop by handle */
+        for (int v = 0; v < NV; v++)
+            if (((vhand_ok >> v) & 1) && vhand[v] == d) pend_off |= (uint16_t)(1u << v);
+        break;
     case 0x7: dropped = 0; break;
     case 0x8: tg_h = d; break;
     case 0x9: tg_w = d & 7; break;
@@ -349,18 +370,22 @@ static void treg(int a, int d) {
     default: break;
     }
 }
-static void hwrite(int h, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
-    uint32_t w[8] = { w0, w1, w2, w3, 0, 0, 0, 0 };
+static void hwrite_l(int h, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t w4, uint32_t w5) {
+    uint32_t w[8] = { w0, w1, w2, w3, w4, w5, 0, 0 };
     treg(0x8, h); treg(0x9, 0);
     for (int k = 0; k < 8; k++) {
         treg(0xA, w[k] & 0xFF); treg(0xB, (w[k] >> 8) & 0xFF); treg(0xC, (w[k] >> 16) & 0xFF);
         treg(0xD, (w[k] >> 24) & 0xFF);
     }
 }
+static void hwrite(int h, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    hwrite_l(h, w0, w1, w2, w3, 0, 0);
+}
 static void keyon(uint16_t m) {
     reg(0x5, m & 0xFF); lat_on = m & 0xFF;
     fprintf(cmds, "%d W %02X %02X\n", cur_frame, 0x6, (m >> 8) & 0xFF);
     pend_on |= m;
+    vhand_ok &= (uint16_t)~m;          /* the 65816's own: no handle's any more */
 }
 static void keyoff(uint16_t m) {
     reg(0x7, m & 0xFF); lat_off = m & 0xFF;
@@ -533,6 +558,17 @@ static void scene_writes(int scene, int f) {
                    0x28000 | ((uint32_t)(uint8_t)-30 << 20));
             /* h200: a record far up the table, 16-bit, 2500 frames, vol 30, 2.0 */
             hwrite(200, 0x00000 | (1u << 24), 2500, 30u << 20, 0x20000);
+            /* h6: 16-bit sine, 300 frames, loop 50-150 three more times, then
+             *     the tail to 300 and the end; vol 40, pan -50, 2.5 (rev 0.44) */
+            hwrite_l(6, 0x00000 | (1u << 24) | (1u << 26), 300, 40u << 20,
+                     0x28000 | ((uint32_t)(uint8_t)-50 << 20), 50 | (3u << 24), 150);
+            /* h7: ADPCM (scene 4's A), 1400 samples, looping from 700 to the
+             *     end until stopped; vol 40, centre, 3.0 */
+            hwrite_l(7, 0x1D000 | (1u << 29) | (1u << 26), 1400 | (256u << 19), 40u << 20,
+                     0x30000, 700, 0);
+            /* h8: 8-bit, 300 frames, the whole of it once more (loop end 0 =
+             *     the length), vol 50, pan 90, 2.0 */
+            hwrite_l(8, 0x08000 | (1u << 26), 300, 50u << 20, 0x20000 | (90u << 20), 0 | (1u << 24), 0);
             treg(0x0, 0);                                    /* voice 3 */
             treg(0x3, (uint8_t)-60); treg(0x0, 1);           /* voice 4, panned -60 */
             treg(0x0, 2);                                    /* voice 5 */
@@ -546,6 +582,13 @@ static void scene_writes(int scene, int f) {
         if (f == 8) treg(0x0, 3);                            /* ... and one more: 1 */
         if (f == 450) { treg(0x1, 0x60); treg(0x2, 0x00); treg(0x3, 20); treg(0x0, 1); }   /* 96, +20 */
         if (f == 600) treg(0x0, 5);                          /* ADPCM again, in a voice a sound has left */
+        if (f == 700) {                                      /* the 65816 keys on voice 15 itself, */
+            voice(15, 0x00000, 1, 0, 1, 500, 0, 0x10000, 30, 30);   /* over a storm h0: a stop */
+            keyon(0x8000);                                   /* of h0 must leave it alone */
+        }
+        if (f == 1010) { treg(0x0, 6); treg(0x0, 7); treg(0x0, 8); treg(0x0, 7); }   /* loops (3, 9, 11, 13) */
+        if (f == 1300) treg(0x4, 7);                         /* both h7s stop; h6 and h8 end themselves */
+        if (f == 1320) { treg(0x4, 200); treg(0x4, 0); }     /* voice 15 (an h0 the 65816 keyed over) plays on */
         if (f == 1399) treg(0x0, 0);                         /* the last frame */
         return;
     }

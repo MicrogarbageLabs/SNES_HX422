@@ -40,6 +40,9 @@
 //  start, W3 step 4.16, W4 gains, W5 ring base, W6 ring size in frames,
 //  any size (streams; rev 0.29, it was log2 of a power of two in W5); W8-11
 //  and W12 its state (W8 bit 16: past the head; W12 the ring position).
+//  A looping voice's W6 (rev 0.44): loop end [18:0] (0 = the length) and
+//  repeats [31:24] (0 = until stopped; n = n more times, then on to the
+//  length and the end); W8 [31:24] the repeats left, W6's at keyon.
 //
 //  Stream lanes (G3), $3CA0-$3CAF, lane 0 at +0, lane 1 at +8:
 //    +0/+1  W the write index's low bytes, latched; +2 W bits 19:16, which
@@ -50,7 +53,7 @@
 //  the read index back (rd0/rd1).
 //
 //  Handles (rev 0.41; resident sounds only from rev 0.43), $3C60-$3C6F: 256
-//  sound records (eight words each, in 8 M9K; words 4-7 reserved) the 65816
+//  sound records (eight words each, in 8 M9K; words 6-7 reserved) the 65816
 //  writes once; a play is one write of the handle's number. A small machine
 //  reads the record, takes the lowest free voice of 3-15 ("free" = not
 //  active and not keyed on yet), works out the gains from the volume and pan
@@ -60,6 +63,9 @@
 //  machine waits), and keys the voice on: about 16 clocks. mix_ref.c has the
 //  record layout and the registers. The active mask reads back with the
 //  pending key-ons included, so the 65816's own voice search can't take one.
+//  Rev 0.44: a record's loop (H0 bit 26, H4 {repeats, loop start}, H5 loop
+//  end), and +4, stop by handle: every voice a play of that handle started,
+//  and the 65816 hasn't keyed on since, is keyed off.
 //  (Revs 0.40-0.42 also played sounds from PSRAM through a feeder; removed:
 //  the sounds live in the cart SRAM, restored from PSRAM after an FMV.)
 //
@@ -121,6 +127,7 @@ module hx_mix #(
   // qa (what the 65816 reads back) only takes reads made at r_va.
   reg        tg_we;
   reg [15:0] tg_key = 16'd0;                // the play machine's key-on, one clock
+  reg [15:0] tg_off = 16'd0;                // a stop by handle's key-off, one clock (rev 0.44)
   reg  [7:0] tg_va;
   reg [31:0] tg_wd;
   wire       tg_wa = tg_we & ~we_a;
@@ -216,6 +223,7 @@ module hx_mix #(
   reg [18:0] ablk, sblk;
   reg  [3:0] nib;
   reg        und = 1'b0;                 // set only by a refused fetch; X here skips an advance
+  reg  [7:0] rrep, rcnt;                 // a loop's repeats (W6), and those left (W8)
   reg [19:0] step;
   reg  [8:0] gl, gr;
   reg [15:0] frac;
@@ -233,7 +241,9 @@ module hx_mix #(
   wire [1:0] sh = {1'b0, w16} + {1'b0, st2};
   wire [18:0] fetch_addr = base + (nf[18:0] << sh);
   wire        past_end = (nf >= {1'b0, len});
-  wire        ended = ~stream & ~loop & (nf >= ({1'b0, len} + 20'd3));
+  wire [18:0] lend   = (rsize == 19'd0) ? len : rsize;      // a plain voice's W6: the loop end
+  wire        rep_ok = (rrep == 8'd0) | (rcnt != 8'd0);    // another time through the loop
+  wire        ended = ~stream & (~loop | ~rep_ok) & (nf >= ({1'b0, len} + 20'd3));
   // streams: the ring, and the guard. rp is the voice's place in the ring:
   // 0 at keyon, +1 per frame read from it, back to 0 at its size, so slot 0
   // holds the first frame after the head (the ARM writes frame i at slot
@@ -332,7 +342,7 @@ module hx_mix #(
       S_ST: begin
         we_b = 1'b1;
         case (k[2:0])
-          3'd0: begin ab = {v, 4'd8};  wd_b = {15'd0, ph, frac}; end
+          3'd0: begin ab = {v, 4'd8};  wd_b = {rcnt, 7'd0, ph, frac}; end
           3'd1: begin ab = {v, 4'd9};  wd_b = {12'd0, nf}; end
           3'd2: begin ab = {v, 4'd10}; wd_b = {p1, p0}; end
           3'd3: begin ab = {v, 4'd11}; wd_b = {p3, p2}; end
@@ -390,7 +400,7 @@ module hx_mix #(
     begin : masks
       reg [15:0] on_new, off_new;
       on_new  = ((reg_wr && addr_q[3:0] == 4'h6) ? {din, lat_on}  : 16'd0) | tg_key;
-      off_new = (reg_wr && addr_q[3:0] == 4'h8) ? {din, lat_off} : 16'd0;
+      off_new = ((reg_wr && addr_q[3:0] == 4'h8) ? {din, lat_off} : 16'd0) | tg_off;
       if (st == S_IDLE && tick) begin
         pend_on  <= on_new;
         pend_off <= off_new;
@@ -429,8 +439,8 @@ module hx_mix #(
           4'd4: step   <= qb[19:0];
           4'd5: begin gl <= qb[8:0]; gr <= qb[24:16]; end
           4'd6: rbase  <= qb[18:0];
-          4'd7: rsize  <= qb[18:0];
-          4'd8: begin frac <= qb[15:0]; ph <= qb[16]; end
+          4'd7: begin rsize <= qb[18:0]; rrep <= qb[31:24]; end
+          4'd8: begin frac <= qb[15:0]; ph <= qb[16]; rcnt <= qb[31:24]; end
           4'd9: nf     <= qb[19:0];
           4'd10: begin p0 <= qb[15:0]; p1 <= qb[31:16]; end
           4'd11: begin p2 <= qb[15:0]; p3 <= qb[31:16]; end
@@ -445,7 +455,7 @@ module hx_mix #(
       S_PH: begin
         if (kon) begin
           active[v] <= 1'b1;
-          frac <= 16'd0; nf <= 20'd0; ph <= 1'b0; rp <= 19'd0;
+          frac <= 16'd0; nf <= 20'd0; ph <= 1'b0; rp <= 19'd0; rcnt <= rrep;
           pred <= 16'sd0; aidx <= 7'd0; apos <= 13'd0; ablk <= base;
           p0 <= 16'sd0; p1 <= 16'sd0; p2 <= 16'sd0; p3 <= 16'sd0;
           n  <= 3'd3;
@@ -461,8 +471,9 @@ module hx_mix #(
         if (stream) begin
           is_head <= ~ph & ~past_end;
           if (ph | past_end) ph <= 1'b1;
-        end else if (loop & past_end) begin
+        end else if (loop & (nf >= {1'b0, lend}) & rep_ok) begin
           nf <= {1'b0, lstart};
+          if (rrep != 8'd0) rcnt <= rcnt - 8'd1;
           if (adpcm) begin                  // back to the loop start's decoder state
             pred <= spred; aidx <= sidx; apos <= spos; ablk <= sblk;
           end
@@ -627,6 +638,10 @@ module hx_mix #(
   (* ramstyle = "logic" *) reg [7:0] vh [0:15];   // 16 bytes: registers, not an M9K
   reg  [3:0] vh_sel = 4'd0;
   wire [7:0] vh_q = vh[vh_sel];
+  reg [15:0] vhv = 16'd0;                  // voices whose vh is a play's (a 65816 key-on forgets it)
+  reg [15:0] t_match;                      // the voices a stop of handle din would key off
+  integer mj;
+  always @* for (mj = 0; mj < 16; mj = mj + 1) t_match[mj] = vhv[mj] & (vh[mj] == din);
   integer vi;
   initial for (vi = 0; vi < 16; vi = vi + 1) vh[vi] = 8'd0;
 
@@ -634,7 +649,7 @@ module hx_mix #(
   reg  [2:0] tst = T_IDLE;
   reg  [7:0] th_p;                         // the handle being played
   reg  [3:0] tk;
-  reg [31:0] h0, h1, h2, h3;
+  reg [31:0] h0, h1, h2, h3, h4, h5;
   reg        u_vol, u_pan;                 // this play's overrides
   reg  [8:0] u_volv;
   reg  [7:0] u_panv;
@@ -656,12 +671,14 @@ module hx_mix #(
   // what goes to port A this clock
   always @* begin
     case (tk)
-      4'd0: tg_wd = {2'd0, h0[29], 4'd0, h0[24], 5'd0, h0[18:0]};
+      4'd0: tg_wd = {2'd0, h0[29], 2'd0, h0[26], 1'b0, h0[24], 5'd0, h0[18:0]};
       4'd1: tg_wd = {13'd0, h1[18:0]};
+      4'd2: tg_wd = {13'd0, h4[18:0]};     // the loop start
       4'd3: tg_wd = {12'd0, h3[19:0]};
       4'd4: tg_wd = {7'd0, g_r, 7'd0, g_l};
       4'd5: tg_wd = {19'd0, h1[31:19]};
-      default: tg_wd = 32'd0;              // W2 (the loop start), W6, W7
+      4'd6: tg_wd = {h4[31:24], 5'd0, h5[18:0]};   // repeats, the loop end
+      default: tg_wd = 32'd0;              // W7
     endcase
     tg_va = {tv, tk};
     tg_we = (tst == T_WR);
@@ -670,12 +687,15 @@ module hx_mix #(
 
   always @(posedge clk) begin
     tg_key <= 16'd0;                       // one clock: the masks block takes it
+    tg_off <= 16'd0;
+    if (reg_wr && addr_q[3:0] == 4'h6) vhv <= vhv & ~{din, lat_on};   // the 65816's own key-on
     if (tg_wr) begin
       case (addr_q[3:0])
         4'h0: if (tst != T_IDLE && dropped != 8'hFF) dropped <= dropped + 8'd1;   // busy: lost
         4'h1: volo[7:0] <= din;
         4'h2: begin volo[8] <= din[0]; volo_on <= 1'b1; end
         4'h3: begin pano <= din; pano_on <= 1'b1; end
+        4'h4: tg_off <= t_match;           // stop by handle
         4'h7: dropped <= 8'd0;
         4'h8: th <= din;
         4'h9: tw <= din[2:0];
@@ -702,7 +722,9 @@ module hx_mix #(
           4'd1: h0 <= hq;
           4'd2: h1 <= hq;
           4'd3: h2 <= hq;
-          4'd4: begin h3 <= hq; tst <= T_PICK; end
+          4'd4: h3 <= hq;
+          4'd5: h4 <= hq;
+          4'd6: begin h5 <= hq; tst <= T_PICK; end
           default: ;
         endcase
       end
@@ -727,6 +749,7 @@ module hx_mix #(
         if (tk == 4'd7) begin
           tg_key  <= 16'd1 << tv;
           vh[tv]  <= th_p;
+          vhv[tv] <= 1'b1;
           tg_last <= {4'd0, tv};
           tst <= T_IDLE;
         end

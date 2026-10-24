@@ -1,17 +1,19 @@
 /* ============================================================
- *  hx422_sf1 -- SF1: sound handles, and the bank kept over an FMV
- *  (core rev 0.43; PS1 until rev 0.42 played the same sounds from PSRAM).
+ *  hx422_sf1 -- SF1: sound handles, loops, and the bank kept over an FMV
+ *  (core rev 0.44; PS1 until rev 0.42 played the same sounds from PSRAM).
  *
- *  Four sounds are loaded with hx_sfx_load_kept: each file into PSRAM, its
- *  audio copied into the bank, both remembered. They go in handles 0-3; a
+ *  Five sounds are loaded with hx_sfx_load_kept: each file into PSRAM, its
+ *  audio copied into the bank, both remembered. They go in handles 0-4; a
  *  play is one store (HX_SFX_PLAY).
  *
  *    A       sweep  (sf1sw16.wav, 16-bit 44.1 kHz, 1.5 s: 200 Hz -> 4 kHz)
  *    B       arpeggio (g2bone.wav, IMA ADPCM 22 kHz: the block align path)
- *    Y       ramp   (sf1ramp8.wav, 8-bit 22 kHz, 2 s: a rising tone)
+ *    Y       ramp   (sf1ramp8.wav, 8-bit 22 kHz, 2 s: a rising tone), with a
+ *            counted loop: 0.5-1.0 s two more times, then on to the end. You
+ *            hear it climb, drop back twice, then climb all the way
  *    X       blip   (g2bpcm8.wav, 8-bit 11 kHz, short)
- *    L       the sweep again by hx_sfx_play (the slow C path): must sound
- *            the same as A
+ *    L       loop on / off: g2bloop.wav (IMA) looping from frame 3,333 until
+ *            stopped (HX_SFX_STOP, one store); the seam must be silent
  *    R       music on / off (g3song.wav on its stream lane)
  *    SELECT  storm: 12 plays at once (4 sweeps, 4 arpeggios, 4 ramps)
  *    START   "an FMV": first press stops the sounds, overwrites the whole
@@ -23,9 +25,10 @@
  *  as before. RESTORE US is how long hx_bank_restore took. PLAY US is how
  *  long the last button's plays took; DROPPED counts plays with no voice
  *  free (a second storm while the first plays). FRAME US is hx_frame_begin:
- *  with nothing queued, no release at all.
+ *  with nothing queued, no release at all. (PS1's L, the slow C path, is
+ *  gone: with every sound resident both paths read the same bytes.)
  *
- *  Needs core rev 0.43+, firmware with WAVINFO and LOAD2, and the files
+ *  Needs core rev 0.44+, firmware with WAVINFO and LOAD2, and the files
  *  above on the card (build-rom.ps1 writes them).
  *
  *  Public domain (CC0). No warranty.
@@ -46,13 +49,13 @@
 #define K_L      0x0020
 #define K_R      0x0010
 
-#define NSND     4
+#define NSND     5
 #define PS_BASE  0x500000UL             /* PSRAM: the kept files, $50:0000 up */
 
 hx_sfx snd[NSND];
 hx_wav wi;
 u32 ps_at, bank_len;
-u16 st, k, nw, fb, music, dt, dt_max, play_us, restore_us, lag0, wiped;
+u16 st, k, nw, fb, music, looping, dt, dt_max, play_us, restore_us, lag0, wiped;
 u16 sum1, sum2;
 u32 t0, t1;
 
@@ -63,7 +66,8 @@ static const char *name_of(u16 i) {
     case 0: return "sf1sw16.wav";
     case 1: return "g2bone.wav";
     case 2: return "sf1ramp8.wav";
-    default: return "g2bpcm8.wav";
+    case 3: return "g2bpcm8.wav";
+    default: return "g2bloop.wav";
     }
 }
 static const char *label_of(u16 i) {
@@ -71,7 +75,8 @@ static const char *label_of(u16 i) {
     case 0: return "SWEEP";
     case 1: return "ARPEG";
     case 2: return "RAMP ";
-    default: return "BLIP ";
+    case 3: return "BLIP ";
+    default: return "LOOP ";
     }
 }
 static hx_sfx *snd_of(u16 i) {
@@ -79,7 +84,8 @@ static hx_sfx *snd_of(u16 i) {
     case 0: return &snd[0];
     case 1: return &snd[1];
     case 2: return &snd[2];
-    default: return &snd[3];
+    case 3: return &snd[3];
+    default: return &snd[4];
     }
 }
 
@@ -109,6 +115,8 @@ static void load_all(void) {
         tm_hex16(21, 9 + k, (u16)wi.size);
         hx_sfx_set(k, snd_of(k), 256, 0);               /* handle k */
     }
+    hx_sfx_set_loop(2, &snd[2], 256, 0, 11025UL, 22050UL, 2);          /* the ramp: twice more, then on */
+    hx_sfx_set_loop(4, &snd[4], 256, 0, 3333UL, 0UL, HX_SFX_FOREVER);  /* until stopped */
     bank_len = hx_bank_top - HX_BANK_BASE;
 }
 
@@ -139,6 +147,7 @@ static void storm(void) {
    the second bus from $28000, and the player calls hx_data_reset */
 static void fake_fmv(void) {
     hx_keyoff(0xFFF8);                                  /* the pool voices */
+    looping = 0;
     hx_bank_copy_now(PS_BASE + 0x1000UL, HX_BANK_BASE, bank_len);   /* other bytes over it all */
     hx_data_reset();
 }
@@ -152,6 +161,7 @@ static void stats(void) {
     tm_hex16(8, 6, hx_voices_active());
     tm_hex16(13, 15, restore_us);
     tm_print(7, 14, music ? "ON " : "OFF");
+    tm_print(18, 14, looping ? "ON " : "OFF");
     if (fb & HX_FB_STUCK) tm_print(1, 17, "MOVER STUCK");
 }
 
@@ -166,8 +176,8 @@ int main(void) {
     tm_print(1, 1, "SF1 SOUND HANDLES");
     tm_print(22, 1, HX_BUILD);
     tm_screen_on();
-    if (!hx_sig_ok || hx_core_rev < 43) {
-        tm_print(1, 3, "NEEDS CORE REV 0.43+   REV");
+    if (!hx_sig_ok || hx_core_rev < 44) {
+        tm_print(1, 3, "NEEDS CORE REV 0.44+   REV");
         tm_hex8(28, 3, hx_core_rev);
         halt();
     }
@@ -189,10 +199,10 @@ int main(void) {
     tm_print(1, 6, "ACTIVE");
     tm_print(1, 7, "BANK SUM LOADED");
     show_bank();
-    tm_print(1, 14, "MUSIC");
+    tm_print(1, 14, "MUSIC        LOOP");
     tm_print(1, 15, "RESTORE US");
-    tm_print(1, 19, "A SWEEP  B ARPEG  Y RAMP  X BLIP");
-    tm_print(1, 20, "L SWEEP, SLOW PATH  R MUSIC");
+    tm_print(1, 19, "A SWEEP  B ARPEG  Y RAMP x3  X BLIP");
+    tm_print(1, 20, "L LOOP ON/OFF  R MUSIC");
     tm_print(1, 21, "SELECT STORM OF 12");
     tm_print(1, 22, "START WIPE THE BANK / RESTORE IT");
     tm_print(1, 24, "OVR MUST STAY 00");
@@ -211,7 +221,11 @@ int main(void) {
             if (nw & K_B) HX_SFX_PLAY(1);
             if (nw & K_Y) HX_SFX_PLAY(2);
             if (nw & K_X) HX_SFX_PLAY(3);
-            if (nw & K_L) hx_sfx_play(&snd[0], 256, 0);
+            if (nw & K_L) {
+                if (looping) HX_SFX_STOP(4);
+                else HX_SFX_PLAY(4);
+                looping = (u16)!looping;
+            }
             if (nw & K_SELECT) storm();
             if (nw & (K_A | K_B | K_X | K_Y | K_L | K_SELECT)) play_us = (u16)(hx_ticks() - t1);
         }
