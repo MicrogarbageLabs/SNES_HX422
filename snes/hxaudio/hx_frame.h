@@ -7,15 +7,14 @@
  *
  *    hx_wait_vblank();          the NMI put up last frame's OAM
  *    r = hx_frame_begin();      the short release (only if there is PSRAM
- *                               work): the PSRAM sound effects' rings
- *                               (hx_psfx.h), queued copies into the data region,
+ *                               work): queued copies into the data region,
  *                               then the APU ports; latches last frame's
  *                               collision results if they are complete
  *    ... logic: reads the results (HX_AE_RES), moves the actors ...
  *    hx_frame_end();            GO: the engine sorts and draws OAM, then
  *                               collides (if on), alongside the vblank wait
  *
- *  The data region ($39000-$7FFFF of the cart SRAM) is the game's: every
+ *  The data region ($2D000-$7FFFF of the cart SRAM) is the game's: every
  *  load says where it goes, and nothing here allocates on its own. The
  *  stack (hx_data_alloc / mark / release) is an optional helper, the same
  *  one the SFX bank uses.
@@ -49,7 +48,7 @@ u16  hx_data_load(const char *path, u32 file_off, u32 len, u32 sram_dst);   /* S
 u16  hx_data_copy(u32 psram_src, u32 sram_dst, u16 len);   /* queued for hx_frame_begin; 0 = the queue is full */
 u16  hx_data_pending(void);     /* copies not done yet */
 void hx_data_flush(void);       /* every queued copy now, in one longer release (a level load) */
-void hx_data_reset(void);       /* the queue dropped, the stack emptied (the FMV players call it) */
+void hx_data_reset(void);       /* the queue dropped, the stack back to the kept copies' end (the FMV players call it) */
 u32  hx_data_alloc(u16 len);    /* the stack: 4-byte aligned; 0 when it doesn't fit */
 #define hx_data_mark()       hx_bank_mark()
 #define hx_data_release(m)   hx_bank_release(m)

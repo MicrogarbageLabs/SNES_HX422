@@ -1,0 +1,241 @@
+/* ============================================================
+ *  hx422_sf1 -- SF1: sound handles, and the bank kept over an FMV
+ *  (core rev 0.43; PS1 until rev 0.42 played the same sounds from PSRAM).
+ *
+ *  Four sounds are loaded with hx_sfx_load_kept: each file into PSRAM, its
+ *  audio copied into the bank, both remembered. They go in handles 0-3; a
+ *  play is one store (HX_SFX_PLAY).
+ *
+ *    A       sweep  (sf1sw16.wav, 16-bit 44.1 kHz, 1.5 s: 200 Hz -> 4 kHz)
+ *    B       arpeggio (g2bone.wav, IMA ADPCM 22 kHz: the block align path)
+ *    Y       ramp   (sf1ramp8.wav, 8-bit 22 kHz, 2 s: a rising tone)
+ *    X       blip   (g2bpcm8.wav, 8-bit 11 kHz, short)
+ *    L       the sweep again by hx_sfx_play (the slow C path): must sound
+ *            the same as A
+ *    R       music on / off (g3song.wav on its stream lane)
+ *    SELECT  storm: 12 plays at once (4 sweeps, 4 arpeggios, 4 ramps)
+ *    START   "an FMV": first press stops the sounds, overwrites the whole
+ *            bank (as a clip's video ring does) and calls hx_data_reset, as
+ *            the players do; the next press restores it (hx_bank_restore)
+ *
+ *  The bank is summed on the FPGA after loading (BANK SUM): after the wipe
+ *  it must read BAD, after the restore OK again, and the sounds must play
+ *  as before. RESTORE US is how long hx_bank_restore took. PLAY US is how
+ *  long the last button's plays took; DROPPED counts plays with no voice
+ *  free (a second storm while the first plays). FRAME US is hx_frame_begin:
+ *  with nothing queued, no release at all.
+ *
+ *  Needs core rev 0.43+, firmware with WAVINFO and LOAD2, and the files
+ *  above on the card (build-rom.ps1 writes them).
+ *
+ *  Public domain (CC0). No warranty.
+ * ============================================================ */
+
+#include "hx422.h"
+#include "hx_audio.h"
+#include "hx_audio_hw.h"         /* hx_keyoff */
+#include "build_id.h"
+#include "b2sum.h"
+
+#define K_B      0x8000
+#define K_Y      0x4000
+#define K_SELECT 0x2000
+#define K_START  0x1000
+#define K_A      0x0080
+#define K_X      0x0040
+#define K_L      0x0020
+#define K_R      0x0010
+
+#define NSND     4
+#define PS_BASE  0x500000UL             /* PSRAM: the kept files, $50:0000 up */
+
+hx_sfx snd[NSND];
+hx_wav wi;
+u32 ps_at, bank_len;
+u16 st, k, nw, fb, music, dt, dt_max, play_us, restore_us, lag0, wiped;
+u16 sum1, sum2;
+u32 t0, t1;
+
+/* 816-tcc: a static table of pointers keeps only their low 16 bits, so
+   names and slots come from switches (pointers made at run time) */
+static const char *name_of(u16 i) {
+    switch (i) {
+    case 0: return "sf1sw16.wav";
+    case 1: return "g2bone.wav";
+    case 2: return "sf1ramp8.wav";
+    default: return "g2bpcm8.wav";
+    }
+}
+static const char *label_of(u16 i) {
+    switch (i) {
+    case 0: return "SWEEP";
+    case 1: return "ARPEG";
+    case 2: return "RAMP ";
+    default: return "BLIP ";
+    }
+}
+static hx_sfx *snd_of(u16 i) {
+    switch (i) {
+    case 0: return &snd[0];
+    case 1: return &snd[1];
+    case 2: return &snd[2];
+    default: return &snd[3];
+    }
+}
+
+static void halt(void) {
+    for (;;) hx_wait_vblank();
+}
+
+static void fail(const char *what, u16 code) {
+    tm_print(1, 3, what);
+    tm_print(1, 4, "STATUS");
+    tm_hex8(8, 4, code);
+    halt();
+}
+
+static void load_all(void) {
+    ps_at = PS_BASE;
+    for (k = 0; k < NSND; k++) {
+        st = hx_wav_info(name_of(k), &wi);
+        if (st) fail("INFO FAILED", st);
+        st = hx_sfx_load_kept(name_of(k), ps_at, snd_of(k));
+        if (st) fail("LOAD FAILED", st);
+        ps_at += (wi.data_off + wi.size + 1UL) & 0xFFFFFFFEUL;
+        tm_print(1, 9 + k, label_of(k));
+        tm_hex16(7, 9 + k, (u16)(snd[k].at >> 16));
+        tm_hex16(11, 9 + k, (u16)snd[k].at);
+        tm_hex16(17, 9 + k, (u16)(wi.size >> 16));
+        tm_hex16(21, 9 + k, (u16)wi.size);
+        hx_sfx_set(k, snd_of(k), 256, 0);               /* handle k */
+    }
+    bank_len = hx_bank_top - HX_BANK_BASE;
+}
+
+/* the bank's sum, against the one taken after loading */
+static u16 bank_ok(void) {
+    b2_sum(HX_BANK_BASE, bank_len);
+    return (u16)(b2_s1 == sum1 && b2_s2 == sum2);
+}
+
+/* the storm's twelve, written out with constants, as game code would play
+   them (a loop over tables cost more than the plays in 816-tcc) */
+static void storm(void) {
+    hx_sfx_play_at(0, 140, -115);
+    hx_sfx_play_at(1, 140, -94);
+    hx_sfx_play_at(2, 140, -73);
+    hx_sfx_play_at(0, 140, -52);
+    hx_sfx_play_at(1, 140, -31);
+    hx_sfx_play_at(2, 140, -10);
+    hx_sfx_play_at(0, 140, 11);
+    hx_sfx_play_at(1, 140, 32);
+    hx_sfx_play_at(2, 140, 53);
+    hx_sfx_play_at(0, 140, 74);
+    hx_sfx_play_at(1, 140, 95);
+    hx_sfx_play_at(2, 140, 116);
+}
+
+/* what a clip does to the bank: the sounds stop, the video ring overwrites
+   the second bus from $28000, and the player calls hx_data_reset */
+static void fake_fmv(void) {
+    hx_keyoff(0xFFF8);                                  /* the pool voices */
+    hx_bank_copy_now(PS_BASE + 0x1000UL, HX_BANK_BASE, bank_len);   /* other bytes over it all */
+    hx_data_reset();
+}
+
+static void stats(void) {
+    tm_hex16(10, 3, dt);   tm_hex16(15, 3, dt_max);
+    tm_hex8(7, 4, hx_mixer_overruns());
+    tm_hex16(18, 4, hx_lag_frames - lag0);
+    tm_hex16(10, 5, play_us);
+    tm_hex8(24, 5, hx_sfx_dropped());
+    tm_hex16(8, 6, hx_voices_active());
+    tm_hex16(13, 15, restore_us);
+    tm_print(7, 14, music ? "ON " : "OFF");
+    if (fb & HX_FB_STUCK) tm_print(1, 17, "MOVER STUCK");
+}
+
+static void show_bank(void) {
+    if (wiped) tm_print(10, 7, "WIPED   ");
+    tm_print(19, 7, bank_ok() ? "OK " : "BAD");
+}
+
+int main(void) {
+    tm_setup();
+    if (hx_sig_ok) tm_shadow_on();
+    tm_print(1, 1, "SF1 SOUND HANDLES");
+    tm_print(22, 1, HX_BUILD);
+    tm_screen_on();
+    if (!hx_sig_ok || hx_core_rev < 43) {
+        tm_print(1, 3, "NEEDS CORE REV 0.43+   REV");
+        tm_hex8(28, 3, hx_core_rev);
+        halt();
+    }
+    hx_apu_init();                              /* unmutes the console's audio */
+    st = hx_audio_init();
+    if (st) fail("AUDIO INIT FAILED", st);
+    tm_print(1, 8, "SOUND  BANK AT    BYTES");
+    load_all();
+    st = hx_music_load("g3song.wav", 88200UL);
+    if (st) fail("MUSIC LOAD FAILED", st);
+    b2_sum(HX_BANK_BASE, bank_len);
+    sum1 = b2_s1;
+    sum2 = b2_s2;
+    lag0 = hx_lag_frames;                       /* the loads above were long releases */
+
+    tm_print(1, 3, "FRAME US      MAX");
+    tm_print(1, 4, "OVR      LAG");
+    tm_print(1, 5, "PLAY US         DROPPED");
+    tm_print(1, 6, "ACTIVE");
+    tm_print(1, 7, "BANK SUM LOADED");
+    show_bank();
+    tm_print(1, 14, "MUSIC");
+    tm_print(1, 15, "RESTORE US");
+    tm_print(1, 19, "A SWEEP  B ARPEG  Y RAMP  X BLIP");
+    tm_print(1, 20, "L SWEEP, SLOW PATH  R MUSIC");
+    tm_print(1, 21, "SELECT STORM OF 12");
+    tm_print(1, 22, "START WIPE THE BANK / RESTORE IT");
+    tm_print(1, 24, "OVR MUST STAY 00");
+
+    for (;;) {
+        hx_wait_vblank();
+        t0 = hx_ticks();
+        fb = hx_frame_begin();
+        dt = (u16)(hx_ticks() - t0);
+        if (dt > dt_max) dt_max = dt;
+
+        nw = hx_pad_new[0];
+        t1 = hx_ticks();
+        if (!wiped) {
+            if (nw & K_A) HX_SFX_PLAY(0);
+            if (nw & K_B) HX_SFX_PLAY(1);
+            if (nw & K_Y) HX_SFX_PLAY(2);
+            if (nw & K_X) HX_SFX_PLAY(3);
+            if (nw & K_L) hx_sfx_play(&snd[0], 256, 0);
+            if (nw & K_SELECT) storm();
+            if (nw & (K_A | K_B | K_X | K_Y | K_L | K_SELECT)) play_us = (u16)(hx_ticks() - t1);
+        }
+        if (nw & K_R) {
+            if (music) { hx_music_stop(); music = 0; }
+            else if (!hx_music_play()) music = 1;
+        }
+        if (nw & K_START) {
+            if (!wiped) {
+                fake_fmv();
+                wiped = 1;
+            } else {
+                t1 = hx_ticks();
+                hx_bank_restore();
+                restore_us = (u16)(hx_ticks() - t1);
+                wiped = 0;
+                tm_print(10, 7, "RESTORED");
+                dt_max = 0;
+                hx_sfx_dropped_clear();
+                lag0 = hx_lag_frames;
+            }
+            show_bank();
+        }
+        stats();
+    }
+    return 0;
+}

@@ -30,16 +30,10 @@ module hx_mover_tb;
   wire [18:0] b2_addr;
   wire  [7:0] b2_data;
 
-  reg         j_go = 0;                    // the job port (rev 0.42: the mixer's feeder)
-  reg  [23:0] j_src = 24'd0;
-  reg  [18:0] j_dst = 19'd0;
-  reg  [15:0] j_len = 16'd0;
-
   hx_mover dut (.clk(clk), .addr_q(addr), .wr_end(wr_end), .din(din),
                 .reg_hit(reg_hit), .dout(dout),
                 .slot(slot), .blocked(sd_dma), .active(active),
                 .psram_addr(e_addr), .rom_data_in(ROM_DATA), .busy(busy),
-                .j_go(j_go), .j_src(j_src), .j_dst(j_dst), .j_len(j_len),
                 .b2_req(b2_req), .b2_addr(b2_addr), .b2_data(b2_data), .b2_ack(b2_ack));
 
   // ---- the second bus: the real arbiter, a timed SRAM, and a mixer ----
@@ -297,18 +291,6 @@ module hx_mover_tb;
     rd(24'h003C18, b); check("a zero length never goes busy", b, 8'h00);
     repeat (50) @(negedge clk);
     check("SRAM writes, zero length", writes, 0);
-
-    // ---- the job port: its own source, destination and length, not the
-    //      registers' (loaded with another job that must not run) ----
-    for (i = 0; i < 700; i = i + 1) mem.mem[DST_C - 4 + i] = FILL;
-    load(SRC_A, DST_A, 16'd64);             // the registers' job: not started
-    writes = 0;
-    @(negedge clk); j_src = SRC_B; j_dst = DST_C; j_len = 16'd600; j_go = 1;
-    @(negedge clk); j_go = 0;
-    check("busy after a port start", busy, 1);
-    wait_idle;
-    check("SRAM writes, port job", writes, 600);
-    check_sram("port job", DST_C, 600, 1);
 
     // ---- scarce slots: a word lands as one pops ----
     for (i = 0; i < 4100; i = i + 1) mem.mem[DST_B - 4 + i] = FILL;

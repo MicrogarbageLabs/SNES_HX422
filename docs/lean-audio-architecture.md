@@ -454,7 +454,10 @@ test: A3 in `bringup.md`.
 (4 M9K, `$3C60`), a play in one store. Core 11,220 LE, slack +0.138 ns. **Rev 0.42:** the feeder
 in the core (8-word records, 8 M9K; the feed state, 64 words; a pass from `$3C64` through the
 mover's job port), so the 65816 only starts it and waits. Core 11,986 LE, slack +0.137 ns. Step
-3a of [sram-collision-sfx.md](sram-collision-sfx.md); cart test PS1 in `bringup.md`.
+3a of [sram-collision-sfx.md](sram-collision-sfx.md). **Rev 0.43** (2026-10-24): play-from-PSRAM
+dropped (the feeder, the own guard, the mover's job port, the rings at `$2D000`); the handles stay,
+for resident sounds; the bank can be kept in PSRAM and restored after an FMV (`hx_bank_restore`).
+Cart test SF1 in `bringup.md`.
 
 ## Gates
 

@@ -2,7 +2,13 @@
 
 Status: **design, agreed with John 2026-10-22; the frame reshaped into three calls 2026-10-23.**
 Step 1 (the mover) is built and cart-passed (core rev 0.38); step 2 (the frame calls and the data
-region) is built and cart-passed (core rev 0.39). It comes before the metatile fetcher.
+region) is built and cart-passed (core rev 0.39). Step 3a (PSRAM sound effects) was built and
+cart-passed (core rev 0.42), then **dropped by John on 2026-10-24** in favour of resident sounds
+kept in PSRAM and restored after an FMV (rev 0.43; step 3 below). It comes before the metatile
+fetcher.
+
+**Read the rest with that in mind:** what follows about heads, rings and the feeder is the
+design as it was built for revs 0.40-0.42, kept for the record (commit `f722149` has the code).
 
 ## The idea
 
@@ -239,11 +245,23 @@ void hx_psfx_stop(u16 voice);
    at the ring's end, through the mover's job port) and then publishes W7. `$3C65`/`$3C66`: W the
    voices whose feeding stops, R the bytes the last pass moved. `feed_pass` in `mix_ref.c` is the
    definition (scene 6).
-   **3b:**
+   **Dropped (rev 0.43, John 2026-10-24):** "This was done out of concern for the FMV engine
+   taking up a lot of SRAM, however I can always just copy cached data to and back from SRAM to
+   PSRAM before and after an FMV." The sounds are read-only, so nothing has to be copied out:
+   `hx_sfx_load_kept` loads a file into PSRAM and copies its audio into the bank, remembering
+   both; `hx_bank_keep` remembers any other copy; after a clip, `hx_bank_restore` puts them all
+   back with the mover (~13 MB/s), and the FMV players leave the stack at the end of the highest
+   kept copy. Removed: the feeder, the feed state, the own-guard voices, the mover's job port,
+   `hx_psfx_*` and the rings at `$2D000` (the data region starts there again: 332 KB). Kept: the
+   256 handles, now for resident sounds (voices 3-15; record words 4-7 reserved for loop, pitch
+   and an envelope), `HX_SFX_PLAY` / `hx_sfx_play_at`, and `hx_vw` in assembly. Test ROM SF1. So
+   **3b (ADPCM through the ring) is not needed**: resident ADPCM always played.
+   (**3b**, as planned:
    IMA ADPCM through the head and ring.) Originally: the per-voice guard in `mix_ref.c` and `hx_mix.v`, the feeder
    table, `hx_psfx_*`; an example with 12 ADPCM voices firing under load, and lag frames forced to
    show the slack.
-4. **The FMV players** stop the PSRAM voices; docs; `game_skeleton` uses the frame calls.
+4. **The FMV players** keep the kept copies' place (done in rev 0.43); docs; `game_skeleton`
+   uses the frame calls.
 
 ## Open, with the defaults chosen
 

@@ -45,7 +45,6 @@
 #define HX_LN1_RD1     (*(volatile u8 *)0x003CAC)
 #define HX_LN1_RD2     (*(volatile u8 *)0x003CAD)
 #define HX_LN1_UND     (*(volatile u8 *)0x003CAE)
-#define HX_MX_OWN_UND  (*(volatile u8 *)0x003CA7)   /* rev 0.40: own-guard voices' underruns */
 
 /* voice word 0's flags */
 #define HX_W0_16       (1UL << 24)
@@ -54,18 +53,12 @@
 #define HX_W0_STREAM   (1UL << 27)
 #define HX_W0_LANE1    (1UL << 28)
 #define HX_W0_ADPCM    (1UL << 29)
-#define HX_W0_OWN      (1UL << 30)  /* rev 0.40: guarded by its own W7 (PSRAM SFX) */
 
 /* the handles (core rev 0.41), $3C60-$3C6F: mix_ref.c has the layout */
 #define HX_TG_PLAY     (*(volatile u8 *)0x003C60)   /* W play handle; R the voice it got, $FF none */
 #define HX_TG_VOL_LO   (*(volatile u8 *)0x003C61)
 #define HX_TG_VOL_HI   (*(volatile u8 *)0x003C62)   /* arms the volume override */
 #define HX_TG_PAN      (*(volatile u8 *)0x003C63)   /* arms the pan override */
-#define HX_TG_FEED     (*(volatile u8 *)0x003C64)   /* W 1: a feed pass (rev 0.42); R bit 0 running, bit 1 fed */
-#define HX_TG_STOP_LO  (*(volatile u8 *)0x003C65)   /* W ones: those voices' feeding stops */
-#define HX_TG_STOP_HI  (*(volatile u8 *)0x003C66)
-#define HX_TG_FED_LO   (*(volatile u8 *)0x003C65)   /* R the bytes the last pass moved */
-#define HX_TG_FED_HI   (*(volatile u8 *)0x003C66)
 #define HX_TG_DROP     (*(volatile u8 *)0x003C67)   /* R plays dropped; W clears */
 #define HX_TG_HANDLE   (*(volatile u8 *)0x003C68)   /* the record writes: handle, */
 #define HX_TG_WORD     (*(volatile u8 *)0x003C69)   /*   word, */

@@ -46,39 +46,22 @@
 //           publishes it. R +0..2 the write index.
 //    +3..5  R the read index (where the lane's voice has got to)
 //    +6     R underruns (saturating): fetches the guard refused
-//    +7     R own-guard underruns (rev 0.40, saturating), every own-guard voice's;
-//           W any value clears it
 //  The ARM publishes the same write index over SPI (mcu_wr_*), and reads
 //  the read index back (rd0/rd1).
 //
-//  Own-guard stream voices (rev 0.40, PSRAM sound effects): W0 bit 30 with
-//  the stream bit. W7 is the voice's own write index (frames written, the
-//  head counted), published by the 65816's feeder; the lane is ignored and
-//  its rd left alone. d = W7 - i (20 bits): 0, or bit 19 set (the reader is
-//  ahead), is an underrun. W2 is the total length: from frame W2 on, silence
-//  with no guard, and the voice ends at W2 + 3. A stream voice loads W7 in
-//  the step a plain voice loads W15 (streams never loop, so they never use
-//  the loop start's decoder state) and doesn't store W15 back.
-//
-//  Handles (rev 0.41), $3C60-$3C6F: 256 sound records (four words each, in
-//  4 M9K) the 65816 writes once; a play is one write of the handle's number.
-//  A small machine reads the record, takes the lowest free voice (4-15 for
-//  a fed PSRAM sound, 3-15 for a resident one; "free" = not active and not
-//  keyed on yet), works out the gains from the volume and pan (the record's
-//  defaults, or the overrides written since the last play; the balance law
-//  of hx_gains, on one 9 x 7 multiply), writes the voice's words W0-W7
-//  through port A (a 65816 write in the same clock wins, and the machine
-//  waits), and keys the voice on: about 20 clocks. mix_ref.c has the record
-//  layout and the registers. The active mask reads back with the pending
-//  key-ons included, so the 65816's own voice search can't take one.
-//
-//  The feeder (rev 0.42): a play also sets up its voice's feed state (a
-//  small RAM, four words a voice); a write to $3C64, made by the 65816 from
-//  WRAM in hx_frame_begin, runs a feed pass: for each fed voice still
-//  playing, read its place (W9), work out the room in its 4 KB ring, the
-//  cap and the bytes left, have the mover (hx_mover.v's job port) copy that
-//  much from PSRAM into the ring in one or two pieces, then publish W7.
-//  mix_ref.c's feed_pass is the definition.
+//  Handles (rev 0.41; resident sounds only from rev 0.43), $3C60-$3C6F: 256
+//  sound records (eight words each, in 8 M9K; words 4-7 reserved) the 65816
+//  writes once; a play is one write of the handle's number. A small machine
+//  reads the record, takes the lowest free voice of 3-15 ("free" = not
+//  active and not keyed on yet), works out the gains from the volume and pan
+//  (the record's defaults, or the overrides written since the last play; the
+//  balance law of hx_gains, on one 9 x 7 multiply), writes the voice's words
+//  W0-W7 through port A (a 65816 write in the same clock wins, and the
+//  machine waits), and keys the voice on: about 16 clocks. mix_ref.c has the
+//  record layout and the registers. The active mask reads back with the
+//  pending key-ons included, so the 65816's own voice search can't take one.
+//  (Revs 0.40-0.42 also played sounds from PSRAM through a feeder; removed:
+//  the sounds live in the cart SRAM, restored from PSRAM after an FMV.)
 //
 //  Public domain (CC0). No warranty.
 // ============================================================
@@ -105,13 +88,6 @@ module hx_mix #(
   output reg [18:0] mx_addr = 19'd0,
   input             mx_ack,
   input       [7:0] mx_rdata,
-
-  // ---- the feeder's jobs for the mover (rev 0.42) ----
-  output            j_go,
-  output     [23:0] j_src,
-  output     [18:0] j_dst,
-  output     [15:0] j_len,
-  input             mv_busy,
 
   // ---- stream lanes: the ARM's side (SPI) ----
   input             mcu_wr_we,
@@ -147,22 +123,18 @@ module hx_mix #(
   reg [15:0] tg_key = 16'd0;                // the play machine's key-on, one clock
   reg  [7:0] tg_va;
   reg [31:0] tg_wd;
-  reg  [7:0] fd_va;                         // the feeder (rev 0.42): W9 read, W7 write
-  reg        fd_rd, fd_we;
-  reg [31:0] fd_wd;
   wire       tg_wa = tg_we & ~we_a;
-  wire       fd_wa = (fd_rd | fd_we) & ~we_a;
-  wire [7:0] pa_addr = tg_wa ? tg_va : fd_wa ? fd_va : r_va;
+  wire [7:0] pa_addr = tg_wa ? tg_va : r_va;
   reg [31:0] qa_raw;
   reg        qa_mine = 1'b1;
   // one address, one write enable, one datum: Quartus maps a port with two
   // write addresses to logic, not to the block RAM
-  wire        pa_we = we_a | tg_wa | (fd_we & ~we_a);
-  wire [31:0] pa_wd = we_a ? {din, d2, d1, d0} : tg_wa ? tg_wd : fd_wd;
+  wire        pa_we = we_a | tg_wa;
+  wire [31:0] pa_wd = we_a ? {din, d2, d1, d0} : tg_wd;
   always @(posedge clk) begin                       // port A
     if (pa_we) vram[pa_addr] <= pa_wd;
     qa_raw  <= vram[pa_addr];
-    qa_mine <= ~(tg_wa | fd_wa);
+    qa_mine <= ~tg_wa;
   end
   always @(posedge clk) if (qa_mine) qa <= qa_raw;
   always @(posedge clk) begin                       // port B
@@ -214,7 +186,7 @@ module hx_mix #(
   // ---- stream lanes ------------------------------------------------------
   reg [19:0] wr0 = 20'd0, wr1 = 20'd0;
   reg [15:0] wlat0 = 16'd0, wlat1 = 16'd0;
-  reg  [7:0] und0 = 8'd0, und1 = 8'd0, und2 = 8'd0;
+  reg  [7:0] und0 = 8'd0, und1 = 8'd0;
   always @(posedge clk) begin
     if (str_wr) begin
       case (addr_q[3:0])
@@ -235,8 +207,7 @@ module hx_mix #(
   // ---- the voice being worked on -------------------------------------------
   reg  [3:0] v;
   reg [18:0] base, len, lstart, rbase, rsize, rp;
-  reg        w16, st2, loop, stream, lane, ph, is_head, adpcm, own;
-  reg [19:0] wrv;                       // an own-guard voice's write index (W7)
+  reg        w16, st2, loop, stream, lane, ph, is_head, adpcm;
   // IMA ADPCM: the decoder (W13 {index, predictor}, W14 {position in the
   // block, block address}) and its copy at the loop start (W12, W15)
   reg signed [15:0] pred, spred;
@@ -262,16 +233,14 @@ module hx_mix #(
   wire [1:0] sh = {1'b0, w16} + {1'b0, st2};
   wire [18:0] fetch_addr = base + (nf[18:0] << sh);
   wire        past_end = (nf >= {1'b0, len});
-  wire        ended = (~stream & ~loop & (nf >= ({1'b0, len} + 20'd3)))
-                    | (own & (nf >= ({1'b0, lstart} + 20'd3)));
-  wire        own_end = own & (nf >= {1'b0, lstart});    // W2: past the sound's end
+  wire        ended = ~stream & ~loop & (nf >= ({1'b0, len} + 20'd3));
   // streams: the ring, and the guard. rp is the voice's place in the ring:
   // 0 at keyon, +1 per frame read from it, back to 0 at its size, so slot 0
   // holds the first frame after the head (the ARM writes frame i at slot
   // (i - head_len) mod size).
   wire [18:0] ring_addr = rbase + (rp << sh);
   wire [18:0] rp_inc    = rp + 19'd1;
-  wire [19:0] gdist  = (own ? wrv : lane ? wr1 : wr0) - nf;
+  wire [19:0] gdist  = (lane ? wr1 : wr0) - nf;
 
   // ---- IMA ADPCM: step table (a registered ROM), one nibble per decode ----
   reg [14:0] stp;
@@ -324,7 +293,7 @@ module hx_mix #(
   wire [12:0] a_j      = apos - 13'd1;                // the nibble's number
   wire        a_hdr    = adpcm & (apos == 13'd0);
   wire        two_b    = w16 | a_hdr;                 // two bytes: 16-bit, or a header's predictor
-  wire        starve = (gdist == 20'd0) | (own ? gdist[19] : (gdist > {1'b0, rsize}));
+  wire        starve = (gdist == 20'd0) | (gdist > {1'b0, rsize});
 
   localparam S_IDLE = 5'd0,  S_VCHK = 5'd1,  S_LD = 5'd2,   S_PH = 5'd3,
              S_FA = 5'd4,    S_FB = 5'd5,    S_FLO = 5'd6,  S_FHI = 5'd7,
@@ -345,7 +314,7 @@ module hx_mix #(
       4'd6: ld_word = 4'd6;  4'd7: ld_word = 4'd8;  4'd8: ld_word = 4'd9;
       4'd9: ld_word = 4'd10; 4'd10: ld_word = 4'd11; 4'd11: ld_word = 4'd12;
       4'd12: ld_word = 4'd13; 4'd13: ld_word = 4'd14;
-      default: ld_word = stream ? 4'd7 : 4'd15;  // (stream is in from step 1)
+      default: ld_word = 4'd15;
     endcase
   endfunction
 
@@ -370,7 +339,7 @@ module hx_mix #(
           3'd4: begin ab = {v, 4'd12}; wd_b = stream ? {13'd0, rp} : {9'd0, sidx, spred}; end
           3'd5: begin ab = {v, 4'd13}; wd_b = {9'd0, aidx, pred}; end
           3'd6: begin ab = {v, 4'd14}; wd_b = {apos, ablk}; end
-          default: begin ab = {v, 4'd15}; wd_b = {spos, sblk}; we_b = ~stream; end
+          default: begin ab = {v, 4'd15}; wd_b = {spos, sblk}; end
         endcase
       end
       S_IP1: begin opa = p0; opb = $signed(rq[15:0]);  tag_i = T_ACC0; end
@@ -433,7 +402,6 @@ module hx_mix #(
 
     if (st != S_IDLE) pass_clk <= pass_clk + 16'd1;
     if (tick && st != S_IDLE && overruns != 8'hFF) overruns <= overruns + 8'd1;
-    if (str_wr && addr_q[3:0] == 4'h7) und2 <= 8'd0;     // a write clears the own-guard count
 
     case (st)
       S_IDLE: if (tick) begin
@@ -455,8 +423,7 @@ module hx_mix #(
         k <= k + 4'd1;
         case (k)
           4'd1: begin base <= qb[18:0]; w16 <= qb[24]; st2 <= qb[25]; loop <= qb[26];
-                      stream <= qb[27]; lane <= qb[28]; adpcm <= qb[29];
-                      own <= qb[27] & qb[30]; end
+                      stream <= qb[27]; lane <= qb[28]; adpcm <= qb[29]; end
           4'd2: len    <= qb[18:0];
           4'd3: lstart <= qb[18:0];
           4'd4: step   <= qb[19:0];
@@ -470,11 +437,7 @@ module hx_mix #(
           4'd12: begin rp <= qb[18:0]; spred <= qb[15:0]; sidx <= qb[22:16]; end
           4'd13: begin pred <= qb[15:0]; aidx <= qb[22:16]; end
           4'd14: begin ablk <= qb[18:0]; apos <= qb[31:19]; end
-          4'd15: begin
-                   if (stream) wrv <= qb[19:0];
-                   else begin sblk <= qb[18:0]; spos <= qb[31:19]; end
-                   st <= S_PH;
-                 end
+          4'd15: begin sblk <= qb[18:0]; spos <= qb[31:19]; st <= S_PH; end
           default: ;
         endcase
       end
@@ -509,14 +472,10 @@ module hx_mix #(
 
       S_FB: begin
         if (stream & ~is_head) begin
-          if (own_end) begin                // past the end: silence, and on to the end
-            p0 <= p1; p1 <= p2; p2 <= p3; p3 <= 16'sd0;
-            st <= S_FSH;
-          end else if (starve) begin        // the guard: silence, and hold the place
+          if (starve) begin                 // the guard: silence, and hold the place
             p0 <= p1; p1 <= p2; p2 <= p3; p3 <= 16'sd0;
             und <= 1'b1;
-            if (own) begin if (und2 != 8'hFF) und2 <= und2 + 8'd1; end
-            else if (lane) begin if (und1 != 8'hFF) und1 <= und1 + 8'd1; end
+            if (lane) begin if (und1 != 8'hFF) und1 <= und1 + 8'd1; end
             else      begin if (und0 != 8'hFF) und0 <= und0 + 8'd1; end
             st <= S_FSH;
           end else begin
@@ -592,7 +551,7 @@ module hx_mix #(
 
       S_FSH: begin                          // the sample is in; count it
         if (!und) nf <= nf + 20'd1;
-        if (stream & ~is_head & ~und & ~own_end) rp <= (rp_inc == rsize) ? 19'd0 : rp_inc;
+        if (stream & ~is_head & ~und) rp <= (rp_inc == rsize) ? 19'd0 : rp_inc;
         und <= 1'b0;
         n  <= n - 3'd1;
         st <= (n == 3'd1) ? S_END : S_FA;
@@ -620,7 +579,7 @@ module hx_mix #(
         k <= k + 4'd1;
         if (k[2:0] == 3'd7) begin
           st <= S_NEXT;
-          if (stream & ~own) begin if (lane) rd1 <= nf; else rd0 <= nf; end
+          if (stream) begin if (lane) rd1 <= nf; else rd0 <= nf; end
         end
       end
 
@@ -649,7 +608,7 @@ module hx_mix #(
     endcase
   end
 
-  // ---- the handles, the play machine (rev 0.41) and the feeder (rev 0.42) --
+  // ---- the handles and the play machine (rev 0.41) -----------------------
   reg [31:0] htab [0:2047];                // {handle, word}: 8 words a handle
   reg  [7:0] th = 8'd0;                    // the write pointer: handle, word
   reg  [2:0] tw = 3'd0;
@@ -661,24 +620,6 @@ module hx_mix #(
     hq <= htab[h_ra];
   end
 
-  // the feed state, four words a voice (voices 4-15):
-  //   F0 {ph[26], on[25], fsh[24], src[23:0]}   F1 left[23:0]
-  //   F2 {slot[31:20], written[19:0]}           F3 {cap[31:19], head[18:0]}
-  // one port, for the play machine and the feeder (never both at once)
-  reg [31:0] fram [0:63];
-  integer fi;
-  initial for (fi = 0; fi < 64; fi = fi + 1) fram[fi] = 32'd0;
-  reg  [5:0] f_a;
-  reg        f_we;
-  reg [31:0] f_wd;
-  reg [31:0] fq;
-  always @(posedge clk) begin
-    if (f_we) fram[f_a] <= f_wd;
-    fq <= fram[f_a];
-  end
-  reg [15:0] fon = 16'd0;                  // feeding on, by voice (mirrors F0's on)
-  reg [15:0] fstop = 16'd0;                // stop bits: the 65816's hx_voice_stop
-
   reg  [8:0] volo = 9'd0;
   reg  [7:0] pano = 8'd0;
   reg        volo_on = 1'b0, pano_on = 1'b0;
@@ -686,20 +627,21 @@ module hx_mix #(
   (* ramstyle = "logic" *) reg [7:0] vh [0:15];   // 16 bytes: registers, not an M9K
   reg  [3:0] vh_sel = 4'd0;
   wire [7:0] vh_q = vh[vh_sel];
+  integer vi;
+  initial for (vi = 0; vi < 16; vi = vi + 1) vh[vi] = 8'd0;
 
   localparam T_IDLE = 3'd0, T_RD = 3'd1, T_PICK = 3'd2, T_GAIN = 3'd3, T_WR = 3'd4;
   reg  [2:0] tst = T_IDLE;
   reg  [7:0] th_p;                         // the handle being played
   reg  [3:0] tk;
-  reg [31:0] h0, h1, h2, h3, h4, h5, h6;
+  reg [31:0] h0, h1, h2, h3;
   reg        u_vol, u_pan;                 // this play's overrides
   reg  [8:0] u_volv;
   reg  [7:0] u_panv;
   reg  [3:0] tv;
   reg  [8:0] g_l, g_r;
-  wire       t_fed = h0[31];
   wire [15:0] t_busy = active | pend_on;
-  wire [15:0] t_free = ~t_busy & (t_fed ? 16'hFFF0 : 16'hFFF8);
+  wire [15:0] t_free = ~t_busy & 16'hFFF8;
   reg  [4:0] t_pick;                       // the lowest free voice; bit 4: none
   integer pj;
   always @* begin
@@ -710,104 +652,30 @@ module hx_mix #(
   wire signed [7:0] t_pan = u_pan ? u_panv : h3[27:20];
   wire [6:0] t_k = t_pan[7] ? (7'd0 + t_pan[6:0]) : (7'd0 - t_pan[6:0]);   // 128 + pan, 128 - pan
   wire [15:0] t_far = t_vol * t_k;
-  wire [18:0] t_ring = {(7'h2D + {3'd0, tv} - 7'd4), 12'h000};
-  integer vi;
-  initial for (vi = 0; vi < 16; vi = vi + 1) vh[vi] = 8'd0;
 
-  // ---- the feeder's state ----
-  localparam F_IDLE = 4'd0, F_LD = 4'd1, F_CHK = 4'd2, F_NF = 4'd3, F_NF2 = 4'd4,
-             F_C1 = 4'd5, F_C2 = 4'd6, F_J1 = 4'd7, F_JW = 4'd8, F_JW2 = 4'd9,
-             F_UPD = 4'd10, F_W7 = 4'd11, F_NEXT = 4'd12, F_C3 = 4'd13, F_C4 = 4'd14,
-             F_C5 = 4'd15;
-  reg  [3:0] fst = F_IDLE;
-  reg  [3:0] fv;                           // the voice being fed
-  reg  [2:0] fk;
-  reg        e_on, e_ph, e_fsh;
-  reg [23:0] e_src, e_left;
-  reg [19:0] e_wr, e_nf;
-  reg [11:0] e_slot;
-  reg [18:0] e_head;
-  reg [12:0] e_cap;
-  reg [12:0] e_n, e_p1;                    // this voice's bytes, and the first piece
-  reg        e_two;                        // the second piece is still to go
-  reg [15:0] fbytes = 16'd0, fed_last = 16'd0;
-  reg [20:0] e_used;
-  reg [12:0] e_roomr, e_mr;                // the sum, a step a clock (timing)
-  wire [19:0] e_rs   = (e_ph | (e_nf >= {1'b0, e_head})) ? e_nf : {1'b0, e_head};
-  wire [20:0] e_ub   = e_fsh ? {e_used[19:0], 1'b0} : e_used;
-  wire [12:0] e_room = (e_ub >= 21'd4096) ? 13'd0 : ((13'd4096 - e_ub[12:0]) & 13'h1FFE);
-  wire [12:0] e_m    = (e_roomr < e_cap) ? e_roomr : e_cap;
-  wire [12:0] e_nn   = (e_left < {11'd0, e_mr}) ? ((e_left[12:0] + 13'd1) & 13'h1FFE) : e_mr;
-  wire [12:0] e_toend = 13'd4096 - {1'b0, e_slot};
-  wire [18:0] e_ring = {(7'h2D + {3'd0, fv} - 7'd4), 12'h000};
-  reg        j_go_r;
-  reg [23:0] j_src_r;
-  reg [18:0] j_dst_r;
-  reg [15:0] j_len_r;
-  assign j_go  = j_go_r;
-  assign j_src = j_src_r;
-  assign j_dst = j_dst_r;
-  assign j_len = j_len_r;
-
-  // what goes to port A and to the feed RAM this clock
+  // what goes to port A this clock
   always @* begin
     case (tk)
-      4'd0: tg_wd = t_fed ? {1'b0, 1'b1, h0[29], 1'b0, 1'b1, 2'd0, h0[24], 5'd0, h0[18:0]}
-                          : {2'd0, h0[29], 4'd0, h0[24], 5'd0, h0[18:0]};
+      4'd0: tg_wd = {2'd0, h0[29], 4'd0, h0[24], 5'd0, h0[18:0]};
       4'd1: tg_wd = {13'd0, h1[18:0]};
-      4'd2: tg_wd = t_fed ? {12'd0, h2[19:0]} : 32'd0;
       4'd3: tg_wd = {12'd0, h3[19:0]};
       4'd4: tg_wd = {7'd0, g_r, 7'd0, g_l};
-      4'd5: tg_wd = t_fed ? {13'd0, t_ring} : {19'd0, h1[31:19]};
-      4'd6: tg_wd = t_fed ? (h0[24] ? 32'd2048 : 32'd4096) : 32'd0;
-      4'd7: tg_wd = t_fed ? {13'd0, h1[18:0]} : 32'd0;
-      default: tg_wd = 32'd0;              // W9: i = 0 (a feed pass must not see the last sound's)
+      4'd5: tg_wd = {19'd0, h1[31:19]};
+      default: tg_wd = 32'd0;              // W2 (the loop start), W6, W7
     endcase
-    tg_va = {tv, (tk == 4'd8) ? 4'd9 : tk};
+    tg_va = {tv, tk};
     tg_we = (tst == T_WR);
     h_ra  = {th_p, tk[2:0]};
-
-    // port A for the feeder: W9 read, W7 write
-    fd_va = {fv, (fst == F_W7) ? 4'd7 : 4'd9};
-    fd_rd = (fst == F_NF);
-    fd_we = (fst == F_W7);
-    fd_wd = {12'd0, e_wr};
-
-    // the feed RAM: the play machine writes a new voice's state, the feeder
-    // reads and writes back
-    f_we = 1'b0;
-    f_wd = 32'd0;
-    f_a  = {fv, fk[1:0]};
-    if (tst == T_WR) begin
-      f_a  = {tv, tk[1:0]};
-      f_we = t_fed & ~we_a & (tk < 4'd4);
-      case (tk[1:0])
-        2'd0: f_wd = {5'd0, 1'b0, 1'b1, h0[24], h4[23:0]};
-        2'd1: f_wd = {8'd0, h5[23:0]};
-        2'd2: f_wd = {12'd0, {1'b0, h1[18:0]}};
-        default: f_wd = {h6[12:0], h1[18:0]};
-      endcase
-    end else if (fst == F_UPD) begin
-      f_we = 1'b1;
-      case (fk[1:0])
-        2'd0: f_wd = {5'd0, e_ph, e_on, e_fsh, e_src};
-        2'd1: f_wd = {8'd0, e_left};
-        default: f_wd = {e_slot, e_wr};
-      endcase
-    end
   end
 
   always @(posedge clk) begin
-    j_go_r <= 1'b0;
     tg_key <= 16'd0;                       // one clock: the masks block takes it
     if (tg_wr) begin
       case (addr_q[3:0])
-        4'h0: if ((tst != T_IDLE || fst != F_IDLE) && dropped != 8'hFF) dropped <= dropped + 8'd1;   // busy: lost
+        4'h0: if (tst != T_IDLE && dropped != 8'hFF) dropped <= dropped + 8'd1;   // busy: lost
         4'h1: volo[7:0] <= din;
         4'h2: begin volo[8] <= din[0]; volo_on <= 1'b1; end
         4'h3: begin pano <= din; pano_on <= 1'b1; end
-        4'h5: fstop[7:0]  <= fstop[7:0]  | din;
-        4'h6: fstop[15:8] <= fstop[15:8] | din;
         4'h7: dropped <= 8'd0;
         4'h8: th <= din;
         4'h9: tw <= din[2:0];
@@ -820,9 +688,8 @@ module hx_mix #(
       endcase
     end
 
-    // ---- a play ----
     case (tst)
-      T_IDLE: if (tg_wr && addr_q[3:0] == 4'h0 && fst == F_IDLE) begin
+      T_IDLE: if (tg_wr && addr_q[3:0] == 4'h0) begin
         th_p <= din;
         u_vol <= volo_on; u_volv <= volo; u_pan <= pano_on; u_panv <= pano;
         volo_on <= 1'b0; pano_on <= 1'b0;
@@ -835,10 +702,7 @@ module hx_mix #(
           4'd1: h0 <= hq;
           4'd2: h1 <= hq;
           4'd3: h2 <= hq;
-          4'd4: h3 <= hq;
-          4'd5: h4 <= hq;
-          4'd6: h5 <= hq;
-          4'd7: begin h6 <= hq; tst <= T_PICK; end
+          4'd4: begin h3 <= hq; tst <= T_PICK; end
           default: ;
         endcase
       end
@@ -860,10 +724,8 @@ module hx_mix #(
       end
       T_WR: if (~we_a) begin               // a 65816 write this clock goes first
         tk <= tk + 4'd1;
-        if (tk == 4'd8) begin
+        if (tk == 4'd7) begin
           tg_key  <= 16'd1 << tv;
-          fon[tv] <= t_fed;
-          fstop[tv] <= 1'b0;
           vh[tv]  <= th_p;
           tg_last <= {4'd0, tv};
           tst <= T_IDLE;
@@ -871,87 +733,6 @@ module hx_mix #(
       end
       default: tst <= T_IDLE;
     endcase
-
-    // ---- a feed pass ----
-    case (fst)
-      F_IDLE: if (tg_wr && addr_q[3:0] == 4'h4 && din[0] && tst == T_IDLE) begin
-        fv <= 4'd4; fk <= 3'd0; fbytes <= 16'd0;
-        fst <= F_LD;
-      end
-      F_LD: begin                          // F0-F3, asked for at fk, landing at fk + 1
-        fk <= fk + 3'd1;
-        case (fk)
-          3'd1: begin e_src <= fq[23:0]; e_fsh <= fq[24]; e_on <= fq[25]; e_ph <= fq[26]; end
-          3'd2: e_left <= fq[23:0];
-          3'd3: begin e_wr <= fq[19:0]; e_slot <= fq[31:20]; end
-          3'd4: begin e_head <= fq[18:0]; e_cap <= fq[31:19]; fst <= F_CHK; end
-          default: ;
-        endcase
-      end
-      F_CHK: begin
-        fk <= 3'd0;
-        if (~fon[fv]) fst <= F_NEXT;       // (fon, not F0: a voice never fed has no F0)
-        else if (fstop[fv] | ~t_busy[fv]) begin  // stopped, or not playing: feeding off
-          e_on <= 1'b0;
-          fon[fv] <= 1'b0;
-          fstop[fv] <= 1'b0;
-          fst <= F_UPD;
-        end else fst <= F_NF;
-      end
-      F_NF:  if (~we_a) fst <= F_NF2;      // W9 asked for (a 65816 write goes first)
-      F_NF2: fst <= F_C1;                  // (e_nf takes the word below)
-      F_C1: begin                           // the place, then what is in the ring
-        if (e_nf >= {1'b0, e_head}) e_ph <= 1'b1;
-        e_used <= {1'b0, (e_wr - e_rs)};
-        fst <= F_C2;
-      end
-      F_C2: begin e_roomr <= e_room; fst <= F_C3; end        // the room ...
-      F_C3: begin e_mr <= e_m; fst <= F_C4; end              // ... no more than the cap ...
-      F_C4: begin e_n <= e_nn; fst <= F_C5; end              // ... nor than is left
-      F_C5: begin
-        e_p1 <= (e_n < e_toend) ? e_n : e_toend;
-        e_two <= (e_n > e_toend);
-        if (e_n == 13'd0) fst <= F_UPD;    // nothing to bring (the place may have moved past the head)
-        else begin
-          j_go_r  <= 1'b1;
-          j_src_r <= e_src;
-          j_dst_r <= e_ring + {7'd0, e_slot};
-          j_len_r <= {3'd0, ((e_n < e_toend) ? e_n : e_toend)};
-          fst <= F_JW;
-        end
-      end
-      F_JW:  if (mv_busy) fst <= F_JW2;    // the mover has it ...
-      F_JW2: if (~mv_busy) begin            // ... and is done
-        if (e_two) begin
-          e_two   <= 1'b0;
-          j_go_r  <= 1'b1;
-          j_src_r <= e_src + {11'd0, e_p1};
-          j_dst_r <= e_ring;
-          j_len_r <= {3'd0, e_n - e_p1};
-          fst <= F_JW;
-        end else begin
-          e_src  <= e_src + {11'd0, e_n};
-          e_slot <= e_slot + e_n[11:0];
-          e_left <= (e_left > {11'd0, e_n}) ? (e_left - {11'd0, e_n}) : 24'd0;
-          e_wr   <= e_wr + (e_fsh ? {8'd0, e_n[12:1]} : {7'd0, e_n});
-          if (e_left <= {11'd0, e_n}) begin e_on <= 1'b0; fon[fv] <= 1'b0; end
-          fbytes <= fbytes + {3'd0, e_n};
-          fst <= F_W7;
-        end
-      end
-      F_W7: if (~we_a) begin fk <= 3'd0; fst <= F_UPD; end    // W7: the data is in
-      F_UPD: begin                         // F0-F2 back
-        fk <= fk + 3'd1;
-        if (fk == 3'd2) fst <= F_NEXT;
-      end
-      F_NEXT: begin
-        fk <= 3'd0;
-        if (fv == 4'd15) begin fed_last <= fbytes; fst <= F_IDLE; end
-        else begin fv <= fv + 4'd1; fst <= F_LD; end
-      end
-      default: fst <= F_IDLE;
-    endcase
-    if (fst == F_NF2) e_nf <= qa_raw[19:0];
   end
 
   // ---- register reads ---------------------------------------------------
@@ -959,9 +740,6 @@ module hx_mix #(
     if (pg_t)
     case (addr_q[3:0])
       4'h0: dout = tg_last;
-      4'h4: dout = {6'd0, (fon != 16'd0), (fst != F_IDLE)};
-      4'h5: dout = fed_last[7:0];
-      4'h6: dout = fed_last[15:8];
       4'h7: dout = dropped;
       4'hF: dout = vh_q;
       default: dout = 8'h00;
@@ -975,7 +753,6 @@ module hx_mix #(
       4'h4: dout = rd0[15:8];
       4'h5: dout = {4'd0, rd0[19:16]};
       4'h6: dout = und0;
-      4'h7: dout = und2;
       4'h8: dout = wr1[7:0];
       4'h9: dout = wr1[15:8];
       4'hA: dout = {4'd0, wr1[19:16]};

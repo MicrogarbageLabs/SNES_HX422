@@ -13,12 +13,11 @@
 //
 // Command lines: "f W aa dd" a register write at $3C90+aa; "f C src dst len"
 // a block copy inside the SRAM, which is what the SD DMA does for a stream
-// refill; "f M lane wr" a write index published through the MCU (SPI) port.
-// The last line of expected.txt, "X u0 u1 rd0 rd1 ph u2 act", is each lane's
-// underrun count and read index at the end, voice 0's past-head bit, the
-// own-guard underruns (rev 0.40), the active mask, and the handles' dropped
-// count, the voices still fed, the last play's voice and the bytes the last
-// feed pass moved (rev 0.41-0.42).
+// refill; "f M lane wr" a write index published through the MCU (SPI) port;
+// "f A aaaa dd" a write at any address (the handle page, rev 0.41).
+// The last line of expected.txt, "X u0 u1 rd0 rd1 ph act drop last", is each
+// lane's underrun count and read index at the end, voice 0's past-head bit,
+// the active mask, and the handles' dropped count and last play's voice.
 module hx_mix_tb;
   reg         clk = 0;
   reg  [23:0] addr = 24'h000000;
@@ -41,35 +40,11 @@ module hx_mix_tb;
 
   always #5.208 clk = ~clk;          // ~96 MHz
 
-  // the feeder's mover (rev 0.42): a stand-in that copies from the scene's
-  // PSRAM image (psram.hex, $400000 up) into the SRAM model, a byte every
-  // 8 clocks; hx_mover.v has its own bench
-  wire        j_go;
-  wire [23:0] j_src;
-  wire [18:0] j_dst;
-  wire [15:0] j_len;
-  reg         mv_busy = 0;
-  reg   [7:0] psram [0:65535];
-  integer     mj;
-  always @(posedge clk) if (j_go && !mv_busy) begin
-    mv_busy <= 1;
-    fork : copy
-      begin
-        for (mj = 0; mj < j_len; mj = mj + 1) begin
-          repeat (8) @(posedge clk);
-          mem.mem[(j_dst + mj) & 19'h7FFFF] = psram[(j_src - 24'h400000 + mj) & 16'hFFFF];
-        end
-        @(posedge clk) mv_busy <= 0;
-      end
-    join_none
-  end
-
   hx_mix #(.ROM_FILE("../hx_mix_rom.hex")) dut (
     .clk(clk), .addr_q(addr), .wr_end(wr_end), .din(din),
     .reg_hit(m_hit), .dout(m_dout), .tick(tick), .mix_en(mix_en),
     .out_l(out_l), .out_r(out_r),
     .mx_req(mx_req), .mx_addr(mx_addr), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
-    .j_go(j_go), .j_src(j_src), .j_dst(j_dst), .j_len(j_len), .mv_busy(mv_busy),
     .mcu_wr_we(mcu_we), .mcu_wr_lane(mcu_lane), .mcu_wr_val(mcu_val),
     .rd0(rd0), .rd1(rd1));
 
@@ -99,8 +74,7 @@ module hx_mix_tb;
 
   reg [1023:0] dir;
   integer frames, f, fails, cf, ef, cfr, cra, cdat, efr, el, er, rc, maxlen;
-  integer csrc, cdst, clen, k, xu0, xu1, xr0, xr1, xph, xu2, xact, xdrop, xfon, xlast, xfed, xsum;
-  integer fed_sum = 0;
+  integer csrc, cdst, clen, k, xu0, xu1, xr0, xr1, xph, xact, xdrop, xlast;
   reg [7:0] ctype;
   reg pending;
   reg [7:0] hexbyte [0:131071];
@@ -110,7 +84,6 @@ module hx_mix_tb;
     if (!$value$plusargs("frames=%d", frames)) frames = 420;
     fails = 0; maxlen = 0;
     $readmemh({dir, "/sram.hex"}, hexbyte);
-    $readmemh({dir, "/psram.hex"}, psram);       // the feeder's sources (rev 0.42)
     for (f = 0; f < 131072; f = f + 1) mem.mem[f] = hexbyte[f];
     cf = $fopen({dir, "/cmds.txt"}, "r");
     ef = $fopen({dir, "/expected.txt"}, "r");
@@ -129,9 +102,7 @@ module hx_mix_tb;
         end else if (ctype == "A") begin       // any address: the handle page (rev 0.41)
           rc = $fscanf(cf, " %h %h\n", cra, cdat);
           wr(cra[23:0], cdat[7:0]);
-          while (dut.tst != 0 || dut.fst != 0) @(negedge clk);   // the 65816 waits for both machines
-          if (cra[23:0] == 24'h003C64)        // the pass's hash: its bytes, and who is still fed
-            fed_sum = ({fed_sum[14:0], fed_sum[15]} + dut.fed_last + dut.fon) & 16'hFFFF;
+          while (dut.tst != 0) @(negedge clk);   // the 65816 waits for the play machine
         end else if (ctype == "C") begin       // the SD DMA refilling a ring
           rc = $fscanf(cf, " %h %h %h\n", csrc, cdst, clen);
           for (k = 0; k < clen; k = k + 1) mem.mem[cdst + k] = mem.mem[csrc + k];
@@ -155,17 +126,11 @@ module hx_mix_tb;
       repeat (16) @(negedge clk);
     end
 
-    rc = $fscanf(ef, "X %h %h %h %h %h %h %h %h %h %h %h %h\n", xu0, xu1, xr0, xr1, xph, xu2, xact, xdrop, xfon, xlast, xfed, xsum);
-    if (rc == 12) begin
-      if (dut.dropped !== xdrop[7:0] || dut.fon !== xfon[15:0] || dut.tg_last !== xlast[7:0]
-          || dut.fed_last !== xfed[15:0] || fed_sum[15:0] !== xsum[15:0]) begin
-        $display("FAIL handles: dropped %h feeding %h last %h fed %h total %h want %h %h %h %h %h",
-                 dut.dropped, dut.fon, dut.tg_last, dut.fed_last, fed_sum[15:0],
-                 xdrop[7:0], xfon[15:0], xlast[7:0], xfed[15:0], xsum[15:0]);
+    rc = $fscanf(ef, "X %h %h %h %h %h %h %h %h\n", xu0, xu1, xr0, xr1, xph, xact, xdrop, xlast);
+    if (rc == 8) begin
+      if (dut.dropped !== xdrop[7:0] || dut.tg_last !== xlast[7:0]) begin
+        $display("FAIL handles: dropped %h last %h want %h %h", dut.dropped, dut.tg_last, xdrop[7:0], xlast[7:0]);
         fails = fails + 1;
-      end
-      if (dut.und2 !== xu2[7:0]) begin
-        $display("FAIL own-guard underruns %h want %h", dut.und2, xu2[7:0]); fails = fails + 1;
       end
       if (dut.active !== xact[15:0]) begin
         $display("FAIL active mask %h want %h", dut.active, xact[15:0]); fails = fails + 1;

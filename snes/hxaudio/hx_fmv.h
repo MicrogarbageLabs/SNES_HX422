@@ -29,8 +29,10 @@
  *  It uses the music lane (hx_music_*), so any song stops. The video ring
  *  is on the second bus, over the voice ring and the SFX bank ($28000 up,
  *  HX_FMV_RECS records of 25,088 B): a playing voice line and every sound
- *  effect stop, the bank is emptied (hx_bank_reset), and the game reloads
- *  its sounds afterwards. During a clip, sound effects come from the SNES's
+ *  effect stop, the stack goes back to the end of the kept copies, and the
+ *  game calls hx_bank_restore afterwards (sounds loaded with
+ *  hx_sfx_load_kept come back from PSRAM, hx_bank.h) and reloads anything
+ *  it didn't keep. During a clip, sound effects come from the SNES's
  *  own APU. The header and maps are read into PSRAM at HX_FMV_HDR first.
  *
  *  Why the second bus: full-rate PSRAM traffic (the SD DMA filling the ring)

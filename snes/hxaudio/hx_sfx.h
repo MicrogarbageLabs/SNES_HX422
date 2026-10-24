@@ -15,6 +15,21 @@
  *  Pitch: a step, 16-bit fraction; hx_rate_step(rate) plays at the rate
  *  the file says, and twice that is an octave up.
  *
+ *  HANDLES (core rev 0.41+): a loaded sound goes into one of 256 handles
+ *  with hx_sfx_set (a record in the FPGA), with a default volume and pan.
+ *  A play is then ONE store, HX_SFX_PLAY(h): the FPGA takes the lowest
+ *  free pool voice, works out the gains, writes the voice and keys it on
+ *  (about 0.2 us). HX_SFX_VOL / HX_SFX_PAN first play the next one at
+ *  another volume or pan (that play only). hx_sfx_voice() is the voice the
+ *  last play got, or HX_NO_VOICE when every one was busy (counted:
+ *  hx_sfx_dropped()). A handle can be set again at any time. hx_sfx_play
+ *  is the slow way (C on the 65816, ~1 ms in 816-tcc) for one-offs.
+ *
+ *  KEPT sounds: hx_sfx_load_kept loads the file into PSRAM (the game picks
+ *  where: hx_wav_info's data_off + size bytes, even), copies its audio
+ *  into the bank and remembers both, so hx_bank_restore puts it back after
+ *  an FMV (hx_bank.h) without the card.
+ *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
 #ifndef HX_SFX_H
@@ -37,6 +52,7 @@ typedef struct {
 #define HX_V_SFX_LAST    15
 
 u16  hx_sfx_load(const char *path, hx_sfx *s);          /* WAV info + bank load; blocks */
+u16  hx_sfx_load_kept(const char *path, u32 psram_dst, hx_sfx *s);  /* through PSRAM, kept; blocks */
 
 u16  hx_sfx_play(const hx_sfx *s, u16 vol, s16 pan);    /* a pool voice, or HX_NO_VOICE */
 u16  hx_sfx_loop(const hx_sfx *s, u32 loop_from, u16 vol, s16 pan);  /* until stopped */
@@ -49,5 +65,25 @@ u16  hx_voices_active(void);    /* bit n: voice n is playing */
 u32  hx_rate_step(u32 rate);    /* Hz -> step at the mixer's 46,875 Hz */
 void hx_master(u16 vol);        /* 0-256; the mixer ramps to it, so it's also the fade */
 u16  hx_mixer_overruns(void);   /* passes that didn't finish in time: must stay 0 */
+
+/* ---- handles (core rev 0.41+) ---- */
+void hx_sfx_set(u16 handle, const hx_sfx *s, u16 vol, s16 pan);   /* into a handle, with its defaults */
+/* The handle page, $3C60, as a symbol (hxrt/sfxhw.asm): 816-tcc compiles a
+ * store to one of its fields as one sta.l, where a store through a cast
+ * address takes about a dozen instructions. So these are as cheap as C gets. */
+typedef struct {
+    u8 play;                    /* +0 W play this handle; R the voice it got, $FF none */
+    u8 vol_lo, vol_hi;          /* +1/+2 the volume override (the high write arms it) */
+    u8 pan;                     /* +3 the pan override (arms it) */
+} hx_tg_regs;
+extern volatile hx_tg_regs hx_tg;
+
+#define HX_SFX_PLAY(h)    (hx_tg.play = (u8)(h))                        /* one store */
+#define HX_SFX_VOL(v)     (hx_tg.vol_lo = (u8)(v), hx_tg.vol_hi = (u8)((v) >> 8))   /* next play only, 0-511 */
+#define HX_SFX_PAN(p)     (hx_tg.pan = (u8)(p))                         /* next play only, -128..127 */
+#define hx_sfx_play_at(h, v, p)  (HX_SFX_VOL(v), HX_SFX_PAN(p), HX_SFX_PLAY(h))   /* four stores */
+u16  hx_sfx_voice(void);        /* the voice the last HX_SFX_PLAY got, or HX_NO_VOICE */
+u16  hx_sfx_dropped(void);      /* plays with no voice free (saturating at $FF) */
+void hx_sfx_dropped_clear(void);
 
 #endif

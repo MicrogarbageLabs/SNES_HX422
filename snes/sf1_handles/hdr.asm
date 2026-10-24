@@ -1,5 +1,5 @@
 ; ============================================================
-;  hdr.asm — ROM header and vectors for the PSRAM sound effects test (PS1).
+;  hdr.asm — ROM header and vectors for the sound handles test (SF1).
 ;
 ;  Same shape as the T1 header: the compiler emits `.include "hdr.asm"`
 ;  into every C file's assembly, so this is the one object carrying the
@@ -15,7 +15,7 @@
   ID "SNES"
 
   ;    "123456789012345678901"  ; exactly 21 bytes
-  NAME "HX422 PS1 PSRAM SFX  "
+  NAME "HX422 SF1 SFX HANDLES"
 
   HIROM
   FASTROM
