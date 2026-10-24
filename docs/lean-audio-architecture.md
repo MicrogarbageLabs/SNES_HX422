@@ -448,6 +448,14 @@ as 0, so GO only draws): `hx_collide`. With it, step 2 of
 region (`hx_data_*`, the bank's stack now from `$39000`). Core 10,391 LE, slack +0.137 ns. Cart
 test: A3 in `bringup.md`.
 
+**Rev 0.40** (2026-10-23): the mixer's own-guard voices (W0 bit 30, W7 the voice's write index,
+`$3CA7` the underruns, a write clears it): PSRAM sound effects, fed by the 65816
+(`hxrt/feeder.asm`) in `hx_frame_begin`. **Rev 0.41:** sound handles, 256 records in the mixer
+(4 M9K, `$3C60`), a play in one store. Core 11,220 LE, slack +0.138 ns. **Rev 0.42:** the feeder
+in the core (8-word records, 8 M9K; the feed state, 64 words; a pass from `$3C64` through the
+mover's job port), so the 65816 only starts it and waits. Core 11,986 LE, slack +0.137 ns. Step
+3a of [sram-collision-sfx.md](sram-collision-sfx.md); cart test PS1 in `bringup.md`.
+
 ## Gates
 
 Each gate closes with a test ROM, or with co-sim plus mutants, as T0–T9 did.

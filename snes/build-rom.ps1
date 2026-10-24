@@ -20,6 +20,7 @@
     .\snes\build-rom.ps1 -Project a3_collide   # actor engine A3: collision, masks, contacts (+ a3frames.bin)
     .\snes\build-rom.ps1 -Project m1_mul      # the hardware multiplier, core rev 0.35
     .\snes\build-rom.ps1 -Project mv1_mover   # the PSRAM -> cart SRAM mover, core rev 0.38
+    .\snes\build-rom.ps1 -Project ps1_psfx    # sound effects from PSRAM, core rev 0.40 (+ ps1*.wav, g4voice, g2bpcm8, g3song)
     .\snes\build-rom.ps1 -Project fs1_stream  # the FMV stream port, core rev 0.36
     .\snes\build-rom.ps1 -Project fs2_engine  # the two-layer FMV loop on known data, core rev 0.36
 
@@ -39,7 +40,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort", "a2_flicker", "a3_collide", "m1_mul", "mv1_mover", "fs1_stream", "fs2_engine", "fmv_demo", "fmv_game")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort", "a2_flicker", "a3_collide", "m1_mul", "mv1_mover", "ps1_psfx", "fs1_stream", "fs2_engine", "fmv_demo", "fmv_game")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
 )
@@ -112,8 +113,8 @@ try {
     # map alone: the project's hdr.asm, with the ROM header, goes in once.
     $lib = "snes\hxaudio"
     $cfiles = @(@{ c = "$src\main.c"; name = "main"; hdr = $src })
-    if ($Project -like "ex_*" -or $Project -like "a?_*" -or $Project -eq "game_skeleton" -or $Project -eq "fs2_engine" -or $Project -eq "fmv_demo" -or $Project -eq "fmv_game") {
-        foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_frame", "hx_fmv", "hx_fmv2")) {
+    if ($Project -like "ex_*" -or $Project -like "a?_*" -or $Project -eq "game_skeleton" -or $Project -eq "fs2_engine" -or $Project -eq "fmv_demo" -or $Project -eq "fmv_game" -or $Project -eq "ps1_psfx") {
+        foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_frame", "hx_psfx", "hx_fmv", "hx_fmv2")) {
             $cfiles += @{ c = "$lib\$l.c"; name = $l; hdr = "$lib\asmhdr" }
         }
     }
@@ -135,7 +136,7 @@ try {
     }
 
     # ---- runtime assembly ----
-    foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "mover", "apu", "fmv", "fmv2", "actor")) {
+    foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "mover", "feeder", "apu", "fmv", "fmv2", "actor")) {
         $o = "$obj\$a.obj"
         Step "assembling $a.asm"
         Invoke-Tool $wla @("-d", "-s", "-x", "-I", $rt, "-o", $o, "$rt\$a.asm") "wla-65816"
@@ -147,7 +148,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "ex_fmv" = "hx422_exfmv"; "game_skeleton" = "hx422_game"; "a1_sort" = "hx422_a1"; "a2_flicker" = "hx422_a2"; "a3_collide" = "hx422_a3"; "m1_mul" = "hx422_m1"; "mv1_mover" = "hx422_mv1"; "fs1_stream" = "hx422_fs1"; "fs2_engine" = "hx422_fs2"; "fmv_demo" = "hx422_fmvdemo"; "fmv_game" = "hx422_fmvgame" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "ex_fmv" = "hx422_exfmv"; "game_skeleton" = "hx422_game"; "a1_sort" = "hx422_a1"; "a2_flicker" = "hx422_a2"; "a3_collide" = "hx422_a3"; "m1_mul" = "hx422_m1"; "mv1_mover" = "hx422_mv1"; "ps1_psfx" = "hx422_ps1"; "fs1_stream" = "hx422_fs1"; "fs2_engine" = "hx422_fs2"; "fmv_demo" = "hx422_fmvdemo"; "fmv_game" = "hx422_fmvgame" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"
@@ -314,7 +315,7 @@ try {
     # Notes are 11,025 frames and fade in over 5 ms and out over 30 ms, so the
     # seam is silent. Made in C# because a PowerShell loop over 265,000
     # frames takes minutes.
-    if ($Project -eq "g3_stream" -or $Project -eq "g4_full" -or $Project -eq "ex_music" -or $Project -eq "game_skeleton") {
+    if ($Project -eq "g3_stream" -or $Project -eq "g4_full" -or $Project -eq "ex_music" -or $Project -eq "game_skeleton" -or $Project -eq "ps1_psfx") {
         if (-not ("HxG3Wav" -as [type])) {
             Add-Type -TypeDefinition @"
 public static class HxG3Wav {
@@ -381,7 +382,7 @@ public static class HxG3Wav {
     #                decoder's loop-start state is restored exactly
     #   g2b8k.wav    IMA 8,000 Hz, block 256: a falling zap
     #   g2bpcm8.wav  8-bit PCM 11,025 Hz: a decaying square blip
-    if ($Project -eq "g2b_formats" -or $Project -eq "g4_full" -or $Project -eq "ex_sfx" -or $Project -eq "game_skeleton") {
+    if ($Project -eq "g2b_formats" -or $Project -eq "g4_full" -or $Project -eq "ex_sfx" -or $Project -eq "game_skeleton" -or $Project -eq "ps1_psfx") {
         if (-not ("HxG2bWav" -as [type])) {
             Add-Type -TypeDefinition @"
 public static class HxG2bWav {
@@ -508,7 +509,7 @@ public static class HxG2bWav {
     #                through two formant-ish resonances, 10 ms edges.
     #   g4asset.bin  256 KB that G4 loads into PSRAM while everything plays,
     #                byte i = (i * 13 + (i >> 9)) & $FF, spot-checked after.
-    if ($Project -eq "g4_full" -or $Project -eq "ex_music" -or $Project -eq "ex_voice" -or $Project -eq "game_skeleton") {
+    if ($Project -eq "g4_full" -or $Project -eq "ex_music" -or $Project -eq "ex_voice" -or $Project -eq "game_skeleton" -or $Project -eq "ps1_psfx") {
         if (-not ("HxG4Files" -as [type])) {
             Add-Type -TypeDefinition @"
 public static class HxG4Files {
@@ -564,6 +565,76 @@ public static class HxG4Files {
         $a = [HxG4Files]::Asset()
         [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "g4asset.bin")), $a)
         Step ("wrote g4asset.bin ({0} bytes)" -f $a.Length)
+    }
+
+    # ---- PS1's own files, PCM sounds for the PSRAM feeder.
+    #   ps1sw16.wav   44,100 Hz mono 16-bit, 1.5 s: a sine swept 200 Hz -> 4 kHz
+    #                 (exponential), 20 ms edges. The heaviest feed a voice
+    #                 takes (1,470 bytes a frame), and a pure tone, so a dropped,
+    #                 repeated or misplaced piece of the ring is a click.
+    #   ps1ramp8.wav  22,050 Hz mono 8-bit (unsigned), 2 s: a triangle-ish tone
+    #                 rising 300 -> 600 Hz.
+    if ($Project -eq "ps1_psfx") {
+        if (-not ("HxPs1Wav" -as [type])) {
+            Add-Type -TypeDefinition @"
+public static class HxPs1Wav {
+    static byte[] Wav(int sr, int bits, int n) {
+        int bps = bits / 8;
+        byte[] d = new byte[44 + n * bps];
+        System.Text.Encoding.ASCII.GetBytes("RIFF").CopyTo(d, 0);
+        System.BitConverter.GetBytes(36 + n * bps).CopyTo(d, 4);
+        System.Text.Encoding.ASCII.GetBytes("WAVEfmt ").CopyTo(d, 8);
+        System.BitConverter.GetBytes(16).CopyTo(d, 16);
+        System.BitConverter.GetBytes((short)1).CopyTo(d, 20);
+        System.BitConverter.GetBytes((short)1).CopyTo(d, 22);
+        System.BitConverter.GetBytes(sr).CopyTo(d, 24);
+        System.BitConverter.GetBytes(sr * bps).CopyTo(d, 28);
+        System.BitConverter.GetBytes((short)bps).CopyTo(d, 32);
+        System.BitConverter.GetBytes((short)bits).CopyTo(d, 34);
+        System.Text.Encoding.ASCII.GetBytes("data").CopyTo(d, 36);
+        System.BitConverter.GetBytes(n * bps).CopyTo(d, 40);
+        return d;
+    }
+    static double Edge(int i, int n, int e) {
+        if (i < e) return (double)i / e;
+        if (i > n - e) return (double)(n - i) / e;
+        return 1.0;
+    }
+    public static byte[] Sweep() {
+        int sr = 44100, n = sr * 3 / 2, e = sr / 50;
+        byte[] d = Wav(sr, 16, n);
+        double ph = 0;
+        for (int i = 0; i < n; i++) {
+            double f = 200.0 * System.Math.Pow(20.0, (double)i / n);
+            ph += 2 * System.Math.PI * f / sr;
+            int s = (int)System.Math.Round(20000 * Edge(i, n, e) * System.Math.Sin(ph));
+            d[44 + 2 * i] = (byte)s; d[45 + 2 * i] = (byte)(s >> 8);
+        }
+        return d;
+    }
+    public static byte[] Ramp() {
+        int sr = 22050, n = sr * 2, e = sr / 50;
+        byte[] d = Wav(sr, 8, n);
+        double ph = 0;
+        for (int i = 0; i < n; i++) {
+            double f = 300.0 + 300.0 * i / n;
+            ph += f / sr;
+            double t = ph - System.Math.Floor(ph);
+            double v = (t < 0.5 ? 4 * t - 1 : 3 - 4 * t);
+            int s = 128 + (int)System.Math.Round(90 * Edge(i, n, e) * v);
+            d[44 + i] = (byte)s;
+        }
+        return d;
+    }
+}
+"@
+        }
+        $w = [HxPs1Wav]::Sweep()
+        [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "ps1sw16.wav")), $w)
+        Step ("wrote ps1sw16.wav ({0} bytes)" -f $w.Length)
+        $w = [HxPs1Wav]::Ramp()
+        [IO.File]::WriteAllBytes((Join-Path $repo (Join-Path $sd "ps1ramp8.wav")), $w)
+        Step ("wrote ps1ramp8.wav ({0} bytes)" -f $w.Length)
     }
 
     # ---- check the header the firmware matches on ----

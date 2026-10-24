@@ -103,7 +103,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd39;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd42;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -124,6 +124,9 @@ localparam [7:0] HX422_REV_MINOR = 8'd39;   // 0.9 cycle stealing (failed on har
                                             // 0.37 the staging copier removed (18 M9K): both FMV modes use the port
                                             // 0.38 the mover: PSRAM -> Bus 2 straight through, regs $3C10 (no M9K)
                                             // 0.39 actor engine option bit 2: no collision (GO only draws)
+                                            // 0.40 mixer own-guard voices (W0 bit 30, W7 write index): PSRAM SFX
+                                            // 0.41 sound handles: 256 records ($3C60, 4 M9K), a play in one write
+                                            // 0.42 the PSRAM SFX feeder in the core (a feed pass at $3C64); records 8 words
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -481,6 +484,11 @@ wire [18:0] MV_B2_ADDR;
 wire [7:0] MV_B2_DATA;
 wire [7:0] mv_dout;
 wire       MV_SLOT = (STATE == ST_IDLE) & ~MCU_RD_PENDr & ~MCU_WR_PENDr;
+// the mixer's feeder hands the mover its jobs (rev 0.42)
+wire        FD_JGO;
+wire [23:0] FD_JSRC;
+wire [18:0] FD_JDST;
+wire [15:0] FD_JLEN;
 
 hx_mover #(.CYCLE_LEN(ROM_CYCLE_LEN)) mover (
   .clk(CLK2),
@@ -495,6 +503,10 @@ hx_mover #(.CYCLE_LEN(ROM_CYCLE_LEN)) mover (
   .psram_addr(MV_ADDR),
   .rom_data_in(ROM_DATA),
   .busy(MV_BUSY),
+  .j_go(FD_JGO),
+  .j_src(FD_JSRC),
+  .j_dst(FD_JDST),
+  .j_len(FD_JLEN),
   .b2_req(MV_B2_REQ),
   .b2_addr(MV_B2_ADDR),
   .b2_data(MV_B2_DATA),
@@ -648,6 +660,11 @@ hx_mix mix (
   .mx_addr(MX_ADDR),
   .mx_ack(MX_ACK),
   .mx_rdata(MX_RDATA),
+  .j_go(FD_JGO),
+  .j_src(FD_JSRC),
+  .j_dst(FD_JDST),
+  .j_len(FD_JLEN),
+  .mv_busy(MV_BUSY),
   .mcu_wr_we(STR_WR_WE),
   .mcu_wr_lane(STR_WR_LANE),
   .mcu_wr_val(STR_WR_VAL),

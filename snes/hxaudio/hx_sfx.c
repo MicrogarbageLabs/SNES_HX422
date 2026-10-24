@@ -15,14 +15,15 @@
 u16 hx_sfx_claimed;             /* pool voices started this frame */
 u16 hx_sfx_claim_frame;
 u16 hx_sfx_next;                /* where the search starts: spreads the pool */
-
-void hx_vw(u16 voice, u16 word, u32 value) {
-    HX_MX_VA = (u8)((voice << 4) | word);
-    HX_MX_D0 = (u8)value;
-    HX_MX_D1 = (u8)(value >> 8);
-    HX_MX_D2 = (u8)(value >> 16);
-    HX_MX_D3 = (u8)(value >> 24);        /* writes the word */
+/* a voice that a fed PSRAM sound had: the core's feeding of it stops at
+   the next pass (hx_psfx.h) */
+static void feed_off(u16 v) {
+    if (v < HX_V_PSFX_FIRST || v > 15) return;
+    if (v < 8) HX_TG_STOP_LO = (u8)(1u << v);
+    else       HX_TG_STOP_HI = (u8)(1u << (v - 8));
 }
+
+/* hx_vw, one voice word, is in hxrt/feeder.asm: in C it cost milliseconds */
 
 void hx_keyon(u16 mask)  { HX_MX_ON_LO = (u8)mask;  HX_MX_ON_HI = (u8)(mask >> 8); }
 void hx_keyoff(u16 mask) { HX_MX_OFF_LO = (u8)mask; HX_MX_OFF_HI = (u8)(mask >> 8); }
@@ -75,15 +76,21 @@ u16 hx_sfx_load(const char *path, hx_sfx *s) {
     return HX_OK;
 }
 
-static u16 free_voice(void) {
-    u16 busy, i, v;
+/* a free pool voice, first to 15 (first 4: one with a ring), claimed until
+   the next vblank so two plays in a frame never share one; its feeder off */
+u16 hx_voice_claim(u16 first) {
+    u16 busy, i, j, v;
     if (hx_frames != hx_sfx_claim_frame) { hx_sfx_claimed = 0; hx_sfx_claim_frame = hx_frames; }
     busy = hx_voices_active() | hx_sfx_claimed;
+    j = hx_sfx_next;                    /* 0-12, no % (a library call in 816-tcc) */
     for (i = 0; i < 13; i++) {
-        v = HX_V_SFX_FIRST + (hx_sfx_next + i) % 13;
+        v = HX_V_SFX_FIRST + j;
+        if (++j == 13) j = 0;
+        if (v < first) continue;
         if (!(busy & (1u << v))) {
-            hx_sfx_next = (hx_sfx_next + i + 1) % 13;
+            hx_sfx_next = j;
             hx_sfx_claimed |= (u16)(1u << v);
+            feed_off(v);
             return v;
         }
     }
@@ -91,7 +98,7 @@ static u16 free_voice(void) {
 }
 
 static u16 start(const hx_sfx *s, u32 loop, u32 loop_from, u16 vol, s16 pan) {
-    u16 v = free_voice();
+    u16 v = hx_voice_claim(HX_V_SFX_FIRST);
     if (v == HX_NO_VOICE) return v;
     hx_vw(v, 0, s->at | s->flags | loop);
     hx_vw(v, 1, s->frames);
@@ -113,6 +120,7 @@ u16 hx_sfx_loop(const hx_sfx *s, u32 loop_from, u16 vol, s16 pan) {
 
 void hx_voice_stop(u16 voice) {
     if (voice > 15) return;
+    feed_off(voice);
     hx_keyoff((u16)(1u << voice));
     hx_sfx_claimed &= (u16)~(1u << voice);
 }

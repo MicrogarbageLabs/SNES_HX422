@@ -58,6 +58,10 @@ mkdir -p mix_s3
 ./mix_ref scene 3 mix_s3
 mkdir -p mix_s4
 ./mix_ref scene 4 mix_s4
+mkdir -p mix_s5
+./mix_ref scene 5 mix_s5
+mkdir -p mix_s6
+./mix_ref scene 6 mix_s6
 
 for m in sys sram2 mix dac mcu mul fstream mover; do
   iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
@@ -70,6 +74,10 @@ vvp -n hx_mix_sim +dir=mix_s3 +frames=420 | grep -E "^(PASS|FAIL)"
 vvp -n hx_mix_sim +dir=mix_s3 +frames=420 | grep -q "^PASS" || { echo "TB FAIL: hx_mix scene 3"; exit 1; }
 vvp -n hx_mix_sim +dir=mix_s4 +frames=420 | grep -E "^(PASS|FAIL)"
 vvp -n hx_mix_sim +dir=mix_s4 +frames=420 | grep -q "^PASS" || { echo "TB FAIL: hx_mix scene 4"; exit 1; }
+vvp -n hx_mix_sim +dir=mix_s5 +frames=720 | grep -E "^(PASS|FAIL)"
+vvp -n hx_mix_sim +dir=mix_s5 +frames=720 | grep -q "^PASS" || { echo "TB FAIL: hx_mix scene 5"; exit 1; }
+vvp -n hx_mix_sim +dir=mix_s6 +frames=1400 | grep -E "^(PASS|FAIL)"
+vvp -n hx_mix_sim +dir=mix_s6 +frames=1400 | grep -q "^PASS" || { echo "TB FAIL: hx_mix scene 6"; exit 1; }
 
 # T14: the actor engine on the SNES bus, replaying the engine's co-sim
 # vectors (sort, pins, chaos with bus wraps, dense collisions, the pile)
@@ -112,7 +120,7 @@ mutant sys "flag lost if the clock died first (the rev 0.3 cart bug)" "s/if (arm
 # (F1-F2: the staging copier and its arbiter client had mutants here until rev
 # 0.37 removed the copier; both FMV modes read the stream port, below)
 # rev 0.38: the PSRAM -> second-bus mover
-mutant mover "length's bit 0 kept (writes one byte too many)" "s#wleft  <= {r_len\[15:1\], 1'b0};#wleft  <= r_len;#"
+mutant mover "length's bit 0 kept (writes one byte too many)" "s#wleft  <= {s_len\[15:1\], 1'b0};#wleft  <= s_len;#"
 mutant mover "the word's bytes swapped"                  "s#assign b2_data    = half ? fb0\[7:0\] : fb0\[15:8\];#assign b2_data    = half ? fb0[15:8] : fb0[7:0];#"
 mutant mover "destination not stepped"                   "s#dcur  <= dcur + 19'd1;##"
 mutant mover "source not stepped"                        "s#cur    <= cur + 23'd1;##"
@@ -126,6 +134,8 @@ mutant mover "a zero length goes busy"                   "s#\& (r_len\[15:1\] !=
 mutant mover "source high byte ignored"                  "s#4'h2: r_src\[23:16\] <= din;#4'h2: ;#"
 mutant mover "retries not counted"                       "s#retries <= retries + 8'd1;##"
 mutant mover "decode ignores A22"                        "s#assign reg_hit = sysbank \& #assign reg_hit = #"
+mutant mover "the job port never starts a job"           "s#wire start   = r_start | j_start;#wire start   = r_start;#"
+mutant mover "a port job uses the registers' source"     "s#wire \[23:0\] s_src = j_start ? j_src : r_src;#wire [23:0] s_src = r_src;#"
 mutant mv2   "mover granted over the mixer"              "s#wire g_mx = ~x_busy \& ~g_sd \& mx_want;#wire g_mx = ~x_busy \& ~g_sd \& mx_want \& ~mv_want;#"
 mutant mv2   "mover's byte not taken at the grant"       "s#        x_data <= mv_data;##"
 # rev 0.36: the FMV stream port
@@ -182,12 +192,12 @@ mutant dac "the DAC's clocks run before audio is enabled" "s#always @(posedge cl
 MARGS="+dir=mix_s3 +frames=420"
 mutant mix "an underrun still advances the index"       "s#if (!und) nf <= nf + 20'd1;#nf <= nf + 20'd1;#"
 mutant mix "the ring position never wraps"                  "s#rp <= (rp_inc == rsize) ? 19'd0 : rp_inc;#rp <= rp_inc;#"
-mutant mix "the ring position moves on an underrun"         "s#if (stream \& ~is_head \& ~und) rp#if (stream \& ~is_head) rp#"
-mutant mix "the ring position moves on head frames"         "s#if (stream \& ~is_head \& ~und) rp#if (stream \& ~und) rp#"
+mutant mix "the ring position moves on an underrun"        "s#\& ~is_head \& ~und \& ~own_end) rp#\& ~is_head \& ~own_end) rp#"
+mutant mix "the ring position moves on head frames"        "s#if (stream \& ~is_head \& ~und \& ~own_end) rp#if (stream \& ~und \& ~own_end) rp#"
 mutant mix "keyon leaves the ring position"                 "s#ph <= 1'b0; rp <= 19'd0;#ph <= 1'b0;#"
 mutant mix "the past-head bit is never set"              "s#if (ph | past_end) ph <= 1'b1;#ph <= 1'b0;#"
-mutant mix "a stream ends like a one-shot"               "s#wire        ended = ~stream \& ~loop \&#wire        ended = ~loop \&#"
-mutant mix "the guard reads lane 0 for every voice"      "s#(lane ? wr1 : wr0) - nf;#wr0 - nf;#"
+mutant mix "a stream ends like a one-shot"                 "s#ended = (~stream \& ~loop \&#ended = (~loop \&#"
+mutant mix "the guard reads lane 0 for every voice"        "s#(own ? wrv : lane ? wr1 : wr0) - nf;#(own ? wrv : wr0) - nf;#"
 mutant mix "an SPI publish always lands on lane 0"       "s#if (mcu_wr_lane) wr1 <= mcu_wr_val; else wr0 <= mcu_wr_val;#wr0 <= mcu_wr_val;#"
 mutant mix "the read index is published to lane 0 only"  "s#if (lane) rd1 <= nf; else rd0 <= nf;#rd0 <= nf;#"
 mutant mix "lane 0 underruns are not counted"            "s#if (und0 != 8'hFF) und0 <= und0 + 8'd1;##"
@@ -205,6 +215,57 @@ mutant mix "the block address never steps"               "s#if (a_wrap) ablk <= 
 mutant mix "keyon keeps the old decoder state"           "s#pred <= 16'sd0; aidx <= 7'd0; apos <= 13'd0; ablk <= base;##"
 mutant mix "the step/2 term is dropped"                  "s#(nib\[1\] ? {3'd0, stp_q\[14:1\]} : 17'd0)#17'd0#"
 mutant mix "a block is one sample short"                 "s#- 14'd7;#- 14'd8;#"
+# rev 0.40: own-guard voices, PSRAM sound effects (scene 5)
+MARGS="+dir=mix_s5 +frames=720"
+mutant mix "own guard reads the lane's write index"      "s#(own ? wrv : lane ? wr1 : wr0) - nf;#(lane ? wr1 : wr0) - nf;#"
+mutant mix "a reader that is ahead is not refused"       "s#(own ? gdist\[19\] :#(own ? 1'b0 :#"
+mutant mix "own guard bounded by the ring, as a lane's"   "s#(own ? gdist\[19\] : (gdist > {1'b0, rsize}))#(gdist > {1'b0, rsize})#"
+mutant mix "an own-guard voice never ends"               "s#| (own \& (nf >= ({1'b0, lstart} + 20'd3)));#| 1'b0;#"
+mutant mix "past the end the guard still applies"        "s#if (own_end) begin #if (1'b0) begin #"
+mutant mix "a write does not clear the own-guard count"  "s#if (str_wr \&\& addr_q\[3:0\] == 4'h7) und2 <= 8'd0;##"
+mutant mix "own-guard underruns not counted"             "s#if (und2 != 8'hFF) und2 <= und2 + 8'd1;##"
+mutant mix "W7 never loaded"                               "s#if (stream) wrv <= qb\[19:0\];#if (stream) wrv <= 20'd0;#"
+mutant mix "a stream voice loads W15, not W7"            "s#default: ld_word = stream ? 4'd7 : 4'd15;#default: ld_word = 4'd15;#"
+mutant mix "an own-guard voice publishes the lane's rd"  "s#if (stream \& ~own) begin if (lane)#if (stream) begin if (lane)#"
+# rev 0.41: the handles, a play in one write (scene 6)
+MARGS="+dir=mix_s6 +frames=1400"
+mutant mix "a fed play may take voice 3"                 "s#(t_fed ? 16'hFFF0 : 16'hFFF8)#16'hFFF8#"
+mutant mix "a play takes a voice already keyed on"       "s#wire \[15:0\] t_busy = active | pend_on;#wire [15:0] t_busy = active;#"
+mutant mix "the highest free voice, not the lowest"      "s#for (pj = 15; pj >= 0; pj = pj - 1)#for (pj = 0; pj <= 15; pj = pj + 1)#"
+mutant mix "a play with no voice free is not counted"    "s#if (dropped != 8'hFF) dropped <= dropped + 8'd1;   // none free##"
+mutant mix "the volume override ignored"                 "s#wire \[8:0\] t_vol = u_vol ? u_volv : h2\[28:20\];#wire [8:0] t_vol = h2[28:20];#"
+mutant mix "the pan override ignored"                    "s#= u_pan ? u_panv : h3\[27:20\];#= h3[27:20];#"
+mutant mix "the overrides stay armed after a play"       "s#volo_on <= 1'b0; pano_on <= 1'b0;##"
+mutant mix "panning left leaves the right side alone"    "s#g_r <= t_pan\[7\] ? t_far\[15:7\] : t_vol;#g_r <= t_vol;#"
+mutant mix "the far side scaled by pan, not 128 - pan"   "s#(7'd0 - t_pan\[6:0\])#t_pan[6:0]#"
+mutant mix "every voice's ring at the first one's place" "s#(7'h2D + {3'd0, tv} - 7'd4)#7'h2D#"
+mutant mix "a 16-bit ring sized in bytes"                "s#(h0\[24\] ? 32'd2048 : 32'd4096)#32'd4096#"
+mutant mix "the record's word pointer doesn't step"      "s#4'hD: begin tw <= tw + 3'd1; if (tw == 3'd7) th <= th + 8'd1; end#4'hD: ;#"
+mutant mix "a resident play is made a stream"            "s#: {2'd0, h0\[29\], 4'd0, h0\[24\], 5'd0, h0\[18:0\]};#: {1'b0, 1'b1, h0[29], 1'b0, 1'b1, 2'd0, h0[24], 5'd0, h0[18:0]};#"
+# rev 0.42: the feeder in the core (scene 6: feed passes, a stop, an off)
+mutant mix "a stopped voice is still fed"                "s#else if (fstop\[fv\] | ~t_busy\[fv\]) begin#else if (~t_busy[fv]) begin#"
+mutant mix "a voice no longer playing is still fed"      "s#else if (fstop\[fv\] | ~t_busy\[fv\]) begin#else if (fstop[fv]) begin#"
+mutant mix "a voice counts as past its head at once"     "s#wire \[19:0\] e_rs   = (e_ph | (e_nf >= {1'b0, e_head})) ? e_nf : {1'b0, e_head};#wire [19:0] e_rs = e_nf;#"
+mutant mix "the cap ignored"                             "s#wire \[12:0\] e_m    = (e_roomr < e_cap) ? e_roomr : e_cap;#wire [12:0] e_m = e_roomr;#"
+mutant mix "the last piece not rounded up"               "s#((e_left\[12:0\] + 13'd1) \& 13'h1FFE)#e_left[12:0]#"
+mutant mix "the ring's end not split"                    "s#e_two <= (e_n > e_toend);#e_two <= 1'b0;#"
+mutant mix "the second piece from the first's source"    "s#j_src_r <= e_src + {11'd0, e_p1};#j_src_r <= e_src;#"
+mutant mix "W7 never published"                          "s#fd_we = (fst == F_W7);#fd_we = 1'b0;#"
+mutant mix "a 16-bit sound's frames counted in bytes"    "s#e_wr   <= e_wr + (e_fsh ? {8'd0, e_n\[12:1\]} : {7'd0, e_n});#e_wr <= e_wr + {7'd0, e_n};#"
+mutant mix "feeding stays on once the sound is all in"   "s#if (e_left <= {11'd0, e_n}) begin e_on <= 1'b0; fon\[fv\] <= 1'b0; end##"
+mutant mix "a play doesn't set up its feed state"        "s#f_we = t_fed \& ~we_a \& (tk < 4'd4);#f_we = 1'b0;#"
+mutant mix "a play clears W8, not W9"                    "s#tg_va = {tv, (tk == 4'd8) ? 4'd9 : tk};#tg_va = {tv, (tk == 4'd8) ? 4'd8 : tk};#"
+mutant mix "the feed pass stops before voice 15"         "s#if (fv == 4'd15) begin fed_last#if (fv == 4'd14) begin fed_last#"
+# Not here: the active mask read back without the pending key-ons, and a
+# 65816 voice-word write colliding with the machine's: the scenes never read
+# the mask, and writes are never closer than the machine's 20 clocks (nor
+# are a real 65816's). Nor W2 of a resident play (never looped: unread).
+# Nor W7 = 0 instead of the head length: equivalent, as a reader past the
+# head is at or past either, so the guard refuses until the feeder writes.
+# Not here: storing W15 back for a stream voice (we_b = ~stream). Equivalent:
+# a stream voice never reads W15 (it loads W7 in that step).
+# Nor the ring position moving on past the sound's end: equivalent, as the
+# voice never reads the ring again once it is there.
 MARGS=""
 
 # G3: the ARM's side of the lanes, the SPI commands in mcu_cmd.v

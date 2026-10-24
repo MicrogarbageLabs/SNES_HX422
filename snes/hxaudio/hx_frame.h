@@ -7,7 +7,8 @@
  *
  *    hx_wait_vblank();          the NMI put up last frame's OAM
  *    r = hx_frame_begin();      the short release (only if there is PSRAM
- *                               work): queued copies into the data region,
+ *                               work): the PSRAM sound effects' rings
+ *                               (hx_psfx.h), queued copies into the data region,
  *                               then the APU ports; latches last frame's
  *                               collision results if they are complete
  *    ... logic: reads the results (HX_AE_RES), moves the actors ...

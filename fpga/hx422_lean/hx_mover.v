@@ -27,6 +27,10 @@
 //    $3C1C-$3C1F  R    clocks (96 MHz) the last job took, start to its last
 //                      byte written: the rate, measured on the cart
 //
+//  A job can also come from the job port (rev 0.42: the mixer's feeder, during
+//  the 65816's feed pass): j_go with a source, destination and length starts
+//  it as the register start does (a register start the same clock wins).
+//
 //  Its SRAM writes go through hx_sram2 below the SD/MCU write FIFO and the
 //  mixer, so a stream refill or a sample fetch never waits behind it for
 //  more than one byte.
@@ -52,6 +56,12 @@ module hx_mover #(
   output     [23:0] psram_addr,   // byte address, bit 0 always 0
   input      [15:0] rom_data_in,  // [15:8] the even byte, [7:0] the odd one
   output            busy,
+
+  // ---- the job port (rev 0.42) ----
+  input             j_go,
+  input      [23:0] j_src,
+  input      [18:0] j_dst,
+  input      [15:0] j_len,
 
   // ---- the second bus (hx_sram2): hold req until ack; ack is one clock ----
   output            b2_req,
@@ -94,7 +104,12 @@ module hx_mover #(
 
   initial active = 1'b0;
 
-  wire start = reg_wr & (addr_q[3:0] == 4'h8) & din[0] & ~busy_r & (r_len[15:1] != 15'd0);
+  wire r_start = reg_wr & (addr_q[3:0] == 4'h8) & din[0] & ~busy_r & (r_len[15:1] != 15'd0);
+  wire j_start = j_go & ~busy_r & ~r_start & (j_len[15:1] != 15'd0);
+  wire start   = r_start | j_start;
+  wire [23:0] s_src = j_start ? j_src : r_src;
+  wire [18:0] s_dst = j_start ? j_dst : r_dst;
+  wire [15:0] s_len = j_start ? j_len : r_len;
   wire push  = busy_r & active & ~blocked & (delay == 4'd0);
   wire pop   = b2_ack & half;            // the head's odd byte is written
 
@@ -115,10 +130,10 @@ module hx_mover #(
 
     if (start) begin
       busy_r <= 1'b1;
-      cur    <= r_src[23:1];
-      rleft  <= r_len[15:1];
-      dcur   <= r_dst;
-      wleft  <= {r_len[15:1], 1'b0};
+      cur    <= s_src[23:1];
+      rleft  <= s_len[15:1];
+      dcur   <= s_dst;
+      wleft  <= {s_len[15:1], 1'b0};
       moved  <= 16'd0;
       clocks <= 32'd0;
       fcnt   <= 2'd0;

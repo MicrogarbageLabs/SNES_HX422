@@ -201,7 +201,7 @@ void hx_psfx_stop(u16 voice);
 
 | Part | Change |
 |---|---|
-| FPGA | the mover (rev 0.38) + feeder (`$3C10`); the mixer's per-voice guard on W7; the actor engine's no-collision option bit (rev 0.39) |
+| FPGA | the mover (rev 0.38, with a job port at 0.42); the mixer's per-voice guard on W7 (0.40), sound handles (0.41) and the feed pass (0.42); the actor engine's no-collision option bit (rev 0.39) |
 | `mix_ref.c` | the per-voice guard, first; the mixer stays bit-exact to it |
 | Runtime | `hx_frame_begin` / `hx_frame_end`, the APU ports, `hx_data_*`, `hx_psfx_*`, `hx_actor_mask` / `hx_collide`; `hx_bank_*` becomes the data region's allocator |
 | Firmware | none: SD -> SRAM is LOAD2 (op 9), SD -> PSRAM is LOAD (op 2) |
@@ -217,7 +217,30 @@ void hx_psfx_stop(u16 voice);
    `hx_actor_mask`; the SFX bank's stack now starts at `$39000`, the data region. `a3_collide`
    is the example: one copy of its masks loaded from SD, one copied from PSRAM by the mover over
    several frames, both summed on the FPGA, START switches between them, Y turns collision off.
-3. **The feeder and PSRAM SFX:** the per-voice guard in `mix_ref.c` and `hx_mix.v`, the feeder
+3. **The feeder and PSRAM SFX** (John, 2026-10-23: the feeder runs on the 65816, in
+   `hx_frame_begin` (`hxrt/feeder.asm`), not as FPGA hardware: it reads each voice's place (W9)
+   back from the mixer, moves what its ring has room for with the mover and publishes W7. No job
+   table, no M9K. In two parts: **3a, PCM (built, core rev 0.40):** the own-guard voice (W0 bit
+   30; W7 the write index, an underrun is "nothing new" or "the reader is ahead", counted at
+   `$3CA7`; W2 the total length, after which it ends itself), `hx_psfx_*`, test ROM PS1.
+   **Handles (core rev 0.41, John 2026-10-23):** a play from C took milliseconds in 816-tcc, so a
+   storm stalled the loop; now 256 sound records live in the mixer (4 M9K, `$3C60-$3C6F`, layout
+   in `mix_ref.c`), each with a default volume and pan, and a play is ONE store of the handle's
+   number (`HX_PSFX_PLAY`): the FPGA takes the lowest free voice, works out the gains (the same
+   balance law as `hx_gains`), writes the voice's words and keys it on in ~20 clocks; a play with
+   no voice free is dropped and counted. `HX_PSFX_VOL` / `HX_PSFX_PAN` override the next play.
+   The feeder takes new voices up from a "started" mask and the handle's feeding record in WRAM.
+   **The feeder in the core (rev 0.42, John 2026-10-23):** on the 65816 it cost ~250 us a fed
+   voice (4.3 ms a frame with twelve), so it moved into the mixer after all. A record is 8 words
+   (H4 the PSRAM source after the head, H5 the bytes left, H6 the cap a pass); a play also sets up
+   the voice's feed state (64 words, four a voice). `hx_frame_begin` writes `$3C64` bit 0 from a
+   WRAM routine and polls it: for each fed voice the core reads W9, works out the ring's room
+   (no more than the cap, the last piece rounded up to a word), has the mover copy it (two jobs
+   at the ring's end, through the mover's job port) and then publishes W7. `$3C65`/`$3C66`: W the
+   voices whose feeding stops, R the bytes the last pass moved. `feed_pass` in `mix_ref.c` is the
+   definition (scene 6).
+   **3b:**
+   IMA ADPCM through the head and ring.) Originally: the per-voice guard in `mix_ref.c` and `hx_mix.v`, the feeder
    table, `hx_psfx_*`; an example with 12 ADPCM voices firing under load, and lag frames forced to
    show the slack.
 4. **The FMV players** stop the PSRAM voices; docs; `game_skeleton` uses the frame calls.

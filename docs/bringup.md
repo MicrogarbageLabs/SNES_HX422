@@ -1166,3 +1166,54 @@ under it `OK`/`BAD`, the bytes moved, the SRAM's sum and the wanted one. Pass: e
 
 A first build failed every row: `SRC + off` (a 24-bit constant plus a `u16`) lost its bank in
 816-tcc, so the mover copied PSRAM `$000000` (the ROM). The callers now pass the whole address.
+
+## Running PS1, sound effects from PSRAM (lean core rev 0.42+)
+
+**Status (2026-10-23):** rev 0.40's storm drove UNDER to FF and LAG up, because `hx_psfx_play` in C
+took milliseconds a play. Rev 0.41 made a play one store (handles): storm UNDER 00, OVR 00, PLAY
+US `0117` for twelve, but FEED US max was still 4.3 ms, about 250 us of 65816 bookkeeping per
+fed voice. Rev 0.42 moves the feeder into the core; the 65816 only starts a feed pass and waits
+it out from WRAM. **Rev 0.42 on the cart (2026-10-24): storm UNDER 00, OVR 00; FEED US max `0327`
+(807 us, was 4.3 ms), idle `0060` (96 us); FED B max `39A0` (14,752 B, the storm's first fills);
+PLAY US `54` for one, `0117` for twelve.** (807 us for 14.7 KB is faster than MV1's 13 MB/s; not
+yet pinned down.)
+
+```
+.\tools\build-fpga.ps1
+.\snes\build-rom.ps1 -Project ps1_psfx
+```
+
+Copy `build\sd\sd2snes\fpga_hx422.bi3` (rev 0.42), `build\sd\hx422\hx422_ps1.sfc` and, from the same
+folder, `ps1sw16.wav`, `ps1ramp8.wav`, `g4voice.wav`, `g2bpcm8.wav` and `g3song.wav`. Step 3a of
+[sram-collision-sfx.md](sram-collision-sfx.md): four PCM sounds sit in PSRAM with their heads in
+the data region; every frame `hx_frame_begin` starts the core's feed pass (`hxrt/feeder.asm`),
+which tops each playing voice's 4 KB ring up from PSRAM with the mover, and the mixer reads the
+ring only as far as the voice's own W7 says. The sounds sit in handles
+0-3 (`hx_psfx_set`); A, B, Y and X are each one store, `HX_PSFX_PLAY(h)`, and the storm is twelve
+of them, each after a volume and a pan override.
+
+| Button | Plays |
+|---|---|
+| A | the sweep: 16-bit 44.1 kHz, 1.5 s, 200 Hz to 4 kHz (the heaviest feed, 1,470 B a frame) |
+| B | the voice: `g4voice.wav`, 16-bit 22 kHz, 4 s |
+| Y | the ramp: 8-bit 22 kHz, 2 s, a rising tone |
+| X | the blip: `g2bpcm8.wav`, 8-bit 11 kHz, short (still longer than its head, so fed) |
+| L | the sweep again, loaded whole into the data region (`hx_sfx_play`): must sound the same as A |
+| R | music on / off (`g3song.wav`, the stream lane) |
+| Select | a storm: 12 PSRAM voices at once (4 sweeps, 4 voices, 4 ramps, panned across) |
+| Start | a 16 KB copy queued into the data region beside the feeding; the maxima reset |
+
+| Line | Pass |
+|---|---|
+| `FEED US` now / max | microseconds `hx_frame_begin` took: the feed pass, about the move time (under ~1 ms after a storm) |
+| `FED B` now / max | bytes the last feed pass moved (`$3C65`/`$3C66`) |
+| `UNDER` | own-guard underruns (`$3CA7`): must stay `00` (Start clears it) |
+| `PLAY US` | how long the last button's plays took: a few us for one, tens for the storm |
+| `DROPPED` | plays with no voice free: `00`, unless a second storm comes while the first plays |
+| `OVR` | mixer overruns: must stay `00` |
+| `ACTIVE` / `FEEDING` | voices playing, and those still being fed: each sound's bit clears by itself at its end |
+| the four sounds | PSRAM bytes, head bytes, `FED` (none is short enough to be resident) |
+| `MOVER STUCK` / `FEED PASS STUCK` | must never appear |
+
+By ear: no clicks, repeats or gaps in any of them, music or not, storm or not; L and A identical.
+

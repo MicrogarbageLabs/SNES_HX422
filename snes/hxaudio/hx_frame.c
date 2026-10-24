@@ -55,6 +55,7 @@ static void run_copies(u16 all, u16 budget) {
 u16 hx_frame_begin(void) {
     u16 r;
     r = 0;
+    hx_feed();                          /* the PSRAM sound effects' rings first */
     if (hx_q_n) run_copies(0, hx_fbudget ? hx_fbudget : HX_FRAME_BUDGET_DEFAULT);
     if (hx_apu_dirty) {
         if (hx_apu_dirty & 1) APU0 = hx_apu_v0;
@@ -127,6 +128,8 @@ void hx_data_flush(void) {
 }
 
 void hx_data_reset(void) {
+    HX_TG_STOP_LO = 0xFF;               /* the heads are in the region: no more feeding */
+    HX_TG_STOP_HI = 0xFF;
     hx_q_head = 0;
     hx_q_tail = 0;
     hx_q_n = 0;
