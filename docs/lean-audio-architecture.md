@@ -457,7 +457,8 @@ mover's job port), so the 65816 only starts it and waits. Core 11,986 LE, slack 
 3a of [sram-collision-sfx.md](sram-collision-sfx.md). **Rev 0.43** (2026-10-24): play-from-PSRAM
 dropped (the feeder, the own guard, the mover's job port, the rings at `$2D000`); the handles stay,
 for resident sounds; the bank can be kept in PSRAM and restored after an FMV (`hx_bank_restore`).
-**Rev 0.44:** a plain voice's loop end and repeat count (W6; the repeats left in W8), loops in the
+**Rev 0.45:** the pitch override (`$3C65`/`$3C66`, a 2.14 ratio on the record's step, clamped
+under 4.0; `HX_SFX_PITCH`). **Rev 0.44:** a plain voice's loop end and repeat count (W6; the repeats left in W8), loops in the
 handle records, and stop by handle (`$3C64`). Cart test SF1 in `bringup.md`.
 
 ## Gates

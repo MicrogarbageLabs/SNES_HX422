@@ -20,7 +20,7 @@
     .\snes\build-rom.ps1 -Project a3_collide   # actor engine A3: collision, masks, contacts (+ a3frames.bin)
     .\snes\build-rom.ps1 -Project m1_mul      # the hardware multiplier, core rev 0.35
     .\snes\build-rom.ps1 -Project mv1_mover   # the PSRAM -> cart SRAM mover, core rev 0.38
-    .\snes\build-rom.ps1 -Project sf1_handles # sound handles, the bank kept over an FMV, core rev 0.43 (+ sf1*.wav, g2bone, g2bpcm8, g3song)
+    .\snes\build-rom.ps1 -Project sf1_handles # sound handles, loops, pitch, the bank kept over an FMV, core rev 0.45 (+ sf1*.wav, g2bone, g2bpcm8, g2bloop, g3song)
     .\snes\build-rom.ps1 -Project fs1_stream  # the FMV stream port, core rev 0.36
     .\snes\build-rom.ps1 -Project fs2_engine  # the two-layer FMV loop on known data, core rev 0.36
 

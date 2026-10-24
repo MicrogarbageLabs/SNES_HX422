@@ -66,6 +66,8 @@
 //  Rev 0.44: a record's loop (H0 bit 26, H4 {repeats, loop start}, H5 loop
 //  end), and +4, stop by handle: every voice a play of that handle started,
 //  and the 65816 hasn't keyed on since, is keyed off.
+//  Rev 0.45: +5/+6, the pitch override, a 2.14 ratio on the record's step
+//  (one 18 x 16 multiply, clamped under 4.0), used once like the others.
 //  (Revs 0.40-0.42 also played sounds from PSRAM through a feeder; removed:
 //  the sounds live in the cart SRAM, restored from PSRAM after an FMV.)
 //
@@ -634,6 +636,8 @@ module hx_mix #(
   reg  [8:0] volo = 9'd0;
   reg  [7:0] pano = 8'd0;
   reg        volo_on = 1'b0, pano_on = 1'b0;
+  reg [15:0] pito = 16'd0;                 // the pitch override, 2.14 (rev 0.45)
+  reg        pito_on = 1'b0;
   reg  [7:0] dropped = 8'd0, tg_last = 8'hFF;
   (* ramstyle = "logic" *) reg [7:0] vh [0:15];   // 16 bytes: registers, not an M9K
   reg  [3:0] vh_sel = 4'd0;
@@ -650,9 +654,11 @@ module hx_mix #(
   reg  [7:0] th_p;                         // the handle being played
   reg  [3:0] tk;
   reg [31:0] h0, h1, h2, h3, h4, h5;
-  reg        u_vol, u_pan;                 // this play's overrides
+  reg        u_vol, u_pan, u_pit;          // this play's overrides
   reg  [8:0] u_volv;
   reg  [7:0] u_panv;
+  reg [15:0] u_pitv;
+  reg [17:0] t_step;                       // the step, the override's ratio on it
   reg  [3:0] tv;
   reg  [8:0] g_l, g_r;
   wire [15:0] t_busy = active | pend_on;
@@ -667,6 +673,7 @@ module hx_mix #(
   wire signed [7:0] t_pan = u_pan ? u_panv : h3[27:20];
   wire [6:0] t_k = t_pan[7] ? (7'd0 + t_pan[6:0]) : (7'd0 - t_pan[6:0]);   // 128 + pan, 128 - pan
   wire [15:0] t_far = t_vol * t_k;
+  wire [33:0] t_prod = h3[17:0] * u_pitv;
 
   // what goes to port A this clock
   always @* begin
@@ -674,7 +681,7 @@ module hx_mix #(
       4'd0: tg_wd = {2'd0, h0[29], 2'd0, h0[26], 1'b0, h0[24], 5'd0, h0[18:0]};
       4'd1: tg_wd = {13'd0, h1[18:0]};
       4'd2: tg_wd = {13'd0, h4[18:0]};     // the loop start
-      4'd3: tg_wd = {12'd0, h3[19:0]};
+      4'd3: tg_wd = u_pit ? {14'd0, t_step} : {12'd0, h3[19:0]};
       4'd4: tg_wd = {7'd0, g_r, 7'd0, g_l};
       4'd5: tg_wd = {19'd0, h1[31:19]};
       4'd6: tg_wd = {h4[31:24], 5'd0, h5[18:0]};   // repeats, the loop end
@@ -696,6 +703,8 @@ module hx_mix #(
         4'h2: begin volo[8] <= din[0]; volo_on <= 1'b1; end
         4'h3: begin pano <= din; pano_on <= 1'b1; end
         4'h4: tg_off <= t_match;           // stop by handle
+        4'h5: pito[7:0] <= din;
+        4'h6: begin pito[15:8] <= din; pito_on <= 1'b1; end
         4'h7: dropped <= 8'd0;
         4'h8: th <= din;
         4'h9: tw <= din[2:0];
@@ -712,7 +721,8 @@ module hx_mix #(
       T_IDLE: if (tg_wr && addr_q[3:0] == 4'h0) begin
         th_p <= din;
         u_vol <= volo_on; u_volv <= volo; u_pan <= pano_on; u_panv <= pano;
-        volo_on <= 1'b0; pano_on <= 1'b0;
+        u_pit <= pito_on; u_pitv <= pito;
+        volo_on <= 1'b0; pano_on <= 1'b0; pito_on <= 1'b0;
         tk  <= 4'd0;
         tst <= T_RD;
       end
@@ -741,6 +751,7 @@ module hx_mix #(
       T_GAIN: begin
         g_l <= (~t_pan[7] & (t_pan != 8'sd0)) ? t_far[15:7] : t_vol;
         g_r <= t_pan[7] ? t_far[15:7] : t_vol;
+        t_step <= (t_prod[33:32] != 2'd0) ? 18'h3FFFF : t_prod[31:14];
         tk  <= 4'd0;
         tst <= T_WR;
       end

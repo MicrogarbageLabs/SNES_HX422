@@ -89,7 +89,9 @@
  *  A play takes the lowest voice of 3-15 that is neither active nor keyed
  *  on yet; none free: the play is dropped (counted, saturating) and the
  *  result is $FF. The volume and pan are the record's, or the overrides
- *  written since the last play (each its own, used once). Gains, the balance
+ *  written since the last play (each its own, used once). The step is the
+ *  record's, or with a pitch override r (2.14, $4000 = as recorded, rev
+ *  0.45) step[17:0] * r >> 14, clamped to $3FFFF (under 4.0). Gains, the balance
  *  law of hx_gains: centre both sides vol; pan > 0 left = vol * (128 - pan)
  *  >> 7; pan < 0 right = vol * (128 + pan) >> 7. Then the voice's words:
  *  W0 = base | fmt | loop; W1 = length; W2 = loop start; W3 = step; W4 =
@@ -102,6 +104,8 @@
  *    +3  W pan override (arms it)
  *    +4  W stop handle d: every voice a play of d started (and nothing has
  *        keyed on since) is keyed off, as a keyoff mask (rev 0.44)
+ *    +5/+6  W pitch override, a 2.14 ratio, low then high (the second write
+ *        arms it) (rev 0.45)
  *    +7  R plays dropped; W clears
  *    +8  W handle, +9 W word (0-7), +A..+C W data bytes 0-2, +D W byte 3:
  *        writes the word, then the next (word 7 -> the next handle's 0)
@@ -145,8 +149,8 @@ static int lane_under[2];
 static uint32_t htab[256][8];
 static uint8_t vhand[16], tg_last = 0xFF;
 static uint16_t vhand_ok;               /* voices whose vhand is a play's (rev 0.44) */
-static int dropped, tg_volo_on, tg_pano_on, tg_h, tg_w;
-static uint32_t tg_volo, tg_lat[3];
+static int dropped, tg_volo_on, tg_pano_on, tg_pito_on, tg_h, tg_w;
+static uint32_t tg_volo, tg_pito, tg_lat[3];
 static int8_t tg_pano;
 static int32_t master = 0, master_tgt = 256;
 
@@ -305,8 +309,8 @@ static void trigger(int h) {
     int v;
     uint16_t busy = active | pend_on;
     for (v = 3; v < NV; v++) if (!((busy >> v) & 1)) break;
-    int vo = tg_volo_on, po = tg_pano_on;
-    tg_volo_on = tg_pano_on = 0;
+    int vo = tg_volo_on, po = tg_pano_on, pio = tg_pito_on;
+    tg_volo_on = tg_pano_on = tg_pito_on = 0;
     if (v == NV) { if (dropped < 255) dropped++; tg_last = 0xFF; return; }
     uint32_t vol = vo ? (tg_volo & 0x1FF) : ((H[2] >> 20) & 0x1FF);
     int pan = po ? tg_pano : (int8_t)((H[3] >> 20) & 0xFF);
@@ -317,7 +321,10 @@ static void trigger(int h) {
     c[0] = (H[0] & 0x7FFFF) | (H[0] & ((1u << 24) | (1u << 26) | (1u << 29)));
     c[1] = H[1] & 0x7FFFF;
     c[2] = H[4] & 0x7FFFF;
-    c[3] = H[3] & 0xFFFFF;
+    if (pio) {                        /* the pitch override: a ratio on the record's step */
+        uint64_t s = ((uint64_t)(H[3] & 0x3FFFF) * tg_pito) >> 14;
+        c[3] = s > 0x3FFFF ? 0x3FFFF : (uint32_t)s;
+    } else c[3] = H[3] & 0xFFFFF;
     c[4] = (gl & 0x1FF) | ((gr & 0x1FF) << 16);
     c[5] = H[1] >> 19;
     c[6] = (H[5] & 0x7FFFF) | (H[4] & 0xFF000000u);
@@ -355,6 +362,8 @@ static void treg(int a, int d) {
     case 0x1: tg_volo = (tg_volo & 0x100) | (uint32_t)d; break;
     case 0x2: tg_volo = (tg_volo & 0xFF) | ((uint32_t)(d & 1) << 8); tg_volo_on = 1; break;
     case 0x3: tg_pano = (int8_t)d; tg_pano_on = 1; break;
+    case 0x5: tg_pito = (tg_pito & 0xFF00) | (uint32_t)d; break;
+    case 0x6: tg_pito = (tg_pito & 0x00FF) | ((uint32_t)d << 8); tg_pito_on = 1; break;
     case 0x4:                         /* stop by handle */
         for (int v = 0; v < NV; v++)
             if (((vhand_ok >> v) & 1) && vhand[v] == d) pend_off |= (uint16_t)(1u << v);
@@ -589,6 +598,12 @@ static void scene_writes(int scene, int f) {
         if (f == 1010) { treg(0x0, 6); treg(0x0, 7); treg(0x0, 8); treg(0x0, 7); }   /* loops (3, 9, 11, 13) */
         if (f == 1300) treg(0x4, 7);                         /* both h7s stop; h6 and h8 end themselves */
         if (f == 1320) { treg(0x4, 200); treg(0x4, 0); }     /* voice 15 (an h0 the 65816 keyed over) plays on */
+        if (f == 1330) {                                     /* pitch overrides (rev 0.45) */
+            treg(0x5, 0x45); treg(0x6, 0x23); treg(0x0, 1);  /* h1 at $2345 (0.55) */
+            treg(0x5, 0x00); treg(0x6, 0xC0); treg(0x0, 3);  /* h3 at 3.0: 0.75 -> 2.25 */
+            treg(0x5, 0xFF); treg(0x6, 0xFF); treg(0x0, 0);  /* h0 3.0 at ~4: clamped */
+            treg(0x0, 2);                                    /* used once: h2 as recorded */
+        }
         if (f == 1399) treg(0x0, 0);                         /* the last frame */
         return;
     }

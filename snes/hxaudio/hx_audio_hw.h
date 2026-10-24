@@ -60,6 +60,8 @@
 #define HX_TG_VOL_HI   (*(volatile u8 *)0x003C62)   /* arms the volume override */
 #define HX_TG_PAN      (*(volatile u8 *)0x003C63)   /* arms the pan override */
 #define HX_TG_STOP     (*(volatile u8 *)0x003C64)   /* W stop every voice a play of this handle started (rev 0.44) */
+#define HX_TG_PIT_LO   (*(volatile u8 *)0x003C65)   /* the pitch override, 2.14 (rev 0.45) */
+#define HX_TG_PIT_HI   (*(volatile u8 *)0x003C66)   /* arms it */
 #define HX_TG_DROP     (*(volatile u8 *)0x003C67)   /* R plays dropped; W clears */
 #define HX_TG_HANDLE   (*(volatile u8 *)0x003C68)   /* the record writes: handle, */
 #define HX_TG_WORD     (*(volatile u8 *)0x003C69)   /*   word, */

@@ -240,6 +240,13 @@ mutant mix "the record's loop end and repeats not written" "s#4'd6: tg_wd = {h4\
 mutant mix "stop by handle keys off nothing"             "s#4'h4: tg_off <= t_match;##"
 mutant mix "stop by handle ignores the 65816's key-on"   "s#t_match\[mj\] = vhv\[mj\] \& (vh\[mj\] == din);#t_match[mj] = (vh[mj] == din);#"
 mutant mix "the stop's key-off never reaches the masks"  "s#: 16'd0) | tg_off;#: 16'd0);#"
+# rev 0.45: the pitch override (scene 6)
+mutant mix "the pitch override ignored"                  "s#4'd3: tg_wd = u_pit ? {14'd0, t_step} : {12'd0, h3\[19:0\]};#4'd3: tg_wd = {12'd0, h3[19:0]};#"
+mutant mix "the pitch override never disarms"            "s#pano_on <= 1'b0; pito_on <= 1'b0;#pano_on <= 1'b0;#"
+mutant mix "the pitch's low byte dropped"                "s#4'h5: pito\[7:0\] <= din;##"
+mutant mix "the pitch's high write doesn't arm"          "s#pito\[15:8\] <= din; pito_on <= 1'b1;#pito[15:8] <= din;#"
+mutant mix "the pitch not clamped"                       "s#(t_prod\[33:32\] != 2'd0) ? 18'h3FFFF : t_prod\[31:14\]#t_prod[31:14]#"
+mutant mix "the pitch ratio off by a bit"                "s#t_prod\[33:32\] != 2'd0) ? 18'h3FFFF : t_prod\[31:14\]#t_prod[33:31] != 3'd0) ? 18'h3FFFF : t_prod[30:13]#"
 # Not here: the active mask read back without the pending key-ons, a
 # 65816 voice-word write colliding with the machine's, and a play while one
 # runs: the scenes never read the mask back, and writes are never closer

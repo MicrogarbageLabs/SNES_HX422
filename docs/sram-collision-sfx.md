@@ -260,7 +260,12 @@ void hx_psfx_stop(u16 voice);
    then on to the length: an intro, a loop and a tail); W8 [31:24] the repeats left. A record's
    H0 bit 26, H4 {repeats, loop start} and H5 the loop end carry them; `hx_sfx_set_loop`.
    `$3C64`, stop by handle: every voice a play of that handle started (and the 65816 hasn't keyed
-   on since) is keyed off, `HX_SFX_STOP(h)`. Next: the pitch override, then the envelope. So
+   on since) is keyed off, `HX_SFX_STOP(h)`. Passed on the cart (commit `2218e4f`).
+   **Pitch (rev 0.45, "do the pitch override"):** `$3C65`/`$3C66` (the high write arms it, used
+   once like the volume and pan): a 2.14 ratio on the record's step, `step[17:0] * r >> 14`,
+   clamped to `$3FFFF`, so a sound's own rate stays in its record and the game asks for "a
+   semitone up" without knowing it; `HX_SFX_PITCH(r)`, `HX_PITCH_ONE`. One 18 x 16 multiply in
+   the play machine. Next: the envelope. So
    **3b (ADPCM through the ring) is not needed**: resident ADPCM always played.
    (**3b**, as planned:
    IMA ADPCM through the head and ring.) Originally: the per-voice guard in `mix_ref.c` and `hx_mix.v`, the feeder

@@ -32,6 +32,9 @@
  *  itself. HX_SFX_STOP(h) stops every voice a play of handle h started, in
  *  one store (a voice the 65816 started itself since is left alone).
  *
+ *  PITCH (core rev 0.45): HX_SFX_PITCH(r) plays the next play at r times
+ *  the record's rate (2.14: HX_PITCH_ONE as recorded), like HX_SFX_VOL.
+ *
  *  KEPT sounds: hx_sfx_load_kept loads the file into PSRAM (the game picks
  *  where: hx_wav_info's data_off + size bytes, even), copies its audio
  *  into the bank and remembers both, so hx_bank_restore puts it back after
@@ -83,6 +86,7 @@ typedef struct {
     u8 vol_lo, vol_hi;          /* +1/+2 the volume override (the high write arms it) */
     u8 pan;                     /* +3 the pan override (arms it) */
     u8 stop;                    /* +4 W stop this handle's voices (rev 0.44) */
+    u8 pit_lo, pit_hi;          /* +5/+6 the pitch override (the high write arms it; rev 0.45) */
 } hx_tg_regs;
 extern volatile hx_tg_regs hx_tg;
 
@@ -92,6 +96,12 @@ extern volatile hx_tg_regs hx_tg;
 #define hx_sfx_play_at(h, v, p)  (HX_SFX_VOL(v), HX_SFX_PAN(p), HX_SFX_PLAY(h))   /* four stores */
 #define HX_SFX_STOP(h)    (hx_tg.stop = (u8)(h))                        /* one store (rev 0.44) */
 #define HX_SFX_FOREVER    0     /* hx_sfx_set_loop's repeats: until stopped */
+/* PITCH (core rev 0.45): HX_SFX_PITCH(r) plays the next play at r times the
+ * record's rate, r in 2.14 (HX_PITCH_ONE = as recorded, $2000 an octave down,
+ * $8000 one up), clamped where the step would reach 4.0. Used once, like
+ * HX_SFX_VOL; two stores. */
+#define HX_PITCH_ONE      0x4000u
+#define HX_SFX_PITCH(r)   (hx_tg.pit_lo = (u8)(r), hx_tg.pit_hi = (u8)((r) >> 8))   /* next play only */
 void hx_sfx_set_loop(u16 handle, const hx_sfx *s, u16 vol, s16 pan,
                      u32 loop_from, u32 loop_to, u16 repeats);   /* rev 0.44; loop_to 0 = the end */
 u16  hx_sfx_voice(void);        /* the voice the last HX_SFX_PLAY got, or HX_NO_VOICE */

@@ -1,6 +1,7 @@
 /* ============================================================
- *  hx422_sf1 -- SF1: sound handles, loops, and the bank kept over an FMV
- *  (core rev 0.44; PS1 until rev 0.42 played the same sounds from PSRAM).
+ *  hx422_sf1 -- SF1: sound handles, loops, pitch, and the bank kept over
+ *  an FMV (core rev 0.45; PS1 until rev 0.42 played the same sounds from
+ *  PSRAM).
  *
  *  Five sounds are loaded with hx_sfx_load_kept: each file into PSRAM, its
  *  audio copied into the bank, both remembered. They go in handles 0-4; a
@@ -14,6 +15,10 @@
  *    X       blip   (g2bpcm8.wav, 8-bit 11 kHz, short)
  *    L       loop on / off: g2bloop.wav (IMA) looping from frame 3,333 until
  *            stopped (HX_SFX_STOP, one store); the seam must be silent
+ *    UP/DOWN the arpeggio (B's sound) again, a step higher / lower each
+ *            press: HX_SFX_PITCH, the ratio up or down by 1/16 (about a
+ *            semitone), shown as PITCH (4000 = as recorded)
+ *    RIGHT   the arpeggio at PITCH 4000 again
  *    R       music on / off (g3song.wav on its stream lane)
  *    SELECT  storm: 12 plays at once (4 sweeps, 4 arpeggios, 4 ramps)
  *    START   "an FMV": first press stops the sounds, overwrites the whole
@@ -28,7 +33,7 @@
  *  with nothing queued, no release at all. (PS1's L, the slow C path, is
  *  gone: with every sound resident both paths read the same bytes.)
  *
- *  Needs core rev 0.44+, firmware with WAVINFO and LOAD2, and the files
+ *  Needs core rev 0.45+, firmware with WAVINFO and LOAD2, and the files
  *  above on the card (build-rom.ps1 writes them).
  *
  *  Public domain (CC0). No warranty.
@@ -44,6 +49,9 @@
 #define K_Y      0x4000
 #define K_SELECT 0x2000
 #define K_START  0x1000
+#define K_UP     0x0800
+#define K_DOWN   0x0400
+#define K_RIGHT  0x0100
 #define K_A      0x0080
 #define K_X      0x0040
 #define K_L      0x0020
@@ -55,7 +63,7 @@
 hx_sfx snd[NSND];
 hx_wav wi;
 u32 ps_at, bank_len;
-u16 st, k, nw, fb, music, looping, dt, dt_max, play_us, restore_us, lag0, wiped;
+u16 st, k, nw, fb, music, looping, pitch, dt, dt_max, play_us, restore_us, lag0, wiped;
 u16 sum1, sum2;
 u32 t0, t1;
 
@@ -162,6 +170,7 @@ static void stats(void) {
     tm_hex16(13, 15, restore_us);
     tm_print(7, 14, music ? "ON " : "OFF");
     tm_print(18, 14, looping ? "ON " : "OFF");
+    tm_hex16(7, 16, pitch);
     if (fb & HX_FB_STUCK) tm_print(1, 17, "MOVER STUCK");
 }
 
@@ -176,8 +185,8 @@ int main(void) {
     tm_print(1, 1, "SF1 SOUND HANDLES");
     tm_print(22, 1, HX_BUILD);
     tm_screen_on();
-    if (!hx_sig_ok || hx_core_rev < 44) {
-        tm_print(1, 3, "NEEDS CORE REV 0.44+   REV");
+    if (!hx_sig_ok || hx_core_rev < 45) {
+        tm_print(1, 3, "NEEDS CORE REV 0.45+   REV");
         tm_hex8(28, 3, hx_core_rev);
         halt();
     }
@@ -201,10 +210,13 @@ int main(void) {
     show_bank();
     tm_print(1, 14, "MUSIC        LOOP");
     tm_print(1, 15, "RESTORE US");
+    tm_print(1, 16, "PITCH");
+    pitch = HX_PITCH_ONE;
     tm_print(1, 19, "A SWEEP  B ARPEG  Y RAMP x3  X BLIP");
     tm_print(1, 20, "L LOOP ON/OFF  R MUSIC");
     tm_print(1, 21, "SELECT STORM OF 12");
     tm_print(1, 22, "START WIPE THE BANK / RESTORE IT");
+    tm_print(1, 23, "UP/DOWN B AT PITCH  RIGHT 4000");
     tm_print(1, 24, "OVR MUST STAY 00");
 
     for (;;) {
@@ -227,7 +239,16 @@ int main(void) {
                 looping = (u16)!looping;
             }
             if (nw & K_SELECT) storm();
-            if (nw & (K_A | K_B | K_X | K_Y | K_L | K_SELECT)) play_us = (u16)(hx_ticks() - t1);
+            if (nw & (K_UP | K_DOWN | K_RIGHT)) {
+                if ((nw & K_UP) && pitch < 0xF000) pitch = (u16)(pitch + (pitch >> 4));
+                if ((nw & K_DOWN) && pitch > 0x0400) pitch = (u16)(pitch - (pitch >> 4));
+                if (nw & K_RIGHT) pitch = HX_PITCH_ONE;
+                t1 = hx_ticks();
+                HX_SFX_PITCH(pitch);
+                HX_SFX_PLAY(1);
+            }
+            if (nw & (K_A | K_B | K_X | K_Y | K_L | K_SELECT | K_UP | K_DOWN | K_RIGHT))
+                play_us = (u16)(hx_ticks() - t1);
         }
         if (nw & K_R) {
             if (music) { hx_music_stop(); music = 0; }
