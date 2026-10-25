@@ -15,6 +15,7 @@
  *  fmv192.hxv (192hq: the screen is the clip's alone, no sprites)
  *    L / R      the soundtrack
  *    X          the next subtitle track, then off (hx_fmv_set_sub)
+ *    Y          the subtitle box off / on (hx_fmv_set_box)
  *    B          start the clip again: a stop and a new start, as a game
  *               branches to another clip
  *    A          counted, as a quick-time press would be
@@ -253,6 +254,8 @@ static void game200(void) {
 }
 
 /* ---- the 192hq game: buttons only ---- */
+static u16 nobox;                        /* Y: the subtitle box off */
+
 static void game192(void) {
     u16 new;
     new = 0;
@@ -272,6 +275,7 @@ static void game192(void) {
                 else sub++;
                 hx_fmv_set_sub(sub);
             }
+            if (new & K_Y) { nobox ^= 1; hx_fmv_set_box(nobox ? 0 : 1); }
             if (new & K_A) presses++;
             if (new & K_B) break;
             if (new & K_START) break;

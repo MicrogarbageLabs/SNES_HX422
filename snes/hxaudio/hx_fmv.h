@@ -85,8 +85,10 @@ u16 hx_fmv_info(const char *path);
  *          first n, to give a heavy flip window room (the rest keep what
  *          they had at the start). No DMA on channels 0-5
  *          or 7; no other VRAM, CGRAM or BG register.
- *   192hq  IRQs at lines 208, 174 and 198; the game gets about 7 ms a
- *          frame (lines 37-207, less the siphon's HDMA and the TM polls). Nothing on
+ *   192hq  IRQs at line 208 and two lines before each end of the
+ *          subtitle band (174 and 198 at the most; the band shrinks to its
+ *          text when the file has the box); the game gets about 7 ms a
+ *          frame (lines 37-207, less the siphon's HDMA and the band's polls). Nothing on
  *          screen but the clip and its subtitles: no sprites, no PPU
  *          register, no DMA or HDMA at all.
  * Both: no sei (a late IRQ costs a frame: hx_fmv_stale, hx_fv2_stale /
@@ -101,6 +103,7 @@ u16  hx_fmv_running(void);                        /* 1 while it plays */
 void hx_fmv_stop(void);                           /* after the end, or to cut it short */
 void hx_fmv_set_audio(u16 track);                 /* another soundtrack, from the same moment */
 void hx_fmv_set_sub(u16 track);                   /* 192hq: another subtitle track, or HX_FMV2_SUBS_OFF */
+void hx_fmv_set_box(u16 on);                      /* 192hq: the subtitle box on (the default) or off; live, or for the next play */
 extern u16 hx_fmv_sprites;                        /* 200: sprites uploaded a frame, set before the start (0 = all 128) */
 #define HX_FMV_SPRITES 128
 #define HX_FMV_200    200

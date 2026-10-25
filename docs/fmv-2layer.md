@@ -13,7 +13,8 @@ see the work list for what's left.
 - **BG3 (2bpp)** is the gray layer: a full per-position bitmap (no tile cap), a single fixed
   map, and two frames overlapped in VRAM. It sits on the sub screen and is added to BG1
   (additive colour math, BG1 only). Its palette is CGRAM 0–3.
-- **BG2 (4bpp)** carries subtitles: a 21×3-tile (168×24 px) bitmap, drawn over the picture.
+- **BG2 (4bpp)** carries subtitles: a 21×3-tile (168×24 px) bitmap, drawn over the picture,
+  with a switchable translucent box behind the text (see Subtitles).
 - **Each video frame spans 3 refreshes.** Each refresh has a vblank burst (V0 is the flip, then
   V1 and V2) followed by an H-blank siphon during display (S0, S1, S2).
 - **No sprites.** OAM isn't uploaded, and the flip vblank has no room for it.
@@ -103,16 +104,23 @@ and 6 spare.
 writes BG12NBA and BG34NBA together with the flip data.
 
 **Fixed for the clip:**
-- **Mode and colour math:** mode 1; additive colour math on BG1 only, with BG3 on the sub screen.
+- **Mode and colour math:** mode 1; additive colour math on BG1 and the backdrop, with BG3 on the
+  sub screen.
+- **The side columns (x 0–7, 248–255):** window 1 is x 8–247, and TMW/TSW mask BG1 (main) and
+  BG3 (sub) outside it, so the backdrop (CGRAM 0, black) plus COLDATA (black) shows there. Until
+  the subtitle box this was colour window 1's clip to black; the colour window is the box's now.
 - **BG1 vertical scroll:** places map row 0 on the first picture line.
 - **BG2 scroll:** sets where the text sits on screen. Its vertical scroll puts map rows 24–26 on
   the text lines. Video map entries have priority 0 and subtitle entries priority 1, so in mode 1
   the text draws over the picture.
-- **BG2 on/off:** BG2 is off at the top of every refresh. TM turns it on in line 176's hblank
-  and off in line 200's, so it shows only map rows 24–26 (lines 177–200). Without the second
-  write, BG2 would display rows 27–31, which hold tile data, as a map. As built: on a refresh with
-  a siphon, channel 6 makes those two writes (see the player below); without one, the CPU writes
-  TM in those hblanks itself.
+- **BG2 on/off:** BG2 must show only on the band, map rows 24–26 (at most lines 177–200);
+  elsewhere it would display the BG1 map and rows 27–31, which hold tile data, as a map. Until the
+  box, TM switched it on in line 176's hblank and off in line 200's. Now TM has BG2 for the whole
+  clip (with subtitles on), and BG2 is masked by window 1 OR NOT window 2 (window 2, the box,
+  lies inside window 1, or is empty), which is the whole line: TMW masks BG2 on every line but the
+  band's, t+1..b (176 and 200, or the box's lines from the stream). On a refresh with a siphon,
+  channel 6's line at t and b writes TMW, TSW, CGWSEL and CGADSUB (mode 4 at `$212E`; see the
+  player below); without one, the CPU writes them in those hblanks itself.
 
 ## CGRAM
 
@@ -163,6 +171,38 @@ whole write happens in vblank.
 text, so its bandwidth is always there. It can update at the full 20 fps, so the encoder can
 animate a colour wipe (for karaoke), using colours 4–15 for border, fill and wipe.
 
+**The box (2026-10-25, built, not yet on the cart).** John asked for a switchable translucent box
+behind the text, sized by the stream, so the text reads over any picture.
+- **On screen:** on the box's lines the picture (BG1 and the backdrop) is halved inside the box:
+  CGWSEL `$10` (colour math inside colour window 2 only, with the fixed colour, black) and
+  CGADSUB `$61` (add, half). Halving works with the fixed colour; with the sub screen it's skipped
+  wherever the sub screen is transparent. BG2's text has no colour math, so it stays at full
+  brightness. Every other line keeps `$02`/`$21`.
+- **The cost:** one colour-math setting per line, so on the box's lines no gray is added anywhere,
+  beside the box too. The encoder fits those rows without gray for every track's box at once (the
+  union), so a frame shows the same whichever track plays, box on or off. On the 30 s test clip,
+  with text in 87% of frames, 17 rows a frame: 33.08 → 32.71 dB. `-NoBox` keeps the gray there.
+- **In the stream:** 4 bytes after each track's bitmap: x0, x1 (screen x, WH2/WH3), t (the line
+  whose hblank starts it) and b (its last line), the text's bounds plus `-BoxMargin` (4,2); all zero
+  with no text. In the record they follow V2's subtitle half, so the ARM's track swap carries them
+  with no firmware change (half B is 1,012 B; header +238), and they land with the text. They
+  aren't a DMA run: header +218 says how many bytes the player reads itself from the port after
+  V2's runs (4; 0 in older files, which play as before). The record payload is 38,372 B, still 75
+  sectors.
+- **The player:** reads the 4 bytes after V2's burst, checks them (176 ≤ t, t + 4 ≤ b ≤ 200,
+  8 ≤ x0 ≤ x1 ≤ 247; anything else is no box), sets WH2/WH3, and moves channel 6's two band lines
+  to t and b (it rewrites three counts in the table). So BG2 shows on the box's lines only, which
+  keeps a 1-line cue's band short, and the siphon's lines and reloads are as before: channel 6
+  alone, two lines.
+- **Switching:** SELECT in `hx_fmv2_play`; `hx_fmv_set_box(on)` under a game (`fmv_game`: Y) or
+  before a play (`hx_fmv2_nobox`). With subtitles off there's no box.
+- **Checked:** the encoder's `--no-box` output is byte-identical to the committed encoder's, and so
+  is the packer's for a file without a box. The packer's self-check refuses a box out of range,
+  with no lines, or with text outside its lines (3 broken files tried). `hx422_fmv2l_play` draws
+  the box as the cart would (`--no-box` without it). The PPU setup (masks, BG2's window, the half
+  inside window 2, no gray on the band, text unhalved) was run on bsnes-plus in a test ROM using
+  channel 6's mode-4 write; the player itself needs the cart.
+
 ## Stream per video frame
 
 | Data | Bytes |
@@ -172,7 +212,8 @@ animate a colour wipe (for karaoke), using colours 4–15 for border, fill and w
 | Palettes | 256 |
 | Gray tiles | 11,520 |
 | Subtitle bitmap | 2,016 |
-| **Total** | **38,368** (~767 KB/s at 20 fps) |
+| Subtitle box | 4 (files with the box) |
+| **Total** | **38,368**, 38,372 with the box (~767 KB/s at 20 fps) |
 
 **This is above the 510 KB/s the current FMV streams.** John expects the SD card to handle it.
 The 512 KB Bus-2 SRAM ring holds 13 frames at this size.
@@ -259,6 +300,7 @@ APU.
      low WRAM, ch1–6 mode 5 from the port. Channels end on lines 207 (1–2), 206 (3–4) and 205
      (5–6), so a pass is exactly 4,096 B. Channel 6's entries on lines 176 and 200 read TM/TS from
      work RAM; the CPU switches its target from `$2118` to `$212C` and back a full line either side.
+     (Since the box: lines t and b, TMW/TSW/CGWSEL/CGADSUB, the mode and target both switched.)
    - **FS2** (`snes/fs2_engine`) runs the loop for 60 records of known data (the self-test's address
      hash) and checks every run of the last two records in VRAM and CGRAM, and the exact pop count.
      **It passes on the cart.**
@@ -271,7 +313,9 @@ APU.
    - record the bursts' line counts (the end screen's LINES: V1, V2, V0 from line 209; in time up
      to 69) to put a number on the window's margin;
    - confirm the SD stream rate at about 767 KB/s over a long clip (STALLS after the start, UND).
-5. **Subtitle font:** the libass rendering is hard to read at 168×24; a fixed pixel font is planned.
+5. **Subtitle font:** the libass rendering is hard to read at 168×24; a fixed pixel font is planned
+   (3 colours are enough, John 2026-10-25: readable over most video). The box (Subtitles above) is
+   built.
 6. **Subtitle and language tracks** (2026-10-22, `.hxv` header version 4; **they work on
    the cart**). One file carries up to 8 subtitle tracks and up to 8 soundtracks, one per
    language; the game picks both at play time: `hx_fmv2_play(path, sub, audio)`, with

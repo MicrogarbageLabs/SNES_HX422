@@ -39,11 +39,27 @@
 ;                  ch7     $0F -> $2100, unblank
 ;                Channels end on lines 207 (1-2), 206 (3-4) and 205 (5-6),
 ;                so a pass is exactly 4,096 B: 172+172+171+171+170+170
-;                lines, less ch6's two TM lines
-;    176, 200    ch6's line is the subtitle band's TM write instead: the
-;                CPU switches its target to $212C in the line before and
-;                back after, and that entry reads TM/TS from work RAM.
-;                Without a siphon the CPU writes TM in those hblanks itself.
+;                lines, less ch6's two band lines
+;    t, b        the subtitle band's ends (176 and 200, or the box's lines
+;                from the stream): ch6's line writes TMW, TSW, CGWSEL and
+;                CGADSUB instead (mode 4 at $212E). The CPU switches its
+;                mode and target in the line before and back after, and
+;                that entry reads work RAM. Without a siphon the CPU makes
+;                the writes in those hblanks itself.
+;
+;  The band: TM has BG2 for the whole clip (with subtitles on), and the
+;  window masks hide it on every line but t+1..b: BG2's mask is window 1
+;  (x 8-247) OR NOT window 2 (the box, inside window 1, or empty), which
+;  is the whole line, and TMW masks BG2 off the band only. BG1 and BG3 are
+;  masked outside window 1, the black side columns (hx_fmv2.c).
+;
+;  The subtitle box (hx_fv2_boxn = 4): 4 bytes after V2's runs, read by
+;  the CPU from the port: x0, x1, t, b (t = 0: none). On lines t+1..b,
+;  when the box is on (hx_fv2_box, SELECT here), CGWSEL $10 / CGADSUB $61:
+;  BG1 and the backdrop halved with fixed black inside colour window 2
+;  (WH2/WH3 = x0, x1), no colour math elsewhere on the line, so no gray
+;  there either (the encoder fitted those rows without it). BG2's text
+;  has no colour math. Every other line: $02 / $21, BG3 added to BG1.
 ;
 ;  The soundtrack is the clock, as in fmv.asm: frame n flips once the
 ;  music voice has played n * spf frames, keyed on with frame 0. A frame
@@ -81,9 +97,16 @@
 .DEFINE F2_K_DOWN     $0400
 .DEFINE F2_K_L        $0020
 .DEFINE F2_K_R        $0010
+.DEFINE F2_K_SELECT   $2000
 .DEFINE F2_TM_OFF     $01                ; BG1
 .DEFINE F2_TM_ON      $03                ; BG1 + BG2 (the subtitle band)
 .DEFINE F2_TS         $04                ; BG3, added to BG1
+.DEFINE F2_MATH       $2102              ; CGWSEL $02, CGADSUB $21: BG3 added to BG1 and the backdrop
+.DEFINE F2_BOXMATH    $6110              ; $10, $61: inside colour window 2 only, (BG1 + black) / 2
+.DEFINE F2_MASKON     $0401              ; TMW $01 (BG1 masked: BG2 shows), TSW $04: the band's lines
+.DEFINE F2_MASKOFF    $0403              ; TMW $03 (BG2 masked too), TSW $04: every other line
+.DEFINE F2_CH6DATA    $1845              ; ch6: indirect, mode 5, $2118
+.DEFINE F2_CH6BAND    $2E44              ; its band line: indirect, mode 4, $212E-$2131
 
 .BASE $00
 .RAMSECTION ".hx_fv2_vars" BANK 0 SLOT 1
@@ -102,12 +125,14 @@ hx_fv2_rv      dsw 24                    ;   VRAM word address
 hx_fv2_rl      dsw 24                    ;   bytes
 hx_fv2_sv      dsw 4                     ; [pass*2 + parity] siphon VRAM word (S0, S1)
 hx_fv2_flip    dsw 2                     ; [parity] BG12NBA low, BG34NBA high
-hx_fv2_tmon    dsw 1                     ; TM on the subtitle band: $03 (BG1 + BG2), $01 = subtitles off
+hx_fv2_tmon    dsw 1                     ; TM: $03 (BG1 + BG2, shown on the band only), $01 = subtitles off
 hx_fv2_sub     dsw 1                     ; the subtitle track playing ($FF off): set by C, L/R change it
 hx_fv2_nsub    dsw 1                     ; subtitle tracks in the file
 hx_fv2_aud     dsw 1                     ; the soundtrack playing: set by C, Up/Down change it
 hx_fv2_naud    dsw 1                     ; soundtracks in the file
 hx_fv2_aoff    dsb 32                    ; [track] its file offset (u32)
+hx_fv2_boxn    dsw 1                     ; bytes of subtitle box after V2's runs: 4, or 0 (none in the file)
+hx_fv2_box     dsw 1                     ; 1 = draw the box (when the stream has one); SELECT toggles it
 ; ---- results ----
 hx_fv2_shown   dsw 1                     ; frames flipped
 hx_fv2_skipped dsw 1                     ; records skipped to catch up
@@ -148,8 +173,12 @@ f2_tmp     dsb 4
 f2_cnt     dsw 1
 f2_on      dsw 1                         ; 1 = the soundtrack is keyed on (2 = this pass)
 f2_pad     dsw 1
-f2_tmon    dsb 4                         ; ch6's TM line bytes: TM, TS, TM, TS
-f2_tmoff   dsb 4
+f2_tmon    dsb 4                         ; ch6's band line bytes at t: TMW, TSW, CGWSEL, CGADSUB
+f2_tmoff   dsb 4                         ;   and at b
+f2_bxin    dsb 4                         ; the box from the stream: x0, x1, t, b
+f2_bxv     dsw 1                         ; 1 = it is a box
+f2_tl      dsw 1                         ; the band's lines: t (176) and b (200)
+f2_bl      dsw 1
 f2_b80     dsb 128                       ; ch0's source: $80 per line
 f2_b0f     dsb 128                       ; ch7's: $0F per line
 .ENDS
@@ -243,6 +272,25 @@ _f2_at\@:
         bpl _f2_at\@
 .ENDM
 
+; ---- the same, at a line held in a variable, plus n ----
+.MACRO F2_ATV
+        rep #$20
+.accu 16
+        lda #\3
+        sta.w $4207
+        lda.w \1
+        clc
+        adc #\2
+        sta.w $4209
+        sep #$20
+.accu 8
+        lda.w $4211
+        lda.w $4211
+_f2_atv\@:
+        lda.w $4211
+        bpl _f2_atv\@
+.ENDM
+
 ; ---- A 16 = the current line (A 8 bit in, A 16 out, DB 0) ----
 .MACRO F2_VREAD
         lda.w $2137                      ; latch the counters ($4201 = $FF)
@@ -266,6 +314,133 @@ _f2_at\@:
         bcs _f2_atg\@
         F2_AT \1, \2
 _f2_atg\@:
+.ENDM
+
+; ---- F2_ATG at a line held in a variable ----
+.MACRO F2_ATGV
+        F2_VREAD
+.accu 16
+        cmp.w \1
+        sep #$20
+.accu 8
+        bcs _f2_atgv\@
+        F2_ATV \1, 0, \2
+_f2_atgv\@:
+.ENDM
+
+; ---- V2's subtitle box from the port, into the band's lines, WH2/WH3 and
+; channels 5-6's tables (A 16 in and out, DB 0). Out of range is no box ----
+.MACRO F2_BOXREAD
+        sep #$20
+.accu 8
+        lda.l $336000                    ; the port: the next byte
+        sta.w f2_bxin
+        lda.l $336000
+        sta.w f2_bxin+1
+        lda.l $336000
+        sta.w f2_bxin+2
+        lda.l $336000
+        sta.w f2_bxin+3
+        rep #$20
+.accu 16
+        stz.w f2_bxv
+        lda #F2_TMON
+        sta.w f2_tl
+        lda #F2_TMOFF
+        sta.w f2_bl
+        lda #$00FF
+        sta.w $2128                      ; WH2 > WH3: window 2 empty
+        lda.w f2_bxin                    ; x: 8 <= x0 <= x1 <= 247, inside window 1
+        and #$00FF
+        cmp #8
+        bcc _f2_bxr_tab\@
+        sta.w f2_tmp
+        lda.w f2_bxin+1
+        and #$00FF
+        cmp #248
+        bcs _f2_bxr_tab\@
+        cmp.w f2_tmp
+        bcc _f2_bxr_tab\@
+        lda.w f2_bxin+2                  ; t: 176.. (0 = none)
+        and #$00FF
+        cmp #F2_TMON
+        bcc _f2_bxr_tab\@
+        sta.w f2_tmp
+        lda.w f2_bxin+3                  ; b: ..200, t + 4..
+        and #$00FF
+        cmp #F2_TMOFF+1
+        bcs _f2_bxr_tab\@
+        sec
+        sbc.w f2_tmp
+        cmp #4
+        bcc _f2_bxr_tab\@
+        lda.w f2_tmp
+        sta.w f2_tl
+        lda.w f2_bxin+3
+        and #$00FF
+        sta.w f2_bl
+        lda #1
+        sta.w f2_bxv
+        sep #$20
+.accu 8
+        lda.w f2_bxin
+        sta.w $2128                      ; WH2
+        lda.w f2_bxin+1
+        sta.w $2129                      ; WH3
+_f2_bxr_tab\@:
+        sep #$20
+.accu 8
+        lda.w f2_tl                      ; ch6: data lines 163..t-1
+        sec
+        sbc #163
+        ora #$80
+        sta.l hx_fv2_code + (f2_t6 - f2_src) + 3
+        lda.w f2_bl                      ; t+1..b-1
+        clc
+        sbc.w f2_tl
+        ora #$80
+        sta.l hx_fv2_code + (f2_t6 - f2_src) + 9
+        lda #205                         ; b+1..205
+        sec
+        sbc.w f2_bl
+        ora #$80
+        sta.l hx_fv2_code + (f2_t6 - f2_src) + 15
+        rep #$20
+.accu 16
+.ENDM
+
+; ---- ch6's math bytes at t: the box's if there is one and it is wanted,
+; with the subtitles on (A 16, X 16) ----
+.MACRO F2_BOXMATHSET
+        lda #F2_MATH
+        ldx.w f2_bxv
+        beq _f2_bms\@
+        ldx.w hx_fv2_box
+        beq _f2_bms\@
+        ldx.w hx_fv2_tmon
+        cpx #F2_TM_ON
+        bne _f2_bms\@
+        lda #F2_BOXMATH
+_f2_bms\@:
+        sta.w f2_tmon+2
+.ENDM
+
+; ---- the band's state at a start: no box yet, lines 176 and 200 (A 16) ----
+.MACRO F2_BOXINIT
+        lda #F2_TMON
+        sta.w f2_tl
+        lda #F2_TMOFF
+        sta.w f2_bl
+        stz.w f2_bxv
+        lda #F2_MASKON
+        sta.w f2_tmon
+        lda #F2_MASKOFF
+        sta.w f2_tmoff
+        lda #F2_MATH
+        sta.w f2_tmon+2
+        sta.w f2_tmoff+2
+        lda #$00FF
+        sta.w $2128                      ; window 2 empty
 .ENDM
 
 ; ---- step to the next record (A 16, DB 0) ----
@@ -353,14 +528,7 @@ f2_src:
         sta.w f2_saddr+2
         lda #$FFFF
         sta.w f2_pad                     ; a button held at the start isn't a press
-        lda.w hx_fv2_tmon                ; the band's TM (subtitles off: BG1 only)
-        and #$00FF
-        ora #(F2_TS << 8)
-        sta.w f2_tmon
-        sta.w f2_tmon+2
-        lda #(F2_TS << 8) | F2_TM_OFF
-        sta.w f2_tmoff
-        sta.w f2_tmoff+2
+        F2_BOXINIT                       ; the band's bytes and lines
         ldx #0
         lda #$8080
 -       sta.w f2_b80,x
@@ -382,7 +550,7 @@ f2_src:
         lda #$80
         sta.w $2115                      ; VRAM +1 after $2119
         stz.w $420C                      ; no HDMA
-        lda #F2_TM_OFF
+        lda.w hx_fv2_tmon                ; BG2 too, masked off the band (subtitles off: BG1 only)
         sta.w $212C
         lda #F2_TS
         sta.w $212D
@@ -473,6 +641,16 @@ f2_run_go:
         dec.w f2_cnt
         bra f2_run
 f2_runs_done:
+        ; V2: the subtitle box follows its runs
+        lda.w f2_act
+        cmp #2
+        beq +
+        brl f2_nobox
++       lda.w hx_fv2_boxn
+        bne +
+        brl f2_nobox
++       F2_BOXREAD
+f2_nobox:
         ; how many lines did it take from line 209?
         sep #$20
 .accu 8
@@ -893,6 +1071,14 @@ f2_hk_pad:
         sta.w hx_fv2_quit
         brl f2_end
 +
+        ; ---- SELECT: the subtitle box on / off ----
+        lda.w f2_cnt
+        and #F2_K_SELECT
+        beq +
+        lda.w hx_fv2_box
+        eor #1
+        sta.w hx_fv2_box
++
         ; ---- L / R: the subtitle track, 0 .. n-1 then off, on the fly ----
         lda.w f2_cnt
         and #F2_K_R
@@ -935,9 +1121,11 @@ f2_sub_set:
         bra ++
 +       lda #F2_TM_OFF                   ; off: BG2 never on
 ++      sta.w hx_fv2_tmon
-        ora #(F2_TS << 8)
-        sta.w f2_tmon                    ; channel 6's TM bytes
-        sta.w f2_tmon+2
+        sep #$20
+.accu 8
+        sta.w $212C                      ; any time: BG2 shows on the band's lines only
+        rep #$20
+.accu 16
         ; ---- Up / Down: the soundtrack, on the fly ----
 f2_pad_aud:
         lda.w hx_fv2_naud
@@ -976,33 +1164,62 @@ f2_aud_set:
         rep #$20
 .accu 16
 f2_pad_done:
-        ; ---- the subtitle band's TM writes ----
+        ; ---- the subtitle band's writes: the masks and the box's math (ch6) ----
+        F2_BOXMATHSET
         sep #$20
 .accu 8
         lda.w f2_ran
         bne +
         brl f2_tm_cpu
 +
-        F2_AT F2_TMON, F2_HE             ; ch6 writes TM at line 176's hblank
-        lda #$2C
-        sta.w $4361
-        F2_AT F2_TMON+1, F2_HE
-        lda #$18
-        sta.w $4361
-        F2_AT F2_TMOFF, F2_HE
-        lda #$2C
-        sta.w $4361
-        F2_AT F2_TMOFF+1, F2_HE
-        lda #$18
-        sta.w $4361
+        F2_ATV f2_tl, 0, F2_HE           ; ch6 writes at line t's hblank
+        rep #$20
+.accu 16
+        lda #F2_CH6BAND
+        sta.w $4360
+        sep #$20
+.accu 8
+        F2_ATV f2_tl, 1, F2_HE
+        rep #$20
+.accu 16
+        lda #F2_CH6DATA
+        sta.w $4360
+        sep #$20
+.accu 8
+        F2_ATV f2_bl, 0, F2_HE
+        rep #$20
+.accu 16
+        lda #F2_CH6BAND
+        sta.w $4360
+        sep #$20
+.accu 8
+        F2_ATV f2_bl, 1, F2_HE
+        rep #$20
+.accu 16
+        lda #F2_CH6DATA
+        sta.w $4360
+        sep #$20
+.accu 8
         brl f2_window
 f2_tm_cpu:
-        F2_ATG F2_TMON, F2_HB            ; no HDMA: the CPU, in the hblank
-        lda.w hx_fv2_tmon
-        sta.w $212C
-        F2_ATG F2_TMOFF, F2_HB
-        lda #F2_TM_OFF
-        sta.w $212C
+        F2_ATGV f2_tl, F2_HB             ; no HDMA: the CPU, in the hblank
+        rep #$20
+.accu 16
+        lda.w f2_tmon
+        sta.w $212E                      ; TMW, TSW
+        lda.w f2_tmon+2
+        sta.w $2130                      ; CGWSEL, CGADSUB
+        sep #$20
+.accu 8
+        F2_ATGV f2_bl, F2_HB
+        rep #$20
+.accu 16
+        lda.w f2_tmoff
+        sta.w $212E
+        lda.w f2_tmoff+2
+        sta.w $2130
+        sep #$20
+.accu 8
         brl f2_window
 
 ; ===================== the end =====================
@@ -1105,17 +1322,19 @@ f2_t5:  .db $80|117                      ; 36-205
         .db $80|53
         .dw $6000
         .db 0
-f2_t6:  .db $80|127                      ; 36-205: data 36-175, TM at 176,
-        .dw $6000                        ; data 177-199, TM at 200, data 201-205
-        .db $80|13
+; ch6, 36-205, with the band's lines t and b in the middle (F2_BOXREAD
+; rewrites the counts at +3, +9 and +15): here t = 176, b = 200
+f2_t6:  .db $80|127                      ; data 36-162
         .dw $6000
-        .db $01
+        .db $80|13                       ; 163..t-1
+        .dw $6000
+        .db $01                          ; t: TMW, TSW, CGWSEL, CGADSUB
         .dw f2_tmon
-        .db $80|23
+        .db $80|23                       ; t+1..b-1
         .dw $6000
-        .db $01
+        .db $01                          ; b
         .dw f2_tmoff
-        .db $80|5
+        .db $80|5                        ; b+1..205
         .dw $6000
         .db 0
 f2_t7:  .db $80|113                      ; unblank, lines 36-207
@@ -1139,10 +1358,12 @@ f2_src_end:
 ;                       the vblank handler's work (the pads, the frame
 ;                       count and hx_wait_vblank's release, ticks) and the
 ;                       housekeeping: the clock, the ring, the next burst
-;    TM on, line 174    channel 6's target to TM for line 176 (or the CPU
-;    TM off, line 198   writes TM itself, with no siphon), polled to the dot
+;    band on, line t-2  channel 6 to the band's registers for line t (or
+;    band off, line b-2 b), or the CPU writes them itself with no siphon,
+;                       polled to the dot. t, b = 176, 200, or the box's
+;                       lines (see the loop)
 ;
-;  The game gets lines 37-175 and 178-199, less what the siphon's HDMA
+;  The game gets lines 37 to t-1 and t+2 to b-1, less what the siphon's HDMA
 ;  takes from every line (about a fifth): some 8 ms a frame. Its rules
 ;  are stricter than the 200 mode's: no sprites (no VRAM is free and OAM
 ;  isn't uploaded); no PPU register, no DMA or HDMA at all (every channel
@@ -1157,6 +1378,22 @@ f2_src_end:
 .DEFINE FC_VEC    $0033EE
 .DEFINE FC_TICKS  $003C08
 .DEFINE FC_HIRQ   10                     ; the window IRQ: ~300 dots of entry put it late in line 208; then wait for its hblank
+
+; ---- the H+V timer two lines before a line held in a variable (A 8) ----
+.MACRO FC_TIMERV
+        rep #$20
+.accu 16
+        lda #\2
+        sta.w $4207
+        lda.w \1
+        sec
+        sbc #2
+        sta.w $4209
+        sep #$20
+.accu 8
+        lda.w $4211
+        lda.w $4211
+.ENDM
 
 ; ---- set the H+V timer to (line, H) and drop a stale flag (A 8 bit) ----
 .MACRO FC_TIMER
@@ -1250,14 +1487,7 @@ hx_fv2bg_begin:
         sta.w f2_saddr
         lda.w hx_fv2_ring+2
         sta.w f2_saddr+2
-        lda.w hx_fv2_tmon
-        and #$00FF
-        ora #(F2_TS << 8)
-        sta.w f2_tmon
-        sta.w f2_tmon+2
-        lda #(F2_TS << 8) | F2_TM_OFF
-        sta.w f2_tmoff
-        sta.w f2_tmoff+2
+        F2_BOXINIT
         ldx #0
         lda #$8080
 -       sta.w f2_b80,x
@@ -1278,7 +1508,7 @@ hx_fv2bg_begin:
         lda #$80
         sta.w $2115
         stz.w $420C
-        lda #F2_TM_OFF
+        lda.w hx_fv2_tmon
         sta.w $212C
         lda #F2_TS
         sta.w $212D
@@ -1516,6 +1746,16 @@ fc_run_go:
         dec.w f2_cnt
         bra fc_run
 fc_runs_done:
+.accu 16
+        lda.w f2_act                     ; V2: the subtitle box follows its runs
+        cmp #2
+        beq +
+        brl fc_nobox
++       lda.w hx_fv2_boxn
+        bne +
+        brl fc_nobox
++       F2_BOXREAD
+fc_nobox:
         sep #$20
 .accu 8
         F2_VREAD
@@ -1961,15 +2201,19 @@ fc_hk_sub:
         bra ++
 +       lda #F2_TM_OFF                   ; off: BG2 never on
 ++      sta.w hx_fv2_tmon
-        ora #(F2_TS << 8)
-        sta.w f2_tmon                    ; channel 6's TM bytes
-        sta.w f2_tmon+2
+        sep #$20
+.accu 8
+        sta.w $212C
+        rep #$20
+.accu 16
 fc_hk_tm:
+.accu 16
+        F2_BOXMATHSET
         sep #$20
 .accu 8
         lda #1
         sta.w fc_phase
-        FC_TIMER F2_TMON-2, F2_HE
+        FC_TIMERV f2_tl, F2_HE
         brl fc_out
 
 ; ===================== the subtitle band's TM =====================
@@ -1977,7 +2221,7 @@ fc_hk_tm:
 ; The IRQ comes two lines early and the switch is then polled to the dot, as
 ; in the loop: the way in (the vector, the trampoline, the saves, the
 ; dispatch, the line check) is ~300 dots on the cart. A line early wasn't
-; enough: the poll's target (176, H 40) had often just gone by when it was
+; enough: the poll's target (t, H 40) had often just gone by when it was
 ; set, and it waited a whole frame (40% of windows lost, the siphon run
 ; again from line 0: the picture mangled, frames blank). Two lines early
 ; leaves a line spare. About three lines of the game's time each.
@@ -1985,7 +2229,7 @@ fc_hk_tm:
 fc_tmon:
         F2_VREAD
 .accu 16
-        cmp #F2_TMON                     ; IRQ at 174: 174 or 175 is in time
+        cmp.w f2_tl                      ; IRQ at t-2: t-2 or t-1 is in time
         sep #$20
 .accu 8
         bcc +
@@ -1994,30 +2238,44 @@ fc_tmon:
         inc.w hx_fv2_tmlate
         sep #$20
 .accu 8
-        bra fc_tm1_done
+        brl fc_tm1_done
 +       lda.w f2_ran
         beq fc_tm1_cpu
-        F2_AT F2_TMON, F2_HE
-        lda #$2C
-        sta.w $4361                      ; this line's entry goes to TM
-        F2_AT F2_TMON+1, F2_HE
-        lda #$18
-        sta.w $4361                      ; and back to VRAM
-        bra fc_tm1_done
+        F2_ATV f2_tl, 0, F2_HE
+        rep #$20
+.accu 16
+        lda #F2_CH6BAND
+        sta.w $4360                      ; this line's entry goes to the band's registers
+        sep #$20
+.accu 8
+        F2_ATV f2_tl, 1, F2_HE
+        rep #$20
+.accu 16
+        lda #F2_CH6DATA
+        sta.w $4360                      ; and back to VRAM
+        sep #$20
+.accu 8
+        brl fc_tm1_done
 fc_tm1_cpu:
-        F2_AT F2_TMON, F2_HB             ; no HDMA: the CPU, in line 176's hblank
-        lda.w hx_fv2_tmon
-        sta.w $212C
+        F2_ATV f2_tl, 0, F2_HB           ; no HDMA: the CPU, in line t's hblank
+        rep #$20
+.accu 16
+        lda.w f2_tmon
+        sta.w $212E                      ; TMW, TSW
+        lda.w f2_tmon+2
+        sta.w $2130                      ; CGWSEL, CGADSUB
+        sep #$20
+.accu 8
 fc_tm1_done:
         lda #2
         sta.w fc_phase
-        FC_TIMER F2_TMOFF-2, F2_HE
+        FC_TIMERV f2_bl, F2_HE
         brl fc_out
 
 fc_tmoff:
         F2_VREAD
 .accu 16
-        cmp #F2_TMOFF
+        cmp.w f2_bl
         sep #$20
 .accu 8
         bcc +
@@ -2026,20 +2284,34 @@ fc_tmoff:
         inc.w hx_fv2_tmlate
         sep #$20
 .accu 8
-        bra fc_to_window
+        brl fc_to_window
 +       lda.w f2_ran
         beq fc_tm2_cpu
-        F2_AT F2_TMOFF, F2_HE
-        lda #$2C
-        sta.w $4361
-        F2_AT F2_TMOFF+1, F2_HE
-        lda #$18
-        sta.w $4361
-        bra fc_to_window
+        F2_ATV f2_bl, 0, F2_HE
+        rep #$20
+.accu 16
+        lda #F2_CH6BAND
+        sta.w $4360
+        sep #$20
+.accu 8
+        F2_ATV f2_bl, 1, F2_HE
+        rep #$20
+.accu 16
+        lda #F2_CH6DATA
+        sta.w $4360
+        sep #$20
+.accu 8
+        brl fc_to_window
 fc_tm2_cpu:
-        F2_AT F2_TMOFF, F2_HB
-        lda #F2_TM_OFF
-        sta.w $212C
+        F2_ATV f2_bl, 0, F2_HB
+        rep #$20
+.accu 16
+        lda.w f2_tmoff
+        sta.w $212E
+        lda.w f2_tmoff+2
+        sta.w $2130
+        sep #$20
+.accu 8
 fc_to_window:
         sep #$20
 .accu 8

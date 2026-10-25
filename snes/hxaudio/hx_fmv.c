@@ -328,6 +328,7 @@ void hx_fmv_stop(void) {
     u16 i;
     if (bg_mode == HX_FMV_192HQ) {
         hx_fv2bg_end();                           /* at the next window, in its blank */
+        hx_fmv2_unmask();
         BG_MBOX(2) = 1;                           /* the ARM closes the clip */
         REG(0x003C4D) = 0;                        /* the port: GRANT 0 */
     } else {
@@ -364,4 +365,9 @@ void hx_fmv_set_sub(u16 track) {
     if (bg_mode != HX_FMV_192HQ) return;
     if (track != HX_FMV2_SUBS_OFF && track >= hx_fv2_nsub) track = hx_fv2_nsub - 1;
     hx_fv2_sub = track;                           /* the engine tells the ARM, at the next window */
+}
+
+void hx_fmv_set_box(u16 on) {
+    hx_fmv2_nobox = on ? 0 : 1;                   /* for the next play */
+    if (hx_fmvbg_on && bg_mode == HX_FMV_192HQ) hx_fv2_box = on ? 1 : 0;   /* the engine takes it at the next frame */
 }

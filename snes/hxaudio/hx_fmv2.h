@@ -42,6 +42,13 @@
 u16 hx_fmv2_play(const char *path, u16 sub, u16 audio);   /* HX_OK, or why it couldn't play */
 #define HX_FMV2_SUBS_OFF 0xFF
 
+/* The subtitle box: a file encoded with one (hx422_fmv2l_encode.c, the
+ * default) carries, with each subtitle, a box round the text, which the
+ * player darkens to half behind it. 1 here leaves it off, from the next
+ * play (or live, through hx_fmv_set_box). SELECT toggles it in
+ * hx_fmv2_play's loop. */
+extern u16 hx_fmv2_nobox;
+
 /* The file's tracks, without playing it: fills the counts and the language
  * tags below (also done by hx_fmv2_play). HX_OK or why not. */
 u16 hx_fmv2_info(const char *path);
@@ -54,9 +61,13 @@ extern char hx_fmv2_audtag[8][5];
 /* the header's run table (hd = the 256-byte "HXFV" header) into the
  * frame loop's tables; HX_OK or HX_ST_FORMAT */
 u16 hx_fmv2_runs(const u8 *hd);
-/* forced blank: VRAM and CGRAM zeroed, mode 1, BG1-3, colour math and the
- * side columns' window, the scrolls from the header */
+/* forced blank: VRAM and CGRAM zeroed, mode 1, BG1-3, colour math, the
+ * side columns' window masks and the box's colour window, the scrolls from
+ * the header */
 void hx_fmv2_ppu(const u8 *hd);
+/* after a clip: the side columns' window masks off (hx_fmv2_play and
+ * hx_fmv_stop do it) */
+void hx_fmv2_unmask(void);
 /* the stream port: the ring, and a seek to its first record */
 void hx_fmv2_port(u32 ring, u16 nring, u16 stride, u16 len);
 
@@ -74,6 +85,7 @@ extern u16 hx_fv2_wins;               /* under a game: windows run, one a frame 
 /* what the last play did (hxrt/fmv2.asm) */
 extern u16 hx_fv2_frames, hx_fv2_spf, hx_fv2_keys, hx_fv2_nring, hx_fv2_prefill;
 extern u16 hx_fv2_test, hx_fv2_stride, hx_fv2_tmon;
+extern u16 hx_fv2_box;                /* the box drawn (when the file has one): 1, set from hx_fmv2_nobox; SELECT toggles it */
 extern u16 hx_fv2_sub, hx_fv2_nsub, hx_fv2_aud, hx_fv2_naud;   /* the tracks playing; L/R and Up/Down change them */
 extern u32 hx_fv2_aoff[8];
 extern u32 hx_fv2_ring;

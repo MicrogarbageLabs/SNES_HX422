@@ -19,6 +19,9 @@
 /* hxrt/fmv2.asm: the loop's tables */
 extern u16 hx_fv2_rn[6], hx_fv2_rt[24], hx_fv2_rv[24], hx_fv2_rl[24];
 extern u16 hx_fv2_sv[4], hx_fv2_flip[2];
+extern u16 hx_fv2_boxn, hx_fv2_box;
+
+u16 hx_fmv2_nobox;                       /* 1 = don't draw the subtitle box (hx_fmv_set_box) */
 
 extern hx_wav hx_mus;                    /* hx_stream.c */
 
@@ -50,11 +53,16 @@ static void dma7(u8 mode, u8 breg, u32 src, u16 len) {
 }
 
 u16 hx_fmv2_runs(const u8 *hd) {
-    u16 k, n, ph, last, b, p, i, len, at, sv;
+    u16 k, n, ph, last, b, p, i, len, at, sv, boxn;
     const u8 *e;
 
     for (i = 0; i < 6; i++) hx_fv2_rn[i] = 0;
     sv = 0;
+    /* the subtitle box: bytes after V2's runs that the loop reads itself
+     * (the port hands them out in record order like any other) */
+    boxn = hd[218];
+    if (boxn != 0 && boxn != 4) return HX_ST_FORMAT;
+    hx_fv2_boxn = boxn;
     n = rd16(hd + 72);
     if (n == 0 || n > 13) return HX_ST_FORMAT;
     at = 0;
@@ -63,6 +71,7 @@ u16 hx_fmv2_runs(const u8 *hd) {
         e = hd + 74 + k * 12;
         len = rd16(e + 2);
         ph = e[4];
+        if (ph > 3 && last <= 3) at += boxn;   /* the box, between V2 and what follows */
         /* contiguous and in the order they're used: the port reads on */
         if (rd16(e) != at || ph < last || ph > 5 || e[5] > 1 || len == 0) return HX_ST_FORMAT;
         at += len;
@@ -85,7 +94,7 @@ u16 hx_fmv2_runs(const u8 *hd) {
             }
         }
     }
-    if (sv != 3 || !hx_fv2_rn[4] || at > (u16)HX_FMV2_REC) return HX_ST_FORMAT;
+    if (sv != 3 || !hx_fv2_rn[4] || (boxn && !hx_fv2_rn[2]) || at > (u16)HX_FMV2_REC) return HX_ST_FORMAT;
     payload = at;
     for (p = 0; p < 2; p++) hx_fv2_flip[p] = (u16)hd[240 + p] | ((u16)hd[242 + p] << 8);
     return HX_OK;
@@ -122,15 +131,27 @@ void hx_fmv2_ppu(const u8 *hd) {
     SCROLL(0x00210F, v);                 /* BG2: the subtitle band */
     v = rd16(hd + 254);
     SCROLL(0x002110, v);
-    REG(0x00212C) = 0x01;                /* main: BG1 (BG2 only on the band) */
+    REG(0x00212C) = 0x01;                /* main: BG1 (the loop adds BG2) */
     REG(0x00212D) = 0x04;                /* sub: BG3, added to BG1 */
-    /* the side columns: window 1 is x 8-247; outside it the main screen is
-     * black and there's no colour math */
-    REG(0x002123) = 0; REG(0x002124) = 0;
-    REG(0x002125) = 0x20;
+    /* The windows (fmv2.asm has the band's side of it):
+     * - the side columns: window 1 is x 8-247, and BG1 (main) and BG3 (sub)
+     *   are masked outside it, leaving the backdrop (CGRAM 0, black) plus
+     *   COLDATA (black). That was colour window 1's clip to black, but the
+     *   colour window is the subtitle box's now;
+     * - the box: window 2, x from the stream (empty without one), the
+     *   colour window, where the box's lines halve BG1;
+     * - BG2's mask is window 1 OR NOT window 2, the whole line, since the
+     *   box lies inside window 1: TMW masks BG2 on every line but the
+     *   band's, which TM once did */
+    REG(0x002123) = 0xE3;                /* BG1: window 1, inverted; BG2: window 1, window 2 inverted */
+    REG(0x002124) = 0x03;                /* BG3: window 1, inverted */
+    REG(0x002125) = 0x80;                /* the colour window: window 2 */
     REG(0x002126) = 8; REG(0x002127) = 247;
-    REG(0x00212E) = 0; REG(0x00212F) = 0;
-    REG(0x002130) = 0x52;                /* black outside; math inside; add the sub screen */
+    REG(0x002128) = 0xFF; REG(0x002129) = 0;   /* window 2 empty */
+    REG(0x00212A) = 0; REG(0x00212B) = 0;      /* OR */
+    REG(0x00212E) = 0x03;                /* masks on: BG1 and BG2 on main */
+    REG(0x00212F) = 0x04;                /* BG3 on sub */
+    REG(0x002130) = 0x02;                /* math everywhere; add the sub screen */
     /* add, on BG1 and the backdrop: the encoder pairs its black (colour 0,
      * transparent, so the backdrop) with a gray as freely as any other
      * colour (hx422_fmv2l_encode.c, and the preview, model BG1 + backdrop).
@@ -144,6 +165,13 @@ void hx_fmv2_ppu(const u8 *hd) {
     dma7(0x09, 0x18, zsrc, 0);
     REG(0x002121) = 0;                   /* CGRAM: black */
     dma7(0x08, 0x22, zsrc, 512);
+}
+
+/* After a clip: the window masks off, so a game's next screen isn't cut at
+ * the sides by layers it never masked (the colour math stays the clip's) */
+void hx_fmv2_unmask(void) {
+    REG(0x00212E) = 0; REG(0x00212F) = 0;
+    REG(0x002123) = 0; REG(0x002124) = 0; REG(0x002125) = 0;
 }
 
 #define FS(o)     REG(0x003C40 + (o))
@@ -236,6 +264,7 @@ u16 hx_fmv2_prep(const char *path, u16 sub, u16 audio) {
     track = 0;                           /* 0 = the WAV's own data chunk */
     if (audio) track = rd32(hd0 + maps + 1792 + audio * 4);
     hx_fv2_tmon = (sub == HX_FMV2_SUBS_OFF) ? 0x01 : 0x03;   /* off: BG2 never on */
+    hx_fv2_box = hx_fmv2_nobox ? 0 : 1;
     /* the loop changes both on the fly (L/R, Up/Down): it needs the counts
      * and every soundtrack's file offset */
     hx_fv2_sub = sub; hx_fv2_nsub = hx_fmv2_nsub;
@@ -297,6 +326,8 @@ u16 hx_fmv2_play(const char *path, u16 sub, u16 audio) {
     st = hx_fmv2_prep(path, sub, audio);
     if (st) return st;
     st = hx_fv2_run();
+    hx_fmv2_unmask();
+    hx_fmv2_nobox = hx_fv2_box ? 0 : 1;  /* where SELECT left it */
 
     for (st2 = 0; st2 < 3; st2++) hx_wait_vblank();      /* the last frame's sound */
     hx_music_stop();

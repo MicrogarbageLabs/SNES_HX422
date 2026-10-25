@@ -48,10 +48,20 @@
  *  the one palette, fitted over all of them, because CGRAM 4-15 is fixed for
  *  the clip whichever track plays. Without --subs there is one blank track.
  *
+ *  The box (unless --no-box): each track's bitmap is followed by 4 bytes, the
+ *  translucent box the player can draw behind the text: x0, x1 (screen x,
+ *  WH2/WH3, inclusive), t (the line whose hblank starts it) and b (its last
+ *  line), the text's bounds plus --box-margin (4,2); all zero with no text.
+ *  On the box's lines the cart halves BG1 inside it and adds no gray anywhere
+ *  on the line (one colour-math setting for the whole line), so the encoder
+ *  fits those rows without gray, for the union of every track's box: the
+ *  frame then shows the same whichever track plays, box on or off. Header +22
+ *  carries the flag: layers | $100.
+ *
  *  Build: gcc -std=c11 -Wall -O2 -fopenmp -static tools/hx422_fmv2l_encode.c -o build/hx422_fmv2l_encode.exe
  *  Usage: hx422_fmv2l_encode <in.rgb|-> <out.fmv3> [audio.pcm|none]
  *           [--layers 1|2] [--height 192|200] [--dither N] [--gray a,b,c] [--weights r,g,b] [--black N] [--total N] [-n N]
- *           [--subs subs.rgba]
+ *           [--subs subs.rgba] [--no-box] [--box-margin x,y]
  *         input = raw RGB24 240xH frames; audio = s16le stereo 44.1 kHz.
  *  (tools/encode-fmv2l.ps1 runs the whole thing.)
  *
@@ -89,8 +99,11 @@
 #define SUBBYTES (SUBW / TS * SUBH / TS * 32)      /* 2016 */
 #define SUBPOOL  1000000                  /* pixels sampled for the subtitle palette */
 #define SUBTRACKS 8                       /* subtitle tracks (languages), at most */
+#define SUBX     36                       /* the bitmap's place in the picture */
+#define SUBY     160
+#define BOXB     4                        /* the box after each track's bitmap */
 
-typedef struct { int r, g, b; } Col;      /* 0..255 */
+typedef struct { int r, g, b, ng; } Col;  /* 0..255; ng: a picture pixel on a box line, no gray */
 typedef struct { int r, g, b; } P5;       /* 0..31  */
 
 /* ---- options (set once in main, read-only in the workers) ---- */
@@ -102,6 +115,8 @@ static int g_h = 200, g_ntiles = NTMAX;   /* picture height and its tile count (
 static int g_subslot;                     /* 2 layers at 192: the file carries the subtitle slot */
 static P5  g_subpal[16];                  /* palette 0 as written: 1-3 grays, 4-15 subtitle colors */
 static int g_ntracks = 1;                 /* subtitle tracks written per frame (a blank one without --subs) */
+static int g_box = 1, g_boxmx = 4, g_boxmy = 2;   /* --no-box, --box-margin x,y */
+static int g_slot = SUBBYTES;             /* one track's bytes: the bitmap, + the box */
 
 typedef struct {
     Col img[W * HMAX];
@@ -159,7 +174,7 @@ static void tile_pixels(const Frame *f, int t, Col *dst) {
  * on the cart) */
 static int g_black = -1;                 /* --black N: the slot for targets up to N (8-bit, every channel); -1 = the top gray's level, 255 = always */
 static long best_pair(const Frame *f, int p, Col t, int *bi, int *bj) {
-    int nj = g_layers == 2 ? 4 : 1;
+    int nj = g_layers == 2 && !t.ng ? 4 : 1;
     long best = -1; int Bi = 0, Bj = 0;
     int lim = g_black >= 0 ? g_black : e8(g_gray[3]);   /* 24 at the default grays: 0 dots, -0.02 dB (BBB, 10 s) */
     int i0 = (t.r > lim || t.g > lim || t.b > lim) ? 1 : 0;
@@ -337,7 +352,7 @@ static void encode_frame(Frame *f) {
         for (int y = 0; y < TS; y++) for (int x = 0; x < TS; x++) {
             Col c = f->img[(ty + y) * W + tx + x];
             int d = (bayer8[((ty + y) & 7) * 8 + ((tx + x) & 7)] - 32) * dith / 32;
-            Col cd = { clampi(c.r + d, 0, 255), clampi(c.g + d, 0, 255), clampi(c.b + d, 0, 255) };
+            Col cd = { clampi(c.r + d, 0, 255), clampi(c.g + d, 0, 255), clampi(c.b + d, 0, 255), c.ng };
             int bi, bj; best_pair(f, p, cd, &bi, &bj);
             mse += cdist_rgb(disp(f->mainp[p][bi], f->sub[bj]), c);
             int bit = 7 - x;
@@ -356,12 +371,12 @@ static void encode_frame(Frame *f) {
 static void w16(FILE *o, unsigned v) { fputc(v & 0xFF, o); fputc((v >> 8) & 0xFF, o); }
 static void w32(FILE *o, unsigned v) { w16(o, v & 0xFFFF); w16(o, v >> 16); }
 static unsigned video_bytes(void) {
-    return 256 + g_ntiles * 2 + g_ntiles * 32 + (g_layers == 2 ? g_ntiles * 16 : 0) + (g_subslot ? SUBBYTES * g_ntracks : 0);
+    return 256 + g_ntiles * 2 + g_ntiles * 32 + (g_layers == 2 ? g_ntiles * 16 : 0) + (g_subslot ? g_slot * g_ntracks : 0);
 }
 static void header(FILE *o, unsigned nframes) {
     fwrite("FMV3", 1, 4, o);
     w16(o, W); w16(o, (unsigned)g_h); w16(o, FPS); w16(o, ACH);
-    w32(o, nframes); w32(o, RATE); w16(o, ABITS); w16(o, (unsigned)g_layers);
+    w32(o, nframes); w32(o, RATE); w16(o, ABITS); w16(o, (unsigned)g_layers | (g_slot > SUBBYTES ? 0x100u : 0));
     w32(o, ABYTES); w32(o, video_bytes());
 }
 static unsigned bgr(P5 c) { return (unsigned)(c.r | (c.g << 5) | (c.b << 10)); }
@@ -376,7 +391,7 @@ static void write_video(FILE *o, const Frame *f, const uint8_t *subchr) {
     for (int t = 0; t < g_ntiles; t++) w16(o, (unsigned)t | (unsigned)(f->tilepal[t] + f->pal0) << 10);
     fwrite(f->chr4, 32, (size_t)g_ntiles, o);
     if (g_layers == 2) fwrite(f->chr2, 16, (size_t)g_ntiles, o);
-    if (g_subslot) fwrite(subchr, 1, (size_t)SUBBYTES * g_ntracks, o);
+    if (g_subslot) fwrite(subchr, 1, (size_t)g_slot * g_ntracks, o);
 }
 
 /* ---- subtitles ---- */
@@ -424,12 +439,13 @@ static void sub_palette(FILE **sf, int nsf) {
     }
     free(pool);
 }
-/* next subtitle frame -> 63 planar 4bpp tiles; returns 1 if any pixel shows */
-static int sub_frame(FILE *sf, uint8_t *chr) {
+/* next subtitle frame -> 63 planar 4bpp tiles, then (g_box) the box; returns
+ * 1 if any pixel shows, and widens picture rows *r0..*r1 to the box's */
+static int sub_frame(FILE *sf, uint8_t *chr, int *r0, int *r1) {
     static uint8_t rgba[SUBW * SUBH * 4];
-    memset(chr, 0, SUBBYTES);
+    memset(chr, 0, (size_t)g_slot);
     if (!read_sub(sf, rgba)) return 0;
-    int any = 0;
+    int any = 0, x0 = SUBW, x1 = -1, y0 = SUBH, y1 = -1;
     for (int y = 0; y < SUBH; y++) for (int x = 0; x < SUBW; x++) {
         const uint8_t *p = rgba + (y * SUBW + x) * 4;
         if (p[3] < 128) continue;
@@ -440,6 +456,22 @@ static int sub_frame(FILE *sf, uint8_t *chr) {
         t[ty*2 + 1]  |= ((v >> 1) & 1) << bit;
         t[16 + ty*2] |= ((v >> 2) & 1) << bit;
         t[17 + ty*2] |= ((v >> 3) & 1) << bit;
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+    }
+    if (any && g_box) {
+        x0 = clampi(x0 - g_boxmx, 0, SUBW - 1); x1 = clampi(x1 + g_boxmx, 0, SUBW - 1);
+        y0 = clampi(y0 - g_boxmy, 0, SUBH - 1); y1 = clampi(y1 + g_boxmy, 0, SUBH - 1);
+        if (y1 - y0 < 3) { y1 = y0 + 3 < SUBH ? y0 + 3 : SUBH - 1; y0 = y1 - 3; }   /* the player's minimum, 4 lines */
+        uint8_t *b = chr + SUBBYTES;
+        b[0] = (uint8_t)(8 + SUBX + x0);              /* picture x 0 is screen x 8 */
+        b[1] = (uint8_t)(8 + SUBX + x1);
+        b[2] = (uint8_t)(16 + SUBY + y0);             /* picture row r is line r + 17 */
+        b[3] = (uint8_t)(17 + SUBY + y1);
+        if (SUBY + y0 < *r0) *r0 = SUBY + y0;
+        if (SUBY + y1 > *r1) *r1 = SUBY + y1;
     }
     return any;
 }
@@ -462,7 +494,7 @@ int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: hx422_fmv2l_encode <in.rgb|-> <out.fmv3> [audio.pcm|none]\n"
                         "         [--layers 1|2] [--height 192|200] [--dither N] [--gray a,b,c] [--weights r,g,b] [--black N] [--total N] [-n N]\n"
-                        "         [--subs subs.rgba]...  (one per subtitle track, up to 8)\n");
+                        "         [--subs subs.rgba]...  (one per subtitle track, up to 8) [--no-box] [--box-margin x,y]\n");
         return 1;
     }
     FILE *af = NULL; FILE *sf[SUBTRACKS] = { NULL }; int nsf = 0, maxf = 1 << 30, total = 0;
@@ -478,6 +510,12 @@ int main(int argc, char **argv) {
                 g_wt[0] > 16 || g_wt[1] > 16 || g_wt[2] > 16) { fprintf(stderr, "--weights wants r,g,b, each 1..16\n"); return 1; }
         }
         else if (!strcmp(argv[i], "--height") && i + 1 < argc) g_h = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--no-box")) g_box = 0;
+        else if (!strcmp(argv[i], "--box-margin") && i + 1 < argc) {
+            if (sscanf(argv[++i], "%d,%d", &g_boxmx, &g_boxmy) != 2 || g_boxmx < 0 || g_boxmy < 0 || g_boxmx > 32 || g_boxmy > 8) {
+                fprintf(stderr, "--box-margin wants x,y (0..32, 0..8)\n"); return 1;
+            }
+        }
         else if (!strcmp(argv[i], "--total") && i + 1 < argc) total = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) maxf = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--subs") && i + 1 < argc) {
@@ -492,6 +530,8 @@ int main(int argc, char **argv) {
     g_ntiles = TW * (g_h / TS);
     for (int j = 1; j < 4; j++) if (g_gray[j] < 0 || g_gray[j] > 31) { fprintf(stderr, "gray levels are 0..31\n"); return 1; }
     g_subslot = g_layers == 2 && g_h == 192;
+    if (!g_subslot) g_box = 0;
+    if (g_box) g_slot = SUBBYTES + BOXB;
     if (nsf && !g_subslot) { fprintf(stderr, "--subs needs the cart layout: 2 layers at --height 192\n"); return 1; }
     if (nsf) { g_ntracks = nsf; sub_palette(sf, nsf); }
 
@@ -507,17 +547,23 @@ int main(int argc, char **argv) {
 
     Frame *batch = malloc(sizeof(Frame) * BATCH);
     if (!batch) { fprintf(stderr, "out of memory\n"); return 1; }
-    int nf = 0, nsubf[SUBTRACKS] = { 0 }; double msesum = 0, worst = 99;
-    static uint8_t subchr[SUBBYTES * SUBTRACKS];
+    int nf = 0, nsubf[SUBTRACKS] = { 0 }, nboxf = 0; long nboxrows = 0; double msesum = 0, worst = 99;
+    static uint8_t subchr[BATCH][(SUBBYTES + BOXB) * SUBTRACKS];
     for (;;) {
         int nb = 0;
         while (nb < BATCH && nf + nb < maxf && read_frame(in, &batch[nb])) nb++;
         if (!nb) break;
+        /* the subtitles first: their boxes' rows are fitted without gray */
+        for (int i = 0; i < nb; i++) {
+            int r0 = g_h, r1 = -1;
+            for (int s = 0; s < g_ntracks; s++) nsubf[s] += sub_frame(sf[s], subchr[i] + g_slot * s, &r0, &r1);
+            for (int y = r0; y <= r1; y++) for (int x = 0; x < W; x++) batch[i].img[y * W + x].ng = 1;
+            if (r1 >= r0) { nboxf++; nboxrows += r1 - r0 + 1; }
+        }
         #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < nb; i++) encode_frame(&batch[i]);
         for (int i = 0; i < nb; i++) {
-            for (int s = 0; s < g_ntracks; s++) nsubf[s] += sub_frame(sf[s], subchr + SUBBYTES * s);
-            write_audio(o, af); write_video(o, &batch[i], subchr);
+            write_audio(o, af); write_video(o, &batch[i], subchr[i]);
             msesum += batch[i].mse; if (psnr(batch[i].mse) < worst) worst = psnr(batch[i].mse);
         }
         nf += nb;
@@ -536,7 +582,9 @@ int main(int argc, char **argv) {
     printf(")\n  %u+%u B/frame, %.1f s @ %d fps;  mean PSNR %.2f dB (mean-MSE), worst frame %.2f dB\n",
            (unsigned)ABYTES, video_bytes(), nf / (double)FPS, FPS, nf ? psnr(msesum / nf) : 0.0, nf ? worst : 0.0);
     if (g_subslot && nsf)
-        for (int s = 0; s < nsf; s++) printf("  subtitle track %d, %d B: text in %d of %d frames\n", s, SUBBYTES, nsubf[s], nf);
-    else if (g_subslot) printf("  subtitle slot %d B: blank (no --subs)\n", SUBBYTES);
+        for (int s = 0; s < nsf; s++) printf("  subtitle track %d, %d B: text in %d of %d frames\n", s, g_slot, nsubf[s], nf);
+    else if (g_subslot) printf("  subtitle slot %d B: blank (no --subs)\n", g_slot);
+    if (g_box && nsf) printf("  box: in %d frames, %.1f rows a frame fitted without gray (margin %d,%d)\n",
+                             nboxf, nboxf ? (double)nboxrows / nboxf : 0.0, g_boxmx, g_boxmy);
     return nf ? 0 : 1;
 }

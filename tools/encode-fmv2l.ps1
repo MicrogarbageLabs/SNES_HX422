@@ -41,6 +41,13 @@
   language, sharing one palette; the cart plays one of them, chosen at play
   time (hx_fmv2_play). Track 0 is the default.
 
+  The subtitle box (default; -NoBox leaves it out): each subtitle carries a
+  box round its text that the player can darken to half behind it (SELECT
+  in hx_fmv2_play, hx_fmv_set_box under a game). On the box's lines the
+  gray layer can't be added, so those rows are fitted without it: about
+  0.4 dB on a clip with text most of the time. -BoxMargin x,y (default 4,2)
+  is the space round the text, in pixels.
+
   Language soundtracks (-Audio, up to 7 more): full mixes, each cut like the
   video and brought to -Loudness on its own. They must cover the clip; a
   short one is padded with silence. The preview plays track 0.
@@ -65,6 +72,8 @@ param(
   [string]$Subs = "",         # .srt or .ass, comma-separated for several tracks (needs -Height 192)
   [string]$SubLang = "",      # their language tags, e.g. eng,jpn (up to 4 characters each)
   [string]$SubStyle = "",     # extra libass force_style, e.g. Fontsize=18
+  [switch]$NoBox,             # no subtitle box (the gray layer kept on the text's rows)
+  [string]$BoxMargin = "",    # the box round the text: x,y pixels (encoder default 4,2)
   [string]$Audio = "",        # more soundtracks, comma-separated: a:N (the input's stream N) or a file
   [string]$AudioLang = "",    # tags for every soundtrack, the input's own first: eng,jpn,...
   [string]$Gain = "auto",     # soundtrack: "auto" = to -Loudness, a number = dB, "0" = as is
@@ -210,6 +219,8 @@ if ($SubLang -ne "") { $packArgs += " --sublang $SubLang" }
 # ---- 2) encode ---------------------------------------------------------------
 if ($Dither -ge 0) { $knobs += " --dither $Dither" }
 if ($Gray -ne "")  { $knobs += " --gray $Gray" }
+if ($NoBox) { $knobs += " --no-box" }
+if ($BoxMargin -ne "") { $knobs += " --box-margin $BoxMargin" }
 Write-Host ""
 Write-Host "== encode, 2 layers =="
 Run "`"$enc`" `"$srcRgb`" `"$Out`" $audio --layers 2 --height $Height --total $frames$knobs"

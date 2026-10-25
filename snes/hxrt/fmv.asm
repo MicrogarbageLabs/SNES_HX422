@@ -129,7 +129,7 @@ hx_fmv_code    dsb 2048                  ; the loop, copied here by hx_fmv_run (
 .ENDS
 
 .RAMSECTION ".hx_fmvbg_wram" BANK $7F SLOT 3
-hx_fmvbg_code  dsb 2048                  ; the background engine's IRQ handler, copied here by hx_fmvbg_begin
+hx_fmvbg_code  dsb 3072                  ; the background engines' IRQ handlers, copied here (192hq's is ~2,230 B: check fc_src_end - fc_src in the .sym)
 .ENDS
 
 .BASE $C0

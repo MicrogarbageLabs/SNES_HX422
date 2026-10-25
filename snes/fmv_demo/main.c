@@ -21,6 +21,8 @@
  *    UP / DOWN   soundtrack (both clips): the ARM moves the stream to the
  *                other language's full mix at the same moment and rewrites
  *                what it had buffered, so it's heard within ~0.1 s
+ *    SELECT      the subtitle box on / off (the 192hq clip, if encoded
+ *                with one): the picture behind the text at half brightness
  *    START       back to the menu
  *
  *  Each clip remembers the tracks it was left on. A clip that isn't on
@@ -84,7 +86,8 @@ static void menu(void) {
     tm_print(5, 21, "WHILE PLAYING:");
     tm_print(5, 22, "L/R       SUBTITLES - HQ");
     tm_print(5, 23, "UP/DOWN   SOUNDTRACK");
-    tm_print(5, 24, "START     MENU");
+    tm_print(5, 24, "SELECT    SUB BOX - HQ");
+    tm_print(5, 25, "START     MENU");
     tm_screen_on();
     arrow();
 }
