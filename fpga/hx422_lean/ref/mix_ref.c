@@ -2,6 +2,7 @@
  *  mix_ref.c -- golden model of hx_mix.v, the lean-audio serial mixer (G2).
  *
  *    mix_ref rom  <file>          write the Catmull-Rom weight table (hex)
+ *    mix_ref exp  <file>          write the envelopes' pitch table (hex, rev 0.46)
  *    mix_ref scene <n> <dir>      write <dir>/sram.hex, cmds.txt, expected.txt
  *
  *  The RTL is co-simulated bit-exact against this. Everything below is the
@@ -85,7 +86,10 @@
  *    H3  step[19:0]; default pan[27:20], signed
  *    H4  loop start[18:0]; repeats[31:24] (W6's: 0 = until stopped) (rev 0.44)
  *    H5  loop end[18:0], 0 = the length (rev 0.44)
- *    H6-H7  (reserved: pitch, envelope)
+ *    H6  volume envelope (rev 0.46): [31:30] mode, [29:23] attack,
+ *        [22:16] decay, [15:8] sustain level, [6:0] release
+ *    H7  pitch envelope (rev 0.46): [31:30] mode, [29:23] time, [15:8]
+ *        start, [7:0] end (signed, 1/64 octave: -2 .. +2 octaves)
  *  A play takes the lowest voice of 3-15 that is neither active nor keyed
  *  on yet; none free: the play is dropped (counted, saturating) and the
  *  result is $FF. The volume and pan are the record's, or the overrides
@@ -113,6 +117,44 @@
  *  (The 65816 reads the active mask back as active | keyed-on-pending, so
  *  its own voice search never takes a voice a play has just started.)
  *
+ *  ENVELOPES (rev 0.46). Each voice has 32 words; the 65816 sees W0-W15.
+ *  A play also writes W16 = H6, W17 = H7, W18-W20 = 0 (the state), W21 =
+ *  the step it wrote to W3, W22 = 0 if H6 has a mode, else W4's gains. If
+ *  H6 or H7 has a mode the voice is an envelope voice (until the 65816
+ *  keys it on itself): its pass takes the step from W21 and the gains from
+ *  W22 instead of W3/W4. A mode is 0 off, 1 time, 2 or 3 the whole effect.
+ *  After every pass the engine updates the envelope voices of group
+ *  (pass number mod 4): voices 4g..4g+3 that are active, in order. So each
+ *  is updated every 4 passes (85.3 us); a time-mode tick is one update.
+ *    A time code c (7 bits) is a rate: r = 127 - c, inc(c, d) = min(2^20,
+ *    ((8 + r[2:0]) * d) << r[6:3]). Levels run to FULL = 2^19, so a time
+ *    mode stage takes 2^19 / inc(c, 1) updates (c = 0: one, 85 us; c = 127:
+ *    65,536, 5.6 s); in whole mode it is 8 / inc(c, 1) of the effect (127:
+ *    all of it).
+ *    The effect's progress, tau (16 bits): len, ls, le (0 = len), reps,
+ *    left, nf as the pass has them; span = (le - ls) mod 2^19. No loop:
+ *    total = len, done = nf. A loop until stopped: total = le, done = nf.
+ *    A counted loop: total = len + reps * span, done = nf + (reps - left)
+ *    * span. tau = done >= total ? $FFFF : (done << 16) / total. W20 holds
+ *    the last tau; dw = (tau - W20) mod 2^16; W20 = tau.
+ *    Volume (H6 mode m, W18 = {phase[21:20], level[19:0]}): d = 1 (time)
+ *    or dw (whole). A release asked for (below) sets phase 3 first. Phase
+ *    0 attack: level += inc(A, d), at FULL or over: FULL, phase 1. Phase 1
+ *    decay to s = S << 11: if level - s <= inc(D, d), level = s, phase 2;
+ *    else level -= it. Phase 2 holds. Phase 3 release, always by time: if
+ *    level <= inc(R, 1), level = 0 and the voice ends (inactive); else
+ *    level -= it. The level used: whole mode, unless the loop is until
+ *    stopped, (level * min(FULL, inc(R, $FFFF - tau))) >> 19, a ramp from
+ *    1 down to 0 at the end over the release's share; else level. e = used >> 10 (0..512); W22 = {(gr * e) >> 9,
+ *    (gl * e) >> 9} of W4's gains. No mode: W22 = W4's gains (& $01FF01FF).
+ *    Pitch (H7 mode, W19 = q[19:0]): q = min(FULL, q + inc(T, d)); f = q
+ *    == FULL ? 256 : q >> 11; x = start * 256 + (end - start) * f (1/16384
+ *    octave); oct = floor(x / 16384), i = (x >> 6) mod 256; ratio (2.14) =
+ *    EXP[i] >> (1 - oct), EXP[i] = round(32768 * 2^(i/256)); W21 =
+ *    min($3FFFF, (W3[17:0] * ratio) >> 14). No mode: W21 = W3[19:0].
+ *    A stop by handle of an envelope voice whose H6 has a mode asks for its
+ *    release (served at its next update) instead of keying it off.
+ *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
 #include <stdio.h>
@@ -132,6 +174,11 @@ static int16_t q14(double w) {
     return (int16_t)(r < 0 ? -floor(-r + 0.5) : floor(r + 0.5));
 }
 
+static uint16_t exp_t[256];             /* the pitch table: 32768 * 2^(i/256) (rev 0.46) */
+static void make_exp(void) {
+    for (int i = 0; i < 256; i++) exp_t[i] = (uint16_t)floor(32768.0 * pow(2.0, i / 256.0) + 0.5);
+}
+
 static void make_rom(void) {
     for (int i = 0; i < 256; i++) {
         double t = i / 256.0, t2 = t * t, t3 = t2 * t;
@@ -142,7 +189,7 @@ static void make_rom(void) {
 
 /* ---- the model ---------------------------------------------------------- */
 static uint8_t sram[SRAM_SIZE];
-static uint32_t cfg[NV][16];
+static uint32_t cfg[NV][32];
 static uint16_t active, pend_on, pend_off;
 static uint32_t lane_wr[2], lane_rd[2], lane_wlat[2];
 static int lane_under[2];
@@ -153,6 +200,10 @@ static int dropped, tg_volo_on, tg_pano_on, tg_pito_on, tg_h, tg_w;
 static uint32_t tg_volo, tg_pito, tg_lat[3];
 static int8_t tg_pano;
 static int32_t master = 0, master_tgt = 256;
+static uint16_t envv, venv, relq;      /* envelope voices; with a volume envelope; releases asked (rev 0.46) */
+static uint32_t npass;                 /* passes made: the engine's group */
+
+#define EFULL 0x80000u
 
 static int64_t sat(int64_t v, int bits) {
     int64_t hi = (1LL << (bits - 1)) - 1, lo = -(1LL << (bits - 1));
@@ -233,6 +284,76 @@ static int fetch_stream(uint32_t *c, uint32_t *nf, int *ph, uint32_t *rp, int16_
     return 1;
 }
 
+/* ---- the envelope engine (rev 0.46) --------------------------------------- */
+static uint32_t env_inc(uint32_t code, uint32_t d) {
+    uint32_t r = 127 - (code & 127);
+    uint64_t x = (uint64_t)((8 + (r & 7)) * d) << (r >> 3);
+    return x >= 0x100000 ? 0x100000 : (uint32_t)x;
+}
+
+static void env_update(int v) {
+    uint32_t *c = cfg[v], bit = 1u << v;
+    uint32_t h6 = c[16], h7 = c[17];
+    uint32_t vm = h6 >> 30, pm = h7 >> 30;
+    uint32_t len = c[1] & 0x7FFFF, ls = c[2] & 0x7FFFF, le = c[6] & 0x7FFFF;
+    uint32_t reps = c[6] >> 24, left = c[8] >> 24, nf = c[9] & 0xFFFFF;
+    int loop = (c[0] >> 26) & 1, forever = loop && reps == 0;
+    if (le == 0) le = len;
+    uint32_t span = (le - ls) & 0x7FFFF, total, done;
+    if (!loop) { total = len; done = nf; }
+    else if (forever) { total = le; done = nf; }
+    else { total = len + reps * span; done = nf + (reps - left) * span; }
+    uint32_t tau = done >= total ? 0xFFFF : (uint32_t)(((uint64_t)done << 16) / total);
+    uint32_t dw = (tau - (c[20] & 0xFFFF)) & 0xFFFF;
+    c[20] = tau;
+    int rel = (relq >> v) & 1;
+    relq &= (uint16_t)~bit;
+
+    uint32_t e = 512;
+    if (vm) {
+        uint32_t d = (vm & 2) ? dw : 1;
+        uint32_t level = c[18] & 0xFFFFF, phase = (c[18] >> 20) & 3;
+        uint32_t A = (h6 >> 23) & 127, D = (h6 >> 16) & 127, S = (h6 >> 8) & 255, R = h6 & 127;
+        if (rel) phase = 3;
+        if (phase == 0) {
+            level += env_inc(A, d);
+            if (level >= EFULL) { level = EFULL; phase = 1; }
+        } else if (phase == 1) {
+            uint32_t sl = S << 11, dd = env_inc(D, d);
+            if (level - sl <= dd) { level = sl; phase = 2; }
+            else level -= dd;
+        } else if (phase == 3) {
+            uint32_t dd = env_inc(R, 1);
+            if (level <= dd) { level = 0; active &= (uint16_t)~bit; }
+            else level -= dd;
+        }
+        c[18] = level | (phase << 20);
+        uint32_t used = level;
+        if ((vm & 2) && !forever) {        /* the release, as a ramp on the level to the end */
+            uint32_t ramp = env_inc(R, 0xFFFF - tau);
+            if (ramp > EFULL) ramp = EFULL;
+            used = (uint32_t)(((uint64_t)level * ramp) >> 19);
+        }
+        e = used >> 10;
+    }
+    uint32_t gl = c[4] & 0x1FF, gr = (c[4] >> 16) & 0x1FF;
+    c[22] = vm ? (((gl * e) >> 9) | (((gr * e) >> 9) << 16)) : (c[4] & 0x01FF01FF);
+
+    if (pm) {
+        uint32_t d = (pm & 2) ? dw : 1;
+        uint32_t q = (c[19] & 0xFFFFF) + env_inc((h7 >> 23) & 127, d);
+        if (q > EFULL) q = EFULL;
+        c[19] = q;
+        int32_t f = (q == EFULL) ? 256 : (int32_t)(q >> 11);
+        int32_t s0 = (int8_t)(h7 >> 8), s1 = (int8_t)h7;
+        int32_t x = s0 * 256 + (s1 - s0) * f;
+        int oct = ((x + 65536) >> 14) - 4;
+        uint32_t ratio = (uint32_t)exp_t[((x + 65536) >> 6) & 255] >> (1 - oct);
+        uint64_t st = ((uint64_t)(c[3] & 0x3FFFF) * ratio) >> 14;
+        c[21] = st > 0x3FFFF ? 0x3FFFF : (uint32_t)st;
+    } else c[21] = c[3] & 0xFFFFF;
+}
+
 static void pass(int16_t *outl, int16_t *outr) {
     int64_t mixl = 0, mixr = 0;
     uint16_t on = pend_on, off = pend_off;
@@ -242,7 +363,8 @@ static void pass(int16_t *outl, int16_t *outr) {
         uint32_t *c = cfg[v];
         int n, keyon = (on >> v) & 1;
         if (!keyon && !((active >> v) & 1)) continue;
-        uint32_t len = c[1] & 0x7FFFF, ls = c[2] & 0x7FFFF, step = c[3] & 0xFFFFF;
+        int ev = (envv >> v) & 1;     /* an envelope voice: the engine's step and gains */
+        uint32_t len = c[1] & 0x7FFFF, ls = c[2] & 0x7FFFF, step = (ev ? c[21] : c[3]) & 0xFFFFF;
         int loop = (c[0] >> 26) & 1, stream = (c[0] >> 27) & 1, adpcm = (c[0] >> 29) & 1;
         uint32_t frac = c[8] & 0xFFFF, nf = c[9] & 0xFFFFF;
         uint32_t le = c[6] & 0x7FFFF, reps = (c[6] >> 24) & 0xFF, left = (c[8] >> 24) & 0xFF;
@@ -287,7 +409,8 @@ static void pass(int16_t *outl, int16_t *outr) {
         int64_t w0b = t ? rom_w0[256 - t] : 0, w1b = t ? rom_w1[256 - t] : 0;
         int64_t acc = p[0] * w0a + p[1] * w1a + p[2] * w1b + p[3] * w0b;
         int64_t vv = acc >> 14;
-        int64_t gl = c[4] & 0x1FF, gr = (c[4] >> 16) & 0x1FF;
+        uint32_t gw = ev ? c[22] : c[4];
+        int64_t gl = gw & 0x1FF, gr = (gw >> 16) & 0x1FF;
         mixl += (vv * gl) >> 8;
         mixr += (vv * gr) >> 8;
         c[8] = frac | ((uint32_t)ph << 16) | (left << 24);
@@ -297,6 +420,11 @@ static void pass(int16_t *outl, int16_t *outr) {
         c[10] = (uint16_t)p[0] | ((uint32_t)(uint16_t)p[1] << 16);
         c[11] = (uint16_t)p[2] | ((uint32_t)(uint16_t)p[3] << 16);
     }
+    for (int j = 0; j < 4; j++) {     /* the engine: this pass's group */
+        int ev = (int)(npass & 3) * 4 + j;
+        if (((active & envv) >> ev) & 1) env_update(ev);
+    }
+    npass++;
     if (master < master_tgt) master++;
     else if (master > master_tgt) master--;
     *outl = (int16_t)sat((sat(mixl, 18) * master) >> 8, 16);
@@ -329,6 +457,16 @@ static void trigger(int h) {
     c[5] = H[1] >> 19;
     c[6] = (H[5] & 0x7FFFF) | (H[4] & 0xFF000000u);
     c[7] = 0;
+    c[16] = H[6]; c[17] = H[7];        /* the envelopes (rev 0.46) */
+    c[18] = c[19] = c[20] = 0;
+    c[21] = c[3];
+    c[22] = (H[6] >> 30) ? 0 : c[4];
+    {
+        uint16_t b = (uint16_t)(1u << v);
+        relq &= (uint16_t)~b;
+        if ((H[6] >> 30) || (H[7] >> 30)) envv |= b; else envv &= (uint16_t)~b;
+        if (H[6] >> 30) venv |= b; else venv &= (uint16_t)~b;
+    }
     pend_on |= (uint16_t)(1u << v);
     vhand[v] = (uint8_t)h;
     vhand_ok |= (uint16_t)(1u << v);
@@ -366,7 +504,10 @@ static void treg(int a, int d) {
     case 0x6: tg_pito = (tg_pito & 0x00FF) | ((uint32_t)d << 8); tg_pito_on = 1; break;
     case 0x4:                         /* stop by handle */
         for (int v = 0; v < NV; v++)
-            if (((vhand_ok >> v) & 1) && vhand[v] == d) pend_off |= (uint16_t)(1u << v);
+            if (((vhand_ok >> v) & 1) && vhand[v] == d) {
+                if ((venv >> v) & 1) relq |= (uint16_t)(1u << v);   /* its release (rev 0.46) */
+                else pend_off |= (uint16_t)(1u << v);
+            }
         break;
     case 0x7: dropped = 0; break;
     case 0x8: tg_h = d; break;
@@ -379,13 +520,17 @@ static void treg(int a, int d) {
     default: break;
     }
 }
-static void hwrite_l(int h, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t w4, uint32_t w5) {
-    uint32_t w[8] = { w0, w1, w2, w3, w4, w5, 0, 0 };
+static void hwrite_e(int h, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t w4, uint32_t w5,
+                     uint32_t w6, uint32_t w7) {
+    uint32_t w[8] = { w0, w1, w2, w3, w4, w5, w6, w7 };
     treg(0x8, h); treg(0x9, 0);
     for (int k = 0; k < 8; k++) {
         treg(0xA, w[k] & 0xFF); treg(0xB, (w[k] >> 8) & 0xFF); treg(0xC, (w[k] >> 16) & 0xFF);
         treg(0xD, (w[k] >> 24) & 0xFF);
     }
+}
+static void hwrite_l(int h, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t w4, uint32_t w5) {
+    hwrite_e(h, w0, w1, w2, w3, w4, w5, 0, 0);
 }
 static void hwrite(int h, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
     hwrite_l(h, w0, w1, w2, w3, 0, 0);
@@ -395,6 +540,7 @@ static void keyon(uint16_t m) {
     fprintf(cmds, "%d W %02X %02X\n", cur_frame, 0x6, (m >> 8) & 0xFF);
     pend_on |= m;
     vhand_ok &= (uint16_t)~m;          /* the 65816's own: no handle's any more */
+    envv &= (uint16_t)~m; venv &= (uint16_t)~m; relq &= (uint16_t)~m;   /* nor an envelope */
 }
 static void keyoff(uint16_t m) {
     reg(0x7, m & 0xFF); lat_off = m & 0xFF;
@@ -546,8 +692,57 @@ static void arm_service(void) {
     }
 }
 
+#define ENV_V(m, a, d, s_, r) (((uint32_t)(m) << 30) | ((uint32_t)(a) << 23) | ((uint32_t)(d) << 16) | ((uint32_t)(s_) << 8) | (uint32_t)(r))
+#define ENV_P(m, t, s0, s1)    (((uint32_t)(m) << 30) | ((uint32_t)(t) << 23) | ((uint32_t)(uint8_t)(s0) << 8) | (uint32_t)(uint8_t)(s1))
+
 static void scene_writes(int scene, int f) {
     cur_frame = f;
+    if (scene == 7) {                 /* envelopes (rev 0.46) */
+        if (f == 0) {
+            reg(0xA, 0x00); reg(0xB, 0x01);
+            /* h0: 16-bit sine, 4000 frames, vol 100, 1.0; a time ADSR: attack
+             *     ~51 updates, decay ~32 to 128, release ~64 */
+            hwrite_e(0, 0x00000 | (1u << 24), 4000, 100u << 20, 0x10000, 0, 0,
+                     ENV_V(1, 45, 47, 128, 55), 0);
+            /* h1: the same, vol 80, pan -40; a time pitch sweep, half an
+             *     octave up to one down over ~102 updates */
+            hwrite_e(1, 0x00000 | (1u << 24), 4000, 80u << 20, 0x10000 | ((uint32_t)(uint8_t)-40 << 20), 0, 0,
+                     0, ENV_P(1, 53, 32, -64));
+            /* h2: the sine, 600 frames, loop 100-300 four more times, vol 120,
+             *     pan 50, 1.5; whole-effect ADSR (a quarter each, sustain
+             *     100) and a whole-effect sweep up an octave */
+            hwrite_e(2, 0x00000 | (1u << 24) | (1u << 26), 600, 120u << 20, 0x18000 | (50u << 20),
+                     100 | (4u << 24), 300, ENV_V(2, 111, 111, 100, 111), ENV_P(2, 127, 0, 64));
+            /* h3: h2 with one repeat: the same shapes over a shorter effect */
+            hwrite_e(3, 0x00000 | (1u << 24) | (1u << 26), 600, 120u << 20, 0x18000 | (50u << 20),
+                     100 | (1u << 24), 300, ENV_V(2, 111, 111, 100, 111), ENV_P(2, 127, 0, 64));
+            /* h4: the sine looping 1000-2000 until stopped, vol 90, 1.25;
+             *     whole mode (no end: no release ceiling), a time release */
+            hwrite_e(4, 0x00000 | (1u << 24) | (1u << 26), 3000, 90u << 20, 0x14000,
+                     1000, 2000, ENV_V(3, 111, 111, 160, 55), ENV_P(2, 111, -32, 32));
+            /* h5: 8-bit, 2000 frames, vol 60, 0.75; instant attack */
+            hwrite_e(5, 0x08000, 2000, 60u << 20, 0x0C000, 0, 0, ENV_V(1, 0, 47, 200, 40), 0);
+            /* h6: the sine at 3.0 swept up an octave by time: clamped under 4.0 */
+            hwrite_e(6, 0x00000 | (1u << 24), 3000, 60u << 20, 0x30000, 0, 0, 0, ENV_P(1, 53, 0, 64));
+            treg(0x0, 0);                                    /* voice 3 */
+        }
+        if (f == 10) { treg(0x5, 0x00); treg(0x6, 0x50); treg(0x0, 1); }   /* voice 4, pitch 1.25 too */
+        if (f == 20) treg(0x0, 2);                           /* voice 5 */
+        if (f == 30) treg(0x0, 3);                           /* voice 6 */
+        if (f == 40) treg(0x0, 4);                           /* voice 7 */
+        if (f == 800) treg(0x4, 1);                          /* no volume envelope: off at once */
+        if (f == 1000) {                                     /* the 65816 takes voice 4: */
+            voice(4, 0x00000, 1, 0, 1, 500, 0, 0x8000, 40, 40);   /* W3/W4 again */
+            keyon(0x0010);
+        }
+        if (f == 1500) treg(0x4, 0);                         /* h0's release */
+        if (f == 2000) treg(0x4, 4);                         /* h4's */
+        if (f == 2300) for (int k = 0; k < 8; k++) treg(0x0, 5);   /* eight envelope voices */
+        if (f == 2600) treg(0x0, 0);
+        if (f == 2620) treg(0x4, 0);                         /* a release in the attack */
+        if (f == 2700) treg(0x0, 6);
+        return;
+    }
     if (scene == 6) {                 /* handles: a play in one write */
         if (f == 0) {
             reg(0xA, 0x00); reg(0xB, 0x01);
@@ -703,6 +898,13 @@ static void write_sram_hex(const char *dir) {
 
 int main(int argc, char **argv) {
     make_rom();
+    make_exp();
+    if (argc >= 3 && !strcmp(argv[1], "exp")) {
+        FILE *f = fopen(argv[2], "w");
+        for (int i = 0; i < 256; i++) fprintf(f, "%04X\n", exp_t[i]);
+        fclose(f);
+        return 0;
+    }
     if (argc >= 3 && !strcmp(argv[1], "rom")) {
         FILE *f = fopen(argv[2], "w");
         for (int i = 0; i < 256; i++)
@@ -711,12 +913,12 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc < 4 || strcmp(argv[1], "scene")) {
-        fprintf(stderr, "usage: mix_ref rom <file> | mix_ref scene <n> <dir>\n");
+        fprintf(stderr, "usage: mix_ref rom <file> | mix_ref exp <file> | mix_ref scene <n> <dir>\n");
         return 2;
     }
     int scene = atoi(argv[2]);
     const char *dir = argv[3];
-    int frames = (scene == 1) ? 200 : (scene == 6) ? 1400 : 420;
+    int frames = (scene == 1) ? 200 : (scene == 6) ? 1400 : (scene == 7) ? 3000 : 420;
     char p[512];
     fill_audio();
     write_sram_hex(dir);

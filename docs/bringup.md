@@ -1167,7 +1167,7 @@ under it `OK`/`BAD`, the bytes moved, the SRAM's sum and the wanted one. Pass: e
 A first build failed every row: `SRC + off` (a 24-bit constant plus a `u16`) lost its bank in
 816-tcc, so the mover copied PSRAM `$000000` (the ROM). The callers now pass the whole address.
 
-## Running SF1, sound handles, loops, pitch and the bank kept over an FMV (lean core rev 0.45+)
+## Running SF1, sound handles, loops, pitch, envelopes and the bank kept over an FMV (lean core rev 0.46+)
 
 **History:** PS1 (revs 0.40-0.42) played these sounds from PSRAM through a feeder; on the cart rev
 0.42 passed (storm UNDER 00, OVR 00, FEED US max 807 us, PLAY US `54` / `0117`; commit `f722149`).
@@ -1179,14 +1179,15 @@ then on to the end); L a steady tone, a silent IMA loop seam, stopped at once by
 START BANK SUM BAD after the wipe, OK after the restore; storm OVR 00, PLAY US `0116` (278 us,
 as rev 0.42) with the music running; LAG 0001 over many presses (commit `2218e4f`). Rev 0.45
 adds the pitch override (UP / DOWN / RIGHT). **Passed on the cart 2026-10-24:** UP and DOWN
-raise and lower the arpeggio a step per press.
+raise and lower the arpeggio a step per press (commit `11da83a`). Rev 0.46 adds envelopes
+(LEFT). Rev 0.46 passed on the cart (John: "burst8 slowly decays so I think everything works").
 
 ```
 .\tools\build-fpga.ps1
 .\snes\build-rom.ps1 -Project sf1_handles
 ```
 
-Copy `build\sd\sd2snes\fpga_hx422.bi3` (rev 0.45), `build\sd\hx422\hx422_sf1.sfc` and, from the same
+Copy `build\sd\sd2snes\fpga_hx422.bi3` (rev 0.46), `build\sd\hx422\hx422_sf1.sfc` and, from the same
 folder, `sf1sw16.wav`, `sf1ramp8.wav`, `g2bone.wav`, `g2bpcm8.wav`, `g2bloop.wav` and `g3song.wav`.
 The five sounds are loaded with `hx_sfx_load_kept` (each file into PSRAM, its audio copied into the bank,
 both remembered) and put in handles 0-4 (`hx_sfx_set`, `hx_sfx_set_loop`); a play is one store,
@@ -1202,6 +1203,7 @@ both remembered) and put in handles 0-4 (`hx_sfx_set`, `hx_sfx_set_loop`); a pla
 | L | loop on / off: `g2bloop.wav` (IMA) looping from frame 3,333 until stopped; the next press is `HX_SFX_STOP(4)`. The seam must be silent, and it must stop at once |
 | Up / Down | the arpeggio again, a step (the ratio up or down by 1/16, about a semitone) higher / lower each press; `PITCH` shows the ratio (`4000` = as recorded, `2000` an octave down, `8000` one up). The tune must keep its shape, only higher or lower and faster or slower |
 | Right | the arpeggio at `PITCH 4000` again: as B |
+| Left | the next envelope (handles 5-9, on the same sounds; `ENV` names it; the one before is stopped first, so a time release fades it): **ADSR** the loop tone, 100 ms in, 200 ms down to half, held, and the next press fades it over 0.5 s. **ZAP** the loop tone, 5 ms in, gone in 0.3 s, swept from an octave up to an octave down in 150 ms. **BURST3** the arpeggio three times, fading out and falling an octave across all three. **BURST8** the same record with eight: the same fade and fall, stretched over all eight. **CHARGE** the loop tone four times, rising two octaves across all four, fading in over the first quarter and out over the last tenth |
 | R | music on / off (`g3song.wav`, the stream lane) |
 | Select | a storm: 12 plays at once (4 sweeps, 4 arpeggios, 4 ramps, panned across) |
 | Start | "an FMV": the sounds stop, the whole bank is overwritten and `hx_data_reset` runs, as the players do; the next press restores it (`hx_bank_restore`) |

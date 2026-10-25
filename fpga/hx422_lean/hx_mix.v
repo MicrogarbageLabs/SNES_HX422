@@ -68,13 +68,22 @@
 //  and the 65816 hasn't keyed on since, is keyed off.
 //  Rev 0.45: +5/+6, the pitch override, a 2.14 ratio on the record's step
 //  (one 18 x 16 multiply, clamped under 4.0), used once like the others.
+//  Rev 0.46: envelopes. A record's H6 (volume ADSR) and H7 (pitch sweep),
+//  each by time or over the whole effect (repeats included). Voices have 32
+//  words (the 65816 sees 0-15); a play writes W16-W22, and an envelope
+//  voice's pass takes its step and gains from W21/W22. After each pass the
+//  engine updates one group of four voices (each every 4 passes, 85 us):
+//  the effect's progress (a 16-step divide), the ADSR, the release ramp,
+//  the sweep through a 2^(i/256) table (hx_mix_exp.hex), one 20 x 20
+//  multiplier. A stop of a voice with a volume envelope asks its release.
 //  (Revs 0.40-0.42 also played sounds from PSRAM through a feeder; removed:
 //  the sounds live in the cart SRAM, restored from PSRAM after an FMV.)
 //
 //  Public domain (CC0). No warranty.
 // ============================================================
 module hx_mix #(
-  parameter ROM_FILE = "hx_mix_rom.hex"
+  parameter ROM_FILE = "hx_mix_rom.hex",
+  parameter EXP_FILE = "hx_mix_exp.hex"
 ) (
   input             clk,
 
@@ -114,26 +123,28 @@ module hx_mix #(
   wire   tg_wr   = wr_end & reg_hit & pg_t;
 
   // ---- voice RAM: port A the 65816, port B the sequencer -------------------
-  reg [31:0] vram [0:255];
+  reg [31:0] vram [0:511];                // 32 words a voice (rev 0.46); the 65816 sees 0-15
   reg  [7:0] r_va = 8'd0;
   reg  [7:0] d0 = 8'd0, d1 = 8'd0, d2 = 8'd0;
   reg [31:0] qa, qb;
   wire       we_a = reg_wr & (addr_q[3:0] == 4'h4);
-  reg  [7:0] ab;
+  reg  [8:0] ab;
   reg        we_b;
   reg [31:0] wd_b;
   integer i;
-  initial for (i = 0; i < 256; i = i + 1) vram[i] = 32'd0;
+  initial for (i = 0; i < 512; i = i + 1) vram[i] = 32'd0;
 
   // port A: the 65816, and the handle machine when the 65816 isn't writing.
   // qa (what the 65816 reads back) only takes reads made at r_va.
   reg        tg_we;
   reg [15:0] tg_key = 16'd0;                // the play machine's key-on, one clock
   reg [15:0] tg_off = 16'd0;                // a stop by handle's key-off, one clock (rev 0.44)
-  reg  [7:0] tg_va;
+  reg [15:0] envv = 16'd0, venv = 16'd0;   // envelope voices; with a volume envelope (rev 0.46)
+  reg [15:0] relq = 16'd0;                 // their releases asked by a stop
+  reg  [8:0] tg_va;
   reg [31:0] tg_wd;
   wire       tg_wa = tg_we & ~we_a;
-  wire [7:0] pa_addr = tg_wa ? tg_va : r_va;
+  wire [8:0] pa_addr = tg_wa ? tg_va : {r_va[7:4], 1'b0, r_va[3:0]};
   reg [31:0] qa_raw;
   reg        qa_mine = 1'b1;
   // one address, one write enable, one datum: Quartus maps a port with two
@@ -315,7 +326,17 @@ module hx_mix #(
              S_NEXT = 5'd20, S_M0 = 5'd21,   S_M1 = 5'd22,  S_M2 = 5'd23,
              S_M3 = 5'd24,   S_M4 = 5'd25,   S_M5 = 5'd26,  S_FIX = 5'd27,
              S_AD = 5'd28,   S_AD2 = 5'd29;
-  reg  [4:0] st = S_IDLE;
+  // the envelope engine (rev 0.46)
+  localparam S_E0 = 6'd30,  S_EL = 6'd31,  S_EA = 6'd32,  S_EB = 6'd33,
+             S_EC = 6'd34,  S_ED = 6'd35,  S_EE = 6'd36,  S_EF = 6'd37,
+             S_EG = 6'd38,  S_EH = 6'd39,  S_EI = 6'd40,  S_EJ = 6'd41,
+             S_EK = 6'd42,  S_ER0 = 6'd43, S_ER1 = 6'd44, S_ER2 = 6'd45,
+             S_ER3 = 6'd46, S_EG0 = 6'd47, S_EG1 = 6'd48, S_EG2 = 6'd49,
+             S_EG3 = 6'd50, S_EP0 = 6'd51, S_EP1 = 6'd52, S_EP2 = 6'd53,
+             S_EP3 = 6'd54, S_EP4 = 6'd55, S_EP5 = 6'd56, S_EP6 = 6'd57,
+             S_EP7 = 6'd58, S_EP8 = 6'd59, S_ES = 6'd60,  S_EN = 6'd61,
+             S_EJ1 = 6'd62, S_EJ2 = 6'd63;
+  reg  [5:0] st = S_IDLE;
   reg  [8:0] master = 9'd0;
 
   // which voice word the load sequence asks for at step k
@@ -330,9 +351,76 @@ module hx_mix #(
     endcase
   endfunction
 
+  // ---- the envelope engine's state (rev 0.46) ---------------------------------
+  localparam [19:0] EFULL = 20'h80000;
+  reg  [1:0] ej = 2'd0;                    // the voice of this pass's group
+  wire [3:0] ev = {passes[1:0], ej};
+  reg  [4:0] ek;
+  reg        e_loop, e_fore, e_rel, e_neg;
+  reg [18:0] e_len, e_ls, e_le, e_span;
+  reg  [7:0] e_reps, e_left;
+  reg [19:0] e_nf, e_lvl, e_q;
+  reg  [1:0] e_ph, e_ph2;
+  reg [19:0] e_w3, e_w21;                  // W3's step; the step the pass will take
+  reg [17:0] e_w4, e_w22;                  // W4's gains {gr, gl}; the gains it will take
+  reg [31:0] e_h6, e_h7;
+  reg [15:0] e_tl, e_tau, e_dw;
+  reg [27:0] e_tot, e_done;
+  reg [28:0] e_rem;
+  reg  [3:0] e_dc;
+  reg [20:0] e_ramp, e_pinc;
+  // the stage step, one shared pipeline: issue {r, d}; the result two clocks on
+  reg  [6:0] ei_r = 7'd0;
+  reg [15:0] ei_d = 16'd0;
+  reg [19:0] ei_md;
+  reg  [3:0] ei_e;                         // the shift, a stage behind the issue
+  reg [20:0] einc;
+  wire [19:0] ei_mdw = {1'b0, ei_d, 3'd0} + (ei_r[0] ? {4'd0, ei_d} : 20'd0)
+                     + (ei_r[1] ? {3'd0, ei_d, 1'b0} : 20'd0) + (ei_r[2] ? {2'd0, ei_d, 2'b0} : 20'd0);
+  wire [35:0] ei_x = {16'd0, ei_md} << ei_e;
+  always @(posedge clk) begin
+    ei_md <= ei_mdw;
+    ei_e  <= ei_r[6:3];
+    einc  <= (ei_x[35:20] != 16'd0) ? 21'h100000 : {1'b0, ei_x[19:0]};
+  end
+  reg  [9:0] e_e;
+  reg  [8:0] e_gle, e_gre;
+  reg  [7:0] e_idx;
+  reg  [2:0] e_oct;
+  reg [15:0] e_exq;
+  reg [19:0] em_a = 20'd0, em_b = 20'd0;   // the engine's multiplier: issue, then two clocks
+  reg [39:0] em_p;
+  always @(posedge clk) em_p <= em_a * em_b;
+  reg [15:0] expr [0:255];                 // 32768 * 2^(i/256)
+  initial $readmemh(EXP_FILE, expr);
+  always @(posedge clk) e_exq <= expr[e_idx];
+  reg [15:0] e_rclr = 16'd0;               // a release served: clear its ask (one clock)
+  wire [1:0] e_vm = e_h6[31:30], e_pm = e_h7[31:30];
+
+  // the words an update reads, in order
+  function [4:0] ew_word(input [4:0] kk);
+    case (kk)
+      5'd0: ew_word = 5'd0;   5'd1: ew_word = 5'd1;   5'd2: ew_word = 5'd2;
+      5'd3: ew_word = 5'd3;   5'd4: ew_word = 5'd4;   5'd5: ew_word = 5'd6;
+      5'd6: ew_word = 5'd8;   5'd7: ew_word = 5'd9;   5'd8: ew_word = 5'd16;
+      5'd9: ew_word = 5'd17;  5'd10: ew_word = 5'd18; 5'd11: ew_word = 5'd19;
+      default: ew_word = 5'd20;
+    endcase
+  endfunction
+  // (a stage's step: r = 127 - code, ((8 + r[2:0]) * d) << r[6:3], at most 2^20)
+  wire [1:0]  e_pha = e_rel ? 2'd3 : e_ph;                 // a release asked comes first
+  wire [6:0]  e_code = (e_pha == 2'd0) ? e_h6[29:23] : (e_pha == 2'd1) ? e_h6[22:16] : e_h6[6:0];
+  wire [15:0] e_d    = e_vm[1] ? e_dw : 16'd1;
+  wire [19:0] e_sl   = {1'b0, e_h6[15:8], 11'd0};
+  wire [20:0] e_nl   = {1'b0, e_lvl} + einc;
+  wire [20:0] e_nq   = {1'b0, e_q} + e_pinc;
+  wire signed [8:0] e_dif = $signed({e_h7[7], e_h7[7:0]}) - $signed({e_h7[15], e_h7[15:8]});
+  wire [17:0] e_x0 = {{2{e_h7[15]}}, e_h7[15:8], 8'd0} + 18'd65536 + (e_neg ? (18'd0 - {1'b0, em_p[16:0]}) : {1'b0, em_p[16:0]});
+  wire [19:0] e_stv = em_p[33:14];
+
   // ---- port B address, the table address and multiplier issues ------------
   always @* begin
-    ab    = {v, 4'd0};
+    ab    = {v, 5'd0};
     we_b  = 1'b0;
     wd_b  = 32'd0;
     ra    = frac[15:8];
@@ -340,18 +428,29 @@ module hx_mix #(
     opb   = 18'sd0;
     tag_i = T_NONE;
     case (st)
-      S_LD:  ab = {v, ld_word(k)};
+      S_LD:  ab = {v, (envv[v] & (k == 4'd3)) ? 5'd21 : (envv[v] & (k == 4'd4)) ? 5'd22 : {1'b0, ld_word(k)}};
+      S_EL:  ab = {ev, ew_word(ek)};
+      S_ES: begin
+        we_b = 1'b1;
+        case (ek[2:0])
+          3'd0: begin ab = {ev, 5'd18}; wd_b = {10'd0, e_ph, e_lvl}; end
+          3'd1: begin ab = {ev, 5'd19}; wd_b = {12'd0, e_q}; end
+          3'd2: begin ab = {ev, 5'd20}; wd_b = {16'd0, e_tau}; end
+          3'd3: begin ab = {ev, 5'd21}; wd_b = {12'd0, e_w21}; end
+          default: begin ab = {ev, 5'd22}; wd_b = {7'd0, e_w22[17:9], 7'd0, e_w22[8:0]}; end
+        endcase
+      end
       S_ST: begin
         we_b = 1'b1;
         case (k[2:0])
-          3'd0: begin ab = {v, 4'd8};  wd_b = {rcnt, 7'd0, ph, frac}; end
-          3'd1: begin ab = {v, 4'd9};  wd_b = {12'd0, nf}; end
-          3'd2: begin ab = {v, 4'd10}; wd_b = {p1, p0}; end
-          3'd3: begin ab = {v, 4'd11}; wd_b = {p3, p2}; end
-          3'd4: begin ab = {v, 4'd12}; wd_b = stream ? {13'd0, rp} : {9'd0, sidx, spred}; end
-          3'd5: begin ab = {v, 4'd13}; wd_b = {9'd0, aidx, pred}; end
-          3'd6: begin ab = {v, 4'd14}; wd_b = {apos, ablk}; end
-          default: begin ab = {v, 4'd15}; wd_b = {spos, sblk}; end
+          3'd0: begin ab = {v, 5'd8};  wd_b = {rcnt, 7'd0, ph, frac}; end
+          3'd1: begin ab = {v, 5'd9};  wd_b = {12'd0, nf}; end
+          3'd2: begin ab = {v, 5'd10}; wd_b = {p1, p0}; end
+          3'd3: begin ab = {v, 5'd11}; wd_b = {p3, p2}; end
+          3'd4: begin ab = {v, 5'd12}; wd_b = stream ? {13'd0, rp} : {9'd0, sidx, spred}; end
+          3'd5: begin ab = {v, 5'd13}; wd_b = {9'd0, aidx, pred}; end
+          3'd6: begin ab = {v, 5'd14}; wd_b = {apos, ablk}; end
+          default: begin ab = {v, 5'd15}; wd_b = {spos, sblk}; end
         endcase
       end
       S_IP1: begin opa = p0; opb = $signed(rq[15:0]);  tag_i = T_ACC0; end
@@ -382,6 +481,7 @@ module hx_mix #(
 
   // ---- the sequencer ------------------------------------------------------
   always @(posedge clk) begin
+    e_rclr <= 16'd0;
     // register file: the 65816's side
     if (reg_wr) begin
       case (addr_q[3:0])
@@ -598,7 +698,153 @@ module hx_mix #(
 
       S_NEXT: begin
         v  <= v + 4'd1;
-        st <= (v == 4'd15) ? S_M0 : S_VCHK;
+        st <= (v == 4'd15) ? S_E0 : S_VCHK;
+        ej <= 2'd0;
+      end
+
+      // ---- the envelope engine: this pass's group, a voice at a time ----
+      S_E0: begin
+        ek <= 5'd0;
+        st <= (active[ev] & envv[ev]) ? S_EL : S_EN;
+      end
+      S_EL: begin                           // thirteen words; each lands the clock after
+        ek <= ek + 5'd1;
+        case (ek)
+          5'd1:  e_loop <= qb[26];
+          5'd2:  e_len <= qb[18:0];
+          5'd3:  e_ls <= qb[18:0];
+          5'd4:  e_w3 <= qb[19:0];
+          5'd5:  e_w4 <= {qb[24:16], qb[8:0]};
+          5'd6:  begin e_le <= qb[18:0]; e_reps <= qb[31:24]; end
+          5'd7:  e_left <= qb[31:24];
+          5'd8:  e_nf <= qb[19:0];
+          5'd9:  e_h6 <= qb;
+          5'd10: e_h7 <= qb;
+          5'd11: begin e_lvl <= qb[19:0]; e_ph <= qb[21:20]; end
+          5'd12: e_q <= qb[19:0];
+          5'd13: begin e_tl <= qb[15:0]; st <= S_EA; end
+          default: ;
+        endcase
+      end
+      S_EA: begin                           // the loop's span
+        e_fore <= e_loop & (e_reps == 8'd0);
+        if (e_le == 19'd0) e_le <= e_len;
+        e_span <= ((e_le == 19'd0) ? e_len : e_le) - e_ls;
+        st <= S_EB;
+      end
+      S_EB: begin em_a <= {12'd0, e_reps}; em_b <= {1'b0, e_span}; st <= S_EC; end
+      S_EC: begin em_a <= {12'd0, e_reps - e_left}; em_b <= {1'b0, e_span}; st <= S_ED; end
+      S_ED: begin                           // the effect's length, and how far in
+        e_tot <= ~e_loop ? {9'd0, e_len} : e_fore ? {9'd0, e_le} : {9'd0, e_len} + em_p[27:0];
+        st <= S_EE;
+      end
+      S_EE: begin
+        e_done <= (e_loop & ~e_fore) ? {8'd0, e_nf} + em_p[27:0] : {8'd0, e_nf};
+        st <= S_EG;
+      end
+      S_EF: st <= S_EG;
+      S_EG: begin
+        e_rem <= {1'b0, e_done};
+        e_dc  <= 4'd0;
+        if (e_done >= e_tot) begin e_tau <= 16'hFFFF; st <= S_EI; end
+        else st <= S_EH;
+      end
+      S_EH: begin                           // tau = (done << 16) / total, a bit a clock
+        if ({e_rem[27:0], 1'b0} >= {1'b0, e_tot}) begin
+          e_rem <= {e_rem[27:0], 1'b0} - {1'b0, e_tot};
+          e_tau <= {e_tau[14:0], 1'b1};
+        end else begin
+          e_rem <= {e_rem[27:0], 1'b0};
+          e_tau <= {e_tau[14:0], 1'b0};
+        end
+        e_dc <= e_dc + 4'd1;
+        if (e_dc == 4'd15) st <= S_EI;
+      end
+      S_EI: begin
+        e_dw  <= e_tau - e_tl;
+        e_rel <= relq[ev];
+        e_rclr <= 16'd1 << ev;
+        st <= S_EJ;
+      end
+      S_EJ: begin                           // issue the volume stage's step,
+        e_ph2 <= e_pha;
+        ei_r  <= 7'd127 - e_code;
+        ei_d  <= (e_pha == 2'd3) ? 16'd1 : e_d;
+        st <= S_EJ1;
+      end
+      S_EJ1: begin                          // the release ramp's,
+        ei_r <= 7'd127 - e_h6[6:0];
+        ei_d <= 16'hFFFF - e_tau;
+        st <= S_EJ2;
+      end
+      S_EJ2: begin                          // and the sweep's
+        ei_r <= 7'd127 - e_h7[29:23];
+        ei_d <= e_pm[1] ? e_dw : 16'd1;
+        st <= S_EK;
+      end
+      S_EK: begin
+        if (e_vm != 2'd0) begin
+          case (e_ph2)
+            2'd0: if (e_nl >= {1'b0, EFULL}) begin e_lvl <= EFULL; e_ph <= 2'd1; end
+                  else begin e_lvl <= e_nl[19:0]; e_ph <= 2'd0; end
+            2'd1: if (e_lvl - e_sl <= einc[19:0] || einc[20]) begin e_lvl <= e_sl; e_ph <= 2'd2; end
+                  else begin e_lvl <= e_lvl - einc[19:0]; e_ph <= 2'd1; end
+            2'd2: e_ph <= 2'd2;
+            default: if ({1'b0, e_lvl} <= einc) begin e_lvl <= 20'd0; e_ph <= 2'd3; active[ev] <= 1'b0; end
+                     else begin e_lvl <= e_lvl - einc[19:0]; e_ph <= 2'd3; end
+          endcase
+        end
+        st <= S_ER0;
+      end
+      S_ER0: begin e_ramp <= einc; st <= S_ER1; end
+      S_ER1: begin
+        e_pinc <= einc;
+        em_a <= e_lvl;
+        em_b <= (e_ramp > {1'b0, EFULL}) ? EFULL : e_ramp[19:0];
+        st <= S_ER2;
+      end
+      S_ER2: st <= S_ER3;
+      S_ER3: begin
+        e_e <= (e_vm == 2'd0) ? 10'd512 : (e_vm[1] & ~e_fore) ? em_p[38:29] : e_lvl[19:10];
+        st <= S_EG0;
+      end
+      S_EG0: begin em_a <= {11'd0, e_w4[8:0]};  em_b <= {10'd0, e_e}; st <= S_EG1; end
+      S_EG1: begin em_a <= {11'd0, e_w4[17:9]}; em_b <= {10'd0, e_e}; st <= S_EG2; end
+      S_EG2: begin e_gle <= em_p[17:9]; st <= S_EG3; end
+      S_EG3: begin e_gre <= em_p[17:9]; st <= S_EP0; end
+      S_EP0: st <= S_EP1;                   // the sweep
+      S_EP1: begin
+        if (e_pm != 2'd0) e_q <= (e_nq > {1'b0, EFULL}) ? EFULL : e_nq[19:0];
+        st <= S_EP2;
+      end
+      S_EP2: begin
+        em_a  <= {11'd0, e_dif[8] ? (9'd0 - e_dif) : e_dif};
+        em_b  <= (e_q == EFULL) ? 20'd256 : {12'd0, e_q[18:11]};
+        e_neg <= e_dif[8];
+        st <= S_EP3;
+      end
+      S_EP3: st <= S_EP4;
+      S_EP4: begin e_idx <= e_x0[13:6]; e_oct <= e_x0[16:14]; st <= S_EP5; end
+      S_EP5: st <= S_EP6;                   // the table
+      S_EP6: begin
+        em_a <= {2'd0, e_w3[17:0]};
+        em_b <= {4'd0, e_exq >> (3'd5 - e_oct)};
+        st <= S_EP7;
+      end
+      S_EP7: st <= S_EP8;
+      S_EP8: begin
+        e_w21 <= (e_pm == 2'd0) ? e_w3 : {2'd0, (e_stv > 20'h3FFFF) ? 18'h3FFFF : e_stv[17:0]};
+        e_w22 <= (e_vm == 2'd0) ? e_w4 : {e_gre, e_gle};
+        ek <= 5'd0;
+        st <= S_ES;
+      end
+      S_ES: begin                           // five words back
+        ek <= ek + 5'd1;
+        if (ek == 5'd4) st <= S_EN;
+      end
+      S_EN: begin
+        ej <= ej + 2'd1;
+        st <= (ej == 2'd3) ? S_M0 : S_E0;
       end
 
       // master: step toward the target, let the last gains land, then scale
@@ -653,7 +899,7 @@ module hx_mix #(
   reg  [2:0] tst = T_IDLE;
   reg  [7:0] th_p;                         // the handle being played
   reg  [3:0] tk;
-  reg [31:0] h0, h1, h2, h3, h4, h5;
+  reg [31:0] h0, h1, h2, h3, h4, h5, h6, h7;
   reg        u_vol, u_pan, u_pit;          // this play's overrides
   reg  [8:0] u_volv;
   reg  [7:0] u_panv;
@@ -674,6 +920,8 @@ module hx_mix #(
   wire [6:0] t_k = t_pan[7] ? (7'd0 + t_pan[6:0]) : (7'd0 - t_pan[6:0]);   // 128 + pan, 128 - pan
   wire [15:0] t_far = t_vol * t_k;
   wire [33:0] t_prod = h3[17:0] * u_pitv;
+  wire [31:0] t_w3 = u_pit ? {14'd0, t_step} : {12'd0, h3[19:0]};
+  wire [31:0] t_w4 = {7'd0, g_r, 7'd0, g_l};
 
   // what goes to port A this clock
   always @* begin
@@ -681,13 +929,17 @@ module hx_mix #(
       4'd0: tg_wd = {2'd0, h0[29], 2'd0, h0[26], 1'b0, h0[24], 5'd0, h0[18:0]};
       4'd1: tg_wd = {13'd0, h1[18:0]};
       4'd2: tg_wd = {13'd0, h4[18:0]};     // the loop start
-      4'd3: tg_wd = u_pit ? {14'd0, t_step} : {12'd0, h3[19:0]};
-      4'd4: tg_wd = {7'd0, g_r, 7'd0, g_l};
+      4'd3: tg_wd = t_w3;
+      4'd4: tg_wd = t_w4;
       4'd5: tg_wd = {19'd0, h1[31:19]};
       4'd6: tg_wd = {h4[31:24], 5'd0, h5[18:0]};   // repeats, the loop end
-      default: tg_wd = 32'd0;              // W7
+      4'd8: tg_wd = h6;                    // W16, W17: the envelopes (rev 0.46)
+      4'd9: tg_wd = h7;
+      4'd13: tg_wd = t_w3;                 // W21: the step the pass takes
+      4'd14: tg_wd = (h6[31:30] != 2'd0) ? 32'd0 : t_w4;   // W22: its gains
+      default: tg_wd = 32'd0;              // W7, W18-W20 (the state), W23
     endcase
-    tg_va = {tv, tk};
+    tg_va = {tv, tk[3], 1'b0, tk[2:0]};
     tg_we = (tst == T_WR);
     h_ra  = {th_p, tk[2:0]};
   end
@@ -695,14 +947,26 @@ module hx_mix #(
   always @(posedge clk) begin
     tg_key <= 16'd0;                       // one clock: the masks block takes it
     tg_off <= 16'd0;
-    if (reg_wr && addr_q[3:0] == 4'h6) vhv <= vhv & ~{din, lat_on};   // the 65816's own key-on
+    if (reg_wr && addr_q[3:0] == 4'h6) begin   // the 65816's own key-on
+      vhv  <= vhv & ~{din, lat_on};
+      envv <= envv & ~{din, lat_on};
+      venv <= venv & ~{din, lat_on};
+    end
+    begin : relq_b                         // releases: asked by a stop, served by the engine
+      reg [15:0] r;
+      r = relq & ~e_rclr;
+      if (reg_wr && addr_q[3:0] == 4'h6) r = r & ~{din, lat_on};
+      if (tst == T_WR && ~we_a && tk == 4'd15) r = r & ~(16'd1 << tv);
+      if (tg_wr && addr_q[3:0] == 4'h4) r = r | (t_match & venv);
+      relq <= r;
+    end
     if (tg_wr) begin
       case (addr_q[3:0])
         4'h0: if (tst != T_IDLE && dropped != 8'hFF) dropped <= dropped + 8'd1;   // busy: lost
         4'h1: volo[7:0] <= din;
         4'h2: begin volo[8] <= din[0]; volo_on <= 1'b1; end
         4'h3: begin pano <= din; pano_on <= 1'b1; end
-        4'h4: tg_off <= t_match;           // stop by handle
+        4'h4: tg_off <= t_match & ~venv;   // stop by handle (an envelope's: its release)
         4'h5: pito[7:0] <= din;
         4'h6: begin pito[15:8] <= din; pito_on <= 1'b1; end
         4'h7: dropped <= 8'd0;
@@ -734,7 +998,9 @@ module hx_mix #(
           4'd3: h2 <= hq;
           4'd4: h3 <= hq;
           4'd5: h4 <= hq;
-          4'd6: begin h5 <= hq; tst <= T_PICK; end
+          4'd6: h5 <= hq;
+          4'd7: h6 <= hq;
+          4'd8: begin h7 <= hq; tst <= T_PICK; end
           default: ;
         endcase
       end
@@ -757,10 +1023,12 @@ module hx_mix #(
       end
       T_WR: if (~we_a) begin               // a 65816 write this clock goes first
         tk <= tk + 4'd1;
-        if (tk == 4'd7) begin
+        if (tk == 4'd15) begin
           tg_key  <= 16'd1 << tv;
           vh[tv]  <= th_p;
           vhv[tv] <= 1'b1;
+          envv[tv] <= (h6[31:30] != 2'd0) | (h7[31:30] != 2'd0);
+          venv[tv] <= (h6[31:30] != 2'd0);
           tg_last <= {4'd0, tv};
           tst <= T_IDLE;
         end

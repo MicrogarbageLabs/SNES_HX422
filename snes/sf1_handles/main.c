@@ -1,7 +1,7 @@
 /* ============================================================
- *  hx422_sf1 -- SF1: sound handles, loops, pitch, and the bank kept over
- *  an FMV (core rev 0.45; PS1 until rev 0.42 played the same sounds from
- *  PSRAM).
+ *  hx422_sf1 -- SF1: sound handles, loops, pitch, envelopes, and the bank
+ *  kept over an FMV (core rev 0.46; PS1 until rev 0.42 played the same
+ *  sounds from PSRAM).
  *
  *  Five sounds are loaded with hx_sfx_load_kept: each file into PSRAM, its
  *  audio copied into the bank, both remembered. They go in handles 0-4; a
@@ -19,6 +19,18 @@
  *            press: HX_SFX_PITCH, the ratio up or down by 1/16 (about a
  *            semitone), shown as PITCH (4000 = as recorded)
  *    RIGHT   the arpeggio at PITCH 4000 again
+ *    LEFT    the next envelope (handles 5-9 on the same sounds; the one
+ *            before is stopped first, so a time release fades it out):
+ *              ADSR   the loop tone: 100 ms in, 200 ms down to half, held;
+ *                     the next press releases it over 0.5 s
+ *              ZAP    the loop tone: 5 ms in, gone in 0.3 s, swept from an
+ *                     octave up to an octave down in 150 ms
+ *              BURST3 the arpeggio three times, fading and falling an
+ *                     octave over all three
+ *              BURST8 the same record with eight: the same shapes, longer
+ *              CHARGE the loop tone four times, rising two octaves over
+ *                     all four, fading in over the first quarter and out
+ *                     over the last tenth
  *    R       music on / off (g3song.wav on its stream lane)
  *    SELECT  storm: 12 plays at once (4 sweeps, 4 arpeggios, 4 ramps)
  *    START   "an FMV": first press stops the sounds, overwrites the whole
@@ -33,7 +45,7 @@
  *  with nothing queued, no release at all. (PS1's L, the slow C path, is
  *  gone: with every sound resident both paths read the same bytes.)
  *
- *  Needs core rev 0.45+, firmware with WAVINFO and LOAD2, and the files
+ *  Needs core rev 0.46+, firmware with WAVINFO and LOAD2, and the files
  *  above on the card (build-rom.ps1 writes them).
  *
  *  Public domain (CC0). No warranty.
@@ -52,6 +64,9 @@
 #define K_UP     0x0800
 #define K_DOWN   0x0400
 #define K_RIGHT  0x0100
+#define K_LEFT   0x0200
+#define NENV     5
+#define H_ENV    5                      /* the envelope handles, 5-9 */
 #define K_A      0x0080
 #define K_X      0x0040
 #define K_L      0x0020
@@ -63,7 +78,7 @@
 hx_sfx snd[NSND];
 hx_wav wi;
 u32 ps_at, bank_len;
-u16 st, k, nw, fb, music, looping, pitch, dt, dt_max, play_us, restore_us, lag0, wiped;
+u16 st, k, nw, fb, music, looping, pitch, env, dt, dt_max, play_us, restore_us, lag0, wiped;
 u16 sum1, sum2;
 u32 t0, t1;
 
@@ -125,6 +140,17 @@ static void load_all(void) {
     }
     hx_sfx_set_loop(2, &snd[2], 256, 0, 11025UL, 22050UL, 2);          /* the ramp: twice more, then on */
     hx_sfx_set_loop(4, &snd[4], 256, 0, 3333UL, 0UL, HX_SFX_FOREVER);  /* until stopped */
+    /* the envelopes (codes from the table in hx_sfx.h) */
+    hx_sfx_set_loop(5, &snd[4], 256, 0, 3333UL, 0UL, HX_SFX_FOREVER);
+    hx_sfx_set_env(5, HX_ADSR(HX_ENV_TIME, 81, 89, 128, 100), 0UL);
+    hx_sfx_set_loop(6, &snd[4], 256, 0, 3333UL, 0UL, HX_SFX_FOREVER);
+    hx_sfx_set_env(6, HX_ADSR(HX_ENV_TIME, 46, 94, 0, 46), HX_SWEEP(HX_ENV_TIME, 86, 64, -64));
+    hx_sfx_set_loop(7, &snd[1], 256, 0, 0UL, 0UL, 2);
+    hx_sfx_set_env(7, HX_ADSR(HX_ENV_WHOLE, 82, 127, 0, 82), HX_SWEEP(HX_ENV_WHOLE, 127, 0, -64));
+    hx_sfx_set_loop(8, &snd[1], 256, 0, 0UL, 0UL, 7);
+    hx_sfx_set_env(8, HX_ADSR(HX_ENV_WHOLE, 82, 127, 0, 82), HX_SWEEP(HX_ENV_WHOLE, 127, 0, -64));
+    hx_sfx_set_loop(9, &snd[4], 256, 0, 3333UL, 0UL, 3);
+    hx_sfx_set_env(9, HX_ADSR(HX_ENV_WHOLE, 111, 127, 255, 101), HX_SWEEP(HX_ENV_WHOLE, 127, -64, 64));
     bank_len = hx_bank_top - HX_BANK_BASE;
 }
 
@@ -156,8 +182,20 @@ static void storm(void) {
 static void fake_fmv(void) {
     hx_keyoff(0xFFF8);                                  /* the pool voices */
     looping = 0;
+    env = 0;
     hx_bank_copy_now(PS_BASE + 0x1000UL, HX_BANK_BASE, bank_len);   /* other bytes over it all */
     hx_data_reset();
+}
+
+static const char *env_name(void) {
+    switch (env) {
+    case 1: return "ADSR  ";
+    case 2: return "ZAP   ";
+    case 3: return "BURST3";
+    case 4: return "BURST8";
+    case 5: return "CHARGE";
+    default: return "      ";
+    }
 }
 
 static void stats(void) {
@@ -171,6 +209,7 @@ static void stats(void) {
     tm_print(7, 14, music ? "ON " : "OFF");
     tm_print(18, 14, looping ? "ON " : "OFF");
     tm_hex16(7, 16, pitch);
+    tm_print(18, 16, env_name());
     if (fb & HX_FB_STUCK) tm_print(1, 17, "MOVER STUCK");
 }
 
@@ -185,8 +224,8 @@ int main(void) {
     tm_print(1, 1, "SF1 SOUND HANDLES");
     tm_print(22, 1, HX_BUILD);
     tm_screen_on();
-    if (!hx_sig_ok || hx_core_rev < 45) {
-        tm_print(1, 3, "NEEDS CORE REV 0.45+   REV");
+    if (!hx_sig_ok || hx_core_rev < 46) {
+        tm_print(1, 3, "NEEDS CORE REV 0.46+   REV");
         tm_hex8(28, 3, hx_core_rev);
         halt();
     }
@@ -210,13 +249,14 @@ int main(void) {
     show_bank();
     tm_print(1, 14, "MUSIC        LOOP");
     tm_print(1, 15, "RESTORE US");
-    tm_print(1, 16, "PITCH");
+    tm_print(1, 16, "PITCH      ENV");
     pitch = HX_PITCH_ONE;
     tm_print(1, 19, "A SWEEP  B ARPEG  Y RAMP x3  X BLIP");
     tm_print(1, 20, "L LOOP ON/OFF  R MUSIC");
     tm_print(1, 21, "SELECT STORM OF 12");
     tm_print(1, 22, "START WIPE THE BANK / RESTORE IT");
-    tm_print(1, 23, "UP/DOWN B AT PITCH  RIGHT 4000");
+    tm_print(1, 23, "UP/DN B AT PITCH  RIGHT 4000");
+    tm_print(1, 25, "LEFT NEXT ENVELOPE");
     tm_print(1, 24, "OVR MUST STAY 00");
 
     for (;;) {
@@ -247,7 +287,13 @@ int main(void) {
                 HX_SFX_PITCH(pitch);
                 HX_SFX_PLAY(1);
             }
-            if (nw & (K_A | K_B | K_X | K_Y | K_L | K_SELECT | K_UP | K_DOWN | K_RIGHT))
+            if (nw & K_LEFT) {
+                t1 = hx_ticks();
+                if (env) HX_SFX_STOP(H_ENV - 1 + env);
+                env = (env == NENV) ? 1 : (u16)(env + 1);
+                HX_SFX_PLAY(H_ENV - 1 + env);
+            }
+            if (nw & (K_A | K_B | K_X | K_Y | K_L | K_SELECT | K_UP | K_DOWN | K_RIGHT | K_LEFT))
                 play_us = (u16)(hx_ticks() - t1);
         }
         if (nw & K_R) {

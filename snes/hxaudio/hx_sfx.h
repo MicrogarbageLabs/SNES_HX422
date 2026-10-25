@@ -35,6 +35,21 @@
  *  PITCH (core rev 0.45): HX_SFX_PITCH(r) plays the next play at r times
  *  the record's rate (2.14: HX_PITCH_ONE as recorded), like HX_SFX_VOL.
  *
+ *  ENVELOPES (core rev 0.46): hx_sfx_set_env gives a handle a volume ADSR
+ *  (HX_ADSR) and a pitch sweep (HX_SWEEP), each by time (HX_ENV_TIME) or
+ *  over the whole effect, repeats and all (HX_ENV_WHOLE): two handles on
+ *  one sound with different repeat counts get the same shapes, stretched.
+ *  Times are 7-bit codes on a log scale (the sound tool works them out):
+ *  by time a stage takes about 0.09 ms (0) to 5.6 s (127), e.g. 46 = 5 ms,
+ *  67 = 30 ms, 81 = 100 ms, 89 = 200 ms, 100 = 500 ms, 108 = 1 s; over the
+ *  whole effect, a share of it: 127 = all, 119 = 1/2, 111 = 1/4, 101 =
+ *  1/10, 82 = 1/50. Sustain is a level, 0-255. A sweep's ends are signed,
+ *  in 1/64 octave (64 = an octave up), from the record's pitch (and any
+ *  HX_SFX_PITCH). By time the release starts at HX_SFX_STOP (a stop then
+ *  fades instead of cutting off, and frees the voice at 0); over the whole
+ *  effect it also lands on the effect's end. Call it after hx_sfx_set /
+ *  hx_sfx_set_loop, which clear it.
+ *
  *  KEPT sounds: hx_sfx_load_kept loads the file into PSRAM (the game picks
  *  where: hx_wav_info's data_off + size bytes, even), copies its audio
  *  into the bank and remembers both, so hx_bank_restore puts it back after
@@ -102,6 +117,15 @@ extern volatile hx_tg_regs hx_tg;
  * HX_SFX_VOL; two stores. */
 #define HX_PITCH_ONE      0x4000u
 #define HX_SFX_PITCH(r)   (hx_tg.pit_lo = (u8)(r), hx_tg.pit_hi = (u8)((r) >> 8))   /* next play only */
+/* ENVELOPES (core rev 0.46): see above */
+#define HX_ENV_OFF        0
+#define HX_ENV_TIME       1
+#define HX_ENV_WHOLE      2
+#define HX_ADSR(mode, a, d, s, r)   (((u32)(mode) << 30) | ((u32)(a) << 23) | ((u32)(d) << 16) | \
+                                     ((u32)(s) << 8) | (u32)(r))
+#define HX_SWEEP(mode, t, from, to) (((u32)(mode) << 30) | ((u32)(t) << 23) | \
+                                     ((u32)(u8)(from) << 8) | (u32)(u8)(to))
+void hx_sfx_set_env(u16 handle, u32 vol_env, u32 pitch_env);     /* rev 0.46; 0 = none */
 void hx_sfx_set_loop(u16 handle, const hx_sfx *s, u16 vol, s16 pan,
                      u32 loop_from, u32 loop_to, u16 repeats);   /* rev 0.44; loop_to 0 = the end */
 u16  hx_sfx_voice(void);        /* the voice the last HX_SFX_PLAY got, or HX_NO_VOICE */

@@ -40,7 +40,7 @@ module hx_mix_tb;
 
   always #5.208 clk = ~clk;          // ~96 MHz
 
-  hx_mix #(.ROM_FILE("../hx_mix_rom.hex")) dut (
+  hx_mix #(.ROM_FILE("../hx_mix_rom.hex"), .EXP_FILE("../hx_mix_exp.hex")) dut (
     .clk(clk), .addr_q(addr), .wr_end(wr_end), .din(din),
     .reg_hit(m_hit), .dout(m_dout), .tick(tick), .mix_en(mix_en),
     .out_l(out_l), .out_r(out_r),

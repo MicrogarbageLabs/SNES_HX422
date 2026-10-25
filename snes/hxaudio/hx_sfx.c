@@ -181,12 +181,19 @@ static void set_rec(u16 handle, const hx_sfx *s, u16 vol, s16 pan, u32 loop, u32
     hword(s->step | ((u32)((u8)pan) << 20));            /* H3 step, pan */
     hword(h4);                                          /* H4 {repeats, loop start} */
     hword(h5);                                          /* H5 loop end */
-    hword(0UL);                                         /* H6-H7 reserved */
+    hword(0UL);                                         /* H6-H7 envelopes: none */
     hword(0UL);
 }
 
 void hx_sfx_set(u16 handle, const hx_sfx *s, u16 vol, s16 pan) {
     set_rec(handle, s, vol, pan, 0UL, 0UL, 0UL);
+}
+
+void hx_sfx_set_env(u16 handle, u32 vol_env, u32 pitch_env) {
+    HX_TG_HANDLE = (u8)handle;
+    HX_TG_WORD = 6;
+    hword(vol_env);                                     /* H6 the volume ADSR */
+    hword(pitch_env);                                   /* H7 the pitch sweep */
 }
 
 void hx_sfx_set_loop(u16 handle, const hx_sfx *s, u16 vol, s16 pan,

@@ -265,7 +265,20 @@ void hx_psfx_stop(u16 voice);
    once like the volume and pan): a 2.14 ratio on the record's step, `step[17:0] * r >> 14`,
    clamped to `$3FFFF`, so a sound's own rate stays in its record and the game asks for "a
    semitone up" without knowing it; `HX_SFX_PITCH(r)`, `HX_PITCH_ONE`. One 18 x 16 multiply in
-   the play machine. Next: the envelope. So
+   the play machine. Passed on the cart (commit `11da83a`).
+   **Envelopes (rev 0.46, 2026-10-24).** John: a volume and a pitch envelope, able to span the
+   whole effect so the repeat count stretches them, kept in the handle records ("the 256 slots
+   would have a good use to use the same loaded effect at a different handle"), compact, as long
+   as a tool can load WAVs and tweak them. H6 = volume ADSR {mode, attack, decay, sustain level,
+   release}, H7 = pitch sweep {mode, time, start, end in 1/64 octave}; mode off / time / whole
+   effect. Times are 7-bit log codes (by time 0.09 ms to 5.6 s; whole, a share of the effect).
+   Whole-effect progress is samples played (repeats included) over the effect's total length, so
+   a pitch sweep can't squeeze its own envelope; a loop until stopped has no end, so there it runs
+   over the loop. By time the release starts at a stop (which then fades instead of cutting); over
+   the whole effect it is a ramp landing on the end. Voices grow to 32 words (W16-W22 the
+   envelope's: params, state, the step and gains the pass takes); the engine, after each pass,
+   updates four voices (each every 85 us) with one 20 x 20 multiplier, a 16-step divide and a
+   2^(i/256) table. `hx_sfx_set_env`, `HX_ADSR`, `HX_SWEEP`. Test: SF1 LEFT. Next: the tool. So
    **3b (ADPCM through the ring) is not needed**: resident ADPCM always played.
    (**3b**, as planned:
    IMA ADPCM through the head and ring.) Originally: the per-voice guard in `mix_ref.c` and `hx_mix.v`, the feeder
