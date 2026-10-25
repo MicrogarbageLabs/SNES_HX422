@@ -24,6 +24,14 @@ void hx_ae_sprite_size(uint8_t obsel, int large, unsigned *w, unsigned *h) {
 
 void hx_ae_reset(HxAeState *st) {
     memset(st, 0, sizeof *st);
+    st->rng = HX_AE_RNG_SEED;
+}
+
+static uint16_t xs16(uint16_t x) {
+    x ^= (uint16_t)(x << 7);
+    x ^= (uint16_t)(x >> 9);
+    x ^= (uint16_t)(x << 8);
+    return x;
 }
 
 static uint8_t m2(const uint8_t *mem2, uint32_t a) {
@@ -120,7 +128,7 @@ void hx_ae_collide_pairwise(const uint8_t *table, const uint8_t *mem2, uint8_t o
 /* ---- draw ----------------------------------------------------------------- */
 
 typedef struct {
-    int      eligible, pinned, large;
+    int      eligible, pinned, locked, large;
     int      spr_x, spr_y, key;
     unsigned w, h, dgroup, fgroup, slivers;
     uint8_t  oam2, oam3;
@@ -158,6 +166,9 @@ void hx_ae_run(const uint8_t *table, const uint8_t *mem2, const HxAeRegs *regs,
     uint8_t  kept[HX_AE_SLOTS];
     uint8_t  gpinned[64] = {0};
     uint8_t  status = 0;
+    const unsigned mode = regs->opts & HX_AE_OPT_MODE;
+    const int shuffle = (mode == HX_AE_OPT_SHUFFLE);
+    const int direct  = (mode & HX_AE_OPT_DIRECT) != 0;
 
     st->frame++;
 
@@ -166,6 +177,7 @@ void hx_ae_run(const uint8_t *table, const uint8_t *mem2, const HxAeRegs *regs,
         const uint8_t *e = table + HX_AE_SLOT_BYTES * i;
         Draw *a = &d[i];
         memset(a, 0, sizeof *a);
+        st->rng = xs16(st->rng);                /* every slot, every mode */
         if (!(e[7] & HX_AE_F_ACTIVE) || (e[7] & HX_AE_F_HIDDEN)) continue;
 
         const uint32_t fp    = frame_ptr(e);
@@ -180,7 +192,8 @@ void hx_ae_run(const uint8_t *table, const uint8_t *mem2, const HxAeRegs *regs,
             continue;
 
         a->eligible = 1;
-        a->key      = gy;
+        a->key      = shuffle ? (int)st->rng : gy;
+        a->locked   = direct || (e[7] & HX_AE_F_LOCKED) != 0;
         a->dgroup   = e[7] & HX_AE_F_DGROUP;
         a->pinned   = (e[7] & HX_AE_F_PINNED) != 0;
         a->fgroup   = HX_AE_FGROUP(e[14]);
@@ -215,15 +228,19 @@ void hx_ae_run(const uint8_t *table, const uint8_t *mem2, const HxAeRegs *regs,
 
     /* 4. leave out */
     for (unsigned i = 0; i < HX_AE_SLOTS; ++i) kept[i] = (uint8_t)d[i].eligible;
-    for (unsigned L = 0; L < HX_AE_LINES; ++L) {
+    for (unsigned L = 0; L < HX_AE_LINES && !direct; ++L) {
         while (spr[L] > HX_AE_LINE_SPRITES || sliv[L] > HX_AE_LINE_SLIVERS) {
             int best = -1;
+            unsigned bval = 0;
             for (unsigned p = 0; p < n; ++p) {
                 const unsigned i = order[p];
                 if (!kept[i] || !covers(&d[i], L)) continue;
                 if (d[i].pinned || (d[i].fgroup && gpinned[d[i].fgroup])) continue;
-                if (best < 0 || (uint16_t)(st->drops - st->stamp[i]) >= (uint16_t)(st->drops - st->stamp[best]))
-                    best = (int)i;                                  /* ties: further back */
+                const unsigned vi = shuffle ? (unsigned)d[i].key : (uint16_t)(st->drops - st->stamp[i]);
+                if (best < 0 || vi >= bval) {                       /* ties: further back */
+                    best = (int)i;
+                    bval = vi;
+                }
             }
             if (best < 0) {
                 status |= HX_AE_ST_PINNED_OVER;
@@ -247,10 +264,19 @@ void hx_ae_run(const uint8_t *table, const uint8_t *mem2, const HxAeRegs *regs,
 
     /* 5. OAM */
     memset(oam, 0, HX_AE_OAM_BYTES);
-    unsigned pos = 0;
-    for (unsigned p = 0; p < n; ++p) {
-        const Draw *a = &d[order[p]];
-        if (!kept[order[p]]) continue;
+    unsigned p = 0;
+    for (unsigned pos = 0; pos < HX_AE_SLOTS; ++pos) {
+        const Draw *a;
+        if (kept[pos] && d[pos].locked) {
+            a = &d[pos];                        /* a locked actor keeps its slot's entry */
+        } else {
+            while (p < n && (!kept[order[p]] || d[order[p]].locked)) ++p;
+            if (p == n) {
+                oam[4u * pos + 1] = (uint8_t)HX_AE_HIDE_Y;
+                continue;
+            }
+            a = &d[order[p++]];
+        }
         uint8_t *o = oam + 4u * pos;
         o[0] = (uint8_t)(a->spr_x & 0xFF);
         o[1] = (uint8_t)((a->spr_y - 1) & 0xFF);
@@ -258,9 +284,7 @@ void hx_ae_run(const uint8_t *table, const uint8_t *mem2, const HxAeRegs *regs,
         o[3] = a->oam3;
         oam[512u + pos / 4u] |= (uint8_t)(((((unsigned)a->spr_x >> 8) & 1u) | ((unsigned)a->large << 1))
                                           << (2u * (pos % 4u)));
-        ++pos;
     }
-    for (; pos < HX_AE_SLOTS; ++pos) oam[4u * pos + 1] = (uint8_t)HX_AE_HIDE_Y;
     unsigned drawn = 0;
     for (unsigned i = 0; i < HX_AE_SLOTS; ++i) drawn += kept[i];
 

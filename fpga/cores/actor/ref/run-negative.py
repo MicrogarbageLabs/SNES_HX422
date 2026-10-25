@@ -19,7 +19,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 COLL = os.path.join(HERE, '..', '..', 'collider', 'ref')
 
 MUTANTS = [
-    ('actor_ref.c', 'a->key      = gy;', 'a->key      = a->spr_y;', 'sort key = sprite top, not feet'),
+    ('actor_ref.c', 'a->key      = shuffle ? (int)st->rng : gy;', 'a->key      = shuffle ? (int)st->rng : a->spr_y;', 'sort key = sprite top, not feet'),
+    ('actor_ref.c', 'a->key      = shuffle ? (int)st->rng : gy;', 'a->key      = gy;', 'shuffle sorts by depth'),
+    ('actor_ref.c', 'st->rng = xs16(st->rng);', 'if (e[7] & HX_AE_F_ACTIVE) st->rng = xs16(st->rng);', 'random numbers only for active slots'),
+    ('actor_ref.c', 'shuffle ? (unsigned)d[i].key :', '0 ? (unsigned)d[i].key :', 'shuffle leaves out by stamps'),
+    ('actor_ref.c', '(e[7] & HX_AE_F_LOCKED) != 0', '0', 'locked ignored'),
+    ('actor_ref.c', 'a->locked   = direct ||', 'a->locked   =', 'direct mode packs the entries'),
+    ('actor_ref.c', 'L < HX_AE_LINES && !direct; ++L', 'L < HX_AE_LINES; ++L', 'direct mode leaves out'),
+    ('actor_ref.c', 'const int direct  = (mode & HX_AE_OPT_DIRECT) != 0;', 'const int direct  = (mode == HX_AE_OPT_DIRECT);', 'mode 3 not direct'),
+    ('actor_ref.c', 'if (kept[pos] && d[pos].locked) {', 'if (d[pos].locked) {', 'a locked actor not drawn keeps its entry'),
     ('actor_ref.c', 'if (d->key    != e->key)    return d->key > e->key;',
                     'if (d->key    != e->key)    return d->key < e->key;', 'higher on screen drawn in front'),
     ('actor_ref.c', 'return di < ei;', 'return di > ei;', 'ties to the higher slot'),

@@ -12,7 +12,8 @@
  *                       bits used: the bus is 512 KB and wraps)
  *     7     flags       bit 7 active, 6 hidden (collides, not drawn),
  *                       5 pinned (never left out), 4 screen-fixed (x, y are
- *                       screen pixels: no camera), 1-0 draw group
+ *                       screen pixels: no camera), 2 locked (OAM entry =
+ *                       its slot), 1-0 draw group
  *     8     layer       bits 2-0; other bits ignored
  *     9     mask        bit L set = collides with layer L
  *    10-11  z           height above the ground: drawn at y - z
@@ -31,8 +32,16 @@
  *  Draw rules (the model is the definition):
  *   - Drawn = active, not hidden, and the sprite overlaps the screen
  *     (x in (-w, 256), y in (-h, 224)).
- *   - Order, front first: draw group 3..0, then ground screen y larger first
- *     (lower on the screen = in front), then slot index.
+ *   - Order, front first: draw group 3..0, then the key larger first, then
+ *     slot index. The key is the sort mode's (options bits 4-3):
+ *       depth (0): ground screen y (lower on the screen = in front);
+ *       shuffle (1): a pseudorandom 16 bits, new every frame (2D games: who
+ *         overlaps whom changes from frame to frame);
+ *       direct (2, 3): none: every slot is locked and nothing is left out.
+ *   - The random numbers: a 16-bit xorshift (x ^= x << 7, x ^= x >> 9,
+ *     x ^= x << 8), stepped once per slot in slot order on every GO, in
+ *     every mode; the slot's number is the new value. Reset and CLEAR seed
+ *     it with HX_AE_RNG_SEED.
  *   - A line is screen row 0-223. A sprite covers rows (y + r) & 255,
  *     r < h, so a tall sprite near the bottom wraps to the top as on the
  *     PPU. OAM y is written as y - 1 (the PPU shows a sprite one line below
@@ -42,8 +51,8 @@
  *     Counting all of them is the safe default until the cart says
  *     otherwise. VERIFY ON HARDWARE.
  *   - Leave-out: rows top-down; while a row is over, leave out the
- *     candidate on it that was LEFT OUT LEAST RECENTLY, ties to the one
- *     further back. Candidates: not pinned, and not in a flicker group that
+ *     candidate on it that was LEFT OUT LEAST RECENTLY (in shuffle mode: the
+ *     one with the largest random key), ties to the one further back. Candidates: not pinned, and not in a flicker group that
  *     has a pinned drawn member. Leaving one out leaves out its whole
  *     flicker group. No candidate left = PINNED OVERLOAD.
  *   - "Least recently" is exact: a 16-bit counter advances on every single
@@ -55,6 +64,11 @@
  *   - After the leave-out, every slot: inactive -> stamp = counter (a new
  *     actor counts as just left out, so it shows first); otherwise the
  *     stamp is clamped to at most 32768 behind, so it can never wrap.
+ *   - OAM: a kept LOCKED actor takes the entry numbered by its slot; the
+ *     other kept actors fill the remaining entries in order, front first
+ *     (lower entries are in front on the PPU). Locked changes nothing else:
+ *     a locked actor still sorts, counts and can be left out (pinned is
+ *     what keeps it in).
  *   - Unused OAM entries: x 0, OAM y 223 (rows 224+), small, tile 0.
  *
  *  Collision rules: a pair i < j is tested when both are active and each
@@ -91,6 +105,7 @@
 #define HX_AE_F_HIDDEN       0x40u
 #define HX_AE_F_PINNED       0x20u
 #define HX_AE_F_FIXED        0x10u
+#define HX_AE_F_LOCKED       0x04u
 #define HX_AE_F_DGROUP       0x03u
 /* table byte 14 */
 #define HX_AE_B14_LARGE      0x01u
@@ -100,6 +115,12 @@
 #define HX_AE_OPT_ONSCREEN_SLIVERS 0x01u
 #define HX_AE_OPT_COARSE           0x02u   /* collide on 2x2-pixel cells */
 #define HX_AE_OPT_NO_COLLIDE       0x04u   /* every collide byte read as 0: GO only draws */
+#define HX_AE_OPT_MODE             0x18u   /* the sort mode, bits 4-3: */
+#define HX_AE_OPT_DEPTH            0x00u   /*   bottom edge in front, stamps choose leave-outs */
+#define HX_AE_OPT_SHUFFLE          0x08u   /*   a random order and random leave-outs each frame */
+#define HX_AE_OPT_DIRECT           0x10u   /*   slot n = OAM entry n, nothing left out */
+
+#define HX_AE_RNG_SEED             0xACE1u
 
 /* Results (block RAM, SNES-readable):
  *    0-1   frame number (counts runs, from 1)
@@ -129,6 +150,7 @@ typedef struct {
     uint16_t stamp[HX_AE_SLOTS];        /* counter value when last left out */
     uint16_t drops;                     /* the leave-out counter */
     uint16_t frame;
+    uint16_t rng;                       /* the shuffle's xorshift */
 } HxAeState;
 
 typedef struct {

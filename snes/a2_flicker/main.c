@@ -16,6 +16,13 @@
  *    SELECT        pin the HUD boxes, or not (then they flicker too)
  *    B             freeze, or walk again
  *    START         clear the meters
+ *    A             the sort mode (core rev 0.47): DEPTH (lower in front,
+ *                  fair rotation), SHUFFLE (2D: a random order and random
+ *                  leave-outs every frame), DIRECT (slot n = OAM entry n,
+ *                  nothing left out: overloaded lines lose sprites to the
+ *                  PPU instead, the same ones every frame)
+ *    L             lock actor 00: it keeps OAM entry 0, so it is drawn in
+ *                  front of every actor it overlaps, whatever the mode
  *
  *  The meters read the OAM the vblank just put up (each actor's tile
  *  says its slot) and count over 60 frames:
@@ -26,8 +33,12 @@
  *    SPLIT         frames a pair showed one half only. Stays 0
  *    HUD MISS      frames a pinned HUD box was missing. Stays 0
  *    STAT          the results' status (bit 1 PINNED OVERLOAD)
+ *    LOCK MISS     frames actor 00 was drawn, locked, at any entry but 0.
+ *                  Stays 0
+ *  In SHUFFLE, MIN SHOWN wanders (random, not a rotation); in DIRECT,
+ *  LEFT is the HUD-free count of actors not drawn: always 0.
  *
- *  Needs core rev 0.34+ and a1frames.bin on the card (A1's box frame).
+ *  Needs core rev 0.47+ and a1frames.bin on the card (A1's box frame).
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -54,6 +65,8 @@
 #define K_LEFT   0x0200
 #define K_RIGHT  0x0100
 #define K_X      0x0040
+#define K_A      0x0080
+#define K_L      0x0020
 
 #define OBSEL_VAL  0x02         /* 8x8 / 16x16, CHR at VRAM word $4000, table 1 at $5000 */
 #define MAX_ACT    64           /* slots 0-63: actors */
@@ -85,6 +98,8 @@ u8 shown[MAX_ACT];
 u16 seen[MAX_ACT];
 u16 i, k, n_act, band, pairs, pinned, frozen, held, nw, fc, wf;
 u16 kept, huds, min_shown, min_slot, always, never, split, hudmiss, status;
+u16 mode, locked, lockmiss;
+static const u8 mode_opt[3] = { HX_AE_OPT_DEPTH, HX_AE_OPT_SHUFFLE, HX_AE_OPT_DIRECT };
 u32 frame_at;
 u16 seq0, st1, b0, b2, b3;      /* the load's diagnostics */
 extern u16 hx_cmd_pend_seq;
@@ -215,6 +230,7 @@ static void table_write(void) {
         hx_act[k].x = ax[k];
         hx_act[k].y = ay[k];
         hx_act[k].flags = HX_AE_F_ACTIVE | 1;           /* draw group 1 */
+        if (k == 0 && locked) hx_act[k].flags |= HX_AE_F_LOCKED;
         hx_act[k].size = pairs ? 1 | (((k >> 1) + 1) << 1) : 1;
     }
     for (k = HUD0; k < HUD0 + N_HUD; k++) {
@@ -230,20 +246,22 @@ static void meters_clear(void) {
     wf = 0;
     split = 0;
     hudmiss = 0;
+    lockmiss = 0;
 }
 
 static void oam_read(void) {
     u16 t;
     kept = 0;
     huds = 0;
-    for (i = 0; i < 128; i++) {
-        if (HX_AE_OAM[i * 4 + 1] == HIDE_Y) break;
+    for (i = 0; i < 128; i++) {                          /* locked and direct leave gaps */
+        if (HX_AE_OAM[i * 4 + 1] == HIDE_Y) continue;
         kept++;
         if (HX_AE_OAM[i * 4 + 3] & 1) { huds++; continue; }
         t = HX_AE_OAM[i * 4 + 2];
         k = ((t >> 5) << 3) | ((t >> 1) & 7);
         seen[k] = fc;
         shown[k]++;
+        if (k == 0 && locked && i != 0) lockmiss++;
     }
     if (pinned && huds < N_HUD) hudmiss++;
     if (pairs) {
@@ -296,9 +314,9 @@ int main(void) {
     tm_print(1, 1, "A2 FLICKER");
     tm_print(22, 1, HX_BUILD);
 
-    if (!hx_sig_ok || hx_core_rev < 34) {
+    if (!hx_sig_ok || hx_core_rev < 47) {
         tm_screen_on();
-        tm_print(1, 3, "NEEDS CORE REV 0.34+   REV");
+        tm_print(1, 3, "NEEDS CORE REV 0.47+   REV");
         tm_hex8(28, 3, hx_core_rev);
         halt();
     }
@@ -362,11 +380,13 @@ int main(void) {
     tm_print(1, 6, "ALWAYS    NEVER    STAT");
     tm_print(1, 7, "SPLIT      HUD MISS");
     tm_print(1, 8, "LAG");
+    tm_print(1, 9, "MODE         LOCK     MISS");
     tm_print(1, 22, "UP DN ACTORS 1  LT RT 8");
     tm_print(1, 23, "X BAND  Y PAIRS  SELECT PIN");
     tm_print(1, 24, "B FREEZE  START CLEAR METERS");
     tm_print(1, 25, "PINNED NEVER BLINK");
     tm_print(1, 26, "PAIRS BLINK TOGETHER");
+    tm_print(1, 21, "A MODE  L LOCK ACTOR 00");
 
     for (;;) {
         hx_wait_vblank();
@@ -385,7 +405,12 @@ int main(void) {
         if (nw & K_Y) pairs ^= 1;
         if (nw & K_SELECT) pinned ^= 1;
         if (nw & K_B) frozen ^= 1;
-        if (nw & (K_UP | K_DOWN | K_LEFT | K_RIGHT | K_X | K_Y | K_SELECT | K_START))
+        if (nw & K_A) {
+            mode = (mode == 2) ? 0 : mode + 1;
+            HX_AE_OPTS = (HX_AE_OPTS & ~HX_AE_OPT_MODE) | mode_opt[mode];
+        }
+        if (nw & K_L) locked ^= 1;
+        if (nw & (K_UP | K_DOWN | K_LEFT | K_RIGHT | K_X | K_Y | K_SELECT | K_START | K_A | K_L))
             meters_clear();
         if (!frozen) move();
         table_write();
@@ -406,6 +431,9 @@ int main(void) {
         tm_hex16(21, 7, hudmiss);
         tm_hex16(5, 8, hx_lag_frames);
         tm_print(11, 8, frozen ? "FROZEN" : "MOVING");
+        tm_print(6, 9, mode == 0 ? "DEPTH  " : mode == 1 ? "SHUFFLE" : "DIRECT ");
+        tm_print(19, 9, locked ? "ON " : "OFF");
+        tm_hex16(28, 9, lockmiss);
     }
     return 0;
 }

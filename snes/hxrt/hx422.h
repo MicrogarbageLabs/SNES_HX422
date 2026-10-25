@@ -169,6 +169,7 @@ extern hx_actor hx_act[128];
 #define HX_AE_F_HIDDEN   0x40    /* collides, not drawn */
 #define HX_AE_F_PINNED   0x20    /* never left out */
 #define HX_AE_F_FIXED    0x10    /* x, y are screen pixels: no camera (HUD) */
+#define HX_AE_F_LOCKED   0x04    /* core rev 0.47: OAM entry = its slot (cursors); see the modes */
 
 void hx_ae_init(u16 obsel, u16 opts);  /* every slot inactive, camera 0, then CLEAR */
 void hx_ae_oam(u16 on);                /* 1: vblanks upload the engine's OAM; 0: hx_oam */
@@ -197,6 +198,13 @@ void hx_ae_oam(u16 on);                /* 1: vblanks upload the engine's OAM; 0:
 #define HX_AE_OPT_ONSCREEN_SLIVERS 0x01   /* options: count on-screen slivers only */
 #define HX_AE_OPT_COARSE           0x02   /* collide on 2x2-pixel cells: masks, w, h in cells */
 #define HX_AE_OPT_NO_COLLIDE       0x04   /* core rev 0.39: GO only draws (hx_collide(0)) */
+/* The sort mode, options bits 4-3 (core rev 0.47). In every mode a drawn
+ * HX_AE_F_LOCKED actor takes the OAM entry numbered by its slot (lower
+ * entries are in front), and the others fill the entries left. */
+#define HX_AE_OPT_MODE             0x18
+#define HX_AE_OPT_DEPTH            0x00   /* lower on screen in front; leave-outs rotate fairly */
+#define HX_AE_OPT_SHUFFLE          0x08   /* 2D: a random order and random leave-outs each frame */
+#define HX_AE_OPT_DIRECT           0x10   /* slot n = OAM entry n, nothing left out: the game's order */
 
 /* ---- hardware multiplier (core rev 0.35) ----
  *  16 x 16 -> 32, unsigned and signed at once. No start bit, no busy flag:

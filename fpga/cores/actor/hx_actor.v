@@ -1,7 +1,8 @@
 `timescale 1ns / 1ps
 // ============================================================
-//  hx_actor.v -- HX-422 actor engine (T14): depth sort, per-line fair
-//  flicker, the OAM image, and pixel collision for 128 actors.
+//  hx_actor.v -- HX-422 actor engine (T14): depth sort (or a shuffle, or
+//  slot order), per-line fair flicker, the OAM image, and pixel collision
+//  for 128 actors.
 //
 //  The definition is the C golden model, ref/actor_ref.h: every byte of the
 //  OAM image and the results must match it. Design: docs/actor-engine.md.
@@ -26,8 +27,13 @@
 //       its counts off this row and undo its entries further down, repeat.
 //    6. Stamps: inactive slots get the counter; the rest are clamped to at
 //       most 32768 behind.
-//    7. OAM: kept actors in order, then hidden entries; the high table is
+//    7. OAM: a kept locked actor at its slot's entry, the other kept actors
+//       in order in the entries left, the rest hidden; the high table is
 //       packed as it goes. The image becomes the newest complete one.
+//  The sort mode (options bits 4-3): depth sorts by ground y; shuffle by a
+//  random 16 bits per slot (a xorshift stepped once per slot, every GO) and
+//  leaves out the largest; direct locks every actor and skips the sort and
+//  the leave-out (steps 3-5).
 //    8. Collide (hx_ae_sweep.v): rank the colliders by box top, sweep, then
 //       write the results header. The results become the newest complete.
 //
@@ -56,9 +62,10 @@ module hx_actor (
   input      [15:0] cam_y,
   input       [7:0] obsel,           // what the game wrote to $2101
   input       [7:0] opts,            // bit 0: count on-screen slivers only; bit 1: collide on 2x2 cells;
-                                     //   bit 2: no collision (every collide byte read as 0)
+                                     //   bit 2: no collision (every collide byte read as 0);
+                                     //   bits 4-3: sort mode, 0 depth, 1 shuffle, 2-3 direct
   input             go,              // one clock; ignored while busy
-  input             clear,           // one clock, idle only: stamps 0, frame 0,
+  input             clear,           // one clock, idle only: stamps 0, frame 0, the shuffle reseeded,
   input      [15:0] clear_drops,     //   leave-out counter = clear_drops
   output            busy,
   output reg        taken,           // the copy is done: the table may change
@@ -121,7 +128,8 @@ localparam [5:0]
   S_RG0  = 6'd30, S_RG1  = 6'd31, S_RG2  = 6'd32, S_RDO  = 6'd33, S_RA   = 6'd34,
   S_RB   = 6'd35, S_RN   = 6'd36, S_ST0  = 6'd37, S_ST1  = 6'd38, S_OB0  = 6'd39,
   S_OB1  = 6'd40, S_OB2  = 6'd41, S_OBW  = 6'd42, S_SWGO = 6'd43, S_SWW  = 6'd44,
-  S_HD   = 6'd45, S_HDE  = 6'd46, S_ST2  = 6'd47, S_CP   = 6'd48, S_XP   = 6'd49;
+  S_HD   = 6'd45, S_HDE  = 6'd46, S_ST2  = 6'd47, S_CP   = 6'd48, S_XP   = 6'd49,
+  S_OBL  = 6'd50;
 
 reg [5:0] state, rmw_ret;
 assign busy = (state != S_IDLE);
@@ -130,6 +138,15 @@ assign busy = (state != S_IDLE);
 reg [15:0] cx_l, cy_l;
 reg  [7:0] obsel_l, opts_l;
 wire [2:0] osz = obsel_l[7:5];
+wire       m_shuf = (opts_l[4:3] == 2'b01);
+wire       m_dir  = opts_l[4];
+
+// ---- the shuffle's numbers: 16-bit xorshift (7, 9, 8) --------------------------------
+localparam [15:0] RNG_SEED = 16'hACE1;
+reg  [15:0] rng;
+wire [15:0] rng_a  = rng ^ {rng[8:0], 7'd0};
+wire [15:0] rng_b  = rng_a ^ {9'd0, rng_a[15:9]};
+wire [15:0] rng_nx = rng_b ^ {rng_b[7:0], 8'd0};
 
 // ---- buffers ------------------------------------------------------------------
 reg oam_rsel = 1'b0, oam_new = 1'b0, oam_wb = 1'b1;
@@ -291,6 +308,8 @@ assign b2_addr = ld_req ? (tfp + {16'd0, k[2:0]}) : sw_b2_addr;
 
 // ---- draw state ------------------------------------------------------------------------
 reg [127:0] kept;
+reg [127:0] lockd;             // locked (every slot in direct mode)
+wire        ob_lk = kept[pos[6:0]] & lockd[pos[6:0]];
 reg [63:0]  gpinned;
 reg [15:0]  drops;
 reg         pinned_over;
@@ -348,6 +367,7 @@ hx_ae_sdp #(.W(8), .AW(9)) u_bk (.clk(clk), .we(bk_we), .wa(bk_wa), .wd(bk_wd), 
 reg         sv1, sv2, sv3;
 reg  [7:0]  sp;
 reg  [6:0]  sslot2, sslot3;
+reg  [15:0] skey2;
 reg         scand3;
 reg  [15:0] sage3;
 reg  [5:0]  sfg3;
@@ -361,6 +381,7 @@ wire        sc_cand = kept[sslot2] & (sc_ds < {1'b0, q_h}) & ~q_pin & ~((q_fg !=
 
 // OAM build
 reg  [6:0]  ob_slot;
+reg         ob_lkd;
 reg  [7:0]  ob_x, ob_y, ob_2, ob_3;
 reg  [7:0]  hacc;
 
@@ -376,6 +397,7 @@ always @* begin
     S_SC:         drw_ra = od_q[22:16];
     S_R1A:        drw_ra = best;
     S_OB1:        drw_ra = od_q[22:16];
+    S_OBL:        drw_ra = pos[6:0];
     default:      drw_ra = i;
   endcase
   st_ra = (state == S_SC) ? od_q[22:16] : i;
@@ -419,6 +441,7 @@ always @(posedge clk) begin
     taken <= 1'b1;
     frame <= 16'd0;
     drops <= 16'd0;
+    rng   <= RNG_SEED;
   end else
   case (state)
     // ---------------------------------------------------------------- control
@@ -426,6 +449,7 @@ always @(posedge clk) begin
       if (clear) begin
         frame <= 16'd0;
         drops <= clear_drops;
+        rng   <= RNG_SEED;
         i     <= 7'd0;
         state <= S_CLR;
       end else if (go) begin
@@ -525,11 +549,13 @@ always @(posedge clk) begin
     end
     S_LW1: begin
       drw_we <= 1'b1;                // also the sweep stores, at slot i
-      kept[i] <= elig;
+      kept[i]  <= elig;
+      lockd[i] <= tfl[2] | m_dir;
+      rng      <= rng_nx;            // every slot, every mode
       if (elig) begin
         el_we <= 1'b1;
         el_wa <= {1'b0, n_e[6:0]};
-        el_wd <= {i, tfl[1:0], gy ^ 16'h8000};
+        el_wd <= {i, tfl[1:0], m_shuf ? rng_nx : (gy ^ 16'h8000)};
         n_e   <= n_e + 8'd1;
         if (tfl[5] && tb14[6:1] != 6'd0) gpinned[tb14[6:1]] <= 1'b1;
       end
@@ -549,7 +575,8 @@ always @(posedge clk) begin
         rk_m  <= 1'b0;
         xp    <= 1'b0;
         xb    <= 10'd0;
-        state <= S_XC;
+        i     <= 7'd0;
+        state <= m_dir ? S_ST0 : S_XC;   // direct: no order, nothing left out
       end else begin
         i <= i + 7'd1;
         k <= 4'd0;
@@ -664,10 +691,11 @@ always @(posedge clk) begin
       if (sp != n_e) sp <= sp + 8'd1;
       sv2    <= sv1;
       sslot2 <= od_q[22:16];
+      skey2  <= od_q[15:0];
       sv3    <= sv2;
       sslot3 <= sslot2;
       scand3 <= sc_cand;
-      sage3  <= drops - st_q;
+      sage3  <= m_shuf ? skey2 : drops - st_q;   // shuffle: the largest random key goes
       sfg3   <= q_fg;
       if (sv3 && scand3 && (!bvalid || sage3 >= bage)) begin   // ties: further back
         bvalid <= 1'b1; best <= sslot3; bage <= sage3; bfg <= sfg3;
@@ -743,22 +771,24 @@ always @(posedge clk) begin
     end
 
     // ------------------------------------------------------------------- OAM
-    S_OB0: if (p != n_e) state <= S_OB1;
-           else if (!pos[7]) begin
-             ob_x <= 8'd0; ob_y <= 8'd223; ob_2 <= 8'd0; ob_3 <= 8'd0;
-             t <= 3'd0; state <= S_OBW;
-           end else begin
+    S_OB0: if (pos[7]) begin
              oam_new  <= oam_wb;
              oam_done <= 1'b1;
              rk_m     <= 1'b1;
              xp       <= 1'b0;
              xb       <= 10'd0;
              state    <= S_XC;
+           end else if (ob_lk) state <= S_OBL;  // a locked actor keeps its slot's entry
+           else if (p != n_e) state <= S_OB1;
+           else begin
+             ob_x <= 8'd0; ob_y <= 8'd223; ob_2 <= 8'd0; ob_3 <= 8'd0;
+             t <= 3'd0; state <= S_OBW;
            end
-    S_OB1: begin ob_slot <= od_q[22:16]; state <= S_OB2; end
-    S_OB2: begin
-      p <= p + 8'd1;
-      if (kept[ob_slot]) begin
+    S_OBL: begin ob_slot <= pos[6:0]; ob_lkd <= 1'b1; state <= S_OB2; end
+    S_OB1: begin ob_slot <= od_q[22:16]; ob_lkd <= 1'b0; state <= S_OB2; end
+    S_OB2: begin                         // the next in order, unless it's locked (placed already)
+      if (!ob_lkd) p <= p + 8'd1;
+      if (ob_lkd || (kept[ob_slot] && !lockd[ob_slot])) begin
         ob_x <= q_sx[7:0]; ob_y <= q_s - 8'd1; ob_2 <= q_o2; ob_3 <= q_o3;
         hacc <= hacc | ({6'd0, q_lg, q_sx[8]} << {pos[1:0], 1'b0});
         t <= 3'd0; state <= S_OBW;

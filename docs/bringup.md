@@ -1013,16 +1013,17 @@ What to check:
 Failure screens: `NEEDS CORE REV 0.34+` (the wrong core), `A1FRAMES.BIN LOAD FAILED` with the
 status (the file is missing), `ENGINE NEVER READY` with the engine's status byte.
 
-## Running A2, the flicker (lean core rev 0.34+)
+## Running A2, the flicker and the sort modes (lean core rev 0.47+)
 
-**Status: runs on the cart and flickers (2026-10-19); the meters not yet read off.**
+**Status: runs on the cart and flickers (2026-10-19); the meters not yet read off. Rev 0.47 adds
+the sort modes (A) and a locked actor (L): not yet run.**
 
 ```
 .\snes\build-rom.ps1 -Project a2_flicker
 ```
 
 Copy `build\sd\hx422\hx422_a2.sfc` to `/hx422/`, with A1's `a1frames.bin` (the same box frame) and
-the rev 0.34+ core.
+`build\sd\sd2snespga_hx422.bi3` (rev 0.47).
 
 Up to 64 numbered 16×16 actors walk inside a narrow band (feet from line 104), so many share
 scanlines; more than 17 of them on a line (34 slivers) can't all show. Three white HUD boxes with
@@ -1037,6 +1038,8 @@ grey insides sit on the band: screen-fixed, draw group 3, pinned.
 | Select | pin the HUD boxes, or not |
 | B | freeze, or walk again |
 | Start | clear the meters (any setting change clears them too) |
+| A | the sort mode: DEPTH, SHUFFLE, DIRECT (`MODE`, row 9) |
+| L | lock actor 00 (`LOCK`): it keeps OAM entry 0, so it's in front of every actor it overlaps |
 
 The meters read the OAM the vblank just put up (an actor's tile number says its slot) and count over
 60 frames. What to check, best frozen (B):
@@ -1046,6 +1049,14 @@ The meters read the OAM the vblank just put up (an actor's tile number says its 
 - HUD MISS stays 0000 while PIN is on; with PIN off the boxes take their turn like the others;
 - with PAIRS on, SPLIT stays 0000: both halves of a pair blink together;
 - STAT stays 00 (bit 1 would be PINNED OVERLOAD); DRAWN + LEFT = actors + 3.
+- **SHUFFLE:** who's in front changes every frame where actors overlap; the overloaded lines still
+  blink, but not in a rotation: MIN SHOWN wanders a little from window to window, NEVER stays 00
+  (almost always), HUD MISS stays 0000.
+- **DIRECT:** nothing blinks and LEFT stays 00; actor 00 is in front of 01 and so on (slot order).
+  On an overloaded line the PPU itself drops sprites (or slivers of them), the same ones every
+  frame: band height 0 with 64 actors shows which (worth noting: it says what the PPU keeps).
+- **LOCK on:** in DEPTH and SHUFFLE, 00 is drawn over every actor it walks across, and `MISS`
+  stays 0000. Actor 00 isn't pinned, so it can still blink on a crowded line.
 
 Failure screens are A1's.
 

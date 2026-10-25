@@ -9,7 +9,7 @@
 #
 # Needs the vectors from run-cosim.sh ("run-cosim.sh build" makes them). The
 # mutants come in sections, which can be run one at a time:
-#   sort placement leaveout stamps buffers collide coarse
+#   sort placement leaveout stamps buffers collide coarse modes
 # e.g. "run-negative.sh sort placement". The argument "check" only checks that
 # every pattern applies; ONLY="name" runs one mutant. Same PowerShell/TMP
 # invocation:
@@ -20,15 +20,15 @@ cd "$(cd "$(dirname "$0")" && pwd)"
 [ -f vec/ncases.txt ] || { echo "run run-cosim.sh first (no vectors)"; exit 1; }
 ncases=$(cat vec/ncases.txt)
 # quick, varied cases first: most mutants die early
-order="0 1 11 12 13 14 16 17 21 22 26 31 32 47 5 6 2 4 3 10 18 19 20 23 24 25 27 28 29 30 33 34 35 36 37 38 39 40 41 42 43 44 45 46 15 7 9 8"
+order="51 48 49 50 0 1 11 12 13 14 16 17 21 22 26 31 32 47 5 6 2 4 3 10 18 19 20 23 24 25 27 28 29 30 33 34 35 36 37 38 39 40 41 42 43 44 45 46 15 7 9 8"
 survivors=0
 CHECK=0
 [ "$1" = "check" ] && { CHECK=1; shift; }
 SECTIONS=" $* "                          # empty: every section
 for s in $SECTIONS; do
-  case " sort placement leaveout stamps buffers collide coarse " in
+  case " sort placement leaveout stamps buffers collide coarse modes " in
     *" $s "*) ;;
-    *) echo "no section \"$s\" (sections: sort placement leaveout stamps buffers collide coarse)"; exit 1 ;;
+    *) echo "no section \"$s\" (sections: sort placement leaveout stamps buffers collide coarse modes)"; exit 1 ;;
   esac
 done
 M=./mutant.$$                            # per run, so sections can run side by side
@@ -65,8 +65,8 @@ S=hx_ae_sweep.v
 sec=sort
 mutant $A "sorted higher on screen first"     's/: ~xq_key;/: xq_key;/'
 mutant $A "high digit sorted first"           's/xp ? xq_skey\[17:9\] : xq_skey\[8:0\]/xp ? xq_skey[8:0] : xq_skey[17:9]/'
-mutant $A "draw group ignored"                 's/el_wd <= {i, tfl\[1:0\], gy ^ 16.h8000};/el_wd <= {i, 2'"'"'b00, gy ^ 16'"'"'h8000};/'
-mutant $A "sorted by sprite top, not feet"     's/el_wd <= {i, tfl\[1:0\], gy ^ 16.h8000};/el_wd <= {i, tfl[1:0], sy ^ 16'"'"'h8000};/'
+mutant $A "draw group ignored"                 's/el_wd <= {i, tfl\[1:0\], m_shuf/el_wd <= {i, 2'"'"'b00, m_shuf/'
+mutant $A "sorted by sprite top, not feet"     's/(gy ^ 16.h8000)};/(sy ^ 16'"'"'h8000)};/'
 mutant $A "colliders sorted unsigned"          's/{2.b00, xq_key\[15:0\] ^ 16.h8000}/{2'"'"'b00, xq_key[15:0]}/'
 mutant $A "one pass only"                      's/else if (!xp) begin xp <= 1.b1;/else if (1'"'"'b0) begin xp <= 1'"'"'b1;/'
 mutant $A "counts not cleared for pass two"    's/begin xp <= 1.b1; xb <= 10.d0; state <= S_XC; end/begin xp <= 1'"'"'b1; xe <= 8'"'"'d0; xs <= 1'"'"'b0; state <= S_X0; end/'
@@ -152,6 +152,24 @@ mutant $S "contact x high byte not doubled"    's/coarse ? hcx\[14:7\] : hcx\[15
 mutant $S "contact y not doubled"              's/coarse ? {pL\[6:0\], 1.b0} : pL\[7:0\]/pL[7:0]/'
 mutant $S "contact y high byte not doubled"    's/coarse ? pL\[14:7\] : pL\[15:8\]/pL[15:8]/'
 
+# ---- the sort modes and locked actors --------------------------------------------
+sec=modes
+mutant $A "shuffle sorts by depth"             's/m_shuf ? rng_nx : (gy ^ 16.h8000)/(gy ^ 16'"'"'h8000)/'
+mutant $A "random numbers only for drawn slots" 's/      rng      <= rng_nx;  /      if (elig) rng <= rng_nx;  /'
+mutant $A "xorshift's first shift wrong"       's/rng ^ {rng\[8:0\], 7.d0}/rng ^ {rng[9:0], 6'"'"'d0}/'
+mutant $A "shuffle leaves out by stamps"       's/sage3  <= m_shuf ? skey2 : drops - st_q;/sage3  <= drops - st_q;/'
+mutant $A "shuffle's key a stage early"        's/sage3  <= m_shuf ? skey2 :/sage3  <= m_shuf ? od_q[15:0] :/'
+mutant $A "locked ignored"                     's/lockd\[i\] <= tfl\[2\] | m_dir;/lockd[i] <= m_dir;/'
+mutant $A "direct mode packs the entries"      's/lockd\[i\] <= tfl\[2\] | m_dir;/lockd[i] <= tfl[2];/'
+mutant $A "direct mode sorts and leaves out"   's/state <= m_dir ? S_ST0 : S_XC;/state <= S_XC;/'
+mutant $A "mode 3 not direct"                  's/wire       m_dir  = opts_l\[4\];/wire       m_dir  = (opts_l[4:3] == 2'"'"'b10);/'
+mutant $A "a locked actor not drawn keeps its entry" 's/wire        ob_lk = kept\[pos\[6:0\]\] \& lockd\[pos\[6:0\]\];/wire        ob_lk = lockd[pos[6:0]];/'
+mutant $A "a locked actor placed twice"        's/(kept\[ob_slot\] \&\& !lockd\[ob_slot\])/kept[ob_slot]/'
+mutant $A "the order skips past a locked entry" 's/if (!ob_lkd) p <= p + 8.d1;/p <= p + 8'"'"'d1;/'
+# Not here: the shuffle unseeded at CLEAR or at reset (each alone is
+# equivalent: the bench resets then clears before the first GO), and
+# shuffle decoded from bit 3 alone (mode 3 is then shuffle and direct,
+# and direct neither sorts nor leaves out, so it can't show).
 
 rm -rf "$M"
 [ "$CHECK" = 1 ] && [ "$survivors" -eq 0 ] && { echo "every mutant pattern applies"; exit 0; }

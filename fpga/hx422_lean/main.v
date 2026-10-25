@@ -103,7 +103,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd46;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd47;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -131,6 +131,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd46;   // 0.9 cycle stealing (failed on har
                                             // 0.44 loop end + repeat count (W6, W8); handle records loop; stop by handle ($3C64)
                                             // 0.45 pitch override ($3C65/6, a 2.14 ratio on the record's step)
                                             // 0.46 envelopes: H6 volume ADSR, H7 pitch sweep, by time or the whole effect
+                                            // 0.47 actor sort modes: shuffle (2D, random order and leave-outs), direct (slot = OAM entry); locked actors keep their slot's entry
 
 wire CLK2;
 wire DCM_RST = 1'b0;

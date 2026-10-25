@@ -131,11 +131,24 @@ static unsigned ent_slivers(const Ent *e, uint8_t opts) {
 
 /* ---- independent expectations from the table ------------------------------- */
 
-typedef struct { int ok, x, y, key; unsigned w, h, dgroup, slot; } Want;
+typedef struct { int ok, x, y, key, locked; unsigned w, h, dgroup, slot; } Want;
 
+/* the shuffle's numbers, written out again here */
+static uint16_t my_rng;
+static uint16_t my_xs(void) {
+    uint16_t x = my_rng;
+    x = (uint16_t)(x ^ (x << 7));
+    x = (uint16_t)(x ^ (x >> 9));
+    x = (uint16_t)(x ^ (x << 8));
+    return my_rng = x;
+}
+
+/* call for every slot in order: it takes the slot's random number */
 static Want want(unsigned i, const HxAeRegs *rg) {
     Want w = {0};
     const uint8_t *e = table + 16u * i;
+    const uint16_t r = my_xs();
+    const unsigned mode = rg->opts & 0x18u;
     w.slot = i;
     if ((e[7] & 0xC0u) != 0x80u) return w;              /* inactive or hidden */
     const uint32_t fp = (e[4] | (e[5] << 8) | ((uint32_t)e[6] << 16)) & 0x7FFFFu;
@@ -147,7 +160,8 @@ static Want want(unsigned i, const HxAeRegs *rg) {
     hx_ae_sprite_size(rg->obsel, e[14] & 1, &w.w, &w.h);
     w.x = (int16_t)(gx + (int8_t)mem2[(fp + 5) & 0x7FFFFu]);
     w.y = (int16_t)(gy - z + (int8_t)mem2[(fp + 6) & 0x7FFFFu]);
-    w.key = gy;
+    w.key = (mode == 0x08u) ? (int)r : gy;
+    w.locked = (mode & 0x10u) || (e[7] & 0x04u);
     w.dgroup = e[7] & 3u;
     w.ok = w.x > -(int)w.w && w.x < 256 && w.y > -(int)w.h && w.y < 224;
     return w;
@@ -178,7 +192,9 @@ static HxAeDebug dbg;
 static void run_checked(const HxAeRegs *rg, HxAeState *st, const char *tag) {
     uint16_t stamp_before[128];
     const uint16_t drops_before = st->drops;
+    const int direct = (rg->opts & 0x10u) != 0;
     memcpy(stamp_before, st->stamp, sizeof stamp_before);
+    my_rng = st->rng;
     hx_ae_run(table, mem2, rg, st, oam, res, &dbg);
 
     /* the front-to-back order, re-sorted here */
@@ -190,27 +206,43 @@ static void run_checked(const HxAeRegs *rg, HxAeState *st, const char *tag) {
     for (unsigned p = 0; p < nw && p < dbg.n_order; ++p)
         CHECK(ws[p].slot == dbg.order[p], "%s: order[%u] = %u, want %u", tag, p, dbg.order[p], ws[p].slot);
 
-    /* OAM: the drawn ones, in that order (a subsequence: never reordered),
-       at the right place, then hidden entries */
-    unsigned k = 0, drawn = 0;
+    /* OAM: a drawn locked actor at its slot's entry; the other drawn ones
+       in that order (a subsequence: never reordered) in the entries left;
+       every other entry hidden */
+    int at[128];                                        /* the ws index at each entry, or -1 */
+    unsigned drawn = 0;
+    for (unsigned k = 0; k < 128; ++k) at[k] = -1;
+    for (unsigned p = 0; p < nw; ++p)
+        if (dbg.drawn[ws[p].slot] && ws[p].locked) at[ws[p].slot] = (int)p;
+    unsigned fill = 0;
     for (unsigned p = 0; p < nw; ++p) {
-        const unsigned i = ws[p].slot;
-        if (!dbg.drawn[i]) continue;
+        if (!dbg.drawn[ws[p].slot] || ws[p].locked) continue;
+        while (fill < 128 && at[fill] >= 0) ++fill;
+        CHECK(fill < 128, "%s: no OAM entry left for slot %u", tag, ws[p].slot);
+        if (fill < 128) at[fill++] = (int)p;
+    }
+    for (unsigned k = 0; k < 128; ++k) {
         const Ent e = ent(oam, rg->obsel, k);
+        if (at[k] < 0) {
+            unsigned rows = 0;
+            for (unsigned L = 0; L < 224; ++L) rows += (unsigned)ent_row(&e, L);
+            CHECK(rows == 0, "%s: unused OAM %u shows on %u rows", tag, k, rows);
+            continue;
+        }
+        const Want *w = &ws[at[k]];
+        const unsigned i = w->slot;
         CHECK(e.b2 == i, "%s: OAM %u is slot %u, want %u", tag, k, e.b2, i);
-        CHECK(e.x == ws[p].x && e.y == ((ws[p].y - 1) & 255) && e.w == ws[p].w && e.h == ws[p].h,
+        CHECK(e.x == w->x && e.y == ((w->y - 1) & 255) && e.w == w->w && e.h == w->h,
               "%s: slot %u placed (%d,%d %ux%u), want (%d,%d %ux%u)", tag, i, e.x, e.y, e.w, e.h,
-              ws[p].x, (ws[p].y - 1) & 255, ws[p].w, ws[p].h);
+              w->x, (w->y - 1) & 255, w->w, w->h);
         CHECK(e.b3 == table[16 * i + 13], "%s: slot %u attributes", tag, i);
-        ++k;
         ++drawn;
     }
     CHECK(res[HX_AE_RES_DRAWN] == drawn, "%s: drawn %u, want %u", tag, res[HX_AE_RES_DRAWN], drawn);
-    for (; k < 128; ++k) {
-        const Ent e = ent(oam, rg->obsel, k);
-        unsigned rows = 0;
-        for (unsigned L = 0; L < 224; ++L) rows += (unsigned)ent_row(&e, L);
-        CHECK(rows == 0, "%s: unused OAM %u shows on %u rows", tag, k, rows);
+    if (direct) {                                       /* nothing is left out, no flag */
+        for (unsigned p = 0; p < nw; ++p)
+            CHECK(dbg.drawn[ws[p].slot], "%s: direct mode left slot %u out", tag, ws[p].slot);
+        CHECK(!(res[HX_AE_RES_STATUS] & HX_AE_ST_PINNED_OVER), "%s: direct mode flagged", tag);
     }
 
     /* line counts from the PPU's view, and the limits */
@@ -222,9 +254,9 @@ static void run_checked(const HxAeRegs *rg, HxAeState *st, const char *tag) {
         }
         CHECK(s == dbg.spr[L] && v == dbg.sliv[L], "%s: row %u counts %u/%u, model %u/%u",
               tag, L, s, v, dbg.spr[L], dbg.sliv[L]);
-        if (s > 32 || v > 34) {
+        if ((s > 32 || v > 34) && !direct) {
             CHECK(res[HX_AE_RES_STATUS] & HX_AE_ST_PINNED_OVER, "%s: row %u over (%u/%u), no flag", tag, L, s, v);
-            for (unsigned q = 0; q < res[HX_AE_RES_DRAWN]; ++q) {   /* only pinned may remain */
+            for (unsigned q = 0; q < 128; ++q) {               /* only pinned may remain */
                 const Ent e = ent(oam, rg->obsel, q);
                 if (ent_row(&e, L))
                     CHECK(pinned_ish(e.b2, &dbg), "%s: row %u over with unpinned slot %u drawn", tag, L, e.b2);
@@ -361,6 +393,90 @@ static void test_fairness(unsigned N) {
         CHECK(abs((int)shown[i] - want_shown) <= 1, "%s: slot %u shown %u of %u, want %d", tag, i, shown[i], F, want_shown);
         CHECK(worst_run[i] <= limit, "%s: slot %u missed %u frames running, limit %u", tag, i, worst_run[i], limit);
     }
+}
+
+/* The sort modes and locked actors. */
+static void test_modes(void) {
+    HxAeRegs rg = { 0, 0, 2u << 5, 0 };                  /* 8x8 / 64x64 */
+    HxAeState st;
+    unsigned shown[16] = {0}, moved = 0, locked_out = 0;
+    uint8_t prev[16];
+
+    /* depth: a locked cursor at the top of the screen (it would sort to the
+       back) keeps OAM 0; a locked slot 5 keeps OAM 5 */
+    hx_ae_reset(&st);
+    scene_reset(0x3000);
+    const uint32_t sml = frame(8, 8, SH_BOX, 0, 0, 0, 0);
+    slot(0, 100, 10, sml, 0x80 | HX_AE_F_LOCKED, 0, 0, 0, 0, 0);
+    for (unsigned i = 1; i < 10; ++i) slot(i, 20 + 24 * (int)i, 80 + 9 * (int)i, sml, 0x81, 0, 0, 0, 0, 0);
+    table[16 * 5 + 7] |= HX_AE_F_LOCKED;
+    run_checked(&rg, &st, "locked depth");
+    CHECK(oam[2] == 0, "locked depth: OAM 0 is slot %u", oam[2]);
+    CHECK(oam[4 * 5 + 2] == 5, "locked depth: OAM 5 is slot %u", oam[4 * 5 + 2]);
+    CHECK(oam[4 * 1 + 2] == 9, "locked depth: OAM 1 is slot %u, want the lowest (9)", oam[4 * 1 + 2]);
+    /* a locked actor that isn't drawn leaves its entry to the others */
+    table[16 * 5 + 7] |= HX_AE_F_HIDDEN;
+    run_checked(&rg, &st, "locked depth, hidden");
+    CHECK(oam[4 * 5 + 2] != 5, "locked depth, hidden: OAM 5 still slot 5");
+
+    /* shuffle: 12 large actors on one row, 4 fit: random leave-out, shown
+       about a third each; the order changes; locked slot 0 stays at OAM 0 */
+    rg.opts = HX_AE_OPT_SHUFFLE;
+    hx_ae_reset(&st);
+    scene_reset(0x3000);
+    const uint32_t big2 = frame(64, 64, SH_SOLID, -32, -64, -32, -64);
+    const uint32_t sml2 = frame(8, 8, SH_BOX, 0, 0, 0, 0);
+    slot(0, 100, 10, sml2, 0x80 | HX_AE_F_LOCKED | HX_AE_F_PINNED, 0, 0, 0, 0, 0);
+    for (unsigned i = 1; i <= 12; ++i)                    /* slots 2-24, gaps between */
+        slot(2 * i, 8 + 16 * (int)i, 150, big2, (uint8_t)(0x81 | (i == 2 ? HX_AE_F_LOCKED : 0)), 0, 0, 0, 1, 0);
+    memset(prev, 0, sizeof prev);
+    const unsigned F = 600;
+    for (unsigned f = 0; f < F; ++f) {
+        run_checked(&rg, &st, "shuffle");
+        unsigned n = 0;
+        for (unsigned i = 1; i <= 12; ++i) if (dbg.drawn[2 * i]) { ++shown[i]; ++n; }
+        CHECK(n == 4, "shuffle: %u drawn, want 4", n);
+        CHECK(oam[2] == 0, "shuffle: OAM 0 is slot %u", oam[2]);
+        if (dbg.drawn[4]) CHECK(oam[4 * 4 + 2] == 4, "shuffle: locked slot 4 at OAM %u", oam[4 * 4 + 2]);
+        else locked_out++;
+        if (memcmp(prev, dbg.order, 13) != 0) ++moved;
+        memcpy(prev, dbg.order, 13);
+    }
+    unsigned dev = 0;
+    for (unsigned i = 1; i <= 12; ++i) {
+        CHECK(shown[i] > F / 3 - 60 && shown[i] < F / 3 + 60, "shuffle: slot %u shown %u of %u", 2 * i, shown[i], F);
+        const unsigned d = (unsigned)abs((int)shown[i] - (int)(F / 3));
+        if (d > dev) dev = d;
+    }
+    /* stamps would rotate exactly (every count within 1); random ones spread */
+    CHECK(dev > 3, "shuffle: shown counts all within %u: a rotation, not random", dev);
+    CHECK(locked_out > 0, "shuffle: the locked slot was never left out");
+    CHECK(moved > F - 10, "shuffle: the order changed in %u of %u frames", moved, F);
+    /* depth on the same scene never changes the order */
+    rg.opts = HX_AE_OPT_DEPTH;
+    moved = 0;
+    for (unsigned f = 0; f < 20; ++f) {
+        run_checked(&rg, &st, "shuffle scene, depth");
+        if (f && memcmp(prev, dbg.order, 13) != 0) ++moved;
+        memcpy(prev, dbg.order, 13);
+    }
+    CHECK(moved == 0, "depth: the order changed");
+
+    /* direct: 40 actors on one row (over), every one at its slot's entry,
+       inactive and off-screen slots hidden at theirs */
+    rg.opts = HX_AE_OPT_DIRECT | HX_AE_OPT_NO_COLLIDE;
+    hx_ae_reset(&st);
+    scene_reset(0x3000);
+    const uint32_t s16 = frame(8, 8, SH_BOX, 0, 0, 0, 0);
+    for (unsigned i = 0; i < 40; ++i) slot(i * 3, (int)i * 6, 100, s16, 0x80 | (i & 3u), 0, 0, 0, i & 1u, 0);
+    slot(7, 300, 100, s16, 0x80, 0, 0, 0, 0, 0);          /* off screen */
+    run_checked(&rg, &st, "direct");
+    for (unsigned i = 0; i < 40; ++i)
+        CHECK(oam[4 * (i * 3) + 2] == i * 3, "direct: OAM %u is slot %u", i * 3, oam[4 * (i * 3) + 2]);
+    CHECK(res[HX_AE_RES_DRAWN] == 40, "direct: drawn %u", res[HX_AE_RES_DRAWN]);
+    rg.opts = 0x18;                                       /* mode 3 is direct too */
+    run_checked(&rg, &st, "direct (3)");
+    CHECK(res[HX_AE_RES_DRAWN] == 40, "direct (3): drawn %u", res[HX_AE_RES_DRAWN]);
 }
 
 static void test_groups_and_pins(void) {
@@ -629,6 +745,7 @@ int main(void) {
     test_camera_and_wrap();
     for (unsigned n = 4; n <= 9; ++n) test_fairness(n);
     test_groups_and_pins();
+    test_modes();
     test_walkers(3u << 5, 0, 100, "walk16/32");
     test_walkers(4u << 5, HX_AE_OPT_ONSCREEN_SLIVERS, 128, "walk16/64 onscreen");
     test_walkers(0u << 5, 0, 128, "walk8/16");

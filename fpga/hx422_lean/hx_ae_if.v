@@ -29,7 +29,8 @@
 //    $3C21  R/W  options: bit 0 count on-screen slivers only, bit 1 collide
 //                on 2x2-pixel cells, bit 2 no collision (rev 0.39: every
 //                collide byte read as 0, so GO only draws; the results
-//                still come, with no contacts)
+//                still come, with no contacts), bits 4-3 the sort mode (rev
+//                0.47: 0 depth, 1 shuffle, 2-3 direct)
 //    $3C22  R/W  OBSEL: the value the game wrote to $2101
 //    $3C24-25  R/W  camera x (signed, low first)
 //    $3C26-27  R/W  camera y

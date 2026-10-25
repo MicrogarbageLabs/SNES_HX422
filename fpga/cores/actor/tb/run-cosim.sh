@@ -11,6 +11,8 @@
 #   chaos    every byte random (10)
 #   collide  the 20 random collision scenes and the overflow pile (11-31)
 #   coarse   the same on 2x2 cells: 15 scenes and the pile (32-47)
+#   modes    the sort modes and locked actors: walkers in depth, shuffle and
+#            direct, and a shuffled crowded row (48-51)
 # A case number runs just that case. "build" only builds the vectors and the
 # sim; "cost" runs the doc's three cost scenes and prints their clock counts.
 #

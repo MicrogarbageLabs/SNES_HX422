@@ -47,7 +47,7 @@ Nothing reads PSRAM, which the SNES is running from, so nothing needs a release:
 | 0–1 | x | world pixels, signed |
 | 2–3 | y | world pixels, signed: **where the actor stands** (its feet). This is the sort key |
 | 4–6 | frame | second-bus address of the current frame descriptor |
-| 7 | flags | bit 7 active; bit 6 hidden (collides, not drawn); bit 5 pinned (never left out); bit 4 screen-fixed (x and y are screen pixels, the camera is ignored: HUD); bits 0–1 draw group |
+| 7 | flags | bit 7 active; bit 6 hidden (collides, not drawn); bit 5 pinned (never left out); bit 4 screen-fixed (x and y are screen pixels, the camera is ignored: HUD); bit 2 locked (rev 0.47: keeps the OAM entry numbered by its slot, see Sort modes); bits 0–1 draw group |
 | 8 | layer | what this actor is (player, enemy, projectile, ...) |
 | 9 | mask | which layers it collides with; 0 for none (HUD) |
 | 10–11 | z | height above the ground: drawn at y − z, still sorted by y |
@@ -80,7 +80,7 @@ PSRAM:
 | `$32:6800-6E87` | R | the results (1,672 bytes) as at the last LATCH RESULTS (also at `$B2`) |
 | `$3C20` | W | command, any bits at once: bit 0 GO (ignored while busy), bit 1 CLEAR (idle only; wins over GO), bit 2 LATCH OAM, bit 3 LATCH RESULTS |
 | `$3C20` | R | status: bit 0 BUSY, bit 1 TAKEN, bit 2 OAM READY, bit 3 RESULTS READY. The two ready bits belong to the last GO: cleared when it's taken, set as each half finishes |
-| `$3C21` | R/W | options: bit 0 count on-screen slivers only; bit 1 collide on 2×2-pixel cells; bit 2 no collision (core rev 0.39: every collide byte read as 0, so GO only draws; the results still come, with no contacts) |
+| `$3C21` | R/W | options: bit 0 count on-screen slivers only; bit 1 collide on 2×2-pixel cells; bit 2 no collision (core rev 0.39: every collide byte read as 0, so GO only draws; the results still come, with no contacts); bits 4–3 the sort mode (rev 0.47: 0 depth, 1 shuffle, 2–3 direct; see Sort modes) |
 | `$3C22` | R/W | OBSEL: the value the game wrote to `$2101`, so the engine knows each size in pixels |
 | `$3C24-$3C27` | R/W | camera x, y (signed, low byte first) |
 | `$3C28-$3C29` | R/W | the leave-out counter CLEAR loads |
@@ -190,6 +190,37 @@ again: 7 actors sharing 4 places split into some shown 2/3 of the time and some 
 camera unless screen-fixed, y − z, plus the sprite offset), bytes 2–3 from the table, and the
 high-table x bit and size bit packed. Unused entries are hidden at a position that can't wrap
 back on screen for the current OBSEL sizes.
+
+### Sort modes and locked actors (core rev 0.47)
+
+John (2026-10-24) wanted 2D games served too, and the developer able to take priority over
+from the engine. Options bits 4–3 pick the mode:
+
+| Mode | Order | Leave-out |
+|---|---|---|
+| **0 depth** | draw group, then lower on screen in front (as above) | least recently left out: exact rotation |
+| **1 shuffle** | draw group, then a fresh pseudorandom order every frame | the candidate with the largest random number: random |
+| **2–3 direct** | none: slot n is OAM entry n | none: an overloaded line loses sprites to the PPU |
+
+**Locked** (byte 7 bit 2) works in every mode: a drawn locked actor takes the OAM entry numbered
+by its slot, and the other drawn actors fill the entries left, in order. Lower entries are in
+front, so a cursor in slot 0, locked, is in front of everything wherever it is. Locked changes
+nothing else: the actor still counts on its lines and can still be left out, which is what pinned
+is for (a cursor wants both). A locked actor that isn't drawn leaves its entry to the others.
+Direct mode is every actor locked, with no sort and no leave-out, so the developer's table order
+is the OAM order and the developer handles priority.
+
+Shuffle is the classic 2D flicker answer with the line budget kept: John chose (2026-10-24) to keep
+the per-line leave-out with a random choice rather than leave it to the PPU. The numbers come from
+a 16-bit xorshift (shifts 7, 9, 8) stepped once per slot, in slot order, on every GO in every mode,
+so the sequence never depends on what's active; reset and CLEAR seed it with $ACE1. The draw sort
+uses each slot's number as its key, and the leave-out takes the candidate with the largest, so the
+one left out and the order shown are both random each frame. Unlike depth mode, shuffle doesn't
+guarantee even shares or bounded runs: over 600 frames of 12 actors for 4 places the model's
+shares spread by more than ±3 frames around 200 (stamps keep every share within 1).
+
+RTL cost: a 128-bit locked vector, the xorshift, one more OAM-build state, and the shuffle's key
+carried through the leave-out scan. Direct mode skips the draw sort and the line walk.
 
 **One SNES rule the sort can't fix:** sprite against sprite is decided by OAM order *before* BG
 priority. An actor drawn in front but with lower priority (walking behind a tree) hides the actor

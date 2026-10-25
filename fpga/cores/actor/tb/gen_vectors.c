@@ -7,7 +7,8 @@
  *  cart). Scenes follow ref/actor_test.c: sorting, the camera and the row
  *  wrap, fair rotation, flicker groups and pins, walkers, random chaos,
  *  random collision scenes (some wrapping the end of the bus), a pile that
- *  overflows the contact list, and the doc's three cost scenes.
+ *  overflows the contact list, the sort modes with locked actors, and the
+ *  doc's three cost scenes.
  *
  *  The bus image is written sparse (only bytes a scene put there); the
  *  bench fills everything else with random bytes, which the engine must
@@ -257,6 +258,8 @@ static void c_pins(void) {
     case_end("pinned overload");
 }
 
+static int walk_lock;                                  /* lock the HUD and every 7th walker */
+
 static void c_walkers(uint8_t obsel, uint8_t opts, unsigned nact, unsigned F, const char *name) {
     HxAeRegs rg = { 0, 0, obsel, opts };
     int px[128], py[128], vx[128], vy[128];
@@ -278,6 +281,7 @@ static void c_walkers(uint8_t obsel, uint8_t opts, unsigned nact, unsigned F, co
             if (py[i] < -60 || py[i] > 360) vy[i] = -vy[i];
             uint8_t flags = (uint8_t)(0x81 | (i % 37 == 0 ? HX_AE_F_PINNED : 0) | (i % 23 == 5 ? HX_AE_F_HIDDEN : 0));
             if (i < 4) flags = 0xB3;
+            if (walk_lock && (i < 4 || i % 7 == 2)) flags |= HX_AE_F_LOCKED;
             const int large = (int)((i + f / 10) & 1u);
             slot(i, i < 4 ? 8 + 16 * (int)i : px[i], i < 4 ? 24 : py[i], fr[i & 3], flags,
                  (uint8_t)(i & 7), 0xFF, (i % 11 == 0) ? (int)(f % 32) : 0, large,
@@ -285,6 +289,7 @@ static void c_walkers(uint8_t obsel, uint8_t opts, unsigned nact, unsigned F, co
         }
         for (unsigned i = nact; i < 128; ++i) table[16 * i + 7] = (uint8_t)(rnd() & 0x7Fu);
         if (f % 13 == 7) table[16 * 10 + 7] = 0;
+        if (opts & HX_AE_OPT_DIRECT) rg.opts = (uint8_t)(opts | ((f & 1u) ? 0x08u : 0u));   /* mode 3 too */
         run_frame(&rg);
     }
     case_end(name);
@@ -402,6 +407,21 @@ static void c_cost_mix(const char *name, unsigned wl, unsigned ws, uint8_t opts)
     printf("         model: %u bytes, %u pair tests, %u clocks\n", c.mask_bytes, c.pair_tests, c.cycles);
 }
 
+/* the shuffle: 12 large actors on one row (4 fit), one of them locked, and
+   a locked, pinned cursor */
+static void c_shuffle_row(unsigned F) {
+    HxAeRegs rg = { 0, 0, 2u << 5, HX_AE_OPT_SHUFFLE };
+    case_begin(0);
+    scene_reset(0x3000);
+    const uint32_t big = frame(64, 64, SH_SOLID, -32, -64, -32, -64);
+    const uint32_t sml = frame(8, 8, SH_BOX, 0, 0, 0, 0);
+    slot(0, 100, 10, sml, 0x80 | HX_AE_F_LOCKED | HX_AE_F_PINNED, 0, 0, 0, 0, 0);
+    for (unsigned i = 1; i <= 12; ++i)
+        slot(2 * i, 8 + 16 * (int)i, 150, big, (uint8_t)(0x81 | (i == 2 ? HX_AE_F_LOCKED : 0)), 0, 0, 0, 1, 0);
+    for (unsigned f = 0; f < F; ++f) run_frame(&rg);
+    case_end("shuffle row");
+}
+
 int main(int argc, char **argv) {
     const int cost = argc > 1 && strcmp(argv[1], "cost") == 0;
     if (cost) dir = "vcost";
@@ -427,6 +447,13 @@ int main(int argc, char **argv) {
         group = "coarse";
         for (unsigned s = 0; s < 15; ++s) c_collide(s == 0 ? 2 : (unsigned)rr(3, 128), regions[s % 5], HX_AE_OPT_COARSE);
         c_overflow(HX_AE_OPT_COARSE);
+        group = "modes";
+        walk_lock = 1;
+        c_walkers(3u << 5, HX_AE_OPT_DEPTH, 100, 24, "walkers depth, locked");
+        c_walkers(3u << 5, HX_AE_OPT_SHUFFLE, 100, 24, "walkers shuffle, locked");
+        c_walkers(4u << 5, HX_AE_OPT_DIRECT, 128, 16, "walkers direct");
+        walk_lock = 0;
+        c_shuffle_row(40);
     } else {
         c_cost("16x16 scattered", 16, 240, 208, 0, 0);
         c_cost("64x64 scattered", 64, 192, 160, 0, 0);
