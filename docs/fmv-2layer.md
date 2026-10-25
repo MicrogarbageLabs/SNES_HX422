@@ -187,6 +187,17 @@ APU.
    - `--height 192` (`-Height 192` in `tools/encode-fmv2l.ps1`); 33.06 dB on Big Buck Bunny against
      33.10 at 200;
    - BG1 palette 0 is never assigned (it already wasn't);
+   - **2026-10-25: colour error weighted 3:6:2** (R:G:B, `--weights`; `1,1,1` is the old
+     encoder byte for byte). With plain RGB, green tiles joined palettes of teal, blue and gray,
+     so grass and bushes came out as colder, darker 8×8 blocks that popped. On 30 s of Big Buck
+     Bunny (from 60 s): tiles 3+ luma darker than their neighbours 3.3 → 0.3 a frame, tiles
+     jumping 3+ on a still source 20 → 9, for −0.36 dB of plain-RGB PSNR (33.44 → 33.08).
+   - **Measured and dropped, 2026-10-25: more gray palettes.** BG3 could take 3 per-tile gray
+     palettes (CGRAM 0–11), at the cost of a per-frame BG3 map that VRAM has no room for. On the
+     same clip: per-tile 33.41–33.43 dB against 33.44, and the best of 8 gray triples chosen per
+     frame only 33.55. The gray layer adds neutral steps, and the 7 main palettes already adapt,
+     so neutral levels have nothing to fix. A tinted BG3 palette (green, warm) is the version
+     that could help green tiles further, if the weighting isn't enough;
    - subtitles: `-Subs file.srt|.ass` renders the text with ffmpeg's libass at 240×192 and crops
      the 168×24 band at x 36, y 160. At 192 with 2 layers the `.fmv3` always carries the 2,016 B
      slot, blank without `-Subs`. Colours 4–15 are one palette fitted to the whole clip, so they

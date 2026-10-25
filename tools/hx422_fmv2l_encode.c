@@ -50,7 +50,7 @@
  *
  *  Build: gcc -std=c11 -Wall -O2 -fopenmp -static tools/hx422_fmv2l_encode.c -o build/hx422_fmv2l_encode.exe
  *  Usage: hx422_fmv2l_encode <in.rgb|-> <out.fmv3> [audio.pcm|none]
- *           [--layers 1|2] [--height 192|200] [--dither N] [--gray a,b,c] [--black N] [--total N] [-n N]
+ *           [--layers 1|2] [--height 192|200] [--dither N] [--gray a,b,c] [--weights r,g,b] [--black N] [--total N] [-n N]
  *           [--subs subs.rgba]
  *         input = raw RGB24 240xH frames; audio = s16le stereo 44.1 kHz.
  *  (tools/encode-fmv2l.ps1 runs the whole thing.)
@@ -97,6 +97,7 @@ typedef struct { int r, g, b; } P5;       /* 0..31  */
 static int g_layers = 2;
 static int g_dither = -1;                 /* -1: 4 for two layers, 18 for one */
 static int g_gray[4] = { 0, 1, 2, 3 };
+static long g_wt[3] = { 3, 6, 2 };         /* --weights r,g,b: cdist's */
 static int g_h = 200, g_ntiles = NTMAX;   /* picture height and its tile count (720 at 192) */
 static int g_subslot;                     /* 2 layers at 192: the file carries the subtitle slot */
 static P5  g_subpal[16];                  /* palette 0 as written: 1-3 grays, 4-15 subtitle colors */
@@ -116,7 +117,18 @@ static int b5(int v8) { return v8 >> 3; }
 static int e8(int v5) { return (v5 << 3) | (v5 >> 2); }     /* = ppu.c at brightness 15 */
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static P5  to5(Col c) { return (P5){ b5(c.r), b5(c.g), b5(c.b) }; }
+/* the picture's color error, weighted the way the eye sees it (--weights,
+ * default 3:6:2). Plain RGB let green tiles join palettes of teal, blue and
+ * gray: grass and bushes came out colder and darker than the tiles round
+ * them and popped (John, 2026-10-25). On 30 s of Big Buck Bunny 3:6:2 cut
+ * tiles 3+ darker than their neighbours from 3.3 to 0.3 a frame and tiles
+ * jumping 3+ in brightness on a still source from 20 to 9, for -0.36 dB of
+ * plain-RGB PSNR. */
 static long cdist(Col a, Col b) {
+    long dr = a.r - b.r, dg = a.g - b.g, db = a.b - b.b;
+    return g_wt[0]*dr*dr + g_wt[1]*dg*dg + g_wt[2]*db*db;
+}
+static long cdist_rgb(Col a, Col b) {                    /* plain: the PSNR, the subtitle colors */
     long dr = a.r - b.r, dg = a.g - b.g, db = a.b - b.b;
     return dr*dr + dg*dg + db*db;
 }
@@ -327,7 +339,7 @@ static void encode_frame(Frame *f) {
             int d = (bayer8[((ty + y) & 7) * 8 + ((tx + x) & 7)] - 32) * dith / 32;
             Col cd = { clampi(c.r + d, 0, 255), clampi(c.g + d, 0, 255), clampi(c.b + d, 0, 255) };
             int bi, bj; best_pair(f, p, cd, &bi, &bj);
-            mse += cdist(disp(f->mainp[p][bi], f->sub[bj]), c);
+            mse += cdist_rgb(disp(f->mainp[p][bi], f->sub[bj]), c);
             int bit = 7 - x;
             f->chr4[t][y*2]      |= ((bi >> 0) & 1) << bit;
             f->chr4[t][y*2 + 1]  |= ((bi >> 1) & 1) << bit;
@@ -374,7 +386,7 @@ static int read_sub(FILE *sf, uint8_t *rgba) {
 static int sub_nearest(Col c) {                          /* palette 0 entry 1..15 */
     long bd = -1; int bk = 1;
     for (int k = 1; k < 16; k++) {
-        P5 p = g_subpal[k]; long d = cdist(c, (Col){ e8(p.r), e8(p.g), e8(p.b) });
+        P5 p = g_subpal[k]; long d = cdist_rgb(c, (Col){ e8(p.r), e8(p.g), e8(p.b) });
         if (bd < 0 || d < bd) { bd = d; bk = k; }
     }
     return bk;
@@ -449,7 +461,7 @@ static double psnr(double mse) { return mse <= 0 ? 99.0 : 10.0 * log10(255.0 * 2
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: hx422_fmv2l_encode <in.rgb|-> <out.fmv3> [audio.pcm|none]\n"
-                        "         [--layers 1|2] [--height 192|200] [--dither N] [--gray a,b,c] [--black N] [--total N] [-n N]\n"
+                        "         [--layers 1|2] [--height 192|200] [--dither N] [--gray a,b,c] [--weights r,g,b] [--black N] [--total N] [-n N]\n"
                         "         [--subs subs.rgba]...  (one per subtitle track, up to 8)\n");
         return 1;
     }
@@ -460,6 +472,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--black") && i + 1 < argc) g_black = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--gray") && i + 1 < argc) {
             if (sscanf(argv[++i], "%d,%d,%d", &g_gray[1], &g_gray[2], &g_gray[3]) != 3) { fprintf(stderr, "--gray wants a,b,c\n"); return 1; }
+        }
+        else if (!strcmp(argv[i], "--weights") && i + 1 < argc) {
+            if (sscanf(argv[++i], "%ld,%ld,%ld", &g_wt[0], &g_wt[1], &g_wt[2]) != 3 || g_wt[0] < 1 || g_wt[1] < 1 || g_wt[2] < 1 ||
+                g_wt[0] > 16 || g_wt[1] > 16 || g_wt[2] > 16) { fprintf(stderr, "--weights wants r,g,b, each 1..16\n"); return 1; }
         }
         else if (!strcmp(argv[i], "--height") && i + 1 < argc) g_h = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--total") && i + 1 < argc) total = atoi(argv[++i]);
@@ -516,6 +532,7 @@ int main(int argc, char **argv) {
     int dith = g_dither >= 0 ? g_dither : (g_layers == 2 ? 4 : 18);
     printf("encoded %d frames -> %s  (%s, dither %d", nf, argv[2], g_layers == 2 ? "2 layers, 7 pal + gray" : "1 layer, 8 pal", dith);
     if (g_layers == 2) printf(", gray %d,%d,%d", g_gray[1], g_gray[2], g_gray[3]);
+    printf(", weights %ld:%ld:%ld", g_wt[0], g_wt[1], g_wt[2]);
     printf(")\n  %u+%u B/frame, %.1f s @ %d fps;  mean PSNR %.2f dB (mean-MSE), worst frame %.2f dB\n",
            (unsigned)ABYTES, video_bytes(), nf / (double)FPS, FPS, nf ? psnr(msesum / nf) : 0.0, nf ? worst : 0.0);
     if (g_subslot && nsf)
