@@ -1067,6 +1067,42 @@ objects emit, so globals started with whatever WRAM held (`$55` after power-on),
 pending, sequence and status among them. crt0 now clears all of `$7E:2000-$FFFF`. A2 still retries
 once and prints the block (rows 10-11) if a first load fails.
 
+## Running M71, the mode 7 unit's floor (lean core rev 0.48+)
+
+**Status: built (2026-10-24), not yet run.**
+
+```
+.\snes\build-rom.ps1 -Project m71_floor
+```
+
+Copy `build\sd\hx422\hx422_m71.sfc` to `/hx422/` with `build\sd\sd2snes\fpga_hx422.bi3` (rev
+0.48). No other files.
+
+A mode 7 field of green squares (32 texels each) with a white cross through the map's middle and a
+red landmark at texels 512-527. The mode 7 unit builds every line's matrix; four HDMA channels feed
+M7A-M7D straight from the unit's window at `$34:6000`, and a fifth turns the floor off above the
+unit's FLOOR LINE, so the sky is the backdrop colour. Each frame: LATCH, the frame's M7X/M7Y/
+M7HOFS/M7VOFS from the image's tail, then the next camera and TABLE + PROJECT.
+
+| Button | Does |
+|---|---|
+| Left / Right | turn |
+| Up / Down | forward / back (2 texels a frame) |
+| L / R | look up / down |
+| X / B | rise / sink |
+| A | POINT_AT: face the landmark (the unit sets yaw and pitch) |
+| Select | back to the start |
+
+What to check:
+
+- the floor looks right: squares stay square as you turn, shrink toward the horizon, and the
+  horizon line (where the floor ends and the sky starts) stays put while you turn at a fixed pitch;
+- the yellow ring (PROJECT of the landmark's centre) sits on the red square however you move. A
+  ring a line or two off the square vertically says the PPU's line counter on screen line 0 isn't
+  1 (`M7_YB` in the model);
+- holding A, the red square stays under the yellow cross at the centre;
+- nothing tears and the floor doesn't jitter frame to frame while standing still.
+
 ## Running A3, the collider (lean core rev 0.39+ since step 2)
 
 **Status: passed on the cart (2026-10-19, rev 0.34): everything collides but the mask-0 ring.**

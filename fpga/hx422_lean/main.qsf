@@ -522,6 +522,8 @@ set_global_assignment -name VERILOG_FILE hx_fstream.v
 set_global_assignment -name VERILOG_FILE hx_actor.v
 set_global_assignment -name VERILOG_FILE hx_ae_sweep.v
 set_global_assignment -name VERILOG_FILE hx_ae_ram.v
+set_global_assignment -name VERILOG_FILE hx_m7_if.v
+set_global_assignment -name VERILOG_FILE hx_m7.v
 # the sweep's pipeline delay lines stay in registers (Quartus would spend 2 M9K on them)
 set_instance_assignment -name AUTO_SHIFT_REGISTER_RECOGNITION OFF -to "hx_ae_if:actor|hx_actor:eng|hx_ae_sweep:u_sweep"
 set_global_assignment -name QIP_FILE pll.qip

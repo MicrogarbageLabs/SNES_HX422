@@ -103,7 +103,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd47;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd48;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -131,6 +131,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd47;   // 0.9 cycle stealing (failed on har
                                             // 0.44 loop end + repeat count (W6, W8); handle records loop; stop by handle ($3C64)
                                             // 0.45 pitch override ($3C65/6, a 2.14 ratio on the record's step)
                                             // 0.46 envelopes: H6 volume ADSR, H7 pitch sweep, by time or the whole effect
+                                            // 0.48 mode 7 math unit (DSP-1 style), a build option (build-fpga -M7): per-line HDMA tables, point-at, project, pick ($3CC0, $34:6000)
                                             // 0.47 actor sort modes: shuffle (2D, random order and leave-outs), direct (slot = OAM entry); locked actors keep their slot's entry
 
 wire CLK2;
@@ -636,6 +637,27 @@ hx_mul mul (
   .dout(mul_dout)
 );
 
+// ---- the mode 7 math unit (rev 0.48): registers $3CC0-$3CDF, table and points
+// at $34:6000 (hx_m7_if.v; the engine is fpga/cores/m7/hx_m7.v). A build
+// option (HX_M7, build-fpga -M7): without it, $3CC0 reads $80, "not built in",
+// and the ~1,150 LE are free. --------------------------------------------------
+wire       M7_HIT;
+wire [7:0] m7_dout;
+
+`ifdef HX_M7
+hx_m7_if m7 (
+  .clk(CLK2),
+  .addr_q(ADDR_q),
+  .wr_end(SNES_WR_end),
+  .din(SNES_DATA),
+  .hit(M7_HIT),
+  .dout(m7_dout)
+);
+`else
+assign M7_HIT  = ~ADDR_q[22] & (ADDR_q[15:0] == 16'h3CC0);
+assign m7_dout = 8'h80;
+`endif
+
 // ---- the serial mixer and the DAC stage (G2) ----------------------------------
 wire       MIX_HIT, MIX_EN, SAMPLE_REQ;
 wire [7:0] mix_dout;
@@ -686,13 +708,14 @@ assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
                                : MIX_HIT ? mix_dout
                                : AE_HIT ? ae_dout
                                : MUL_HIT ? mul_dout
+                               : M7_HIT ? m7_dout
                                : (FS_HIT | FS_REG_HIT) ? fs_dout
                                : (ROM_ADDR0 ? ROM_DATA[7:0] : ROM_DATA[15:8]))
                               : 8'bZ;
 
 // transceiver enable (active low): on for cartridge accesses and our
 // register windows, off otherwise so we never fight WRAM or the PPU
-assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | MV_REG_HIT | SR2_REG_HIT | MIX_HIT | AE_HIT | MUL_HIT | FS_HIT | FS_REG_HIT) & ReadOrWrite_r) ? 1'b0
+assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | MV_REG_HIT | SR2_REG_HIT | MIX_HIT | AE_HIT | MUL_HIT | M7_HIT | FS_HIT | FS_REG_HIT) & ReadOrWrite_r) ? 1'b0
                        : (SNES_ROMSEL | (SNES_READ & SNES_WRITE));
 // direction: 1 = FPGA -> SNES, only while the SNES reads
 assign SNES_DATABUS_DIR = ~SNES_READ;

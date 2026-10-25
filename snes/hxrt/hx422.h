@@ -229,6 +229,68 @@ void hx_ae_oam(u16 on);                /* 1: vblanks upload the engine's OAM; 0:
 #define HX_MULS(a, b)  (HX_MUL_A = (a), HX_MUL_B = (b), HX_MUL_S32)
 #define HX_MUL88(a, b) (HX_MUL_A = (a), HX_MUL_B = (b), HX_MUL_S_88)
 
+/* ---- mode 7 math unit (core rev 0.48, DSP-1 style) ----
+ *  Write the camera, then a command; poll HX_M7_STATUS & HX_M7_BUSY. While
+ *  busy, writes are dropped and reads (but the status) mean nothing. Write
+ *  16-bit registers whole (a 16-bit store; a low byte alone clears the
+ *  high one). Units: positions s12.4 texels (x right, y down the map, z up),
+ *  angles 65536 a turn (yaw 0 faces up the map, clockwise; pitch > 0 looks
+ *  down), focal length in pixels (256 = a 53-degree view), the floor z = 0.
+ *
+ *  TABLE builds the next frame's mode 7 matrix for every line, in the
+ *  latched image's HDMA layout: point four HDMA channels (mode 2) at
+ *  HX_M7_HDMA_A..D in bank HX_M7_BANK once, and each vblank LATCH, then copy
+ *  the tail (HX_M7_TAIL_*) to M7X/M7Y ($211F/$2120) and M7HOFS/M7VOFS
+ *  ($210D/$210E). Lines above HX_M7_TAIL_FLOOR are sky (matrix 0).
+ *  POINT_AT aims the camera at in0-in2; PROJECT turns the point table's
+ *  x, y, z into screen x, y, scale; PICK finds the floor under a pixel.
+ *  Design and precision: docs/mode7-unit.md.
+ */
+#define HX_M7_CMD      (*(volatile u8  *)0x003CC0)  /* W: HX_M7_C_* */
+#define HX_M7_STATUS   (*(volatile u8  *)0x003CC0)  /* R: HX_M7_BUSY, HX_M7_NEWER */
+#define HX_M7_NPTS     (*(volatile u8  *)0x003CC1)  /* PROJECT's points, 0 = 128 */
+#define HX_M7_X        (*(volatile s16 *)0x003CC2)
+#define HX_M7_Y        (*(volatile s16 *)0x003CC4)
+#define HX_M7_Z        (*(volatile s16 *)0x003CC6)
+#define HX_M7_YAW      (*(volatile u16 *)0x003CC8)
+#define HX_M7_PITCH    (*(volatile u16 *)0x003CCA)
+#define HX_M7_FOCAL    (*(volatile u16 *)0x003CCC)  /* 1-1023 */
+#define HX_M7_CY       (*(volatile u8  *)0x003CCE)  /* the screen's centre line */
+#define HX_M7_FAR      (*(volatile u16 *)0x003CD0)  /* texels */
+#define HX_M7_IN0      (*(volatile s16 *)0x003CD2)
+#define HX_M7_IN1      (*(volatile s16 *)0x003CD4)
+#define HX_M7_IN2      (*(volatile s16 *)0x003CD6)
+#define HX_M7_OUT0     (*(volatile s16 *)0x003CD8)
+#define HX_M7_OUT1     (*(volatile s16 *)0x003CDA)
+#define HX_M7_OUTF     (*(volatile u8  *)0x003CDE)  /* PICK: 1 = floor */
+
+#define HX_M7_C_POINT_AT 0x01    /* in0-in2 = target x, y, z: sets yaw, pitch */
+#define HX_M7_C_TABLE    0x02
+#define HX_M7_C_PROJECT  0x04    /* the point table, HX_M7_NPTS points */
+#define HX_M7_C_PICK     0x08    /* in0, in1 = sx, sy (-512..511) -> out0, out1 = x, y */
+#define HX_M7_C_SINCOS   0x10    /* in0 = angle -> out0 = sin, out1 = cos (s2.14) */
+#define HX_M7_C_ATAN2    0x20    /* in0 = y, in1 = x -> out0 = angle, out1 = length */
+#define HX_M7_C_ROTATE   0x40    /* in0, in1 = x, y; in2 = angle -> out0, out1 */
+#define HX_M7_C_LATCH    0x80    /* the newest table becomes the one read (any time) */
+#define HX_M7_BUSY       0x01
+#define HX_M7_NEWER      0x02    /* a table newer than the latched one is ready */
+#define HX_M7_ABSENT     0x80    /* the core was built without the unit (build-fpga -M7 adds it) */
+
+#define HX_M7_BANK     0x34
+#define HX_M7_HDMA_A   0x6000    /* the latched image's four HDMA tables, bank $34 */
+#define HX_M7_HDMA_B   0x6200
+#define HX_M7_HDMA_C   0x6400
+#define HX_M7_HDMA_D   0x6600
+#define HX_M7_TAIL_FLOOR (*(volatile u16 *)0x3467F4)
+#define HX_M7_TAIL_M7X   (*(volatile s16 *)0x3467F6)
+#define HX_M7_TAIL_M7Y   (*(volatile s16 *)0x3467F8)
+#define HX_M7_TAIL_HOFS  (*(volatile s16 *)0x3467FA)
+#define HX_M7_TAIL_VOFS  (*(volatile s16 *)0x3467FC)
+/* point k: x, y, z at +16k (write), sx, sy, scale, flags at +16k+8 (read) */
+#define HX_M7_POINTS   ((volatile u8 *)0x346800)
+#define HX_M7_P_VISIBLE 0x01
+#define HX_M7_P_FRONT   0x02
+
 /* ---- clock, published once a second ---- */
 void hx_time_poll(void);
 

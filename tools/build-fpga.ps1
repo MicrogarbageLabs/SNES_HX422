@@ -20,6 +20,7 @@
 #>
 param(
     [ValidateSet("lean", "ref", "mini")] [string] $Core = "lean",
+    [switch] $M7,                      # lean: build the mode 7 unit in (off by default)
     [string] $QuartusBin = "C:\altera_lite\25.1std\quartus\bin64"
 )
 $ErrorActionPreference = "Stop"
@@ -56,6 +57,13 @@ if ($Core -eq "lean") {
     # the actor engine (T14) lives with its golden model and co-sim in fpga/cores/actor
     $actor = Join-Path $repo "fpga/cores/actor"
     "hx_actor.v", "hx_ae_sweep.v", "hx_ae_ram.v" | ForEach-Object { Copy-Item (Join-Path $actor $_) -Destination $work -Force }
+    # the mode 7 unit (rev 0.48): the engine, its microcode and register-file constants
+    $m7dir = Join-Path $repo "fpga/cores/m7"
+    "hx_m7.v", "m7_ucode.hex", "m7_rf.hex" | ForEach-Object { Copy-Item (Join-Path $m7dir $_) -Destination $work -Force }
+    if ($M7) {
+        Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_M7=<None>"'
+        Step "mode 7 unit: built in"
+    }
 }
 Step "staged $src -> $work"
 
