@@ -16,7 +16,8 @@
 //                     mixer still gets reads in between instead of losing
 //                     the bus for a whole 512-byte block (43 us -- longer than
 //                     two mixer frames).
-//    the mixer        (G2) sample reads.
+//    the mixer        (G2) sample reads, and from rev 0.49 its effects'
+//                     delay-line reads and writes (mx_we).
 //    the mover        (rev 0.38) hx_mover WRITING bytes it read from PSRAM
 //                     (the copier's old slot, revs 0.32-0.36), when nothing
 //                     above wants the bus.
@@ -102,9 +103,12 @@ module hx_sram2 #(
   input      [18:0] mw_addr,
   input       [7:0] mw_data,
 
-  // ---- the mixer: hold req until ack; ack is one clock, with the byte ----
+  // ---- the mixer: hold req until ack; ack is one clock, with the byte. A
+  //      write (rev 0.49) takes its byte at the grant, like the mover's ----
   input             mx_req,
   input      [18:0] mx_addr,
+  input             mx_we,
+  input       [7:0] mx_wdata,
   output reg        mx_ack = 1'b0,
   output reg  [7:0] mx_rdata = 8'd0,
 
@@ -308,8 +312,9 @@ module hx_sram2 #(
         f_rp   <= f_rp + 2'd1;
       end else if (g_mx) begin
         x_who  <= C_MX;
-        x_we   <= 1'b0;
+        x_we   <= mx_we;
         x_addr <= mx_addr;
+        x_data <= mx_wdata;
       end else if (g_mv) begin
         x_who  <= C_MV;
         x_we   <= 1'b1;

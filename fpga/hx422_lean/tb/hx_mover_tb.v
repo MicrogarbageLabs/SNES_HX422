@@ -49,7 +49,7 @@ module hx_mover_tb;
     .reg_hit(), .dout(),
     .sd_active(1'b0), .sd_addr(19'd0), .sd_data(8'd0), .sd_we_n(1'b1),
     .mw_we(1'b0), .mw_addr(19'd0), .mw_data(8'd0),
-    .mx_req(mx_req), .mx_addr(mx_addr), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
+    .mx_req(mx_req), .mx_addr(mx_addr), .mx_we(1'b0), .mx_wdata(8'd0), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
     .mv_req(b2_req), .mv_addr(b2_addr), .mv_data(b2_data), .mv_ack(b2_ack),
     .fs_req(1'b0), .fs_addr(19'd0), .fs_ack(), .fs_rdata(),
     .ae_req(1'b0), .ae_addr(19'd0), .ae_ack(), .ae_rdata(),

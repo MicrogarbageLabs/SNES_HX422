@@ -130,6 +130,7 @@ static u16 start(const hx_sfx *s, u32 loop, u32 loop_from, u16 vol, s16 pan) {
     hx_vw(v, 4, hx_gains(vol, pan));
     hx_vw(v, 5, s->block_align);
     hx_vw(v, 6, 0UL);                   /* loop to the end, until stopped (a handle's play may have left repeats) */
+    hx_vw(v, 7, 0UL);                   /* dry (a handle's play may have left sends; hx_voice_send after) */
     hx_keyon((u16)(1u << v));
     return v;
 }
@@ -225,6 +226,7 @@ u16 hx_audio_init(void) {
     hx_sfx_next = 0;
     hx_keyoff(0xFFFF);
     hx_master(256);
+    hx_fx_reset();
     HX_MX_CTRL = 1;
     return HX_OK;
 }

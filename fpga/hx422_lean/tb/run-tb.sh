@@ -21,6 +21,7 @@ file_for() {
     ae2)    echo "hx_sram2.v" ;;   # the arbiter, under the actor engine's bench
     fs2)    echo "hx_sram2.v" ;;   # the arbiter, under the stream port's bench
     mv2)    echo "hx_sram2.v" ;;   # the arbiter, under the mover's bench
+    mx2)    echo "hx_sram2.v" ;;   # the arbiter, under the mixer's effects (rev 0.49)
     *)   echo "hx_$1.v" ;;
   esac
 }
@@ -30,6 +31,7 @@ tb_for() {
     ae2)    echo "hx_ae_if_tb.v" ;;
     fs2)    echo "hx_fstream_tb.v" ;;
     mv2)    echo "hx_mover_tb.v" ;;
+    fx|mx2) echo "hx_mix_tb.v" ;;
     *)      echo "hx_$1_tb.v" ;;
   esac
 }
@@ -39,7 +41,7 @@ srcs_for() {
     sram2)     echo "../hx_sram2.v sram_model.v" ;;
     fstream|fs2) echo "../hx_fstream.v ../hx_sram2.v sram_model.v" ;;
     mover|mv2) echo "../hx_mover.v ../hx_sram2.v sram_model.v" ;;
-    mix)       echo "../hx_mix.v ../hx_sram2.v sram_model.v" ;;
+    mix|fx|mx2) echo "../hx_mix.v ../hx_fx.v ../hx_sram2.v sram_model.v" ;;
     mcu)       echo "../mcu_cmd.v ../clk_test.v" ;;
     ae_if|ae2) echo "../hx_ae_if.v $ACTOR/hx_actor.v $ACTOR/hx_ae_sweep.v $ACTOR/hx_ae_ram.v ../hx_sram2.v sram_model.v" ;;
     *)         echo "../hx_$1.v" ;;
@@ -54,6 +56,7 @@ rm -f ../hx_mix_rom.hex.chk
 ./mix_ref exp ../hx_mix_exp.hex.chk
 diff -q --strip-trailing-cr ../hx_mix_exp.hex ../hx_mix_exp.hex.chk > /dev/null || { echo "TB FAIL: hx_mix_exp.hex is stale -- run: mix_ref exp ../hx_mix_exp.hex"; exit 1; }
 rm -f ../hx_mix_exp.hex.chk
+python ../fxasm.py --check || { echo "TB FAIL: hx_fx_ucode.hex is stale -- run: python fxasm.py"; exit 1; }
 mkdir -p mix_s1 mix_s2
 ./mix_ref scene 1 mix_s1
 ./mix_ref scene 2 mix_s2
@@ -65,6 +68,10 @@ mkdir -p mix_s6
 ./mix_ref scene 6 mix_s6
 mkdir -p mix_s7
 ./mix_ref scene 7 mix_s7
+mkdir -p mix_s8
+./mix_ref scene 8 mix_s8
+mkdir -p mix_s10
+./mix_ref scene 10 mix_s10
 
 for m in sys sram2 mix dac mcu mul fstream mover; do
   iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
@@ -81,6 +88,12 @@ vvp -n hx_mix_sim +dir=mix_s6 +frames=1400 | grep -E "^(PASS|FAIL)"
 vvp -n hx_mix_sim +dir=mix_s6 +frames=1400 | grep -q "^PASS" || { echo "TB FAIL: hx_mix scene 6"; exit 1; }
 vvp -n hx_mix_sim +dir=mix_s7 +frames=3000 | grep -E "^(PASS|FAIL)"
 vvp -n hx_mix_sim +dir=mix_s7 +frames=3000 | grep -q "^PASS" || { echo "TB FAIL: hx_mix scene 7"; exit 1; }
+vvp -n hx_mix_sim +dir=mix_s8 +frames=1900 > mix_s8/run.txt
+grep -E "^(PASS|FAIL)" mix_s8/run.txt
+grep -q "^PASS" mix_s8/run.txt || { echo "TB FAIL: hx_mix scene 8 (effects)"; exit 1; }
+vvp -n hx_mix_sim +dir=mix_s10 +frames=19000 > mix_s10/run.txt
+grep -E "^(PASS|FAIL)" mix_s10/run.txt
+grep -q "^PASS" mix_s10/run.txt || { echo "TB FAIL: hx_mix scene 10 (the reverb's fill)"; exit 1; }
 
 # T14: the actor engine on the SNES bus, replaying the engine's co-sim
 # vectors (sort, pins, chaos with bus wraps, dense collisions, the pile)
@@ -182,7 +195,7 @@ mutant mix "a voice ends three frames early"            "s#({1'b0, len} + 20'd3)
 mutant mix "interpolation sum carries over between voices" "s#T_ACC0: acc  <= mp\[31:0\];#T_ACC0: acc  <= acc + mp[31:0];#"
 mutant mix "16-bit sample bytes swapped"                "s#p3 <= {mx_rdata, lo};#p3 <= {lo, mx_rdata};#"
 mutant mix "phase carry dropped"                        "s#n    <= t_sum\[2:0\] + {2'd0, frac_sum\[16\]};#n    <= t_sum[2:0];#"
-mutant mix "mix not cleared between passes"             "s#if (st == S_IDLE \&\& tick) begin mixl <= 24'sd0; mixr <= 24'sd0; end##"
+mutant mix "mix not cleared between passes"             "s#mixl <= 24'sd0; mixr <= 24'sd0;##"
 
 # G2: the lean DAC stage
 mutant dac "the first quarter step is a half"            "s#2'd1:    quarter = d >>> 2;#2'd1:    quarter = d >>> 1;#"
@@ -293,6 +306,41 @@ mutant mix "the step's shift taken at its issue"         "s#<< ei_e;#<< ei_r[6:3
 # runs: the scenes never read the mask back, and writes are never closer
 # than the machine's ~16 clocks (nor are a real 65816's). Nor the handle a
 # voice started with (+F): the bench never reads it.
+MARGS=""
+
+# rev 0.49: the effects, against scene 8 (every path: restarts, the fills,
+# ping-pong, freezes, negative feedback, a ringing FIR, saturation, both off)
+MARGS="+dir=mix_s8 +frames=1900 +stopfail"
+mutant fx  "the history pointer never steps"             "s#hp <= hp - 3'd1;##"
+mutant fx  "the echo's fill never ends (reads stay muted)" "s#epos <= 16'd0; efull <= 1'b1;#epos <= 16'd0;#"
+mutant fx  "the echo reads stale bytes before its fill"  "s#elive = e_known | efull,#elive = 1'b1,#"
+mutant fx  "the reverb reads stale bytes before its fill" "s#rlive = r_known | rfull;#rlive = 1'b1;#"
+mutant fx  "ping-pong ignored"                           "s#{2'd0, mP \& e_pp}#3'd0#"
+mutant fx  "the right tank shares the left's combs"      "s#fa\[3\] | (mT \& tk)#fa[3]#"
+mutant fx  "the right tank's lines at the left's offsets" "s#(tk ? off1 : off0)#off0#"
+mutant fx  "the tank pointer counts up"                  "s#rp0 <= rp0 - 13'd1;#rp0 <= rp0 + 13'd1;#"
+mutant fx  "negate ignored"                              "s#p1_ng ? -\$signed(ob) : \$signed(ob)#\$signed(ob)#"
+mutant fx  "the FIR's byte 1 read as byte 0"             "s#2'd1: c_by = c_lo\[15:8\];#2'd1: c_by = c_lo[7:0];#"
+mutant fx  "results not saturated"                       "s#(r21 > 21'sd32767) ? 16'sh7FFF : (r21 < -21'sd32768) ? 16'sh8000 : r21\[15:0\]#r21[15:0]#"
+mutant fx  "the sends not saturated"                     "s#(xin > 24'sd32767) ? 16'sh7FFF : (xin < -24'sd32768) ? 16'sh8000 : xin\[15:0\]#xin[15:0]#"
+mutant fx  "a write's byte taken before the data RAM has it" "s#q_req  <= need \& ~adv \& ~(is_w \& first);#q_req  <= need \& ~adv;#"
+mutant fx  "the second byte at the first's address"       "s#{e_slot, I\[0\], mbn}#{e_slot, I[0], mb}#"
+mutant fx  "an echo restart keeps the history"           "s#efull <= 1'b0; erst <= 1'b1;#efull <= 1'b0;#"
+mutant fx  "a reverb restart keeps the state"            "s#rfull <= 1'b0; rrst <= 1'b1;#rfull <= 1'b0;#"
+mutant fx  "the wet mix at the echo's shift"             "s#p3_x\[1\] ? acc\[31:12\] : acc\[34:15\]#acc[34:15]#"
+mutant fx  "write-enable ignored (no freeze)"            "s#((op == O_SWRE) \& e_wen)#(op == O_SWRE)#"
+mutant mix "the reverb's send is the echo's"             "s#opb = {10'd0, snd\[7:4\], snd\[7:4\]}; tag_i = T_RV; end#opb = {10'd0, snd[3:0], snd[3:0]}; tag_i = T_RV; end#"
+mutant mix "the reverb send at the echo's shift"         "s#T_RV:   s_rv <= s_rv + mp\[32:9\];#T_RV:   s_rv <= s_rv + mp[31:8];#"
+mutant mix "a voice's sends never read"                  "s#S_IP1: begin snd <= qb\[7:0\]; st <= S_IP2; end#S_IP1: begin snd <= 8'h00; st <= S_IP2; end#"
+mutant mix "a play's sends not written"                  "s#4'd7: tg_wd = {24'd0, u_snd ? u_sndv : h2\[7:0\]};#4'd7: tg_wd = 32'd0;#"
+mutant mix "the send override ignored"                   "s#u_snd ? u_sndv : h2\[7:0\]#h2[7:0]#"
+mutant mix "the sends not cleared between passes"        "s#s_el <= 24'sd0; s_er <= 24'sd0; s_rv <= 24'sd0;##"
+mutant mx2 "a mixer write goes out as a read"            "s#x_we   <= mx_we;#x_we   <= 1'b0;#"
+mutant mx2 "a mixer write's byte not taken"              "s#x_data <= mx_wdata;##"
+# scene 10: the reverb's fill and its feedback, which scene 8 ends before
+MARGS="+dir=mix_s10 +frames=19000 +stopfail"
+mutant fx  "the reverb's fill ends a tank turn early"    "s#(rp1 == 13'd1)#(rp1 == 13'd2)#"
+mutant fx  "damping's bit 31 kept"                       "s#(pn == 4'd7) ? {3'd0, pv\[30:16\]} :#(pn == 4'd7) ? {{2{pv[31]}}, pv[31:16]} :#"
 MARGS=""
 
 # G3: the ARM's side of the lanes, the SPI commands in mcu_cmd.v

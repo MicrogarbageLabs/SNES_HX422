@@ -463,6 +463,26 @@ whole effect, repeats included; 32 words a voice, an engine after each pass upda
 under 4.0; `HX_SFX_PITCH`). **Rev 0.44:** a plain voice's loop end and repeat count (W6; the repeats left in W8), loops in the
 handle records, and stop by handle (`$3C64`). Cart test SF1 in `bringup.md`.
 
+**Rev 0.49** (2026-10-25): **the echo and the reverb** (`hx_fx.v`, page `$3CE0`; spec and
+golden in `ref/mix_ref.c`, P0-P9). One of each for the whole mix, after the voices; each voice
+sends 0-15 to each (W7, or a handle's H2, or the one-play override `$3CE5`).
+- **Echo:** the SNES DSP's: a stereo delay line on the second bus (4 bytes a frame, up to 65,535
+  frames, 1.4 s), an 8-tap FIR on what comes back, Q15 feedback, ping-pong and freeze.
+- **Reverb:** Freeverb, 8 damped combs and 4 allpasses a side, the two sides alternating passes,
+  in 32 KB of the second bus.
+- Both read as silence until the engine has written the line once, so old SRAM is never heard
+  (`HX_FX_CLEAR` skips the wait for a region the game zeroed).
+- **The engine** is microcode (`fxasm.py` -> `hx_fx_ucode.hex`, 219 of 256 words) on its own
+  18x18 MAC, 4-stage pipeline, a 256x18 data RAM and a 16x36 coefficient RAM. The mixer's
+  multiplier only gains the send products. Its bus request, address and data leave from
+  registers: the combinational path from the microcode ROM to the arbiter missed 96 MHz by 0.6 ns.
+- **Cost:** core 14,226 LE (+731 over rev 0.48 with the mode 7 unit off), 300,784 memory bits, 18
+  multiplier elements, slack +0.113 ns. The longest pass in scene 8 is 1,015 of 2,048 clocks, 653
+  of them the effects (21 with both off); 56 bytes of second-bus traffic a pass with both on.
+- **Tests:** scene 8 (every parameter, restarts, freeze, the fills, over random SRAM) and scene 10
+  (19,000 passes: the reverb's fill without known clear, and its comb feedback), with the effects'
+  mutants. Cart test FX1 in `bringup.md`.
+
 ## Gates
 
 Each gate closes with a test ROM, or with co-sim plus mutants, as T0–T9 did.

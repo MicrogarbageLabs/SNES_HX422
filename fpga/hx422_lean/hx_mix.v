@@ -79,11 +79,20 @@
 //  (Revs 0.40-0.42 also played sounds from PSRAM through a feeder; removed:
 //  the sounds live in the cart SRAM, restored from PSRAM after an FMV.)
 //
+//  Effects (rev 0.49): an echo and a reverb, one each for the whole mix
+//  (hx_fx.v, a microcoded engine that runs after the envelope group). W7 is a
+//  voice's sends: [3:0] echo, [7:4] reverb. Four more products per voice, in
+//  the store steps, sum them; a play writes W7 from H2[7:0], or from the send
+//  override $3CE5 (used once, like the others). $3CE0-$3CE4 are the effects'
+//  parameter page (hx_fx.v); the engine reads and writes its delay lines
+//  through this module's second-bus port, which can write from this rev.
+//
 //  Public domain (CC0). No warranty.
 // ============================================================
 module hx_mix #(
   parameter ROM_FILE = "hx_mix_rom.hex",
-  parameter EXP_FILE = "hx_mix_exp.hex"
+  parameter EXP_FILE = "hx_mix_exp.hex",
+  parameter FX_FILE  = "hx_fx_ucode.hex"
 ) (
   input             clk,
 
@@ -101,8 +110,10 @@ module hx_mix #(
   output reg signed [15:0] out_r = 16'sd0,
 
   // ---- the second bus ----
-  output reg        mx_req = 1'b0,
-  output reg [18:0] mx_addr = 19'd0,
+  output            mx_req,
+  output     [18:0] mx_addr,
+  output            mx_we,         // rev 0.49: the effects write their delay lines
+  output      [7:0] mx_wdata,
   input             mx_ack,
   input       [7:0] mx_rdata,
 
@@ -117,10 +128,21 @@ module hx_mix #(
   wire   pg_m    = (addr_q[15:4] == 12'h3C9);      // $3C9x: the mixer
   wire   pg_s    = (addr_q[15:4] == 12'h3CA);      // $3CAx: the stream lanes
   wire   pg_t    = (addr_q[15:4] == 12'h3C6);      // $3C6x: the handles (rev 0.41)
-  assign reg_hit = ~addr_q[22] & (pg_m | pg_s | pg_t);
+  wire   pg_f    = (addr_q[15:4] == 12'h3CE);      // $3CEx: the effects (rev 0.49)
+  assign reg_hit = ~addr_q[22] & (pg_m | pg_s | pg_t | pg_f);
   wire   reg_wr  = wr_end & reg_hit & pg_m;
   wire   str_wr  = wr_end & reg_hit & pg_s;
   wire   tg_wr   = wr_end & reg_hit & pg_t;
+  wire   fx_wr   = wr_end & reg_hit & pg_f;
+
+  // the mixer's own fetches, and the effects' when they run (never both)
+  reg        mr_req = 1'b0;
+  reg [18:0] mr_addr = 19'd0;
+  wire       fx_req, fx_we;
+  wire [18:0] fx_addr;
+  assign mx_req   = mr_req | fx_req;
+  assign mx_addr  = fx_req ? fx_addr : mr_addr;
+  assign mx_we    = fx_req & fx_we;
 
   // ---- voice RAM: port A the 65816, port B the sequencer -------------------
   reg [31:0] vram [0:511];                // 32 words a voice (rev 0.46); the 65816 sees 0-15
@@ -180,13 +202,14 @@ module hx_mix #(
   assign mix_en = r_en;
 
   // ---- the multiplier and its tag pipeline --------------------------------
-  localparam T_NONE = 3'd0, T_ACC0 = 3'd1, T_ACC = 3'd2, T_ML = 3'd3,
-             T_MR = 3'd4, T_OL = 3'd5, T_OR = 3'd6;
+  localparam T_NONE = 4'd0, T_ACC0 = 4'd1, T_ACC = 4'd2, T_ML = 4'd3,
+             T_MR = 4'd4, T_OL = 4'd5, T_OR = 4'd6,
+             T_EL = 4'd7, T_ER = 4'd8, T_RV = 4'd9;       // the sends (rev 0.49)
   reg signed [17:0] opa, opb;           // set by the sequencer for an issue
-  reg         [2:0] tag_i;
+  reg         [3:0] tag_i;
   reg signed [17:0] ma, mb;
   reg signed [35:0] mp;
-  reg         [2:0] tag1 = T_NONE, tag2 = T_NONE;
+  reg         [3:0] tag1 = T_NONE, tag2 = T_NONE;
   always @(posedge clk) begin
     ma <= opa; mb <= opb; tag1 <= tag_i;
     mp <= ma * mb;     tag2 <= tag1;
@@ -194,6 +217,9 @@ module hx_mix #(
 
   reg signed [31:0] acc;
   reg signed [23:0] mixl, mixr;
+  reg signed [23:0] s_el, s_er, s_rv;   // the sends (rev 0.49)
+  reg signed [17:0] cl_q, cr_q;         // the voice's dry contributions, for them
+  reg         [7:0] snd;                // its W7
   wire signed [17:0] vsamp = acc[31:14];
 
   function signed [17:0] sat18(input signed [23:0] x);
@@ -336,7 +362,8 @@ module hx_mix #(
              S_EP3 = 6'd54, S_EP4 = 6'd55, S_EP5 = 6'd56, S_EP6 = 6'd57,
              S_EP7 = 6'd58, S_EP8 = 6'd59, S_ES = 6'd60,  S_EN = 6'd61,
              S_EJ1 = 6'd62, S_EJ2 = 6'd63;
-  reg  [5:0] st = S_IDLE;
+  localparam S_FX0 = 7'd64, S_FX1 = 7'd65;          // the effects (rev 0.49)
+  reg  [6:0] st = S_IDLE;
   reg  [8:0] master = 9'd0;
 
   // which voice word the load sequence asks for at step k
@@ -442,6 +469,13 @@ module hx_mix #(
       end
       S_ST: begin
         we_b = 1'b1;
+        case (k[2:0])                       // the sends' products, under the stores
+          3'd2: begin opa = cl_q; opb = {10'd0, snd[3:0], snd[3:0]}; tag_i = T_EL; end
+          3'd3: begin opa = cr_q; opb = {10'd0, snd[3:0], snd[3:0]}; tag_i = T_ER; end
+          3'd4: begin opa = cl_q; opb = {10'd0, snd[7:4], snd[7:4]}; tag_i = T_RV; end
+          3'd5: begin opa = cr_q; opb = {10'd0, snd[7:4], snd[7:4]}; tag_i = T_RV; end
+          default: ;
+        endcase
         case (k[2:0])
           3'd0: begin ab = {v, 5'd8};  wd_b = {rcnt, 7'd0, ph, frac}; end
           3'd1: begin ab = {v, 5'd9};  wd_b = {12'd0, nf}; end
@@ -453,6 +487,7 @@ module hx_mix #(
           default: begin ab = {v, 5'd15}; wd_b = {spos, sblk}; end
         endcase
       end
+      S_IP0: ab = {v, 5'd7};                // the sends, for the store steps
       S_IP1: begin opa = p0; opb = $signed(rq[15:0]);  tag_i = T_ACC0; end
       S_IP2: begin opa = p1; opb = $signed(rq[31:16]); tag_i = T_ACC;  ra = 8'd0 - frac[15:8]; end
       S_IP3: begin opa = p2; opb = tz ? 18'sd0 : $signed(rq[31:16]); tag_i = T_ACC; ra = 8'd0 - frac[15:8]; end
@@ -466,18 +501,41 @@ module hx_mix #(
   end
 
   // ---- products land where their tag says ----------------------------------
+  wire        fx_add, fx_side;
+  wire signed [19:0] fx_d;
+  wire        fx_l = fx_add & ~fx_side, fx_r = fx_add & fx_side;
+  wire signed [23:0] add_l = fx_l ? {{4{fx_d[19]}}, fx_d} : mp[31:8];   // one adder a side
+  wire signed [23:0] add_r = fx_r ? {{4{fx_d[19]}}, fx_d} : mp[31:8];
   always @(posedge clk) begin
     case (tag2)
       T_ACC0: acc  <= mp[31:0];
       T_ACC:  acc  <= acc + mp[31:0];
-      T_ML:   mixl <= mixl + mp[31:8];
-      T_MR:   mixr <= mixr + mp[31:8];
       T_OL:   out_l <= sat16(mp[35:8]);
       T_OR:   out_r <= sat16(mp[35:8]);
+      T_EL:   s_el <= s_el + mp[31:8];
+      T_ER:   s_er <= s_er + mp[31:8];
+      T_RV:   s_rv <= s_rv + mp[32:9];
       default: ;
     endcase
-    if (st == S_IDLE && tick) begin mixl <= 24'sd0; mixr <= 24'sd0; end
+    if (tag2 == T_ML) cl_q <= mp[25:8];
+    if (tag2 == T_MR) cr_q <= mp[25:8];
+    if (tag2 == T_ML || fx_l) mixl <= mixl + add_l;
+    if (tag2 == T_MR || fx_r) mixr <= mixr + add_r;
+    if (st == S_IDLE && tick) begin
+      mixl <= 24'sd0; mixr <= 24'sd0;
+      s_el <= 24'sd0; s_er <= 24'sd0; s_rv <= 24'sd0;
+    end
   end
+
+  wire fx_done;
+  hx_fx #(.UC_FILE(FX_FILE)) fx (
+    .clk(clk), .pg_we(fx_wr & (addr_q[3:0] <= 4'h4)),
+    .pg_a(addr_q[2:0]), .din(din),
+    .start(st == S_FX0), .done(fx_done),
+    .e_l(s_el), .e_r(s_er), .e_rv(s_rv),
+    .add_v(fx_add), .add_side(fx_side), .add_d(fx_d),
+    .m_req(fx_req), .m_addr(fx_addr), .m_we(fx_we), .m_wdata(mx_wdata),
+    .m_ack(mx_ack), .m_rdata(mx_rdata));
 
   // ---- the sequencer ------------------------------------------------------
   always @(posedge clk) begin
@@ -592,8 +650,8 @@ module hx_mix #(
             else      begin if (und0 != 8'hFF) und0 <= und0 + 8'd1; end
             st <= S_FSH;
           end else begin
-            mx_addr <= ring_addr;
-            mx_req  <= 1'b1;
+            mr_addr <= ring_addr;
+            mr_req  <= 1'b1;
             st      <= S_FLO;
           end
         end else if (~stream & past_end) begin
@@ -603,10 +661,10 @@ module hx_mix #(
           if (adpcm & loop & (nf == {1'b0, lstart})) begin   // remember the loop start
             spred <= pred; sidx <= aidx; spos <= apos; sblk <= ablk;
           end
-          mx_addr <= ~adpcm ? fetch_addr
+          mr_addr <= ~adpcm ? fetch_addr
                    : a_hdr  ? ablk
                    : ablk + 19'd4 + {7'd0, a_j[12:1]};
-          mx_req  <= 1'b1;
+          mr_req  <= 1'b1;
           st      <= S_FLO;
         end
       end
@@ -614,14 +672,14 @@ module hx_mix #(
       S_FLO: if (mx_ack) begin
         if (two_b) begin
           lo      <= mx_rdata;
-          mx_addr <= mx_addr + 19'd1;
+          mr_addr <= mr_addr + 19'd1;
           st      <= S_FHI;
         end else if (adpcm) begin           // a byte of nibbles, low one first
-          mx_req <= 1'b0;
+          mr_req <= 1'b0;
           nib    <= a_j[0] ? mx_rdata[7:4] : mx_rdata[3:0];
           st     <= S_AD;
         end else begin                      // 8-bit: unsigned, as WAV stores it
-          mx_req <= 1'b0;
+          mr_req <= 1'b0;
           p0 <= p1; p1 <= p2; p2 <= p3; p3 <= {mx_rdata ^ 8'h80, 8'd0};
           st <= S_FSH;
         end
@@ -630,17 +688,17 @@ module hx_mix #(
       S_FHI: if (mx_ack) begin
         if (adpcm) begin                    // a block header: predictor, then index
           pred    <= {mx_rdata, lo};
-          mx_addr <= mx_addr + 19'd1;
+          mr_addr <= mr_addr + 19'd1;
           st      <= S_FIX;
         end else begin
-          mx_req <= 1'b0;
+          mr_req <= 1'b0;
           p0 <= p1; p1 <= p2; p2 <= p3; p3 <= {mx_rdata, lo};
           st <= S_FSH;
         end
       end
 
       S_FIX: if (mx_ack) begin              // the header's step index, clamped
-        mx_req <= 1'b0;
+        mr_req <= 1'b0;
         aidx   <= (mx_rdata > 8'd88) ? 7'd88 : mx_rdata[6:0];
         p0 <= p1; p1 <= p2; p2 <= p3; p3 <= pred;
         apos <= a_wrap ? 13'd0 : apos_inc;
@@ -680,7 +738,7 @@ module hx_mix #(
 
       // table at t, then its mirror; four products issued back to back
       S_IP0: st <= S_IP1;
-      S_IP1: st <= S_IP2;
+      S_IP1: begin snd <= qb[7:0]; st <= S_IP2; end
       S_IP2: st <= S_IP3;
       S_IP3: st <= S_IP4;
       S_IP4: st <= S_W1;
@@ -844,8 +902,12 @@ module hx_mix #(
       end
       S_EN: begin
         ej <= ej + 2'd1;
-        st <= (ej == 2'd3) ? S_M0 : S_E0;
+        st <= (ej == 2'd3) ? S_FX0 : S_E0;
       end
+
+      // the effects (rev 0.49): they add their outputs into mixl / mixr
+      S_FX0: st <= S_FX1;
+      S_FX1: if (fx_done) st <= S_M0;
 
       // master: step toward the target, let the last gains land, then scale
       S_M0: begin
@@ -884,6 +946,8 @@ module hx_mix #(
   reg        volo_on = 1'b0, pano_on = 1'b0;
   reg [15:0] pito = 16'd0;                 // the pitch override, 2.14 (rev 0.45)
   reg        pito_on = 1'b0;
+  reg  [7:0] sndo = 8'd0;                  // the send override (rev 0.49)
+  reg        sndo_on = 1'b0;
   reg  [7:0] dropped = 8'd0, tg_last = 8'hFF;
   (* ramstyle = "logic" *) reg [7:0] vh [0:15];   // 16 bytes: registers, not an M9K
   reg  [3:0] vh_sel = 4'd0;
@@ -900,10 +964,11 @@ module hx_mix #(
   reg  [7:0] th_p;                         // the handle being played
   reg  [3:0] tk;
   reg [31:0] h0, h1, h2, h3, h4, h5, h6, h7;
-  reg        u_vol, u_pan, u_pit;          // this play's overrides
+  reg        u_vol, u_pan, u_pit, u_snd;   // this play's overrides
   reg  [8:0] u_volv;
   reg  [7:0] u_panv;
   reg [15:0] u_pitv;
+  reg  [7:0] u_sndv;
   reg [17:0] t_step;                       // the step, the override's ratio on it
   reg  [3:0] tv;
   reg  [8:0] g_l, g_r;
@@ -933,11 +998,12 @@ module hx_mix #(
       4'd4: tg_wd = t_w4;
       4'd5: tg_wd = {19'd0, h1[31:19]};
       4'd6: tg_wd = {h4[31:24], 5'd0, h5[18:0]};   // repeats, the loop end
+      4'd7: tg_wd = {24'd0, u_snd ? u_sndv : h2[7:0]};   // the sends (rev 0.49)
       4'd8: tg_wd = h6;                    // W16, W17: the envelopes (rev 0.46)
       4'd9: tg_wd = h7;
       4'd13: tg_wd = t_w3;                 // W21: the step the pass takes
       4'd14: tg_wd = (h6[31:30] != 2'd0) ? 32'd0 : t_w4;   // W22: its gains
-      default: tg_wd = 32'd0;              // W7, W18-W20 (the state), W23
+      default: tg_wd = 32'd0;              // W18-W20 (the state), W23
     endcase
     tg_va = {tv, tk[3], 1'b0, tk[2:0]};
     tg_we = (tst == T_WR);
@@ -960,6 +1026,7 @@ module hx_mix #(
       if (tg_wr && addr_q[3:0] == 4'h4) r = r | (t_match & venv);
       relq <= r;
     end
+    if (fx_wr && addr_q[3:0] == 4'h5) begin sndo <= din; sndo_on <= 1'b1; end
     if (tg_wr) begin
       case (addr_q[3:0])
         4'h0: if (tst != T_IDLE && dropped != 8'hFF) dropped <= dropped + 8'd1;   // busy: lost
@@ -986,7 +1053,8 @@ module hx_mix #(
         th_p <= din;
         u_vol <= volo_on; u_volv <= volo; u_pan <= pano_on; u_panv <= pano;
         u_pit <= pito_on; u_pitv <= pito;
-        volo_on <= 1'b0; pano_on <= 1'b0; pito_on <= 1'b0;
+        u_snd <= sndo_on; u_sndv <= sndo;
+        volo_on <= 1'b0; pano_on <= 1'b0; pito_on <= 1'b0; sndo_on <= 1'b0;
         tk  <= 4'd0;
         tst <= T_RD;
       end

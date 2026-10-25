@@ -82,7 +82,7 @@
  *  number. Record words:
  *    H0  base[18:0]; bit 24 16-bit; bit 26 loop; bit 29 IMA ADPCM
  *    H1  length in frames[18:0]; block align[31:19] (ADPCM)
- *    H2  default volume[28:20]
+ *    H2  default volume[28:20]; sends[7:0] (rev 0.49: echo [3:0], reverb [7:4])
  *    H3  step[19:0]; default pan[27:20], signed
  *    H4  loop start[18:0]; repeats[31:24] (W6's: 0 = until stopped) (rev 0.44)
  *    H5  loop end[18:0], 0 = the length (rev 0.44)
@@ -99,7 +99,8 @@
  *  law of hx_gains: centre both sides vol; pan > 0 left = vol * (128 - pan)
  *  >> 7; pan < 0 right = vol * (128 + pan) >> 7. Then the voice's words:
  *  W0 = base | fmt | loop; W1 = length; W2 = loop start; W3 = step; W4 =
- *  gains; W5 = block align; W6 = {repeats, loop end}; W7 = 0; and the
+ *  gains; W5 = block align; W6 = {repeats, loop end}; W7 = the sends (the
+ *  override's, or H2[7:0]; rev 0.49); and the
  *  voice is keyed on (the next pass) and its handle recorded (a key-on the
  *  65816 writes forgets it). (Revs 0.40-0.42 also played sounds from PSRAM: own-guard
  *  stream voices and a feed pass. Removed in rev 0.43.)
@@ -155,6 +156,48 @@
  *    A stop by handle of an envelope voice whose H6 has a mode asks for its
  *    release (served at its next update) instead of keying it off.
  *
+ *  EFFECTS (rev 0.49): an echo and a reverb, one each for the whole mix,
+ *  their delay lines in the second bus.
+ *  Sends: W7[3:0] echo, W7[7:4] reverb, 0-15 (a play writes W7 from H2[7:0],
+ *  or the send override). In the pass, with cl = (v gl) >> 8 and cr the
+ *  voice's dry contributions: E_L += (cl * 17e) >> 8, E_R += (cr * 17e) >> 8,
+ *  R += ((cl * 17r) >> 9) + ((cr * 17r) >> 9) (17 x 15 = 255: send 15 is
+ *  unity, less 0.4%).
+ *  Parameters (P0-P9, written at $3CE0): P0 echo base[18:2] (bytes, a multiple
+ *  of 4); P1 echo
+ *  length in frames[15:0], 0 = no echo; P2 feedback[15:0] (s16, Q15), [16]
+ *  write enable, [17] ping-pong, [18] the ring is known clear; P3 volume L
+ *  [15:0], R [31:16] (s16, Q15); P4, P5 the FIR's c0-c3, c4-c7 (s8, a byte
+ *  each, low first); P6 reverb base[18:15] (a multiple of 32 KB), [24] on,
+ *  [25] known clear; P7 room feedback[15:0] (s16, Q15), damping[30:15] (Q15,
+ *  0 to just under 1; bit 31 is ignored); P8 input gain[15:0]
+ *  (Q15); P9 volume L[15:0], R[31:16] (s16, Q12). Writing P1 restarts the
+ *  echo (position 0, history 0, the fill below), P6 the reverb (pointers,
+ *  comb states, outputs, input history, phase 0, the fill).
+ *  After the voices, each pass:
+ *  ECHO, when P1 != 0. A ring of P1 stereo frames at P0, frame k at P0 + 4k
+ *  ({L, R}, s16 LE). rd = frame epos (0 while the ring hasn't been written
+ *  through once since P1 was written, unless known clear); the history h
+ *  (8 a side) shifts in rd at h[0]; fir = sat16((sum c_k h[k]) >> 7);
+ *  out = (fir * vol) >> 15; w = sat16(sat16(E) + ((fb_src * P2) >> 15)),
+ *  fb_src the same side's fir, or the other's in ping-pong;
+ *  frame epos = w if write-enabled; epos steps, wrapping at P1.
+ *  REVERB, when P6 bit 24 is set: Freeverb, two tanks (left, right) taking
+ *  turns, a pass each (so each runs at 23.4 kHz). rin = sat16(R); x = (rin +
+ *  the previous pass's rin) >> 1; in = sat16((x * P8) >> 15). A tank's lines live
+ *  in one 8,192-sample ring (16 KB, tank t at P6 + 16,384 t): line i of
+ *  length n_i at offset o_i writes sample (P_t + o_i) mod 8192 and reads
+ *  (P_t + o_i + n_i) mod 8192, and P_t steps DOWN by 1 after the tank's
+ *  turn. Combs n = 593 631 678 720 755 792 827 859, allpasses 295 234 181
+ *  119; the right tank's are 12 longer; o_0 = 0, o_(i+1) = o_i + n_i + 1.
+ *  Comb i: y = rd; f_i = y + (((f_i - y) * damp) >> 15); write sat16(in +
+ *  ((f_i * room) >> 15)); acc += y. Then a = sat16(acc >> 2), and each
+ *  allpass: b = rd; o = b - a; write sat16(a + (b >> 1)); a = sat16(o). The
+ *  tank's output is a, held until its next turn. Reads are 0 until 16,384
+ *  passes after P6 (each slot written once), unless known clear.
+ *  The mix: mixL += eo_L + ((wet_L * vol_L) >> 12), the same right; then the
+ *  master volume and sat16 as before.
+ *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
 #include <stdio.h>
@@ -202,6 +245,18 @@ static int8_t tg_pano;
 static int32_t master = 0, master_tgt = 256;
 static uint16_t envv, venv, relq;      /* envelope voices; with a volume envelope; releases asked (rev 0.46) */
 static uint32_t npass;                 /* passes made: the engine's group */
+/* the effects (rev 0.49) */
+static uint32_t fxp[16];
+static int fx_n;
+static uint32_t fx_lat[3];
+static uint32_t tg_sendo; static int tg_sendo_on;
+static uint32_t epos, efill;
+static int32_t ehl[8], ehr[8];
+static uint32_t rptr[2], rfill;
+static int32_t rcf[2][8], rwet[2], rprev;
+static int rphase;
+static const uint32_t RCOMB[8] = { 593, 631, 678, 720, 755, 792, 827, 859 };
+static const uint32_t RAP[4] = { 295, 234, 181, 119 };
 
 #define EFULL 0x80000u
 
@@ -284,6 +339,89 @@ static int fetch_stream(uint32_t *c, uint32_t *nf, int *ph, uint32_t *rp, int16_
     return 1;
 }
 
+/* ---- the effects (rev 0.49) ------------------------------------------------ */
+static int32_t rd16(uint32_t a) {
+    a &= 0x7FFFF;
+    return (int16_t)(sram[a] | (sram[(a + 1) & 0x7FFFF] << 8));
+}
+static void wr16(uint32_t a, int32_t v) {
+    a &= 0x7FFFF;
+    sram[a] = (uint8_t)v;
+    sram[(a + 1) & 0x7FFFF] = (uint8_t)(v >> 8);
+}
+
+static void fx_param(int n, uint32_t v) {
+    fxp[n & 15] = v;
+    if (n == 1) { epos = 0; efill = 0; memset(ehl, 0, sizeof ehl); memset(ehr, 0, sizeof ehr); }
+    if (n == 6) {
+        rptr[0] = rptr[1] = 0; rfill = 0; rphase = 0; rprev = 0;
+        memset(rcf, 0, sizeof rcf); rwet[0] = rwet[1] = 0;
+    }
+}
+
+static void fx_echo(int64_t el, int64_t er, int32_t *ol, int32_t *orr) {
+    uint32_t len = fxp[1] & 0xFFFF;
+    *ol = *orr = 0;
+    if (!len) return;
+    uint32_t a = (fxp[0] & 0x7FFFC) + 4 * epos;
+    int known = (fxp[2] >> 18) & 1, live = known || efill >= len;
+    int32_t rl = live ? rd16(a) : 0, rr = live ? rd16(a + 2) : 0;
+    for (int k = 7; k > 0; k--) { ehl[k] = ehl[k - 1]; ehr[k] = ehr[k - 1]; }
+    ehl[0] = rl; ehr[0] = rr;
+    int64_t sl = 0, sr = 0;
+    for (int k = 0; k < 8; k++) {
+        int32_t c = (int8_t)(fxp[4 + (k >> 2)] >> (8 * (k & 3)));
+        sl += (int64_t)c * ehl[k];
+        sr += (int64_t)c * ehr[k];
+    }
+    int32_t fl = (int32_t)sat(sl >> 7, 16), fr = (int32_t)sat(sr >> 7, 16);
+    *ol = (fl * (int16_t)fxp[3]) >> 15;
+    *orr = (fr * (int16_t)(fxp[3] >> 16)) >> 15;
+    int32_t fb = (int16_t)fxp[2];
+    int pp = (fxp[2] >> 17) & 1;
+    int32_t wl = (int32_t)sat(sat(el, 16) + (((pp ? fr : fl) * fb) >> 15), 16);
+    int32_t wr = (int32_t)sat(sat(er, 16) + (((pp ? fl : fr) * fb) >> 15), 16);
+    if ((fxp[2] >> 16) & 1) { wr16(a, wl); wr16(a + 2, wr); }
+    epos = (epos + 1 == len) ? 0 : epos + 1;
+    if (efill < len) efill++;
+}
+
+static void fx_reverb(int64_t rsend) {
+    int32_t rin = (int32_t)sat(rsend, 16);
+    int32_t x = (rin + rprev) >> 1;
+    rprev = rin;
+    if (!((fxp[6] >> 24) & 1)) return;
+    int t = rphase;
+    rphase ^= 1;
+    uint32_t base = (fxp[6] & 0x78000) + 16384u * (uint32_t)t, P = rptr[t], o = 0;
+    int live = ((fxp[6] >> 25) & 1) || rfill >= 16384;
+    int32_t in = (int32_t)sat((x * (int16_t)fxp[8]) >> 15, 16);
+    int32_t room = (int16_t)fxp[7], damp = (int32_t)((fxp[7] >> 16) & 0x7FFF);
+    int64_t acc = 0;
+    for (int i = 0; i < 8; i++) {
+        uint32_t n = RCOMB[i] + 12u * (uint32_t)t;
+        int32_t y = live ? rd16(base + 2 * ((P + o + n) & 8191)) : 0;
+        int32_t f = rcf[t][i];
+        f = y + (((f - y) * damp) >> 15);
+        rcf[t][i] = f;
+        wr16(base + 2 * ((P + o) & 8191), (int32_t)sat(in + ((f * room) >> 15), 16));
+        acc += y;
+        o += n + 1;
+    }
+    int32_t aa = (int32_t)sat(acc >> 2, 16);
+    for (int j = 0; j < 4; j++) {
+        uint32_t n = RAP[j] + 12u * (uint32_t)t;
+        int32_t b = live ? rd16(base + 2 * ((P + o + n) & 8191)) : 0;
+        int32_t oo = b - aa;
+        wr16(base + 2 * ((P + o) & 8191), (int32_t)sat(aa + (b >> 1), 16));
+        aa = (int32_t)sat(oo, 16);
+        o += n + 1;
+    }
+    rwet[t] = aa;
+    rptr[t] = (P - 1) & 8191;
+    if (rfill < 16384) rfill++;
+}
+
 /* ---- the envelope engine (rev 0.46) --------------------------------------- */
 static uint32_t env_inc(uint32_t code, uint32_t d) {
     uint32_t r = 127 - (code & 127);
@@ -355,7 +493,7 @@ static void env_update(int v) {
 }
 
 static void pass(int16_t *outl, int16_t *outr) {
-    int64_t mixl = 0, mixr = 0;
+    int64_t mixl = 0, mixr = 0, sel = 0, ser = 0, srv = 0;
     uint16_t on = pend_on, off = pend_off;
     pend_on = pend_off = 0;
     active &= ~off;
@@ -411,8 +549,13 @@ static void pass(int16_t *outl, int16_t *outr) {
         int64_t vv = acc >> 14;
         uint32_t gw = ev ? c[22] : c[4];
         int64_t gl = gw & 0x1FF, gr = (gw >> 16) & 0x1FF;
-        mixl += (vv * gl) >> 8;
-        mixr += (vv * gr) >> 8;
+        int64_t cl = (vv * gl) >> 8, cr = (vv * gr) >> 8;
+        mixl += cl;
+        mixr += cr;
+        int64_t es = 17 * (c[7] & 15), rs = 17 * ((c[7] >> 4) & 15);   /* the sends (rev 0.49) */
+        sel += (cl * es) >> 8;
+        ser += (cr * es) >> 8;
+        srv += ((cl * rs) >> 9) + ((cr * rs) >> 9);
         c[8] = frac | ((uint32_t)ph << 16) | (left << 24);
         c[9] = nf;
         if (stream) c[12] = rp;
@@ -425,6 +568,13 @@ static void pass(int16_t *outl, int16_t *outr) {
         if (((active & envv) >> ev) & 1) env_update(ev);
     }
     npass++;
+    {                                 /* the effects (rev 0.49) */
+        int32_t eol, eor;
+        fx_echo(sel, ser, &eol, &eor);
+        fx_reverb(srv);
+        mixl += eol + ((rwet[0] * (int16_t)fxp[9]) >> 12);
+        mixr += eor + ((rwet[1] * (int16_t)(fxp[9] >> 16)) >> 12);
+    }
     if (master < master_tgt) master++;
     else if (master > master_tgt) master--;
     *outl = (int16_t)sat((sat(mixl, 18) * master) >> 8, 16);
@@ -437,8 +587,8 @@ static void trigger(int h) {
     int v;
     uint16_t busy = active | pend_on;
     for (v = 3; v < NV; v++) if (!((busy >> v) & 1)) break;
-    int vo = tg_volo_on, po = tg_pano_on, pio = tg_pito_on;
-    tg_volo_on = tg_pano_on = tg_pito_on = 0;
+    int vo = tg_volo_on, po = tg_pano_on, pio = tg_pito_on, so = tg_sendo_on;
+    tg_volo_on = tg_pano_on = tg_pito_on = tg_sendo_on = 0;
     if (v == NV) { if (dropped < 255) dropped++; tg_last = 0xFF; return; }
     uint32_t vol = vo ? (tg_volo & 0x1FF) : ((H[2] >> 20) & 0x1FF);
     int pan = po ? tg_pano : (int8_t)((H[3] >> 20) & 0xFF);
@@ -456,7 +606,7 @@ static void trigger(int h) {
     c[4] = (gl & 0x1FF) | ((gr & 0x1FF) << 16);
     c[5] = H[1] >> 19;
     c[6] = (H[5] & 0x7FFFF) | (H[4] & 0xFF000000u);
-    c[7] = 0;
+    c[7] = so ? (tg_sendo & 0xFF) : (H[2] & 0xFF);   /* the sends (rev 0.49) */
     c[16] = H[6]; c[17] = H[7];        /* the envelopes (rev 0.46) */
     c[18] = c[19] = c[20] = 0;
     c[21] = c[3];
@@ -520,6 +670,26 @@ static void treg(int a, int d) {
     default: break;
     }
 }
+/* a write to the effects page, $3CE0 + a (rev 0.49) */
+static void freg(int a, int d) {
+    fprintf(cmds, "%d A %04X %02X\n", cur_frame, 0x3CE0 + a, d & 0xFF);
+    d &= 0xFF;
+    switch (a) {
+    case 0x0: fx_n = d & 15; break;
+    case 0x1: case 0x2: case 0x3: fx_lat[a - 1] = (uint32_t)d; break;
+    case 0x4:
+        fx_param(fx_n, fx_lat[0] | (fx_lat[1] << 8) | (fx_lat[2] << 16) | ((uint32_t)d << 24));
+        fx_n = (fx_n + 1) & 15;
+        break;
+    case 0x5: tg_sendo = (uint32_t)d; tg_sendo_on = 1; break;
+    default: break;
+    }
+}
+static void fxset(int n, uint32_t v) {
+    freg(0x0, n);
+    freg(0x1, v & 0xFF); freg(0x2, (v >> 8) & 0xFF); freg(0x3, (v >> 16) & 0xFF); freg(0x4, (v >> 24) & 0xFF);
+}
+
 static void hwrite_e(int h, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t w4, uint32_t w5,
                      uint32_t w6, uint32_t w7) {
     uint32_t w[8] = { w0, w1, w2, w3, w4, w5, w6, w7 };
@@ -695,8 +865,118 @@ static void arm_service(void) {
 #define ENV_V(m, a, d, s_, r) (((uint32_t)(m) << 30) | ((uint32_t)(a) << 23) | ((uint32_t)(d) << 16) | ((uint32_t)(s_) << 8) | (uint32_t)(r))
 #define ENV_P(m, t, s0, s1)    (((uint32_t)(m) << 30) | ((uint32_t)(t) << 23) | ((uint32_t)(uint8_t)(s0) << 8) | (uint32_t)(uint8_t)(s1))
 
+#define Q15(x) ((uint32_t)(uint16_t)(int16_t)((x) * 32768.0))
+#define FIR4(a, b, c, d) ((uint32_t)(uint8_t)(a) | ((uint32_t)(uint8_t)(b) << 8) | ((uint32_t)(uint8_t)(c) << 16) | ((uint32_t)(uint8_t)(d) << 24))
+
 static void scene_writes(int scene, int f) {
     cur_frame = f;
+    if (scene == 9) {                 /* a listening demo (mix_ref wav 9): dry, echo, reverb, 3 s each */
+        static const uint32_t step[8] = { 0x9999, 0xACCC, 0xC000, 0xE666, 0x10000, 0x13333, 0x15999, 0x19999 };
+        static const int tune[16] = { 0, 2, 4, 7, 4, 2, 5, 3, 1, 4, 6, 7, 5, 3, 2, 0 };
+        if (f == 0) {
+            reg(0xA, 0x00); reg(0xB, 0x01);
+            /* a plucked sine: 6 whole-period loops then off, 5 ms in, 400 ms down */
+            for (int k = 0; k < 8; k++)
+                hwrite_e(k, 0x00000 | (1u << 24) | (1u << 26), 4074, (110u << 20),
+                         step[k] | ((uint32_t)(uint8_t)(k * 24 - 84) << 20), 0x06000000u, 4074,
+                         ENV_V(1, 46, 98, 0, 60), 0);
+            fxset(0, 0x30000);              /* echo: 8,000 frames (171 ms) */
+            fxset(2, Q15(0.55) | (1u << 16) | (1u << 17));
+            fxset(3, Q15(0.7) | (Q15(0.7) << 16));
+            fxset(4, FIR4(80, 30, 10, 4));
+            fxset(5, FIR4(2, 1, 1, 0));
+            fxset(1, 8000);
+            fxset(7, Q15(0.86) | (Q15(0.25) << 16));
+            fxset(8, Q15(0.06));
+            fxset(9, 0x1C00 | (0x1C00u << 16));
+            fxset(6, 0x20000 | (1u << 24) | (1u << 25));
+        }
+        if (f % 11719 == 0 && f < 9 * 46875 - 23438) {
+            int n = (f / 11719) & 15;
+            int sec = f / 46875;
+            freg(0x5, sec < 3 ? 0x00 : sec < 6 ? 0x0D : 0xF0);
+            treg(0x0, tune[n]);
+        }
+        return;
+    }
+    if (scene == 10) {                /* the reverb's fill, long (rev 0.49): 19,000 passes */
+        if (f == 0) {
+            reg(0xA, 0x00); reg(0xB, 0x01);
+            /* $08000 over random bytes, not known clear: silent for 16,384
+               passes, then the combs' feedback (damping's bit 31 set, ignored)
+               returns after ~2 x 600 more */
+            fxset(7, Q15(0.8) | ((0x8000u | 0x3000u) << 16));
+            fxset(8, Q15(0.125));
+            fxset(9, 0x1000 | (0x1000u << 16));
+            fxset(6, 0x08000 | (1u << 24));
+            voice(1, 0x10000, 1, 1, 1, 2048, 0, 0x0F0E1, 300, 300);
+            cfgw(1, 7, 0xF0);
+            keyon(0x0002);
+        }
+        return;
+    }
+    if (scene == 8) {                 /* the effects (rev 0.49) */
+        if (f == 0) {
+            reg(0xA, 0x00); reg(0xB, 0x01);
+            /* echo: 300 frames at $1A000 over random bytes (the fill hides them),
+               feedback 0.5, an identity FIR, volumes 0.6 / 0.4 */
+            fxset(0, 0x1A000);
+            fxset(2, Q15(0.5) | (1u << 16));
+            fxset(3, Q15(0.6) | (Q15(0.4) << 16));
+            fxset(4, FIR4(127, 0, 0, 0));
+            fxset(5, 0);
+            fxset(1, 300);
+            /* reverb: $08000, zeroed, known clear; room 0.63, damping 0.2,
+               input 1/16, unity out */
+            fxset(7, Q15(0.63) | (Q15(0.2) << 16));
+            fxset(8, Q15(0.0625));
+            fxset(9, 0x1000 | (0x1000u << 16));
+            fxset(6, 0x08000 | (1u << 24) | (1u << 25));
+            /* a pluck with both sends full, and a stereo loop sending to the reverb */
+            voice(0, 0x00000, 1, 0, 0, 3000, 0, 0x10000, 300, 200);
+            cfgw(0, 7, 0xFF);
+            voice(1, 0x10000, 1, 1, 1, 2048, 0, 0x0F0E1, 180, 0);
+            cfgw(1, 7, 0xC0);
+            keyon(0x0003);
+        }
+        if (f == 100) {               /* a handle with its own sends, then an override */
+            hwrite_e(0, 0x00000 | (1u << 24), 900, (300u << 20) | 0x5A, 0x14000 | ((uint32_t)(uint8_t)-40 << 20),
+                     0, 0, 0, 0);
+            treg(0x0, 0);
+        }
+        if (f == 130) { freg(0x5, 0x0F); treg(0x0, 0); }
+        if (f == 400) {               /* ping-pong and a low-pass FIR */
+            fxset(2, Q15(0.7) | (1u << 16) | (1u << 17));
+            fxset(4, FIR4(64, 32, 16, 8));
+            fxset(5, FIR4(4, 2, 1, 1));
+            voice(2, 0x18000, 1, 0, 1, 64, 10, 0x1C000, 511, 511);   /* the extremes, into both */
+            cfgw(2, 7, 0xFF);
+            keyon(0x0004);
+        }
+        if (f == 520) keyoff(0x0004);
+        if (f == 700) {               /* negative feedback, an inverted side, a ringing FIR */
+            fxset(2, Q15(-0.6) | (1u << 16));
+            fxset(3, Q15(-0.9) | (Q15(0.99) << 16));
+            fxset(4, FIR4(-30, 90, 127, -50));
+            fxset(5, FIR4(20, -127, 60, -10));
+        }
+        if (f == 900) fxset(2, Q15(0.5));           /* writes off: the ring freezes (past one line, 300) */
+        if (f == 1000) fxset(7, Q15(0.7) | (0x3000u << 16));
+        if (f == 1250) {              /* a shorter echo: a restart, and the fill again */
+            fxset(2, Q15(0.45) | (1u << 16));
+            fxset(1, 150);
+        }
+        if (f == 1300) {              /* a long, bright tail */
+            fxset(7, Q15(0.98) | (Q15(0.0) << 16));
+            fxset(9, 0x7000 | ((uint32_t)(uint16_t)-0x3000 << 16));
+            keyoff(0x0003);
+        }
+        if (f == 1350) { keyon(0x0001); }
+        if (f == 1500) fxset(6, 0x08000 | (1u << 24));   /* restart, not known clear: silent */
+        if (f == 1700) { fxset(1, 0); fxset(6, 0); }      /* both off */
+        if (f == 1750) keyon(0x0001);
+        return;
+    }
     if (scene == 7) {                 /* envelopes (rev 0.46) */
         if (f == 0) {
             reg(0xA, 0x00); reg(0xB, 0x01);
@@ -912,15 +1192,46 @@ int main(int argc, char **argv) {
         fclose(f);
         return 0;
     }
+    if (argc >= 4 && !strcmp(argv[1], "wav")) {     /* listen to a scene: 46,875 Hz stereo */
+        int scene = atoi(argv[2]), frames = (scene == 8) ? 1900 : (scene == 7) ? 3000 : (scene == 9) ? 9 * 46875 : 1400;
+        fill_audio();
+        if (scene == 8) memset(&sram[0x08000], 0, 32768);
+        if (scene == 9) memset(&sram[0x20000], 0, 32768);
+        cmds = fopen(
+#ifdef _WIN32
+            "NUL",
+#else
+            "/dev/null",
+#endif
+            "w");
+        FILE *w = fopen(argv[3], "wb");
+        uint32_t bytes = (uint32_t)frames * 4, v32;
+        uint16_t v16;
+        fwrite("RIFF", 1, 4, w); v32 = 36 + bytes; fwrite(&v32, 4, 1, w);
+        fwrite("WAVEfmt ", 1, 8, w); v32 = 16; fwrite(&v32, 4, 1, w);
+        v16 = 1; fwrite(&v16, 2, 1, w); v16 = 2; fwrite(&v16, 2, 1, w);
+        v32 = 46875; fwrite(&v32, 4, 1, w); v32 = 46875 * 4; fwrite(&v32, 4, 1, w);
+        v16 = 4; fwrite(&v16, 2, 1, w); v16 = 16; fwrite(&v16, 2, 1, w);
+        fwrite("data", 1, 4, w); fwrite(&bytes, 4, 1, w);
+        for (int f = 0; f < frames; f++) {
+            int16_t l, r;
+            scene_writes(scene, f);
+            pass(&l, &r);
+            fwrite(&l, 2, 1, w); fwrite(&r, 2, 1, w);
+        }
+        fclose(w);
+        return 0;
+    }
     if (argc < 4 || strcmp(argv[1], "scene")) {
-        fprintf(stderr, "usage: mix_ref rom <file> | mix_ref exp <file> | mix_ref scene <n> <dir>\n");
+        fprintf(stderr, "usage: mix_ref rom <file> | mix_ref exp <file> | mix_ref scene <n> <dir> | mix_ref wav <n> <file>\n");
         return 2;
     }
     int scene = atoi(argv[2]);
     const char *dir = argv[3];
-    int frames = (scene == 1) ? 200 : (scene == 6) ? 1400 : (scene == 7) ? 3000 : 420;
+    int frames = (scene == 1) ? 200 : (scene == 6) ? 1400 : (scene == 7) ? 3000 : (scene == 8) ? 1900 : (scene == 10) ? 19000 : 420;
     char p[512];
     fill_audio();
+    if (scene == 8) memset(&sram[0x08000], 0, 32768);   /* the reverb's region, known clear */
     write_sram_hex(dir);
     snprintf(p, sizeof p, "%s/cmds.txt", dir);  cmds = fopen(p, "w");
     snprintf(p, sizeof p, "%s/expected.txt", dir);

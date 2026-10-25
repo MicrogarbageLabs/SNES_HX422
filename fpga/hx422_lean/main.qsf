@@ -515,6 +515,7 @@ set_global_assignment -name VERILOG_FILE hx_sys.v
 set_global_assignment -name VERILOG_FILE hx_sram2.v
 set_global_assignment -name VERILOG_FILE hx_mover.v
 set_global_assignment -name VERILOG_FILE hx_mix.v
+set_global_assignment -name VERILOG_FILE hx_fx.v
 set_global_assignment -name VERILOG_FILE hx_dac.v
 set_global_assignment -name VERILOG_FILE hx_ae_if.v
 set_global_assignment -name VERILOG_FILE hx_mul.v

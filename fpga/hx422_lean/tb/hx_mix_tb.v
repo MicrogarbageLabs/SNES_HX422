@@ -2,7 +2,7 @@
 // hx_mix_tb.v -- co-simulation of hx_mix.v against ref/mix_ref.c (G2).
 //
 //   mix_ref scene <n> <dir>  makes <dir>/sram.hex, cmds.txt, expected.txt
-//   vvp hx_mix_sim +dir=<dir> +frames=<n>
+//   vvp hx_mix_sim +dir=<dir> +frames=<n> [+stopfail]   (+stopfail: end at the first miss)
 //
 // The mixer reads its samples through the real second-bus controller
 // (hx_sram2.v) from the timing-enforcing SRAM model, so a fetch that the
@@ -26,7 +26,8 @@ module hx_mix_tb;
   reg         tick = 0;
   wire        mix_en;
   wire signed [15:0] out_l, out_r;
-  wire        mx_req, mx_ack;
+  wire        mx_req, mx_ack, mx_we;
+  wire [7:0]  mx_wdata;
   wire [18:0] mx_addr;
   wire [7:0]  mx_rdata;
   wire        m_hit, s_hit, w_hit;
@@ -40,11 +41,12 @@ module hx_mix_tb;
 
   always #5.208 clk = ~clk;          // ~96 MHz
 
-  hx_mix #(.ROM_FILE("../hx_mix_rom.hex"), .EXP_FILE("../hx_mix_exp.hex")) dut (
+  hx_mix #(.ROM_FILE("../hx_mix_rom.hex"), .EXP_FILE("../hx_mix_exp.hex"), .FX_FILE("../hx_fx_ucode.hex")) dut (
     .clk(clk), .addr_q(addr), .wr_end(wr_end), .din(din),
     .reg_hit(m_hit), .dout(m_dout), .tick(tick), .mix_en(mix_en),
     .out_l(out_l), .out_r(out_r),
-    .mx_req(mx_req), .mx_addr(mx_addr), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
+    .mx_req(mx_req), .mx_addr(mx_addr), .mx_we(mx_we), .mx_wdata(mx_wdata),
+    .mx_ack(mx_ack), .mx_rdata(mx_rdata),
     .mcu_wr_we(mcu_we), .mcu_wr_lane(mcu_lane), .mcu_wr_val(mcu_val),
     .rd0(rd0), .rd1(rd1));
 
@@ -53,7 +55,8 @@ module hx_mix_tb;
     .reg_hit(s_hit), .dout(s_dout),
     .sd_active(1'b0), .sd_addr(19'd0), .sd_data(8'd0), .sd_we_n(1'b1),
     .mw_we(1'b0), .mw_addr(19'd0), .mw_data(8'd0),
-    .mx_req(mx_req), .mx_addr(mx_addr), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
+    .mx_req(mx_req), .mx_addr(mx_addr), .mx_we(mx_we), .mx_wdata(mx_wdata),
+    .mx_ack(mx_ack), .mx_rdata(mx_rdata),
     .mv_req(1'b0), .mv_addr(19'd0), .mv_data(8'd0), .mv_ack(),
     .fs_req(1'b0), .fs_addr(19'd0), .fs_ack(), .fs_rdata(),
     .ae_req(1'b0), .ae_addr(19'd0), .ae_ack(), .ae_rdata(),
@@ -75,6 +78,12 @@ module hx_mix_tb;
   reg [1023:0] dir;
   integer frames, f, fails, cf, ef, cfr, cra, cdat, efr, el, er, rc, maxlen;
   integer csrc, cdst, clen, k, xu0, xu1, xr0, xr1, xph, xact, xdrop, xlast;
+  integer fxclk = 0, fxmax = 0;            // the effects' share of a pass (rev 0.49)
+  always @(posedge clk) begin
+    if (dut.st == 7'd65) fxclk = fxclk + 1;
+    if (tick) fxclk = 0;
+    if (fxclk > fxmax) fxmax = fxclk;
+  end
   reg [7:0] ctype;
   reg pending;
   reg [7:0] hexbyte [0:131071];
@@ -121,6 +130,7 @@ module hx_mix_tb;
       if (out_l !== el[15:0] || out_r !== er[15:0]) begin
         if (fails < 8) $display("FAIL frame %0d: got %h %h want %h %h", f, out_l, out_r, el[15:0], er[15:0]);
         fails = fails + 1;
+        if ($test$plusargs("stopfail")) begin $display("FAIL hx_mix: stopped at the first miss"); $finish; end
       end
       if (dut.pass_len > maxlen) maxlen = dut.pass_len;
       repeat (16) @(negedge clk);
@@ -149,7 +159,7 @@ module hx_mix_tb;
     end
     if (mem.violations != 0) begin $display("FAIL %0d SRAM timing violations", mem.violations); fails = fails + 1; end
     if (dut.overruns != 0)   begin $display("FAIL %0d overruns", dut.overruns); fails = fails + 1; end
-    if (fails == 0) $display("PASS hx_mix: %0d frames bit-exact to mix_ref.c, longest pass %0d of 2048 clocks", frames, maxlen);
+    if (fails == 0) $display("PASS hx_mix: %0d frames bit-exact to mix_ref.c, longest pass %0d of 2048 clocks (effects %0d)", frames, maxlen, fxmax);
     else            $display("FAIL hx_mix: %0d", fails);
     $finish;
   end

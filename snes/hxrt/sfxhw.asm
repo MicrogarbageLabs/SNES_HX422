@@ -1,7 +1,8 @@
 ;============================================================
 ;  sfxhw.asm -- the handle page as a symbol, and hx_vw.
 ;
-;  The handle page as a symbol, for C (hx_sfx.h's hx_tg): 816-tcc stores to a
+;  The handle page (and the effects page) as symbols, for C (hx_sfx.h's hx_tg,
+;  hx_fx.h's hx_fxr): 816-tcc stores to a
 ;  symbol with one sta.l, but to a cast address through a pointer register
 ;  (about a dozen instructions), as actor.asm's hx_act.
 ;
@@ -15,6 +16,8 @@
 
 .DEFINE hx_tg     $003C60
 .EXPORT hx_tg
+.DEFINE hx_fxr    $003CE0                 ; the effects page (rev 0.49), hx_fx.h
+.EXPORT hx_fxr
 
 .BASE $C0
 .SECTION "hx_sfxhw_rt" SEMIFREE ORG ORG_0

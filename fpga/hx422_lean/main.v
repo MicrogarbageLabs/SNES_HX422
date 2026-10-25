@@ -103,7 +103,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd48;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd49;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -133,6 +133,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd48;   // 0.9 cycle stealing (failed on har
                                             // 0.46 envelopes: H6 volume ADSR, H7 pitch sweep, by time or the whole effect
                                             // 0.48 mode 7 math unit (DSP-1 style), a build option (build-fpga -M7): per-line HDMA tables, point-at, project, pick ($3CC0, $34:6000)
                                             // 0.47 actor sort modes: shuffle (2D, random order and leave-outs), direct (slot = OAM entry); locked actors keep their slot's entry
+                                            // 0.49 effects: an echo (8-tap FIR, feedback, ping-pong) and a Freeverb reverb on the mix, delay lines on the second bus; sends in W7 / H2 ($3CE0)
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -533,8 +534,9 @@ wire       SR2_REG_HIT;
 wire [7:0] sr2_dout;
 wire [7:0] SR2_DOUT;
 wire       SR2_DRIVE;
-wire       MX_REQ, MX_ACK;
+wire       MX_REQ, MX_ACK, MX_WE;
 wire [18:0] MX_ADDR;
+wire [7:0] MX_WDATA;
 wire [7:0] MX_RDATA;
 wire       AE_B2_REQ, AE_B2_ACK;
 wire [18:0] AE_B2_ADDR;
@@ -559,6 +561,8 @@ hx_sram2 sram2 (
   .mw_data(MW_DATA),
   .mx_req(MX_REQ),
   .mx_addr(MX_ADDR),
+  .mx_we(MX_WE),
+  .mx_wdata(MX_WDATA),
   .mx_ack(MX_ACK),
   .mx_rdata(MX_RDATA),
   .mv_req(MV_B2_REQ),
@@ -676,6 +680,8 @@ hx_mix mix (
   .out_r(MIX_R),
   .mx_req(MX_REQ),
   .mx_addr(MX_ADDR),
+  .mx_we(MX_WE),
+  .mx_wdata(MX_WDATA),
   .mx_ack(MX_ACK),
   .mx_rdata(MX_RDATA),
   .mcu_wr_we(STR_WR_WE),

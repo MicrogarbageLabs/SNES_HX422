@@ -22,6 +22,7 @@
     .\snes\build-rom.ps1 -Project m1_mul      # the hardware multiplier, core rev 0.35
     .\snes\build-rom.ps1 -Project mv1_mover   # the PSRAM -> cart SRAM mover, core rev 0.38
     .\snes\build-rom.ps1 -Project sf1_handles # sound handles, loops, pitch, the bank kept over an FMV, core rev 0.45 (+ sf1*.wav, g2bone, g2bpcm8, g2bloop, g3song)
+    .\snes\build-rom.ps1 -Project fx1_effects # the echo and the reverb, core rev 0.49 (+ g2bone, g2bpcm8, g3song)
     .\snes\build-rom.ps1 -Project fs1_stream  # the FMV stream port, core rev 0.36
     .\snes\build-rom.ps1 -Project fs2_engine  # the two-layer FMV loop on known data, core rev 0.36
 
@@ -41,7 +42,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort", "a2_flicker", "a3_collide", "m71_floor", "m1_mul", "mv1_mover", "sf1_handles", "fs1_stream", "fs2_engine", "fmv_demo", "fmv_game")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort", "a2_flicker", "a3_collide", "m71_floor", "m1_mul", "mv1_mover", "sf1_handles", "fx1_effects", "fs1_stream", "fs2_engine", "fmv_demo", "fmv_game")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib"
 )
@@ -114,8 +115,8 @@ try {
     # map alone: the project's hdr.asm, with the ROM header, goes in once.
     $lib = "snes\hxaudio"
     $cfiles = @(@{ c = "$src\main.c"; name = "main"; hdr = $src })
-    if ($Project -like "ex_*" -or $Project -like "a?_*" -or $Project -eq "game_skeleton" -or $Project -eq "fs2_engine" -or $Project -eq "fmv_demo" -or $Project -eq "fmv_game" -or $Project -eq "sf1_handles") {
-        foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_frame", "hx_fmv", "hx_fmv2")) {
+    if ($Project -like "ex_*" -or $Project -like "a?_*" -or $Project -eq "game_skeleton" -or $Project -eq "fs2_engine" -or $Project -eq "fmv_demo" -or $Project -eq "fmv_game" -or $Project -eq "sf1_handles" -or $Project -eq "fx1_effects") {
+        foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_frame", "hx_fmv", "hx_fmv2", "hx_fx")) {
             $cfiles += @{ c = "$lib\$l.c"; name = $l; hdr = "$lib\asmhdr" }
         }
     }
@@ -149,7 +150,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "ex_fmv" = "hx422_exfmv"; "game_skeleton" = "hx422_game"; "a1_sort" = "hx422_a1"; "a2_flicker" = "hx422_a2"; "a3_collide" = "hx422_a3"; "m71_floor" = "hx422_m71"; "m1_mul" = "hx422_m1"; "mv1_mover" = "hx422_mv1"; "sf1_handles" = "hx422_sf1"; "fs1_stream" = "hx422_fs1"; "fs2_engine" = "hx422_fs2"; "fmv_demo" = "hx422_fmvdemo"; "fmv_game" = "hx422_fmvgame" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "ex_fmv" = "hx422_exfmv"; "game_skeleton" = "hx422_game"; "a1_sort" = "hx422_a1"; "a2_flicker" = "hx422_a2"; "a3_collide" = "hx422_a3"; "m71_floor" = "hx422_m71"; "m1_mul" = "hx422_m1"; "mv1_mover" = "hx422_mv1"; "sf1_handles" = "hx422_sf1"; "fx1_effects" = "hx422_fx1"; "fs1_stream" = "hx422_fs1"; "fs2_engine" = "hx422_fs2"; "fmv_demo" = "hx422_fmvdemo"; "fmv_game" = "hx422_fmvgame" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"
@@ -316,7 +317,7 @@ try {
     # Notes are 11,025 frames and fade in over 5 ms and out over 30 ms, so the
     # seam is silent. Made in C# because a PowerShell loop over 265,000
     # frames takes minutes.
-    if ($Project -eq "g3_stream" -or $Project -eq "g4_full" -or $Project -eq "ex_music" -or $Project -eq "game_skeleton" -or $Project -eq "sf1_handles") {
+    if ($Project -eq "g3_stream" -or $Project -eq "g4_full" -or $Project -eq "ex_music" -or $Project -eq "game_skeleton" -or $Project -eq "sf1_handles" -or $Project -eq "fx1_effects") {
         if (-not ("HxG3Wav" -as [type])) {
             Add-Type -TypeDefinition @"
 public static class HxG3Wav {
@@ -383,7 +384,7 @@ public static class HxG3Wav {
     #                decoder's loop-start state is restored exactly
     #   g2b8k.wav    IMA 8,000 Hz, block 256: a falling zap
     #   g2bpcm8.wav  8-bit PCM 11,025 Hz: a decaying square blip
-    if ($Project -eq "g2b_formats" -or $Project -eq "g4_full" -or $Project -eq "ex_sfx" -or $Project -eq "game_skeleton" -or $Project -eq "sf1_handles") {
+    if ($Project -eq "g2b_formats" -or $Project -eq "g4_full" -or $Project -eq "ex_sfx" -or $Project -eq "game_skeleton" -or $Project -eq "sf1_handles" -or $Project -eq "fx1_effects") {
         if (-not ("HxG2bWav" -as [type])) {
             Add-Type -TypeDefinition @"
 public static class HxG2bWav {

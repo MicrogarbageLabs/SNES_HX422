@@ -1270,3 +1270,38 @@ By ear: no clicks, repeats or gaps, music or not, storm or not; the Y ramp's two
 end; the L loop seamless, and silent at the second press; after a restore
 everything sounds as it did before the wipe (and garbage, or nothing, while it is wiped is fine:
 the buttons do nothing then).
+
+## Running FX1, the echo and the reverb (lean core rev 0.49+)
+
+One echo and one reverb on the whole mix (`hx_fx.h`), each sound sending to them 0-15. The model
+(`ref/mix_ref.c`, EFFECTS) was heard first as `build/fx_demo_model.wav` (`mix_ref wav 9`: 3 s
+dry, 3 s echo, 3 s reverb), and the core is bit-exact to it (scene 8).
+
+```
+.\tools\build-fpga.ps1
+.\snes\build-rom.ps1 -Project fx1_effects
+```
+
+Copy `build\sd\sd2snes\fpga_hx422.bi3` (rev 0.49), `build\sd\hx422\hx422_fx1.sfc` and, from the
+same folder, `g2bone.wav`, `g2bpcm8.wav` and `g3song.wav`.
+
+| Button | Does |
+|---|---|
+| A | the arpeggio, dry |
+| B | the arpeggio, all into the echo (its handle's sends, `hx_sfx_set_send`) |
+| Y | the arpeggio, all into the reverb |
+| X | the blip into both, through `HX_SFX_SEND` on a dry handle (that play only) |
+| L | the next echo: **OFF**, **SLAP** (80 ms, a few repeats), **PING** (250 ms, each repeat crossing sides and darker), **LONG** (600 ms, dark, many repeats), **FREEZE** (LONG's line stops taking sound: what is in it goes round and round) |
+| R | the next reverb: **OFF**, **ROOM**, **HALL**, **HUGE** |
+| Select | music on / off (`g3song.wav`) |
+| Start | the music's sends: dry, or into the reverb (`hx_voice_send` on voices 0-1) |
+
+| Line | Pass |
+|---|---|
+| `PASS` / `MAX` | the mixer's pass in clocks of 2,048 (`$3C9D`): the effects add about 650 when both are on |
+| `OVR` | mixer overruns: must stay `00`, music and everything at once included |
+
+By ear: A dry; B with repeats in the echo chosen by L (none at OFF); Y in the room chosen by R;
+each new echo or reverb starts silent and fills in (the line is read as silence until written
+once; at no point should old SRAM contents be heard as a burst of noise); FREEZE keeps
+repeating what was in the line with nothing new going in; no clicks, music or not.
