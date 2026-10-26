@@ -8,9 +8,10 @@
  *  for the one before it first, so nothing here overwrites a command the
  *  ARM hasn't finished.
  *
- *  Releases (hx_load, hx_open/read/write/close in hx422.h) park the 65816
- *  and use the same block: call them through hx_asset_load, or after
- *  hx_cmd_wait(), never while a command is still running.
+ *  Releases (hx_asset_load and the save calls, hx_open/write/close in
+ *  hx422.h) park the 65816 and use the same block: the asset loads wait
+ *  for a running command themselves; call the save calls after
+ *  hx_cmd_wait().
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -59,14 +60,5 @@ u16  hx_wav_info(const char *path, hx_wav *w);          /* blocks */
  *      lines keep playing through it ---- */
 u16  hx_asset_load(const char *path, u32 psram, u32 len);   /* the file's start; blocks */
 u16  hx_asset_load_at(const char *path, u32 file_off, u32 psram, u32 len);   /* from any offset (a pack file); blocks */
-
-/* ---- the library's own (hx_bank.c, hx_stream.c) ---- */
-void hx_cmd_path(const char *path);
-void hx_cmd_put24(u16 at, u32 v);
-void hx_cmd_put32(u16 at, u32 v);
-u32  hx_cmd_get32(u16 at);
-u16  hx_cmd_submit(u16 op);     /* after hx_cmd_wait and the fields; its sequence number */
-u16  hx_cmd_done(u16 seq);      /* has command seq finished? */
-u16  hx_cmd_status_of(u16 op);  /* the status the last command of this op returned */
 
 #endif

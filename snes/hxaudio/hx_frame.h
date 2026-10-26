@@ -34,7 +34,7 @@ void hx_frame_budget(u16 bytes);    /* copy bytes per hx_frame_begin; 0 = the de
 
 #define HX_FB_RESULTS  0x01     /* last frame's collision results are complete, and latched */
 #define HX_FB_PENDING  0x02     /* copies still queued after this one */
-#define HX_FB_STUCK    0x04     /* a move never finished (hx_move_stuck) */
+#define HX_FB_STUCK    0x04     /* a copy never finished: the data region may be short of it */
 #define HX_FRAME_BUDGET_DEFAULT 4096    /* ~310 us at the measured 13.2 MB/s */
 
 /* the APU ports, $2140-$2143: the latest value for each port, written by

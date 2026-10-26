@@ -20,7 +20,7 @@
  *    $00000  music head   80 KB   the song's first 464 ms (hx_music_load)
  *    $14000  music ring   80 KB   lane 0
  *    $28000  voice ring   20 KB   lane 1: 464 ms of 22 kHz mono
- *    $2D000  data region 332 KB   hx_data_* / hx_sfx_load / hx_bank_load
+ *    $2D000  data region 332 KB   hx_data_* / hx_sfx_load
  *
  *  (Core revs 0.39-0.42 kept $2D000-$38FFF for the PSRAM sound effects'
  *  rings and started the region at $39000.)
@@ -47,7 +47,6 @@ void hx_bank_reset(void);                   /* empty: everything goes */
 u32  hx_bank_mark(void);                    /* the top, to release back to */
 void hx_bank_release(u32 mark);             /* drop everything loaded since mark */
 u32  hx_bank_free(void);                    /* bytes left */
-extern u32 hx_bank_top;                     /* the stack's top */
 
 
 /* copies to restore after an FMV: len bytes from PSRAM to the second bus
@@ -56,6 +55,5 @@ extern u32 hx_bank_top;                     /* the stack's top */
 u16  hx_bank_keep(u32 psram_src, u32 sram_dst, u32 len);   /* 0 if the list is full */
 void hx_bank_restore(void);                 /* every kept copy, now (blocks: one release) */
 u32  hx_bank_kept_top(void);                /* the end of the highest kept copy (HX_BANK_BASE if none) */
-extern u16 hx_kp_n;                         /* copies kept */
 
 #endif

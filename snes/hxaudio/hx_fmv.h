@@ -92,12 +92,10 @@ u16 hx_fmv_info(const char *path);
  *          frame (lines 37-207, less the siphon's HDMA and the band's polls). Nothing on
  *          screen but the clip and its subtitles: no sprites, no PPU
  *          register, no DMA or HDMA at all.
- * Both: no sei (a late IRQ costs a frame: hx_fmv_stale, hx_fv2_stale /
- * hx_fv2_tmlate count them); no releases (no asset loads) until it's
- * stopped; no hx_nmi_set callback, no mice. When hx_fmv_running() drops to
+ * Both: no sei (a late IRQ costs a frame; the diagnostics count them); no
+ * releases (no asset loads) until it's stopped; no hx_nmi_set callback, no mice. When hx_fmv_running() drops to
  * 0 the clip is over (the screen blanked, as hx_fmv_play leaves it); call hx_fmv_stop() then,
- * or any time before to cut it short. Then set the screen up again. The
- * counts are hx_fmv_* (200) or hx_fv2_* (192hq), as for hx_fmv_play.
+ * or any time before to cut it short. Then set the screen up again.
  * Needs firmware 20261022131930+. */
 u16  hx_fmv_start(const char *path, u16 sub, u16 audio);   /* HX_OK, or why it couldn't start */
 u16  hx_fmv_running(void);                        /* 1 while it plays */
@@ -115,20 +113,13 @@ extern u16 hx_fmv_naudio;             /* soundtracks: 1-8 */
 extern char hx_fmv_subtag[8][5];      /* language tags, NUL-terminated; "" = untagged */
 extern char hx_fmv_audtag[8][5];
 
-/* What the last play did. The 200 mode's counts are below; 192hq's are
- * hx_fv2_* (hx_fmv2.h). */
+/* What the last play did. The players' timing counters (windows late,
+ * stale, held back) are diagnostics: hx_internal.h (200) and hx_fmv2.h
+ * (192hq). */
 extern u16 hx_fmv_frames;             /* frames in the clip */
 extern u16 hx_fmv_aud;                /* the soundtrack it ended on (Up/Down change it while it plays) */
 extern u16 hx_fmv_shown;              /* frames flipped */
 extern u16 hx_fmv_skipped;            /* frames skipped to keep up with the sound */
-extern u16 hx_fmv_stalls;             /* windows with no part ready to go up */
-extern u16 hx_fmv_waits;              /* flip windows held back for the sound */
 extern u16 hx_fmv_quit;               /* 1 = START ended it */
-extern u16 hx_fmv_endv;               /* latest line a window's DMA ended on (0 = all in vblank) */
-extern u16 hx_fmv_late;               /* windows whose DMA ran past line 12: top lines lost */
-extern u16 hx_fmv_ublate;             /* unblanks after line 12: the top lines black that frame */
-extern u16 hx_fmv_ubmax;              /* the latest line one came on */
-extern u16 hx_fmv_stale;              /* windows skipped: a pass overran line 212 */
-extern u16 hx_fmv_stalev;             /* the latest line such a pass ended on */
 
 #endif

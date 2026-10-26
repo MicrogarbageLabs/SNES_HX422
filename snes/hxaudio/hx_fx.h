@@ -43,7 +43,6 @@
 #define HX_FX_REVERB_BYTES 32768UL
 
 void hx_fx_reset(void);             /* both off, a plain FIR (hx_audio_init calls it) */
-void hx_fx_param(u16 n, u32 v);     /* one of the core's P0-P9 (mix_ref.c) */
 
 void hx_echo_on(u32 at, u16 frames, u16 flags);   /* (re)starts it: silent until the line fills */
 void hx_echo_mix(s16 feedback, s16 vol_l, s16 vol_r, u16 flags);

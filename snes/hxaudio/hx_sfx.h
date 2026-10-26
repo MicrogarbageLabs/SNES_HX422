@@ -28,7 +28,7 @@
  *  2.14: HX_PITCH_ONE as recorded, HX_SEMITONE(n) n semitones (-24..24).
  *
  *  (Voices the 65816 drives itself, a word at a time, are the library's
- *  own and the bring-up ROMs': hx_voice.h. They take 0.1-1 ms a call.)
+ *  own and the bring-up ROMs': hx_internal.h. They take 0.1-1 ms a call.)
  *
  *  HANDLES (core rev 0.41+): a handle is a record in the FPGA, set again
  *  whenever the game likes. hx_sfx_voice() reads the voice the last play

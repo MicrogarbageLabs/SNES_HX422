@@ -20,6 +20,10 @@
  *    hx_voice_send   a voice's echo and reverb sends (hx_music_send and
  *                    hx_line_send, hx_fx.h, are the game's)
  *
+ *  And the raw command block (the library fills it for every call), the
+ *  effects' raw parameters, the bank's own state and the 200 FMV player's
+ *  timing counters.
+ *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
 #ifndef HX_INTERNAL_H
@@ -42,5 +46,30 @@ void hx_voice_send(u16 voice, u16 echo, u16 reverb);    /* a voice's W7, now */
 /* a span of a file onto the top (4-byte aligned); *at gets where it went */
 u16  hx_bank_load(const char *path, u32 file_off, u32 len, u32 *at);   /* blocks */
 void hx_bank_copy_now(u32 psram_src, u32 sram_dst, u32 len);   /* the library's: one copy, now */
+extern u32 hx_bank_top;                     /* the stack's top */
+extern u16 hx_kp_n;                         /* copies kept */
+
+/* COMMAND BLOCK: what every hx_audio call that talks to the ARM does */
+void hx_cmd_path(const char *path);
+void hx_cmd_put24(u16 at, u32 v);
+void hx_cmd_put32(u16 at, u32 v);
+u32  hx_cmd_get32(u16 at);
+u16  hx_cmd_submit(u16 op);     /* after hx_cmd_wait and the fields; its sequence number */
+u16  hx_cmd_done(u16 seq);      /* has command seq finished? */
+u16  hx_cmd_status_of(u16 op);  /* the status the last command of this op returned */
+
+/* EFFECTS: one of the core's parameters raw (mix_ref.c); hx_echo_* and
+ * hx_reverb_* are the game's */
+void hx_fx_param(u16 n, u32 v);     /* one of the core's P0-P9 (mix_ref.c) */
+
+/* FMV, the 200 player's timing (hxrt/fmv.asm); 192hq's are hx_fv2_* (hx_fmv2.h) */
+extern u16 hx_fmv_stalls;             /* windows with no part ready to go up */
+extern u16 hx_fmv_waits;              /* flip windows held back for the sound */
+extern u16 hx_fmv_endv;               /* latest line a window's DMA ended on (0 = all in vblank) */
+extern u16 hx_fmv_late;               /* windows whose DMA ran past line 12: top lines lost */
+extern u16 hx_fmv_ublate;             /* unblanks after line 12: the top lines black that frame */
+extern u16 hx_fmv_ubmax;              /* the latest line one came on */
+extern u16 hx_fmv_stale;              /* windows skipped: a pass overran line 212 */
+extern u16 hx_fmv_stalev;             /* the latest line such a pass ended on */
 
 #endif

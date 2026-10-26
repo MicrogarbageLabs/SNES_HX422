@@ -15,6 +15,7 @@
  * ============================================================ */
 
 #include "hx422.h"
+#include "hx422_int.h"
 
 #define REG_STAT78  (*(volatile u8 *)0x00213F)
 #define CLOCK_SEC   (*(volatile u8 *)0x002B49)   /* published RTC second */

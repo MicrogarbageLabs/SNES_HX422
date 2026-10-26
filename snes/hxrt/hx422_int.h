@@ -10,12 +10,67 @@
  *    hx_move      the mover now, the 65816 parked; hx_data_copy queues it
  *                 for hx_frame_begin's budget (hx_frame.h)
  *
+ *  And the bring-up tests': the command block's layout, PING, empty and
+ *  held releases, what the ARM reports about a release, the intercept's
+ *  state, the APU's test tone.
+ *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
 #ifndef HX422_INT_H
 #define HX422_INT_H
 
 #include "hx422.h"
+
+/* ---- windows in the I/O banks (bank $00, mirrored in $00-$3F) ---- */
+#define HX_SIG_ADDR    0x002800   /* 'HX422', 0, rev, $A5 — FPGA fabric, always readable */
+#define HX_CMD_ADDR    0x002B00   /* command block, in the firmware's snescmd BRAM */
+#define HX_CLOCK_ADDR  0x002B40   /* the clock the ARM publishes once a second */
+
+/* ---- command block ----
+ *  +0 seq      the 65816 bumps this to submit
+ *  +1 op       1 = PING, 2 = LOAD
+ *  +2 ack      the ARM echoes seq when the command is done
+ *  +3 status   the ARM: 0 = OK
+ *  +4..7   PING: payload in +4..5, reply in +6..7.  LOAD: file offset
+ *  +8..10  LOAD: PSRAM destination
+ *  +11..13 LOAD: length
+ *  +14 sentinel  BUSY while the 65816 is parked, DONE when the ARM is finished
+ *  +15..17 bytes transferred (the ARM)
+ *  +32..95 path, NUL terminated
+ */
+#define HX_OP_PING  1
+#define HX_OP_LOAD  2
+#define HX_BUSY     0xA5
+#define HX_DONE     0x5A
+
+extern u8 hx_sig[8];           /* the signature's raw bytes, so a failure can be shown */
+
+/* ---- command window ---- */
+u16 hx_ping(u16 payload);      /* returns the ARM's reply */
+
+/* ---- release tests ---- */
+u16 hx_release_test(void);     /* an empty release: park and return, 0 = OK */
+extern u8 hx_rel_timeout;      /* 1 = the ARM never posted DONE */
+extern u8 hx_rel_show;         /* 1 = releases paint the backdrop blue while parked (bring-up tests); 0 at boot */
+
+/* Bring-up: how far the ARM got in the last release (block +18), and
+ * the bytes it reported done (+15..17, low 16 bits here). */
+/* After OPEN or LOAD the ARM echoes the path it actually resolved here,
+ * NUL terminated: the game's name with its own folder in front, the last
+ * 37 characters of a longer one. Its own field ($2B4A-$2B6F, between the
+ * clock and the lane statistics), not the name's at $2B20: firmware
+ * 2026-10-19+. Earlier firmware wrote it over the name. */
+#define HX_REL_PATH   ((const char *)0x002B4A)
+#define HX_REL_STAGE  (*(volatile u8 *)0x002B12)
+#define HX_REL_DONE   (*(volatile u16 *)0x002B0F)
+
+/* ---- the vblank intercept ---- */
+extern u8  hx_boot_armed;             /* 1 if the intercept was armed when the CPU last reset */
+#define HX_REG_ARMED  (*(volatile u8 *)0x003C00)
+
+u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for ms */
+
+void hx_apu_tone(void);     /* G4: key on the APU's own 220 Hz test tone (after hx_apu_init) */
 
 /* hx_load parks the 65816 in WRAM while the ARM copies a file into PSRAM
  * with the bus-seizing SD DMA, from file offset hx_load_off (then set back

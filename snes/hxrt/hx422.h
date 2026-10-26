@@ -1,10 +1,11 @@
 /* ============================================================
- *  hx422.h — HX-422 runtime, the T1/T2 subset.
+ *  hx422.h — the HX-422 runtime: start-up, the vblank handler (pads,
+ *  mice, OAM, the game's callback), saves, the actor engine, the
+ *  multiplier, the mode 7 unit, the clock and text. Sound, the frame
+ *  calls, loads and FMV are hxaudio's (hx_audio.h, hx_fmv.h).
  *
- *  What exists so far: the signature check, the command window ping,
- *  the clock the ARM publishes, and the bus release with its first
- *  command (LOAD). Everything else in docs/api.md arrives with the task
- *  that builds the hardware under it.
+ *  The raw command block, the release tests and the other bring-up
+ *  calls are in hx422_int.h: a game doesn't need them.
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -14,47 +15,21 @@
 
 #include <snes/snestypes.h>
 
-/* ---- windows in the I/O banks (bank $00, mirrored in $00-$3F) ---- */
-#define HX_SIG_ADDR    0x002800   /* 'HX422', 0, rev, $A5 — FPGA fabric, always readable */
-#define HX_CMD_ADDR    0x002B00   /* command block, in the firmware's snescmd BRAM */
-#define HX_CLOCK_ADDR  0x002B40   /* the clock the ARM publishes once a second */
-
-/* ---- command block ----
- *  +0 seq      the 65816 bumps this to submit
- *  +1 op       1 = PING, 2 = LOAD
- *  +2 ack      the ARM echoes seq when the command is done
- *  +3 status   the ARM: 0 = OK
- *  +4..7   PING: payload in +4..5, reply in +6..7.  LOAD: file offset
- *  +8..10  LOAD: PSRAM destination
- *  +11..13 LOAD: length
- *  +14 sentinel  BUSY while the 65816 is parked, DONE when the ARM is finished
- *  +15..17 bytes transferred (the ARM)
- *  +32..95 path, NUL terminated
- */
-#define HX_OP_PING  1
-#define HX_OP_LOAD  2
-#define HX_BUSY     0xA5
-#define HX_DONE     0x5A
-
 /* ---- start-up ---- */
 void hx_init(void);            /* run by crt0 before main */
 
 extern u8 hx_sig_ok;           /* 1 when the signature matched */
-extern u8 hx_sig[8];           /* the raw bytes, so a failure can be shown */
 extern u8 hx_core_rev;         /* signature byte 6: core revision */
 
-/* ---- command window ---- */
-u16 hx_ping(u16 payload);      /* returns the ARM's reply */
-extern u8 hx_cmd_status;       /* 0 = OK, 1 = timed out, 2 = the ARM reported an error */
+/* the last command's status: 0 = OK, 1 = timed out, 2 = the ARM reported
+ * an error (the hx_audio calls return the full code, HX_ST_*) */
+extern u8 hx_cmd_status;
 
 /* ---- bus release (T2) ----
  *  A release parks the 65816 in WRAM while the ARM or an engine has
  *  PSRAM: loads into PSRAM (hx_asset_load, hx_cmd.h) and the file calls
  *  below are each one. Interrupts keep running from the core's block.
  */
-u16 hx_release_test(void);     /* an empty release: park and return, 0 = OK */
-extern u8 hx_rel_timeout;      /* 1 = the ARM never posted DONE */
-extern u8 hx_rel_show;         /* 1 = releases paint the backdrop blue while parked (bring-up tests); 0 at boot */
 
 /* ---- file handles (T3) ----
  *  For SAVES: hx_open, hx_write, hx_close (and hx_size). Reading is
@@ -77,17 +52,6 @@ u16 hx_close(u16 slot);                                 /* flushes */
 u32 hx_size(void);             /* file size after the last file op */
 extern u32 hx_file_done;       /* bytes the last file op moved */
 
-/* Bring-up: how far the ARM got in the last release (block +18), and
- * the bytes it reported done (+15..17, low 16 bits here). */
-/* After OPEN or LOAD the ARM echoes the path it actually resolved here,
- * NUL terminated: the game's name with its own folder in front, the last
- * 37 characters of a longer one. Its own field ($2B4A-$2B6F, between the
- * clock and the lane statistics), not the name's at $2B20: firmware
- * 2026-10-19+. Earlier firmware wrote it over the name. */
-#define HX_REL_PATH   ((const char *)0x002B4A)
-#define HX_REL_STAGE  (*(volatile u8 *)0x002B12)
-#define HX_REL_DONE   (*(volatile u16 *)0x002B0F)
-
 /* ---- vblank handler and tick counter (T4) ----
  *  On a rev 0.3+ core, hx_init copies the handler into the core's ISR
  *  block ($3000), arms the vector intercept and turns on NMI and
@@ -100,21 +64,15 @@ extern u16 hx_pad_held[4], hx_pad_new[4];
 extern s16 hx_mouse_dx[2], hx_mouse_dy[2];
 extern u16 hx_mouse_buttons[2], hx_mouse_present[2];
 extern u8  hx_oam[544];               /* uploaded at every waited vblank */
-extern u8  hx_boot_armed;             /* 1 if the intercept was armed when the CPU last reset */
 
 u32  hx_ticks(void);                  /* microseconds: the counter's low 32 bits */
 void hx_ticks64(u32 *hi, u32 *lo);
 extern u32 hx_vblank_ticks;           /* the count at the latest vblank */
 
-#define HX_REG_ARMED  (*(volatile u8 *)0x003C00)
-
-u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for ms */
-
 /* (The staging copier, F1 -- hx_stage_fetch, hx_stage_setup and
  * hx_stage_upload, cores 0.31-0.36 -- is gone with rev 0.37: both FMV modes
  * read the stream port. The vblank handler's staged upload is still there,
  * from PSRAM or WRAM: the text layer's shadow mode uses it.) */
-
 
 /* ---- actor engine (T14, core rev 0.34; docs/actor-engine.md) ----
  *  128 actors: depth sort, fair per-line flicker, the 544-byte OAM image,
@@ -159,7 +117,6 @@ extern hx_actor hx_act[128];
 
 void hx_ae_init(u16 obsel, u16 opts);  /* every slot inactive, camera 0, then CLEAR */
 void hx_ae_oam(u16 on);                /* 1: vblanks upload the engine's OAM; 0: hx_oam */
-
 
 #define HX_AE_TABLE    ((volatile u8 *)0x003400)     /* $3400-$3BFF: slot s at +16*s */
 #define HX_AE_CMD      (*(volatile u8 *)0x003C20)   /* W: GO, CLEAR, LATCH OAM, LATCH RESULTS */
@@ -305,6 +262,5 @@ void tm_shadow_on(void);
  *  APU answers, so call it once at start-up.
  */
 void hx_apu_init(void);
-void hx_apu_tone(void);     /* G4: key on the APU's own 220 Hz test tone (after hx_apu_init) */
 
 #endif /* HX422_H */
