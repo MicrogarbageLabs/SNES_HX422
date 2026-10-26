@@ -313,9 +313,24 @@ APU.
    - record the bursts' line counts (the end screen's LINES: V1, V2, V0 from line 209; in time up
      to 69) to put a number on the window's margin;
    - confirm the SD stream rate at about 767 KB/s over a long clip (STALLS after the start, UND).
-5. **Subtitle font:** the libass rendering is hard to read at 168×24; a fixed pixel font is planned
-   (3 colours are enough, John 2026-10-25: readable over most video). The box (Subtitles above) is
-   built.
+5. **Subtitle font** (2026-10-25, built). libass's scaled outline fonts at ~10 px were hard to
+   read at 168×24. John: Latin and Japanese, 3 colours, it just has to be readable.
+   - **`tools/hx422_subrender.c`** draws an .srt straight into the band frames the encoder takes,
+     with a 12-dot bitmap font, pixel for pixel. It uses white text, a 1-pixel black outline all
+     round, and yellow inside `<i>`, `<b>` or `<font>`.
+   - **Layout:** at most two centred lines on a 12-row pitch; a single line sits low. A cue keeps
+     its own line breaks when they fit, else it's rewrapped: at spaces for Latin, and between any
+     two characters for Japanese, with simple kinsoku (no `、。」` or small kana at a line's start).
+     A line holds about 33 Latin or 13 Japanese characters; longer cues are cut, and counted in
+     the tool's output.
+   - **Font:** Shinonome 12 (public domain, /efont/), merged by `tools/hx422_subfont.py` from
+     `shnm6x12a` (Latin-1) and `shnmk12p` (JIS X 0208, proportional gothic) into
+     `third_party/shinonome/shnm12u.bdf`, indexed by Unicode (7,059 glyphs). Latin is set
+     proportionally (each glyph's blank columns trimmed, one column between letters); curly
+     quotes and dashes become ASCII.
+   - **Pipeline:** `encode-fmv2l.ps1` uses it for every .srt; .ass files, `-SubStyle` or
+     `-SubLibass` still go through libass. The encoder now takes the subtitle colours as they are
+     when there are 12 or fewer: median cut had merged the few yellow pixels into white.
 6. **Subtitle and language tracks** (2026-10-22, `.hxv` header version 4; **they work on
    the cart**). One file carries up to 8 subtitle tracks and up to 8 soundtracks, one per
    language; the game picks both at play time: `hx_fmv2_play(path, sub, audio)`, with

@@ -26,7 +26,7 @@
     -Gain, -Loudness   every soundtrack to -Loudness LUFS (-16, the game
                        music's reference: tools\audio-loudness.ps1), never
                        past -1 dBTP; -Gain <dB> instead, or -Gain 0 as is
-  192hq only: -Subs, -SubLang, -SubStyle, -NoBox, -BoxMargin, -Dither, -Gray, -Play
+  192hq only: -Subs, -SubLang, -SubStyle, -SubLibass, -NoBox, -BoxMargin, -Dither, -Gray, -Play
     (see tools\encode-fmv2l.ps1, which does the encoding)
   200 only: -Hx421, the HX-421 repo (its encoder does the tiles, unchanged;
     default: next to this repo, branch fmv-height-option)
@@ -55,6 +55,7 @@ param(
   [string]$SubStyle = "",
   [switch]$NoBox,
   [string]$BoxMargin = "",
+  [switch]$SubLibass,
   [int]$Dither = -1,
   [string]$Gray = "",
   [string]$Hx421 = "",
@@ -84,6 +85,7 @@ if ($Mode -eq "192hq") {
   if ($Play) { $a.Play = $true }
   if ($KeepTemp) { $a.KeepTemp = $true }
   if ($NoBox) { $a.NoBox = $true }
+  if ($SubLibass) { $a.SubLibass = $true }
   if ($BoxMargin -ne "") { $a.BoxMargin = $BoxMargin }
   & (Join-Path $here "encode-fmv2l.ps1") @a
   $made = Join-Path $work "$stem.hxv"

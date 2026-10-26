@@ -30,13 +30,16 @@
     18) and writes <name>.compare.mp4: source | 1 layer | 2 layers, 3x.
 
   Subtitles (-Height 192 only; the file always carries the slot, blank without
-  -Subs): ffmpeg's libass draws the .srt/.ass on a transparent 240x192 canvas,
-  timed to the same -Start, and the 168x24 band at x 36, y 160 goes to the
-  encoder. Text outside that band is cut off. An .srt gets a default style
-  that wraps inside the band, two lines of ~10 px text (Fontsize 16 at the
-  SRT play size 384x288); -SubStyle adds libass force_style overrides on top
-  (e.g. "Fontsize=18" for 12 px kanji, "PrimaryColour=&H00FFFF&"). An .ass
-  keeps its own styles (karaoke \k wipes work) unless -SubStyle is given.
+  -Subs), into the 168x24 band at x 36, y 160, timed to the same -Start:
+  - an .srt is drawn by hx422_subrender with a 12-dot bitmap font (Shinonome,
+    Latin and Japanese): white, a black outline, yellow inside <i>/<b>/<font>,
+    up to two centred lines (about 33 Latin or 13 Japanese characters each);
+    a cue longer than that is cut, and counted;
+  - an .ass (karaoke \k wipes work), an .srt with -SubStyle, or any .srt with
+    -SubLibass goes through ffmpeg's libass on a transparent 240x192 canvas,
+    cropped to the band. An .srt gets a default style there that wraps inside
+    the band, two lines of ~10 px text (Fontsize 16 at the SRT play size
+    384x288), which reads poorly; -SubStyle adds force_style overrides.
   Several files (comma-separated, up to 8) make several tracks, one per
   language, sharing one palette; the cart plays one of them, chosen at play
   time (hx_fmv2_play). Track 0 is the default.
@@ -73,6 +76,7 @@ param(
   [string]$SubLang = "",      # their language tags, e.g. eng,jpn (up to 4 characters each)
   [string]$SubStyle = "",     # extra libass force_style, e.g. Fontsize=18
   [switch]$NoBox,             # no subtitle box (the gray layer kept on the text's rows)
+  [switch]$SubLibass,         # .srt through libass, as before the bitmap font
   [string]$BoxMargin = "",    # the box round the text: x,y pixels (encoder default 4,2)
   [string]$Audio = "",        # more soundtracks, comma-separated: a:N (the input's stream N) or a file
   [string]$AudioLang = "",    # tags for every soundtrack, the input's own first: eng,jpn,...
@@ -139,6 +143,7 @@ function Build-Tool($name, [string[]]$flags = @()) {
 $enc  = Build-Tool "hx422_fmv2l_encode" @("-fopenmp", "-static")
 $player = Build-Tool "hx422_fmv2l_play"
 $packer = Build-Tool "hx422_fmv2l_pack"
+$subr = Build-Tool "hx422_subrender"
 
 # cmd.exe carries the binary pipes (PowerShell's pipeline corrupts them); full
 # path, so a PATH without cmd can't pop the "select an app" dialog.
@@ -201,8 +206,19 @@ for ($k = 0; $k -lt $subList.Count; $k++) {
   $ext = [IO.Path]::GetExtension($s).ToLower()
   $subCopy = Join-Path $outDir "fmv2l_subs$k$ext"
   $subRgba = "$stem.sub$k.rgba"
+  $temps += @($subRgba)
+  if ($ext -eq ".srt" -and $SubStyle -eq "" -and -not $SubLibass) {
+    # the bitmap font (hx422_subrender.c): readable at this size, where
+    # libass's scaled outline fonts weren't
+    Write-Host ""
+    Write-Host "== subtitles, track $k ($([IO.Path]::GetFileName($s))): bitmap font =="
+    $font = Join-Path $repo "third_party\shinonome\shnm12u.bdf"
+    Run "`"$subr`" `"$s`" `"$subRgba`" --frames $frames --start $Start --font `"$font`""
+    $knobs += " --subs `"$subRgba`""
+    continue
+  }
   Copy-Item $s $subCopy -Force
-  $temps += @($subCopy, $subRgba)
+  $temps += @($subCopy)
   $style = if ($ext -eq ".srt") { "MarginV=12,MarginL=58,MarginR=58,Outline=1,Shadow=0" } else { "" }
   if ($SubStyle -ne "") { $style = if ($style -ne "") { "$style,$SubStyle" } else { $SubStyle } }
   $fs = if ($style -ne "") { ":force_style='$style'" } else { "" }

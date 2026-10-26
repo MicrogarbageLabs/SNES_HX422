@@ -426,6 +426,19 @@ static void sub_palette(FILE **sf, int nsf) {
                 if (rgba[i*4 + 3] >= 128 && seen++ % stride == 0) pool[n++] = (Col){ rgba[i*4], rgba[i*4 + 1], rgba[i*4 + 2] };
         rewind(sf[s]);
     }
+    /* 12 colours or fewer (hx422_subrender's three): take them as they are.
+     * Median cut splits by count, and merged a few yellow pixels into white */
+    int nd = 0; P5 dist[12];
+    for (int i = 0; i < n && nd <= 12; i++) {
+        P5 c = to5(pool[i]); int k = 0;
+        while (k < nd && (dist[k].r != c.r || dist[k].g != c.g || dist[k].b != c.b)) k++;
+        if (k == nd) { if (nd < 12) dist[nd] = c; nd++; }
+    }
+    if (nd <= 12) {
+        for (int k = 0; k < 12; k++) g_subpal[k + 4] = dist[k < nd ? k : 0];
+        free(pool);
+        return;
+    }
     Col cen[12]; median_cut(pool, n, 12, cen);
     for (int k = 0; k < 12; k++) g_subpal[k + 4] = to5(cen[k]);
     for (int it = 0; it < COLOR_LLOYD; it++) {
