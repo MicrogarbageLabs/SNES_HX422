@@ -1,0 +1,11 @@
+# What gets dropped in or built here stays out of git: the tools (each
+# folder keeps its README), the core, the build output, the games made
+# from the templates, and the SDK copy a release carries.
+out/
+sdk/
+tools/*/*
+!tools/*/README.md
+core/*
+!core/README.md
+projects/*
+!projects/README.md
