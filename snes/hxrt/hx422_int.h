@@ -70,6 +70,14 @@ extern u8  hx_boot_armed;             /* 1 if the intercept was armed when the C
 
 u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for ms */
 
+/* ---- the APU wake (from main's T7) ----
+ *  The console keeps its audio output muted, cartridge audio included,
+ *  until the APU's DSP is brought up. hx_apu_init uploads a tiny SPC
+ *  program that unmutes it and then idles. A real game initialises the APU
+ *  anyway; test ROMs that only use cart audio need this. Blocks until the
+ *  APU answers, so call it once at start-up. hx_boot does (hx_audio.h).
+ */
+void hx_apu_init(void);
 void hx_apu_tone(void);     /* G4: key on the APU's own 220 Hz test tone (after hx_apu_init) */
 
 /* hx_load parks the 65816 in WRAM while the ARM copies a file into PSRAM

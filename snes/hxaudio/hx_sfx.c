@@ -200,6 +200,19 @@ void hx_sfx_dropped_clear(void) {
     HX_TG_DROP = 0;
 }
 
+static u16 hx_booted;
+
+u16 hx_boot(u16 flags) {
+    u16 st;
+    if (hx_booted) return HX_OK;
+    if (!hx_sig_ok || hx_core_rev < 30) return HX_ST_CORE;
+    if (!(flags & HX_BOOT_OWN_APU)) hx_apu_init();
+    st = hx_audio_init();
+    if (st) return st;
+    hx_booted = 1;
+    return HX_OK;
+}
+
 u16 hx_audio_init(void) {
     if (!hx_sig_ok || hx_core_rev < 30) return HX_ST_CORE;
     HX_SR2_LEN = 5;

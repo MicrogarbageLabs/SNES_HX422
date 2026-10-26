@@ -12,6 +12,9 @@
 
 static u32 hx_fx_p2;            /* echo feedback and flags */
 static u32 hx_fx_p6;            /* reverb base and flags */
+static u32 hx_fx_echo_at;       /* the echo's line, while it's on */
+static u16 hx_fx_echo_n;        /* its frames; 0 = off */
+static u16 hx_fx_held;          /* 1 = suspended for an FMV */
 
 void hx_fx_param(u16 n, u32 v) {
     hx_fxr.num = (u8)n;
@@ -33,7 +36,9 @@ void hx_echo_on(u32 at, u16 frames, u16 flags) {
     hx_fx_p2 &= ~(1UL << 18);
     if (flags & HX_FX_CLEAR) hx_fx_p2 |= 1UL << 18;
     hx_fx_param(2, hx_fx_p2);
-    hx_fx_param(0, at & 0x7FFFCUL);
+    hx_fx_echo_at = at & 0x7FFFCUL;
+    hx_fx_echo_n = frames;
+    hx_fx_param(0, hx_fx_echo_at);
     hx_fx_param(1, (u32)frames);        /* the restart */
 }
 
@@ -51,6 +56,7 @@ void hx_echo_fir(u32 taps0_3, u32 taps4_7) {
 }
 
 void hx_echo_off(void) {
+    hx_fx_echo_n = 0;
     hx_fx_param(1, 0UL);
 }
 
@@ -69,6 +75,31 @@ void hx_reverb_mix(u16 room, u16 damp, u16 gain, s16 vol_l, s16 vol_r) {
 void hx_reverb_off(void) {
     hx_fx_p6 = 0;
     hx_fx_param(6, 0UL);
+}
+
+/* An FMV's ring covers the second bus from $28000: the lines stop writing
+ * for it, and restart after without HX_FX_CLEAR (the ring was there, so
+ * each line is silent until it has filled again) */
+void hx_fx_suspend(void) {
+    if (hx_fx_held) return;
+    hx_fx_held = 1;
+    hx_fx_param(1, 0UL);
+    hx_fx_param(6, 0UL);
+}
+
+void hx_fx_resume(void) {
+    if (!hx_fx_held) return;
+    hx_fx_held = 0;
+    if (hx_fx_echo_n) {
+        hx_fx_p2 &= ~(1UL << 18);
+        hx_fx_param(2, hx_fx_p2);
+        hx_fx_param(0, hx_fx_echo_at);
+        hx_fx_param(1, (u32)hx_fx_echo_n);
+    }
+    if (hx_fx_p6) {
+        hx_fx_p6 &= ~(1UL << 25);
+        hx_fx_param(6, hx_fx_p6);
+    }
 }
 
 void hx_voice_send(u16 voice, u16 echo, u16 reverb) {

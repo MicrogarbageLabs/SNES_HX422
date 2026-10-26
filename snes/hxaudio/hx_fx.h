@@ -25,7 +25,8 @@
  *  written all of it once (the echo's length; 0.35 s for the reverb), so
  *  whatever the SRAM held is never heard. HX_FX_CLEAR skips that wait when
  *  the game has zeroed the region itself. An FMV overwrites the second bus
- *  from $28000: turn the effects off for one, and on again after.
+ *  from $28000: the FMV calls turn the effects off for the clip and back on
+ *  as they were after it (hx_fmv.h), each line silent until it fills.
  *
  *  Cost: about 7 us of every 21 us mixer pass, and 56 bytes of second-bus
  *  traffic a pass (2.6 MB/s) with both on.
@@ -42,7 +43,7 @@
 #define HX_FX_CLEAR       0x04      /* hx_echo_on / hx_reverb_on: the region is zeroed already */
 #define HX_FX_REVERB_BYTES 32768UL
 
-void hx_fx_reset(void);             /* both off, a plain FIR (hx_audio_init calls it) */
+void hx_fx_reset(void);             /* both off, a plain FIR (hx_boot calls it) */
 
 void hx_echo_on(u32 at, u16 frames, u16 flags);   /* (re)starts it: silent until the line fills */
 void hx_echo_mix(s16 feedback, s16 vol_l, s16 vol_r, u16 flags);

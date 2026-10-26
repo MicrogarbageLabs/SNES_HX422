@@ -46,6 +46,14 @@ void hx_voice_send(u16 voice, u16 echo, u16 reverb);    /* a voice's W7, now */
 /* a span of a file onto the top (4-byte aligned); *at gets where it went */
 u16  hx_bank_load(const char *path, u32 file_off, u32 len, u32 *at);   /* blocks */
 void hx_bank_copy_now(u32 psram_src, u32 sram_dst, u32 len);   /* the library's: one copy, now */
+/* START-UP: hx_boot's second half, the mixer's state (hx_audio.h) */
+u16  hx_audio_init(void);       /* HX_OK, or HX_ST_CORE on the wrong core */
+
+/* EFFECTS around an FMV: off while its ring is on the second bus, back on
+ * as they were after (each line silent until it fills again) */
+void hx_fx_suspend(void);
+void hx_fx_resume(void);
+
 extern u32 hx_bank_top;                     /* the stack's top */
 extern u16 hx_kp_n;                         /* copies kept */
 

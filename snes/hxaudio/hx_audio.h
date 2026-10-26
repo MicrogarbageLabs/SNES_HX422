@@ -9,8 +9,15 @@
  *    hx_fx.h      the echo and the reverb on the mix (core rev 0.49+)
  *
  *  Needs core rev 0.30+ and firmware 20261010105227+ (voice lines from a
- *  frame). Call hx_audio_init once, after hx_apu_init: the console keeps
- *  cartridge audio muted until its own DSP is up.
+ *  frame).
+ *
+ *  START-UP: hx_boot(0), once, first thing in main (after the text layer,
+ *  if the game shows a failure with it). It wakes the console's DSP (the
+ *  console keeps cartridge audio muted until its own DSP is up), then sets
+ *  up the mixer, the bank, the handles and the effects. Calling it again
+ *  does nothing. A game that runs its own SPC-700 driver passes
+ *  HX_BOOT_OWN_APU and uploads the driver after: hx_boot's wake program
+ *  never hands the APU back, and the driver must bring the DSP up itself.
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -21,6 +28,8 @@
 #include "hx_frame.h"
 #include "hx_fx.h"
 
-u16 hx_audio_init(void);        /* HX_OK, or HX_ST_CORE on the wrong core */
+#define HX_BOOT_OWN_APU  0x0001  /* the game uploads its own SPC driver: no DSP wake */
+
+u16 hx_boot(u16 flags);         /* HX_OK, or HX_ST_CORE: no HX-422 core, or one older than rev 0.30 */
 
 #endif

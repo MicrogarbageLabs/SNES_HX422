@@ -262,6 +262,30 @@ static u16 play200(const char *path, u16 audio) {
     return st;
 }
 
+/* Around every clip: the game's vblank callback off (it would write the
+ * PPU under the player), the effects off (their lines are on the second
+ * bus, under the ring); after it, both back as they were and the kept
+ * copies restored (hx_bank_restore): the bank as the game left it. */
+extern u8 hx_nmi_cb_on;                  /* isr.asm */
+static u8 fmv_cb;                        /* the callback's state before the clip */
+static u16 fmv_in;                       /* 1 between enter and leave */
+
+static void fmv_enter(void) {
+    if (fmv_in) return;
+    fmv_in = 1;
+    fmv_cb = hx_nmi_cb_on;
+    hx_nmi_cb_on = 0;
+    hx_fx_suspend();
+}
+
+static void fmv_leave(void) {
+    if (!fmv_in) return;
+    fmv_in = 0;
+    hx_bank_restore();
+    hx_fx_resume();
+    hx_nmi_cb_on = fmv_cb;
+}
+
 /* Both players start by blanking the screen, at a vblank: the header and the
  * soundtrack's open are releases, and a release's stub paints the backdrop
  * (release.asm, COL_PARKED blue) while it's parked, so with the game's
@@ -274,11 +298,15 @@ static void blank(void) {
 
 u16 hx_fmv_play(const char *path, u16 sub, u16 audio) {
     u16 st;
+    fmv_enter();
     blank();
     st = hx_fmv_info(path);
-    if (st) return st;
-    if (hx_fmv_mode == HX_FMV_192HQ) return hx_fmv2_play(path, sub, audio);
-    return play200(path, audio);
+    if (!st) {
+        if (hx_fmv_mode == HX_FMV_192HQ) st = hx_fmv2_play(path, sub, audio);
+        else st = play200(path, audio);
+    }
+    fmv_leave();
+    return st;
 }
 
 /* ---- under a game: either mode ---- */
@@ -292,9 +320,10 @@ u16 hx_fmv_sprites;                      /* 0 = HX_FMV_SPRITES */
 u16 hx_fmv_start(const char *path, u16 sub, u16 audio) {
     u16 st, i;
     if (hx_fmvbg_on) return HX_ST_BADSTRM;        /* one at a time */
+    fmv_enter();
     blank();
     st = hx_fmv_info(path);
-    if (st) return st;
+    if (st) { fmv_leave(); return st; }
     /* consumed 0, no stop, track switches 0. Each by a constant address: a
      * loop's BG_MBOX(i) built the pointer from a 16-bit value, 816-tcc gave
      * it a garbage bank, and the last clip's stop flag stayed set, so a
@@ -314,10 +343,10 @@ u16 hx_fmv_start(const char *path, u16 sub, u16 audio) {
         hx_fmv_oamlo = i * 4; hx_fmv_oamhi = i / 4;
         st = prep200(path, audio, 1);
     }
-    if (st) return st;
+    if (st) { fmv_leave(); return st; }
     hx_cmd_submit(HX_OP_FMVBG);                   /* no release: it opens and returns */
     st = hx_cmd_wait();
-    if (st) { hx_music_stop(); hx_cmd_wait(); return st; }
+    if (st) { hx_music_stop(); hx_cmd_wait(); fmv_leave(); return st; }
     if (bg_mode == HX_FMV_192HQ) hx_fv2bg_begin();   /* the IRQs take it from here */
     else hx_fmvbg_begin();
     return HX_OK;
@@ -340,6 +369,7 @@ void hx_fmv_stop(void) {
     for (i = 0; i < 120 && BG_MBOX(15) == 1; i++) hx_wait_vblank();   /* the ARM has closed it: a new start can follow */
     hx_music_stop();
     hx_cmd_wait();
+    fmv_leave();
 }
 
 void hx_fmv_set_audio(u16 track) {

@@ -13,8 +13,8 @@
  *  afterwards without the card, keep a copy in PSRAM: hx_sfx_load_kept
  *  (hx_sfx.h) loads a sound through PSRAM and remembers where, and
  *  hx_bank_keep remembers any other copy the game made with hx_data_copy.
- *  After the FMV, hx_bank_restore copies them all back (the mover, about
- *  13 MB/s: 300 KB in ~23 ms, one release). The FMV players leave the stack
+ *  At the FMV's end the player calls hx_bank_restore, which copies them
+ *  all back (the mover, about 13 MB/s: 300 KB in ~23 ms, one release). The FMV players leave the stack
  *  at the end of the highest kept copy, so what was kept keeps its place.
  *
  *    $00000  music head   80 KB   the song's first 464 ms (hx_music_load)

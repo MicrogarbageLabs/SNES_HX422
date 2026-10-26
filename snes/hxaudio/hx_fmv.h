@@ -21,18 +21,27 @@
  *  before the PPU setup would otherwise flash the backdrop (release.asm
  *  paints it while parked). A clip that can't start leaves it blanked.
  *
+ *  The game's side, for either call: nothing before it. The players take
+ *  care of the rest themselves: the game's vblank callback (hx_nmi_set) is
+ *  off for the clip, the echo and reverb are off, and at the end both come
+ *  back as they were, and every kept copy (hx_bank_keep, hx_sfx_load_kept)
+ *  is restored.
+ *
  *  What it leaves: VRAM, CGRAM and the BG registers are the clip's, the
  *  screen is force-blanked (black: unblanked, the letterbox lines showed
  *  garbage), NMI is back as it was, and the music voices
- *  are stopped. Set the screen up again afterwards.
+ *  are stopped. Set the screen up again afterwards. A vblank callback
+ *  that writes INIDISP from a shadow runs again from the clip's end, so
+ *  set the shadow to forced blank ($80) before the clip and back once the
+ *  screen is set up (the game template's vblank.asm).
  *
  *  It uses the music lane (hx_music_*), so any song stops. The video ring
  *  is on the second bus, over the voice ring and the SFX bank ($28000 up,
  *  HX_FMV_RECS records of 25,088 B): a playing voice line and every sound
- *  effect stop, the stack goes back to the end of the kept copies, and the
- *  game calls hx_bank_restore afterwards (sounds loaded with
- *  hx_sfx_load_kept come back from PSRAM, hx_bank.h) and reloads anything
- *  it didn't keep. During a clip, sound effects come from the SNES's
+ *  effect stop, the stack goes back to the end of the kept copies, and
+ *  the kept copies come back from PSRAM by themselves at the end (sounds
+ *  loaded with hx_sfx_load_kept too, hx_bank.h); the game reloads
+ *  anything it didn't keep. During a clip, sound effects come from the SNES's
  *  own APU. The header and maps are read into PSRAM at HX_FMV_HDR first.
  *
  *  Why the second bus: full-rate PSRAM traffic (the SD DMA filling the ring)
@@ -93,9 +102,10 @@ u16 hx_fmv_info(const char *path);
  *          screen but the clip and its subtitles: no sprites, no PPU
  *          register, no DMA or HDMA at all.
  * Both: no sei (a late IRQ costs a frame; the diagnostics count them); no
- * releases (no asset loads) until it's stopped; no hx_nmi_set callback, no mice. When hx_fmv_running() drops to
+ * releases (no asset loads) until it's stopped; no mice (the vblank callback is off by itself). When hx_fmv_running() drops to
  * 0 the clip is over (the screen blanked, as hx_fmv_play leaves it); call hx_fmv_stop() then,
- * or any time before to cut it short. Then set the screen up again.
+ * or any time before to cut it short: it brings back the callback, the
+ * effects and the kept copies. Then set the screen up again.
  * Needs firmware 20261022131930+. */
 u16  hx_fmv_start(const char *path, u16 sub, u16 audio);   /* HX_OK, or why it couldn't start */
 u16  hx_fmv_running(void);                        /* 1 while it plays */

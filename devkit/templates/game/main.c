@@ -5,7 +5,7 @@
  *    .\devkit\new-project.ps1 mygame -From game
  *    .\devkit\build.ps1 projects\mygame
  *
- *    boot        the APU and the mixer; the sounds, loaded once into
+ *    boot        hx_boot, once; the sounds, loaded once into
  *                handles (a handle is a record in the FPGA: playing one is
  *                a single store, HX_SFX_PLAY)
  *    title       START begins
@@ -84,9 +84,8 @@ static void fail(const char *what, u16 code) {
 /* ---- boot: once ---- */
 
 static void boot(void) {
-    hx_apu_init();              /* the console's own sound off: the cart's audio is mixed in */
-    st = hx_audio_init();
-    if (st) fail("AUDIO INIT FAILED", st);
+    st = hx_boot(0);            /* the console's DSP woken (it mutes cart audio until then), the mixer up */
+    if (st) fail("BOOT FAILED", st);
     st = hx_sfx_load("jingle.wav", &snd_jingle);
     if (st) fail("JINGLE.WAV FAILED", st);
     st = hx_sfx_load("hum.wav", &snd_hum);

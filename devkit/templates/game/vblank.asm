@@ -30,8 +30,10 @@
 ;    don't      use the FPGA multiplier ($3C30, HX_MUL*) or the steering
 ;               page ($3CE8) here if main's code uses them: this interrupts
 ;               it mid-call. Don't call C library code that might be busy.
-;    FMV        hx_fmv_start / hx_fmv_play own the PPU: hx_nmi_set(0)
-;               before them, hx_nmi_set(game_vblank) after.
+;    FMV        hx_fmv_play / hx_fmv_start turn this off for the clip and
+;               back on at its end, when the screen holds the clip's
+;               leftovers. So: vb_inidisp = $80 before the clip, set the
+;               screen up after it, then vb_inidisp = $0F.
 ;
 ;  Public domain (CC0). No warranty.
 ; ============================================================
