@@ -18,20 +18,6 @@
 #include "hx422.h"
 #include "build_id.h"
 
-/* the pad's bits, in hx_pad_held / hx_pad_new */
-#define K_B      0x8000
-#define K_Y      0x4000
-#define K_SELECT 0x2000
-#define K_START  0x1000
-#define K_UP     0x0800
-#define K_DOWN   0x0400
-#define K_LEFT   0x0200
-#define K_RIGHT  0x0100
-#define K_A      0x0080
-#define K_X      0x0040
-#define K_L      0x0020
-#define K_R      0x0010
-
 u16 x, y, presses, held, nw;    /* globals: 816-tcc is much faster with them than with locals */
 
 int main(void) {
@@ -59,10 +45,10 @@ int main(void) {
 
         /* the game */
         tm_print(x, y, " ");
-        if ((nw & K_LEFT) && x > 0) x--;
-        if ((nw & K_RIGHT) && x < 31) x++;
-        if ((nw & K_UP) && y > 9) y--;
-        if ((nw & K_DOWN) && y < 11) y++;
+        if ((nw & HX_PAD_LEFT) && x > 0) x--;
+        if ((nw & HX_PAD_RIGHT) && x < 31) x++;
+        if ((nw & HX_PAD_UP) && y > 9) y--;
+        if ((nw & HX_PAD_DOWN) && y < 11) y++;
         if (nw) presses++;
 
         /* drawing */

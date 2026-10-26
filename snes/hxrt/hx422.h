@@ -60,10 +60,28 @@ extern u32 hx_file_done;       /* bytes the last file op moved */
 void hx_wait_vblank(void);            /* waits until the next vblank has been handled */
 void hx_nmi_set(void (*fn)(void));    /* the game's vblank callback, outside releases; 0 = none */
 extern u16 hx_frames, hx_lag_frames;  /* waited frames, and vblanks the game missed */
-extern u16 hx_pad_held[4], hx_pad_new[4];
+extern u16 hx_pad_held[4], hx_pad_new[4];    /* HX_PAD_*: held now, and pressed since the last frame */
 extern s16 hx_mouse_dx[2], hx_mouse_dy[2];
-extern u16 hx_mouse_buttons[2], hx_mouse_present[2];
+extern u16 hx_mouse_buttons[2], hx_mouse_present[2];   /* HX_MOUSE_* */
 extern u8  hx_oam[544];               /* uploaded at every waited vblank */
+
+/* the pad's bits, in hx_pad_held and hx_pad_new (ports 1-4: [0]-[3]) */
+#define HX_PAD_B       0x8000
+#define HX_PAD_Y       0x4000
+#define HX_PAD_SELECT  0x2000
+#define HX_PAD_START   0x1000
+#define HX_PAD_UP      0x0800
+#define HX_PAD_DOWN    0x0400
+#define HX_PAD_LEFT    0x0200
+#define HX_PAD_RIGHT   0x0100
+#define HX_PAD_A       0x0080
+#define HX_PAD_X       0x0040
+#define HX_PAD_L       0x0020
+#define HX_PAD_R       0x0010
+#define HX_PAD_DPAD    0x0F00
+/* a mouse's, in hx_mouse_buttons (ports 1-2), when hx_mouse_present */
+#define HX_MOUSE_RIGHT 0x0080
+#define HX_MOUSE_LEFT  0x0040
 
 u32  hx_ticks(void);                  /* microseconds: the counter's low 32 bits */
 void hx_ticks64(u32 *hi, u32 *lo);

@@ -42,19 +42,6 @@ void game_vblank(void);
 extern u8 vb_inidisp;
 extern u16 vb_bg1_hofs, vb_bg1_vofs;
 
-#define K_B      0x8000
-#define K_Y      0x4000
-#define K_SELECT 0x2000
-#define K_START  0x1000
-#define K_UP     0x0800
-#define K_DOWN   0x0400
-#define K_LEFT   0x0200
-#define K_RIGHT  0x0100
-#define K_A      0x0080
-#define K_X      0x0040
-#define K_L      0x0020
-#define K_R      0x0010
-
 /* ---- the sounds: one handle each (0-15) ---- */
 #define H_JINGLE 0
 #define H_HUM    1              /* loops until stopped */
@@ -132,18 +119,18 @@ static void pause_enter(void) {
 
 static void play_frame(void) {
     if (hx_frames & 3) held = 0;              /* the d-pad moves every 4th frame */
-    if ((held & K_LEFT) && px > FIELD_X0) px--;
-    if ((held & K_RIGHT) && px < FIELD_X1) px++;
-    if ((held & K_UP) && py > FIELD_Y0) py--;
-    if ((held & K_DOWN) && py < FIELD_Y1) py++;
+    if ((held & HX_PAD_LEFT) && px > FIELD_X0) px--;
+    if ((held & HX_PAD_RIGHT) && px < FIELD_X1) px++;
+    if ((held & HX_PAD_UP) && py > FIELD_Y0) py--;
+    if ((held & HX_PAD_DOWN) && py < FIELD_Y1) py++;
     pan = (s16)(((s16)px - 15) * 8);          /* -112 .. 120 */
 
     /* the hum follows the player: higher toward the top */
     if (hum_voice != HX_NO_VOICE)
         HX_STEER(hum_voice, H_HUM, 160, pan, HX_SEMITONE(FIELD_Y1 - py));
 
-    if (nw & K_A) HX_SFX_PLAY(H_BLIP);
-    if (nw & K_B) { HX_SFX_PAN(pan); HX_SFX_PLAY(H_ZAP); shake = 12; }   /* the pan: this play only */
+    if (nw & HX_PAD_A) HX_SFX_PLAY(H_BLIP);
+    if (nw & HX_PAD_B) { HX_SFX_PAN(pan); HX_SFX_PLAY(H_ZAP); shake = 12; }   /* the pan: this play only */
     if (shake) {                /* a screen shake: vblank.asm applies it */
         shake--;
         vb_bg1_hofs = (shake & 2) ? 2 : 0xFFFE;
@@ -180,14 +167,14 @@ int main(void) {
 
         switch (state) {
         case S_TITLE:
-            if (nw & K_START) { HX_SFX_PLAY(H_JINGLE); play_enter(); }
+            if (nw & HX_PAD_START) { HX_SFX_PLAY(H_JINGLE); play_enter(); }
             break;
         case S_PLAY:
-            if (nw & K_START) pause_enter();
+            if (nw & HX_PAD_START) pause_enter();
             else play_frame();
             break;
         default:
-            if (nw & K_START) play_enter();
+            if (nw & HX_PAD_START) play_enter();
             break;
         }
 
