@@ -103,7 +103,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd49;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd50;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -134,6 +134,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd49;   // 0.9 cycle stealing (failed on har
                                             // 0.48 mode 7 math unit (DSP-1 style), a build option (build-fpga -M7): per-line HDMA tables, point-at, project, pick ($3CC0, $34:6000)
                                             // 0.47 actor sort modes: shuffle (2D, random order and leave-outs), direct (slot = OAM entry); locked actors keep their slot's entry
                                             // 0.49 effects: an echo (8-tap FIR, feedback, ping-pong) and a Freeverb reverb on the mix, delay lines on the second bus; sends in W7 / H2 ($3CE0)
+                                            // 0.50 steering: a playing handle's volume, pan and pitch changed live through the play machine ($3CE8-$3CEF), stale steers ignored
 
 wire CLK2;
 wire DCM_RST = 1'b0;

@@ -1305,3 +1305,45 @@ By ear: A dry; B with repeats in the echo chosen by L (none at OFF); Y in the ro
 each new echo or reverb starts silent and fills in (the line is read as silence until written
 once; at no point should old SRAM contents be heard as a burst of noise); FREEZE keeps
 repeating what was in the line with nothing new going in; no clicks, music or not.
+
+## Running VC1, steering playing sounds (lean core rev 0.50+)
+
+A game moving a sound, or bending an engine's pitch, changes a playing voice's volume, pan and
+pitch every frame. In C that took 0.3-0.4 ms a voice (32-bit multiplies in 816-tcc); asm on the
+FPGA's multiplier brought it to ~80 us a call (cart: `hx_voice_mix` FN US `66`, NULL `1A`), and
+macros and a batch call to 2.4 / 0.93 ms for twelve voices, still mostly 816-tcc moving values
+about. So rev 0.50 does it in the FPGA: `HX_STEER(voice, handle, vol, pan, ratio)` is five stores
+to `$3CE8`, and the play machine works out the gains and the step (the ratio on the sound's own
+recorded pitch) and writes W3/W4. A steer of a voice no longer playing that handle is ignored
+(`HX_STEER_OK()`), so a game can't move another sound by mistake. `hx_voice_mix` /
+`hx_voice_pitch` / `hx_voice_bend` (asm) stay for voices the 65816 starts itself.
+Co-sim: scene 11 (every frame, the ends, a steer racing a play, the ignored cases), bit-exact,
+with 10 mutants caught.
+
+```
+.	oolsuild-fpga.ps1
+.\snesuild-rom.ps1 -Project vc1_live
+```
+
+Copy `build\sd\sd2snespga_hx422.bi3` (rev 0.50), `build\sd\hx422\hx422_vc1.sfc`, `g2bloop.wav`
+and `g2bone.wav`.
+
+| Button | Does |
+|---|---|
+| A | the loop on / off (handle 0; its voice is `hx_sfx_voice()` after the play) |
+| Left / Right, held | pan |
+| Up / Down, held | volume |
+| L / R | a semitone down / up (`HX_SEMITONE`) |
+| X | ORBIT: the pan sweeps and a vibrato bends, every frame |
+| B | STORM: twelve more voices (the arpeggio), each steered every frame: a spread chord |
+| Y | the storm's way, in turn: STEER (`HX_STEER` per voice, a C loop over arrays), LIST (one `hx_steer_list`), FUNCS (`hx_voice_mix` + `hx_voice_bend`) |
+| Select | back to the start |
+
+What to check: the loop follows the pad at once; semitone steps are in tune; ORBIT circles and
+wobbles smoothly; the storm's chord holds the same either way, without clicks. LAG stays `0000`,
+OVR `00`, OK `00` while the loop plays. Times (hex microseconds, each with the timing's own cost,
+NULL US): STEER US, one `HX_STEER`, estimated about 20 us plus NULL; FN US, one `hx_voice_mix`
+(`0066` on the cart with rev 0.49); ALL US, the storm's twelve, by Y. On the cart (rev 0.50): STEER
+US `0030` with NULL `1A`, so one `HX_STEER` is about 22 us; the STEER storm `04ED` (1.26 ms, ~105 us
+a voice: 816-tcc indexing three arrays, not the steer). LIST, one `hx_steer_list` over the twelve,
+is estimated at 0.2 ms. Earlier, with macros on the multiplier, `0961`; one asm batch call, `03BC`.

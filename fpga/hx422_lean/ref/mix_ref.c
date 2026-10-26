@@ -198,6 +198,21 @@
  *  The mix: mixL += eo_L + ((wet_L * vol_L) >> 12), the same right; then the
  *  master volume and sat16 as before.
  *
+ *  STEERING (rev 0.50), on the effects page: a playing sound's volume, pan
+ *  and pitch, changed while it plays, by the play machine.
+ *    +8  W the handle the voice must be playing
+ *    +9  W pan (s8)
+ *    +A/+B  W volume, low then bit 8
+ *    +C/+D  W ratio (2.14), low then high
+ *    +F  W voice v: steer it; R $00 the last steer was made, $FF ignored
+ *  The values stay: a steer uses all of them. If v's handle is a play's
+ *  (vhand_ok) and is +8's, W4 = the gains of (volume, pan), the balance
+ *  law above, and W3 = (H3[17:0] * ratio) >> 14 clamped to $3FFFF (the
+ *  pitch override's rule, on the record's own step), H3 the handle's
+ *  record; nothing else changes (an envelope voice's engine works from
+ *  W3/W4). Otherwise nothing is written and the result is $FF. A steer
+ *  written while a play is under way waits for it.
+ *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
 #include <stdio.h>
@@ -250,6 +265,7 @@ static uint32_t fxp[16];
 static int fx_n;
 static uint32_t fx_lat[3];
 static uint32_t tg_sendo; static int tg_sendo_on;
+static uint32_t st_vol, st_rat; static int st_h, st_pan, st_last = 0;   /* steering (rev 0.50) */
 static uint32_t epos, efill;
 static int32_t ehl[8], ehr[8];
 static uint32_t rptr[2], rfill;
@@ -623,6 +639,20 @@ static void trigger(int h) {
     tg_last = (uint8_t)v;
 }
 
+/* ---- steering (rev 0.50) -------------------------------------------------- */
+static void steer(int v) {
+    v &= 15;
+    if (!((vhand_ok >> v) & 1) || vhand[v] != (uint8_t)st_h) { st_last = 0xFF; return; }
+    uint32_t *H = htab[st_h & 0xFF];
+    uint32_t vol = st_vol & 0x1FF, gl = vol, gr = vol;
+    if (st_pan > 0) gl = (vol * (uint32_t)(128 - st_pan)) >> 7;
+    if (st_pan < 0) gr = (vol * (uint32_t)(128 + st_pan)) >> 7;
+    uint64_t sp = ((uint64_t)(H[3] & 0x3FFFF) * (st_rat & 0xFFFF)) >> 14;
+    cfg[v][3] = sp > 0x3FFFF ? 0x3FFFF : (uint32_t)sp;
+    cfg[v][4] = (gl & 0x1FF) | ((gr & 0x1FF) << 16);
+    st_last = 0;
+}
+
 /* ---- scenes: register writes at frame boundaries --------------------------
  * Every write here goes through the same register file the 65816 uses, and
  * cmds.txt replays them into the RTL at the same frame. */
@@ -642,8 +672,8 @@ static void reg(int a, int d) {
 }
 static int lat_on, lat_off;
 /* a write to the handle page, $3C60 + a */
-static void treg(int a, int d) {
-    fprintf(cmds, "%d A %04X %02X\n", cur_frame, 0x3C60 + a, d & 0xFF);
+static void treg_w(int a, int d, int nowait) {
+    fprintf(cmds, "%d %c %04X %02X\n", cur_frame, nowait ? 'B' : 'A', 0x3C60 + a, d & 0xFF);
     d &= 0xFF;
     switch (a) {
     case 0x0: trigger(d); break;
@@ -670,9 +700,12 @@ static void treg(int a, int d) {
     default: break;
     }
 }
-/* a write to the effects page, $3CE0 + a (rev 0.49) */
-static void freg(int a, int d) {
-    fprintf(cmds, "%d A %04X %02X\n", cur_frame, 0x3CE0 + a, d & 0xFF);
+static void treg(int a, int d) { treg_w(a, d, 0); }
+/* a write to the effects page, $3CE0 + a (rev 0.49); steering at +8 (rev 0.50).
+ * nowait: the bench writes it without waiting for the play machine, as
+ * the 65816 may (a steer then waits inside for a play under way) */
+static void freg_w(int a, int d, int nowait) {
+    fprintf(cmds, "%d %c %04X %02X\n", cur_frame, nowait ? 'B' : 'A', 0x3CE0 + a, d & 0xFF);
     d &= 0xFF;
     switch (a) {
     case 0x0: fx_n = d & 15; break;
@@ -682,8 +715,27 @@ static void freg(int a, int d) {
         fx_n = (fx_n + 1) & 15;
         break;
     case 0x5: tg_sendo = (uint32_t)d; tg_sendo_on = 1; break;
+    case 0x8: st_h = d; break;
+    case 0x9: st_pan = (int8_t)d; break;
+    case 0xA: st_vol = (st_vol & 0x100) | (uint32_t)d; break;
+    case 0xB: st_vol = (st_vol & 0xFF) | ((uint32_t)(d & 1) << 8); break;
+    case 0xC: st_rat = (st_rat & 0xFF00) | (uint32_t)d; break;
+    case 0xD: st_rat = (st_rat & 0x00FF) | ((uint32_t)d << 8); break;
+    case 0xF: steer(d); break;
     default: break;
     }
+}
+static void freg(int a, int d) { freg_w(a, d, 0); }
+/* a steer's values: handle, volume, pan, ratio */
+static void steer_vals(int h, uint32_t vol, int pan, uint32_t rat) {
+    freg(0x8, h); freg(0x9, (uint8_t)pan);
+    freg(0xA, vol & 0xFF); freg(0xB, (vol >> 8) & 1);
+    freg(0xC, rat & 0xFF); freg(0xD, (rat >> 8) & 0xFF);
+}
+/* a whole steer: the values, then the voice */
+static void steer_w(int v, int h, uint32_t vol, int pan, uint32_t rat, int nowait) {
+    steer_vals(h, vol, pan, rat);
+    freg_w(0xF, v, nowait);
 }
 static void fxset(int n, uint32_t v) {
     freg(0x0, n);
@@ -897,6 +949,56 @@ static void scene_writes(int scene, int f) {
             freg(0x5, sec < 3 ? 0x00 : sec < 6 ? 0x0D : 0xF0);
             treg(0x0, tune[n]);
         }
+        return;
+    }
+    if (scene == 11) {                /* steering (rev 0.50) */
+        if (f == 0) {
+            reg(0xA, 0x00); reg(0xB, 0x01);
+            /* h0: 16-bit sine at $00000, looping 0-3000 until stopped, vol 40, centre, 1.0 */
+            hwrite_l(0, 0x00000 | (1u << 24) | (1u << 26), 3000, 40u << 20, 0x10000, 0, 0);
+            /* h1: 8-bit unsigned at $08000, looping until stopped, vol 50, pan -40, 1.5 */
+            hwrite_l(1, 0x08000 | (1u << 26), 3501, 50u << 20, 0x18000 | ((uint32_t)(uint8_t)-40 << 20), 0, 0);
+            /* h2: IMA ADPCM (scene 4's A), looping from 700 until stopped, vol 40, 2.0 */
+            hwrite_l(2, 0x1D000 | (1u << 29) | (1u << 26), 1400 | (256u << 19), 40u << 20,
+                     0x20000, 700, 0);
+            /* h3: the sine looping, with a time ADSR and a time sweep (rev 0.46):
+             *     the engine works from the steered W3/W4 */
+            hwrite_e(3, 0x00000 | (1u << 24) | (1u << 26), 3000, 40u << 20, 0x0C000, 0, 0,
+                     (1u << 30) | (60u << 23) | (80u << 16) | (160u << 8) | 70u,
+                     (1u << 30) | (90u << 23) | ((uint32_t)(uint8_t)-20 << 8) | 30u);
+            /* h4: a short 8-bit one-shot, for plays the steers race */
+            hwrite(4, 0x1F800, 300, 60u << 20, 0x0C000 | (30u << 20));
+            treg(0x0, 0); treg(0x0, 1); treg(0x0, 2); treg(0x0, 3);   /* voices 3, 4, 5, 6 */
+        }
+        if (f >= 10 && f < 900) {         /* every frame: voice 3 swept through everything */
+            uint32_t vol = (uint32_t)(f * 7) % 512;
+            int pan = (int)((f * 5) % 256) - 128;
+            uint32_t rat = 0x1000 + (uint32_t)(f * 151) % 0xF000;
+            steer_w(3, 0, vol, pan, rat, 0);
+        }
+        if (f >= 20 && f < 900 && f % 3 == 0)   /* voices 4 and 5, slower */
+            steer_w(4, 1, 20 + (uint32_t)(f % 300), 127 - (f % 256), 0x2000 + (uint32_t)(f * 37) % 0x6000, 0);
+        if (f >= 20 && f < 900 && f % 5 == 1)
+            steer_w(5, 2, 300 - (uint32_t)(f % 250), -(f % 129), 0x8000 + (uint32_t)(f * 11) % 0x7FFF, 0);
+        if (f >= 30 && f < 900 && f % 7 == 2)   /* the envelope voice */
+            steer_w(6, 3, 100 + (uint32_t)(f % 400), (f % 200) - 100, 0x3000 + (uint32_t)(f * 13) % 0x3000, 0);
+        if (f == 100) steer_w(3, 0, 511, 127, 0xFFFF, 0);      /* the ends: the clamp, the far side */
+        if (f == 101) steer_w(3, 0, 0, -128, 0x0001, 0);
+        if (f == 300) steer_w(7, 0, 200, 0, 0x4000, 0);        /* no play on voice 7: ignored */
+        if (f == 310) steer_w(3, 1, 200, 0, 0x4000, 0);        /* the wrong handle: ignored */
+        if (f == 400) {                                        /* the 65816 keys voice 4 on itself: */
+            voice(4, 0x00000, 1, 0, 1, 500, 0, 0x10000, 30, 30);
+            keyon(0x0010);                                     /* no handle's any more, steers ignored */
+        }
+        /* a play and a steer right behind it: the values first, then the
+         * play and the voice back to back, so the steer arrives while the
+         * play machine is still busy and must wait for it */
+        if (f == 500) { steer_vals(4, 90, -60, 0x6000); treg_w(0x0, 4, 1); freg_w(0xF, 7, 1); }    /* h4: voice 7 */
+        if (f == 520) { steer_vals(4, 200, 100, 0x5000); treg_w(0x0, 4, 1); freg_w(0xF, 8, 1); }   /* voice 8 */
+        if (f == 600) treg(0x4, 1);                             /* nothing plays h1 now */
+        if (f == 610) { steer_vals(1, 150, 50, 0x3000); treg_w(0x0, 1, 1); freg_w(0xF, 9, 1); }    /* h1 again: voice 9 */
+        if (f == 950) steer_w(3, 0, 256, 0, 0x4000, 0);        /* as recorded */
+        if (f == 960) steer_w(15, 0, 100, 0, 0x4000, 0);       /* the last: ignored, so $FF */
         return;
     }
     if (scene == 10) {                /* the reverb's fill, long (rev 0.49): 19,000 passes */
@@ -1228,7 +1330,8 @@ int main(int argc, char **argv) {
     }
     int scene = atoi(argv[2]);
     const char *dir = argv[3];
-    int frames = (scene == 1) ? 200 : (scene == 6) ? 1400 : (scene == 7) ? 3000 : (scene == 8) ? 1900 : (scene == 10) ? 19000 : 420;
+    int frames = (scene == 1) ? 200 : (scene == 6) ? 1400 : (scene == 7) ? 3000 : (scene == 8) ? 1900 : (scene == 10) ? 19000
+               : (scene == 11) ? 1000 : 420;
     char p[512];
     fill_audio();
     if (scene == 8) memset(&sram[0x08000], 0, 32768);   /* the reverb's region, known clear */
@@ -1242,8 +1345,8 @@ int main(int argc, char **argv) {
         pass(&l, &r);
         fprintf(exp, "%d %04X %04X\n", f, (uint16_t)l, (uint16_t)r);
     }
-    fprintf(exp, "X %02X %02X %05X %05X %X %04X %02X %02X\n", lane_under[0], lane_under[1], lane_rd[0], lane_rd[1],
-            (unsigned)((cfg[0][8] >> 16) & 1), active, dropped, tg_last);
+    fprintf(exp, "X %02X %02X %05X %05X %X %04X %02X %02X %02X\n", lane_under[0], lane_under[1], lane_rd[0], lane_rd[1],
+            (unsigned)((cfg[0][8] >> 16) & 1), active, dropped, tg_last, st_last);
     fclose(cmds); fclose(exp);
     (void)lat_on; (void)lat_off;
     return 0;

@@ -87,6 +87,14 @@
 //  parameter page (hx_fx.v); the engine reads and writes its delay lines
 //  through this module's second-bus port, which can write from this rev.
 //
+//  Steering (rev 0.50), $3CE8-$3CEF: a playing sound's volume, pan and pitch,
+//  changed while it plays. +8 the handle, +9 pan, +A/+B volume, +C/+D a 2.14
+//  ratio on the record's step (they stay), +F W a voice: if the voice's last
+//  start was a play of that handle, the play machine reads the record again
+//  and writes W3 (the pitch override's rule) and W4 (the gains) only, no
+//  key-on; else nothing. R +F $00 made, $FF ignored. A steer written while a
+//  play is under way waits for it. mix_ref.c has the rule; scene 11 tests it.
+//
 //  Public domain (CC0). No warranty.
 // ============================================================
 module hx_mix #(
@@ -948,6 +956,13 @@ module hx_mix #(
   reg        pito_on = 1'b0;
   reg  [7:0] sndo = 8'd0;                  // the send override (rev 0.49)
   reg        sndo_on = 1'b0;
+  reg  [7:0] s_h = 8'd0, s_pan = 8'd0;     // steering (rev 0.50): handle, pan,
+  reg  [8:0] s_vol = 9'd0;                 //   volume,
+  reg [15:0] s_rat = 16'd0;                //   ratio,
+  reg  [3:0] s_v = 4'd0;                   //   the voice asked for
+  reg        s_pend = 1'b0;                //   waiting for the play machine
+  reg  [7:0] s_last = 8'd0;                //   $00 made, $FF ignored
+  reg        t_st = 1'b0;                  // the machine is steering, not playing
   reg  [7:0] dropped = 8'd0, tg_last = 8'hFF;
   (* ramstyle = "logic" *) reg [7:0] vh [0:15];   // 16 bytes: registers, not an M9K
   reg  [3:0] vh_sel = 4'd0;
@@ -1027,6 +1042,18 @@ module hx_mix #(
       relq <= r;
     end
     if (fx_wr && addr_q[3:0] == 4'h5) begin sndo <= din; sndo_on <= 1'b1; end
+    if (fx_wr) begin                       // steering (rev 0.50)
+      case (addr_q[3:0])
+        4'h8: s_h <= din;
+        4'h9: s_pan <= din;
+        4'hA: s_vol[7:0] <= din;
+        4'hB: s_vol[8] <= din[0];
+        4'hC: s_rat[7:0] <= din;
+        4'hD: s_rat[15:8] <= din;
+        4'hF: begin s_v <= din[3:0]; s_pend <= 1'b1; end
+        default: ;
+      endcase
+    end
     if (tg_wr) begin
       case (addr_q[3:0])
         4'h0: if (tst != T_IDLE && dropped != 8'hFF) dropped <= dropped + 8'd1;   // busy: lost
@@ -1057,6 +1084,18 @@ module hx_mix #(
         volo_on <= 1'b0; pano_on <= 1'b0; pito_on <= 1'b0; sndo_on <= 1'b0;
         tk  <= 4'd0;
         tst <= T_RD;
+      end else if (s_pend && ~(fx_wr && addr_q[3:0] == 4'hF)) begin   // a steer (rev 0.50)
+        s_pend <= 1'b0;
+        if (vhv[s_v] && vh[s_v] == s_h) begin
+          th_p <= s_h;
+          tv   <= s_v;
+          u_vol <= 1'b1; u_volv <= s_vol; u_pan <= 1'b1; u_panv <= s_pan;
+          u_pit <= 1'b1; u_pitv <= s_rat;
+          t_st <= 1'b1;
+          s_last <= 8'h00;
+          tk  <= 4'd0;
+          tst <= T_RD;
+        end else s_last <= 8'hFF;
       end
       T_RD: begin                          // a word asked for each clock; each lands the next
         tk <= tk + 4'd1;
@@ -1073,7 +1112,8 @@ module hx_mix #(
         endcase
       end
       T_PICK: begin
-        if (t_pick[4]) begin
+        if (t_st) tst <= T_GAIN;           // a steer has its voice
+        else if (t_pick[4]) begin
           if (dropped != 8'hFF) dropped <= dropped + 8'd1;   // none free
           tg_last <= 8'hFF;
           tst <= T_IDLE;
@@ -1086,12 +1126,14 @@ module hx_mix #(
         g_l <= (~t_pan[7] & (t_pan != 8'sd0)) ? t_far[15:7] : t_vol;
         g_r <= t_pan[7] ? t_far[15:7] : t_vol;
         t_step <= (t_prod[33:32] != 2'd0) ? 18'h3FFFF : t_prod[31:14];
-        tk  <= 4'd0;
+        tk  <= t_st ? 4'd3 : 4'd0;         // a steer writes W3 and W4 only
         tst <= T_WR;
       end
       T_WR: if (~we_a) begin               // a 65816 write this clock goes first
         tk <= tk + 4'd1;
-        if (tk == 4'd15) begin
+        if (t_st) begin
+          if (tk == 4'd4) begin t_st <= 1'b0; tst <= T_IDLE; end
+        end else if (tk == 4'd15) begin
           tg_key  <= 16'd1 << tv;
           vh[tv]  <= th_p;
           vhv[tv] <= 1'b1;
@@ -1114,6 +1156,7 @@ module hx_mix #(
       4'hF: dout = vh_q;
       default: dout = 8'h00;
     endcase
+    else if (pg_f && addr_q[3:0] == 4'hF) dout = s_last;   // steering (rev 0.50)
     else if (pg_s)
     case (addr_q[3:0])
       4'h0: dout = wr0[7:0];

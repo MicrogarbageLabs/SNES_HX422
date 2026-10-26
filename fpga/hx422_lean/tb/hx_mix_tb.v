@@ -14,10 +14,14 @@
 // Command lines: "f W aa dd" a register write at $3C90+aa; "f C src dst len"
 // a block copy inside the SRAM, which is what the SD DMA does for a stream
 // refill; "f M lane wr" a write index published through the MCU (SPI) port;
-// "f A aaaa dd" a write at any address (the handle page, rev 0.41).
+// "f A aaaa dd" a write at any address (the handle page, rev 0.41), after
+// which the bench waits for the play machine as the 65816 effectively does;
+// "f B aaaa dd" the same without the wait (rev 0.50: a steer racing a play).
+// Every frame's writes end with that wait too, before the tick.
 // The last line of expected.txt, "X u0 u1 rd0 rd1 ph act drop last", is each
 // lane's underrun count and read index at the end, voice 0's past-head bit,
-// the active mask, and the handles' dropped count and last play's voice.
+// the active mask, the handles' dropped count and last play's voice, and the
+// last steer's result (rev 0.50).
 module hx_mix_tb;
   reg         clk = 0;
   reg  [23:0] addr = 24'h000000;
@@ -77,7 +81,7 @@ module hx_mix_tb;
 
   reg [1023:0] dir;
   integer frames, f, fails, cf, ef, cfr, cra, cdat, efr, el, er, rc, maxlen;
-  integer csrc, cdst, clen, k, xu0, xu1, xr0, xr1, xph, xact, xdrop, xlast;
+  integer csrc, cdst, clen, k, xu0, xu1, xr0, xr1, xph, xact, xdrop, xlast, xsteer;
   integer fxclk = 0, fxmax = 0;            // the effects' share of a pass (rev 0.49)
   always @(posedge clk) begin
     if (dut.st == 7'd65) fxclk = fxclk + 1;
@@ -111,7 +115,10 @@ module hx_mix_tb;
         end else if (ctype == "A") begin       // any address: the handle page (rev 0.41)
           rc = $fscanf(cf, " %h %h\n", cra, cdat);
           wr(cra[23:0], cdat[7:0]);
-          while (dut.tst != 0) @(negedge clk);   // the 65816 waits for the play machine
+          while (dut.tst != 0 || dut.s_pend) @(negedge clk);   // the 65816 waits for the play machine
+        end else if (ctype == "B") begin       // the same, without the wait (rev 0.50)
+          rc = $fscanf(cf, " %h %h\n", cra, cdat);
+          wr(cra[23:0], cdat[7:0]);
         end else if (ctype == "C") begin       // the SD DMA refilling a ring
           rc = $fscanf(cf, " %h %h %h\n", csrc, cdst, clen);
           for (k = 0; k < clen; k = k + 1) mem.mem[cdst + k] = mem.mem[csrc + k];
@@ -123,6 +130,7 @@ module hx_mix_tb;
         rc = $fscanf(cf, "%d %c", cfr, ctype);
         pending = (rc == 2);
       end
+      while (dut.tst != 0 || dut.s_pend) @(negedge clk);
       @(negedge clk); tick = 1;
       @(negedge clk); tick = 0;
       while (dut.st != 0) @(negedge clk);
@@ -136,8 +144,11 @@ module hx_mix_tb;
       repeat (16) @(negedge clk);
     end
 
-    rc = $fscanf(ef, "X %h %h %h %h %h %h %h %h\n", xu0, xu1, xr0, xr1, xph, xact, xdrop, xlast);
-    if (rc == 8) begin
+    rc = $fscanf(ef, "X %h %h %h %h %h %h %h %h %h\n", xu0, xu1, xr0, xr1, xph, xact, xdrop, xlast, xsteer);
+    if (rc == 9) begin
+      if (dut.s_last !== xsteer[7:0]) begin
+        $display("FAIL the last steer %h want %h", dut.s_last, xsteer[7:0]); fails = fails + 1;
+      end
       if (dut.dropped !== xdrop[7:0] || dut.tg_last !== xlast[7:0]) begin
         $display("FAIL handles: dropped %h last %h want %h %h", dut.dropped, dut.tg_last, xdrop[7:0], xlast[7:0]);
         fails = fails + 1;

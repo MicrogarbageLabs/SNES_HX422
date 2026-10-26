@@ -25,16 +25,8 @@ u16 hx_voices_active(void) {
     return (u16)HX_MX_ON_LO | ((u16)HX_MX_ON_HI << 8);
 }
 
-u32 hx_gains(u16 vol, s16 pan) {
-    u32 l, r;
-    if (vol > 511) vol = 511;
-    if (pan < -128) pan = -128;
-    l = vol;
-    r = vol;
-    if (pan < 0) r = ((u32)vol * (u32)(128 + pan)) >> 7;
-    if (pan > 0) l = ((u32)vol * (u32)(128 - pan)) >> 7;
-    return l | (r << 16);
-}
+/* hx_gains, hx_voice_mix, hx_voice_pitch and hx_voice_bend are in
+   hxrt/sfxhw.asm, on the FPGA's multiplier: in C they took 0.3-0.4 ms */
 
 u32 hx_rate_step(u32 rate) {
     return (rate * 65536UL + 23437UL) / 46875UL;
@@ -147,16 +139,6 @@ void hx_voice_stop(u16 voice) {
     if (voice > 15) return;
     hx_keyoff((u16)(1u << voice));
     hx_sfx_claimed &= (u16)~(1u << voice);
-}
-
-void hx_voice_mix(u16 voice, u16 vol, s16 pan) {
-    if (voice > 15) return;
-    hx_vw(voice, 4, hx_gains(vol, pan));
-}
-
-void hx_voice_pitch(u16 voice, u32 step) {
-    if (voice > 15) return;
-    hx_vw(voice, 3, step);
 }
 
 /* ---- handles ---- */

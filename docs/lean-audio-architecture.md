@@ -483,6 +483,19 @@ sends 0-15 to each (W7, or a handle's H2, or the one-play override `$3CE5`).
   (19,000 passes: the reverb's fill without known clear, and its comb feedback), with the effects'
   mutants. Cart test FX1 in `bringup.md`.
 
+**Rev 0.50** (2026-10-25): **steering playing sounds** (`$3CE8-$3CEF`, `HX_STEER`). A game
+changes a playing handle's volume, pan and pitch while it plays, every frame if need be: five
+stores (handle, pan, volume, ratio, then the voice), and the play machine reads the record again
+and writes only W3 (the ratio on the record's step, the pitch override's rule) and W4 (the gains);
+no key-on, and envelopes, loops and repeats carry on. A voice whose last start wasn't a play of that
+handle is left alone and the steer reads back `$FF`, so a stale voice number can't move another
+sound. A steer written while a play is under way waits for it. Why in the FPGA: the 65816 had
+taken 0.3-0.4 ms a voice in C, ~80 us in asm on the multiplier, and 0.93 ms for twelve with one asm
+batch call (cart, VC1), most of it 816-tcc moving values about. Tests: scene 11 (1,000 passes,
+steers every frame, the ends, steers racing plays, the ignored cases) bit-exact, 10 mutants. Cart
+test VC1. Cost: core 14,342 LE (93%, +116 over rev 0.49, the mode 7 unit off), memory and
+multipliers unchanged (300,784 bits, 18), slack +0.101 ns.
+
 ## Gates
 
 Each gate closes with a test ROM, or with co-sim plus mutants, as T0–T9 did.

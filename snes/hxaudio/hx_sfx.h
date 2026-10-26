@@ -82,9 +82,66 @@ u16  hx_sfx_load_kept(const char *path, u32 psram_dst, hx_sfx *s);  /* through P
 u16  hx_sfx_play(const hx_sfx *s, u16 vol, s16 pan);    /* a pool voice, or HX_NO_VOICE */
 u16  hx_sfx_loop(const hx_sfx *s, u32 loop_from, u16 vol, s16 pan);  /* until stopped */
 
+/* STEERING a playing sound (core rev 0.50): its volume, pan and pitch,
+ * changed while it plays, every frame if need be (a sound that moves, an
+ * engine's pitch). After a handle's play, keep the voice it got
+ * (hx_sfx_voice()); then
+ *     HX_STEER(voice, handle, vol, pan, ratio);
+ * five stores, about 15-25 us from C: the FPGA works out the gains and the
+ * step (ratio, 2.14, on the sound's own recorded pitch: HX_PITCH_ONE as
+ * recorded, HX_SEMITONE(n) n semitones), the way a play does. Envelopes,
+ * loops and repeats go on as they were. It's SAFE once the sound has
+ * ended: if the voice isn't playing that handle any more (a later play took
+ * it, or the 65816 started one there itself) the steer is ignored, and
+ * HX_STEER_OK() then reads 0. Arguments aren't checked: voice 0-15, vol
+ * 0-511, pan -128..127. */
+typedef struct {
+    u8  handle;                 /* +8 the handle the voice must be playing */
+    u8  pan;                    /* +9 */
+    u16 vol;                    /* +A/+B */
+    u16 ratio;                  /* +C/+D, 2.14 */
+    u8  spare;                  /* +E */
+    u8  voice;                  /* +F W steer this voice; R $00 made, $FF ignored */
+} hx_st_regs;
+extern volatile hx_st_regs hx_st;          /* $3CE8 (hxrt/sfxhw.asm) */
+extern const u16 hx_semitone_tab[49];
+#define HX_STEER(v_, h_, vol_, pan_, ratio_) \
+    (hx_st.handle = (u8)(h_), hx_st.pan = (u8)(pan_), hx_st.vol = (u16)(vol_), \
+     hx_st.ratio = (u16)(ratio_), hx_st.voice = (u8)(v_))
+#define HX_STEER_OK()     (hx_st.voice == 0)              /* the last steer was made */
+
+/* Many sounds at once: keep them in a list and give it to hx_steer_list
+ * once a frame. It makes each entry's HX_STEER in asm, about 15-20 us an
+ * entry, where a C loop over arrays costs ~105 us a sound (816-tcc's
+ * indexing). An entry whose voice is HX_NO_VOICE ($FF here) is skipped, so
+ * a slot can stay in the list with nothing playing. The list may be
+ * anywhere in WRAM. */
+typedef struct {
+    u8  voice;                  /* hx_sfx_voice() after the play; $FF: skip */
+    u8  handle;
+    u16 vol;                    /* 0-511 */
+    u16 ratio;                  /* 2.14 */
+    s8  pan;                    /* -128..127 */
+    u8  spare;
+} hx_steer;
+void hx_steer_list(const hx_steer *list, u16 n);
+#define HX_SEMITONE(n)    (hx_semitone_tab[(n) + 24])      /* n -24..24: 2^(n/12), 2.14 */
+
+/* A voice the 65816 started itself (hx_sfx_play, hx_sfx_loop) has no
+ * handle: these steer any voice, in asm on the FPGA's multiplier, about
+ * 80-90 us a call from C; not from an interrupt handler while the game may
+ * be using HX_MUL*. A voice is the game's to steer only while its sound
+ * plays (hx_voices_active, bit n): these don't check.
+ *   hx_voice_mix    volume 0-511 (256 as recorded) and pan, as for a play
+ *   hx_voice_pitch  the step itself, 4.16 (hx_sfx.step, or hx_rate_step)
+ *   hx_voice_bend   step * ratio (2.14): the sound's own step (hx_sfx.step)
+ *                   and the bend; under 4.0 of step at most
+ *   hx_semitone_ratio  HX_SEMITONE as a call */
 void hx_voice_stop(u16 voice);
 void hx_voice_mix(u16 voice, u16 vol, s16 pan);
 void hx_voice_pitch(u16 voice, u32 step);
+void hx_voice_bend(u16 voice, u32 step, u16 ratio);
+u16  hx_semitone_ratio(s16 semis);
 u16  hx_voices_active(void);    /* bit n: voice n is playing */
 
 u32  hx_rate_step(u32 rate);    /* Hz -> step at the mixer's 46,875 Hz */

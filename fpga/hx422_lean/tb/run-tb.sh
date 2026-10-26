@@ -72,6 +72,8 @@ mkdir -p mix_s8
 ./mix_ref scene 8 mix_s8
 mkdir -p mix_s10
 ./mix_ref scene 10 mix_s10
+mkdir -p mix_s11
+./mix_ref scene 11 mix_s11
 
 for m in sys sram2 mix dac mcu mul fstream mover; do
   iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
@@ -94,6 +96,9 @@ grep -q "^PASS" mix_s8/run.txt || { echo "TB FAIL: hx_mix scene 8 (effects)"; ex
 vvp -n hx_mix_sim +dir=mix_s10 +frames=19000 > mix_s10/run.txt
 grep -E "^(PASS|FAIL)" mix_s10/run.txt
 grep -q "^PASS" mix_s10/run.txt || { echo "TB FAIL: hx_mix scene 10 (the reverb's fill)"; exit 1; }
+vvp -n hx_mix_sim +dir=mix_s11 +frames=1000 > mix_s11/run.txt
+grep -E "^(PASS|FAIL)" mix_s11/run.txt
+grep -q "^PASS" mix_s11/run.txt || { echo "TB FAIL: hx_mix scene 11 (steering)"; exit 1; }
 
 # T14: the actor engine on the SNES bus, replaying the engine's co-sim
 # vectors (sort, pins, chaos with bus wraps, dense collisions, the pile)
@@ -341,6 +346,19 @@ mutant mx2 "a mixer write's byte not taken"              "s#x_data <= mx_wdata;#
 MARGS="+dir=mix_s10 +frames=19000 +stopfail"
 mutant fx  "the reverb's fill ends a tank turn early"    "s#(rp1 == 13'd1)#(rp1 == 13'd2)#"
 mutant fx  "damping's bit 31 kept"                       "s#(pn == 4'd7) ? {3'd0, pv\[30:16\]} :#(pn == 4'd7) ? {{2{pv[31]}}, pv[31:16]} :#"
+# rev 0.50: steering, against scene 11 (every frame, the ends, the races, the
+# ignored: no play on the voice, the wrong handle, a voice the 65816 keyed on)
+MARGS="+dir=mix_s11 +frames=1000 +stopfail"
+mutant mix "a steer skips the handle check"               "s#if (vhv\[s_v\] \&\& vh\[s_v\] == s_h) begin#if (vhv[s_v]) begin#"
+mutant mix "a steer skips the play check"                 "s#if (vhv\[s_v\] \&\& vh\[s_v\] == s_h) begin#if (vh[s_v] == s_h) begin#"
+mutant mix "a steer's ratio ignored (the record's step)"  "s#u_pit <= 1'b1; u_pitv <= s_rat;#u_pit <= 1'b0; u_pitv <= s_rat;#"
+mutant mix "a steer's pan ignored (the record's)"         "s#u_pan <= 1'b1; u_panv <= s_pan;#u_pan <= 1'b0; u_panv <= s_pan;#"
+mutant mix "a steer writes W4 only"                       "s#tk  <= t_st ? 4'd3 : 4'd0;#tk  <= t_st ? 4'd4 : 4'd0;#"
+mutant mix "a steer stops after W3"                       "s#if (tk == 4'd4) begin t_st <= 1'b0;#if (tk == 4'd3) begin t_st <= 1'b0;#"
+mutant mix "a steer during a play is lost"                "s#4'hF: begin s_v <= din\[3:0\]; s_pend <= 1'b1; end#4'hF: begin s_v <= din[3:0]; s_pend <= (tst == T_IDLE); end#"
+mutant mix "an ignored steer not reported"                "s#end else s_last <= 8'hFF;#end#"
+mutant mix "the steer's volume bit 8 dropped"             "s#4'hB: s_vol\[8\] <= din\[0\];##"
+mutant mix "the steer's ratio high byte to the low"       "s#4'hD: s_rat\[15:8\] <= din;#4'hD: s_rat[7:0] <= din;#"
 MARGS=""
 
 # G3: the ARM's side of the lanes, the SPI commands in mcu_cmd.v
