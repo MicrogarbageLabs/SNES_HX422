@@ -24,6 +24,7 @@
  * ============================================================ */
 
 #include "hx422.h"
+#include "hx422_int.h"
 #include "build_id.h"
 
 #define REG(a)   (*(volatile u8 *)(a))

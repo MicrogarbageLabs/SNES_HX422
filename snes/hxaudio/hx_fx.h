@@ -4,8 +4,8 @@
  *  One echo and one reverb for the whole mix, after the voices; each sound
  *  sends to them, 0-15 (15 = all of it): a handle's sends with
  *  hx_sfx_set_send, the next play's with HX_SFX_SEND (used once, like
- *  HX_SFX_VOL), a voice's own (music, voice lines, hx_sfx_play) with
- *  hx_voice_send. The effects' outputs add to the dry mix.
+ *  HX_SFX_VOL), the music's with hx_music_send and the voice line's with
+ *  hx_line_send. The effects' outputs add to the dry mix.
  *
  *  ECHO: the SNES DSP's, on the mixer's rate: a stereo delay line of
  *  `frames` (46,875 a second, up to 65,535: 1.4 s) at `at` on the second
@@ -55,8 +55,9 @@ void hx_reverb_on(u32 at, u16 flags);             /* (re)starts it, likewise */
 void hx_reverb_mix(u16 room, u16 damp, u16 gain, s16 vol_l, s16 vol_r);
 void hx_reverb_off(void);
 
-void hx_voice_send(u16 voice, u16 echo, u16 reverb);            /* a voice's W7, now */
 void hx_sfx_set_send(u16 handle, u16 vol, u16 echo, u16 reverb); /* after hx_sfx_set: H2 holds both */
+void hx_music_send(u16 echo, u16 reverb);   /* both music voices, now: after hx_music_play */
+void hx_line_send(u16 echo, u16 reverb);    /* the voice line's, now: after hx_line_play */
 
 /* the effects page, $3CE0, as a symbol (hxrt/sfxhw.asm), like hx_tg */
 typedef struct {

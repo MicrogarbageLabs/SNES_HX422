@@ -49,14 +49,15 @@
 #define HX_FMV_H
 
 #include "hx_stream.h"
-#include "hx_fmv2.h"                  /* the 192hq player, and HX_FMV2_SUBS_OFF */
+
+#define HX_FMV_SUBS_OFF  0xFF         /* sub: no subtitles */
 
 #define HX_FMV_HDR    0x400000UL      /* PSRAM: the header and maps, read once */
 #define HX_FMV_RING   0x28000UL       /* second bus: the ring, to $77A00 */
 #define HX_FMV_RECS   13              /* 0.65 s of video, 326,144 B */
 
 /* Either mode, chosen by the file. sub: the subtitle track (192hq only;
- * 0 the default, HX_FMV2_SUBS_OFF for none); audio: the soundtrack (0 the
+ * 0 the default, HX_FMV_SUBS_OFF for none); audio: the soundtrack (0 the
  * default). A track past the file's last plays the last. */
 u16 hx_fmv_play(const char *path, u16 sub, u16 audio);   /* HX_OK, or why it couldn't play */
 
@@ -102,7 +103,7 @@ u16  hx_fmv_start(const char *path, u16 sub, u16 audio);   /* HX_OK, or why it c
 u16  hx_fmv_running(void);                        /* 1 while it plays */
 void hx_fmv_stop(void);                           /* after the end, or to cut it short */
 void hx_fmv_set_audio(u16 track);                 /* another soundtrack, from the same moment */
-void hx_fmv_set_sub(u16 track);                   /* 192hq: another subtitle track, or HX_FMV2_SUBS_OFF */
+void hx_fmv_set_sub(u16 track);                   /* 192hq: another subtitle track, or HX_FMV_SUBS_OFF */
 void hx_fmv_set_box(u16 on);                      /* 192hq: the subtitle box on (the default) or off; live, or for the next play */
 extern u16 hx_fmv_sprites;                        /* 200: sprites uploaded a frame, set before the start (0 = all 128) */
 #define HX_FMV_SPRITES 128

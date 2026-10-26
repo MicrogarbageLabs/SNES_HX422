@@ -12,7 +12,11 @@
  *    play        the d-pad moves the player. A hum follows it: steered
  *                every frame, panned with x, pitched with y (HX_STEER).
  *                A blips, B zaps from where the player stands
- *    pause       START: the hum stops, the music turns down
+ *    pause       START: the hum stops, the music turns down, the screen
+ *                dims
+ *    vblank      vblank.asm, yours to change: the game writes shadows
+ *                (vb_*) during its frame, game_vblank puts them in the PPU
+ *                (brightness, BG1 scroll: B shakes the screen)
  *    the frame   wait for the vblank, hx_frame_begin, input, the game,
  *                drawing
  *
@@ -32,6 +36,11 @@
 #include "hx422.h"
 #include "hx_audio.h"
 #include "build_id.h"
+
+/* vblank.asm: the game's own vblank work, and the shadows it applies */
+void game_vblank(void);
+extern u8 vb_inidisp;
+extern u16 vb_bg1_hofs, vb_bg1_vofs;
 
 #define K_B      0x8000
 #define K_Y      0x4000
@@ -62,7 +71,7 @@ enum { S_TITLE, S_PLAY, S_PAUSE };
 
 hx_sfx snd_jingle, snd_hum, snd_blip, snd_zap;
 u16 state, st, nw, held, music;
-u16 px, py, opx, opy, hum_voice;
+u16 px, py, opx, opy, hum_voice, shake;
 s16 pan;
 
 static void fail(const char *what, u16 code) {
@@ -108,9 +117,9 @@ static void title_enter(void) {
 static void play_enter(void) {
     state = S_PLAY;
     tm_print(1, 5, "A BLIP  B ZAP  START PAUSE");
-    HX_SFX_PLAY(H_HUM);
-    hum_voice = hx_sfx_voice(); /* the voice it got: what HX_STEER steers */
+    hum_voice = HX_SFX_PLAY_V(H_HUM);   /* the play, and the voice it got: what HX_STEER steers */
     if (music) hx_music_volume(256);
+    vb_inidisp = 0x0F;          /* full brightness, at the next vblank */
 }
 
 static void pause_enter(void) {
@@ -119,6 +128,7 @@ static void pause_enter(void) {
     HX_SFX_STOP(H_HUM);
     hum_voice = HX_NO_VOICE;
     if (music) hx_music_volume(96);
+    vb_inidisp = 0x07;          /* dimmed */
 }
 
 static void play_frame(void) {
@@ -134,7 +144,12 @@ static void play_frame(void) {
         HX_STEER(hum_voice, H_HUM, 160, pan, HX_SEMITONE(FIELD_Y1 - py));
 
     if (nw & K_A) HX_SFX_PLAY(H_BLIP);
-    if (nw & K_B) { HX_SFX_PAN(pan); HX_SFX_PLAY(H_ZAP); }   /* this play only, from the player */
+    if (nw & K_B) { HX_SFX_PAN(pan); HX_SFX_PLAY(H_ZAP); shake = 12; }   /* the pan: this play only */
+    if (shake) {                /* a screen shake: vblank.asm applies it */
+        shake--;
+        vb_bg1_hofs = (shake & 2) ? 2 : 0xFFFE;
+        if (!shake) vb_bg1_hofs = 0;
+    }
 }
 
 /* ---- the frame loop ---- */
@@ -146,6 +161,10 @@ int main(void) {
     tm_print(24, 1, HX_BUILD);
     tm_screen_on();
     if (!hx_sig_ok) fail("NO HX-422 CORE", 0);
+    vb_inidisp = 0x0F;          /* the shadows first, then the callback */
+    vb_bg1_hofs = 0;
+    vb_bg1_vofs = 0;
+    hx_nmi_set(game_vblank);
 
     boot();
     tm_print(1, 3, music ? "MUSIC.WAV PLAYING" : "NO MUSIC.WAV");

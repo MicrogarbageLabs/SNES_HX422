@@ -13,6 +13,7 @@
 
 #include "hx_audio.h"
 #include "hx_audio_hw.h"
+#include "hx_internal.h"
 #include "hx_fmv.h"
 #include "hx_fmv2.h"
 

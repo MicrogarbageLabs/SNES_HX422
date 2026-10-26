@@ -48,17 +48,18 @@ u16 hx_ping(u16 payload);      /* returns the ARM's reply */
 extern u8 hx_cmd_status;       /* 0 = OK, 1 = timed out, 2 = the ARM reported an error */
 
 /* ---- bus release (T2) ----
- *  hx_load parks the 65816 in WRAM while the ARM copies a file into
- *  PSRAM with the bus-seizing SD DMA, then returns once DONE is posted.
- *  Interrupts are off for the duration: the vectors live in ROM until T4.
+ *  A release parks the 65816 in WRAM while the ARM or an engine has
+ *  PSRAM: loads into PSRAM (hx_asset_load, hx_cmd.h) and the file calls
+ *  below are each one. Interrupts keep running from the core's block.
  */
-u16 hx_load(const char *path, u32 dst, u32 len);   /* 0 = OK */
 u16 hx_release_test(void);     /* an empty release: park and return, 0 = OK */
 extern u8 hx_rel_timeout;      /* 1 = the ARM never posted DONE */
 extern u8 hx_rel_show;         /* 1 = releases paint the backdrop blue while parked (bring-up tests); 0 at boot */
 
 /* ---- file handles (T3) ----
- *  Two slots, 0 and 1. Each call is one release, so it blocks. Paths
+ *  For SAVES: hx_open, hx_write, hx_close (and hx_size). Reading is
+ *  hx_asset_load_at (hx_cmd.h), one release where open + read + close are
+ *  three. Two slots, 0 and 1. Each call is one release, so it blocks. Paths
  *  resolve inside the folder the ROM was loaded from; a leading '/' means
  *  that folder, and "..", ".", "\" and ":" are refused (status 05).
  *  Status: 00 OK, 01 timed out, 02 unknown op, 03 bad slot, 04 slot not
@@ -71,7 +72,6 @@ extern u8 hx_rel_show;         /* 1 = releases paint the backdrop blue while par
 #define HX_TRUNC   8     /* create it, or empty it if it exists */
 
 u16 hx_open(u16 slot, const char *path, u16 mode);
-u16 hx_read(u16 slot, u32 offset, u32 dst, u32 len);    /* file -> PSRAM, SD DMA */
 u16 hx_write(u16 slot, u32 offset, u32 src, u32 len);   /* PSRAM -> file */
 u16 hx_close(u16 slot);                                 /* flushes */
 u32 hx_size(void);             /* file size after the last file op */
@@ -115,20 +115,6 @@ u16 hx_release_hold(u16 ms);          /* bring-up: a release the ARM holds for m
  * read the stream port. The vblank handler's staged upload is still there,
  * from PSRAM or WRAM: the text layer's shadow mode uses it.) */
 
-/* ---- the mover (core rev 0.38; docs/sram-collision-sfx.md) ----
- *  Copies PSRAM into the cart SRAM (the second bus), parked in a WRAM
- *  routine for the few hundred microseconds it takes: a short release with
- *  no ARM round trip. A PSRAM byte address is the SNES's ($40:0000 is
- *  0x400000, $C0:0000 is 0x000000); the length rounds down to even and the
- *  source's bit 0 is ignored. The game's own IRQ handler must not run from
- *  PSRAM during a move (the vblank handler is kept off it).
- */
-void hx_move(u32 psram_src, u32 sram_dst, u16 len);
-extern u8 hx_move_stuck;       /* 1 = the last move never reported finished */
-#define HX_MV_BUSY     (*(volatile u8 *)0x003C18)   /* bit 0 */
-#define HX_MV_RETRIES  (*(volatile u8 *)0x003C19)   /* PSRAM reads the SD DMA interrupted, wraps */
-#define HX_MV_MOVED    (*(volatile u16 *)0x003C1A)  /* bytes the last move wrote */
-#define HX_MV_CLOCKS   ((volatile u8 *)0x003C1C)    /* 4 bytes: 96 MHz clocks the last move took */
 
 /* ---- actor engine (T14, core rev 0.34; docs/actor-engine.md) ----
  *  128 actors: depth sort, fair per-line flicker, the 544-byte OAM image,
@@ -143,7 +129,7 @@ extern u8 hx_move_stuck;       /* 1 = the last move never reported finished */
  *  A frame:
  *    hx_wait_vblank();             the vblank put up last frame's OAM
  *    ... game logic writes hx_act[...] ...
- *    HX_AE_CMD = HX_AE_GO;         the engine copies the table in 10.7 us
+ *    hx_frame_end();               GO: the engine copies the table in 10.7 us
  *  Don't write the table between GO and TAKEN; GO last in the frame and
  *  the wait after it make that automatic. With hx_ae_oam(1), each waited
  *  vblank writes LATCH OAM and DMAs the engine's image: the newest

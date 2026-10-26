@@ -37,6 +37,7 @@
 #include "hx422.h"
 #include "hx_audio.h"
 #include "hx_fmv.h"
+#include "hx_fmv2.h"                  /* the 192hq counters (hx_fv2_*) */
 
 #define K_A      0x0080
 #define K_B      0x8000

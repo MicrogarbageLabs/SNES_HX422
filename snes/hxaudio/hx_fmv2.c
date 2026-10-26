@@ -14,6 +14,7 @@
 
 #include "hx_audio.h"
 #include "hx_audio_hw.h"
+#include "hx_internal.h"
 #include "hx_fmv2.h"
 
 /* hxrt/fmv2.asm: the loop's tables */

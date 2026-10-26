@@ -57,7 +57,8 @@ u16  hx_wav_info(const char *path, hx_wav *w);          /* blocks */
 /* ---- assets into PSRAM: a release (the 65816 parks in WRAM), with the
  *      ARM topping up the stream rings every 32 KB, so music and voice
  *      lines keep playing through it ---- */
-u16  hx_asset_load(const char *path, u32 psram, u32 len);   /* blocks */
+u16  hx_asset_load(const char *path, u32 psram, u32 len);   /* the file's start; blocks */
+u16  hx_asset_load_at(const char *path, u32 file_off, u32 psram, u32 len);   /* from any offset (a pack file); blocks */
 
 /* ---- the library's own (hx_bank.c, hx_stream.c) ---- */
 void hx_cmd_path(const char *path);

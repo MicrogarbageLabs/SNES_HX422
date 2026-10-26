@@ -8,6 +8,7 @@
 
 #include "hx_audio.h"
 #include "hx_audio_hw.h"
+#include "hx_internal.h"
 
 static u32 hx_fx_p2;            /* echo feedback and flags */
 static u32 hx_fx_p6;            /* reverb base and flags */
@@ -72,6 +73,15 @@ void hx_reverb_off(void) {
 
 void hx_voice_send(u16 voice, u16 echo, u16 reverb) {
     hx_vw(voice, 7, (u32)(((reverb & 15) << 4) | (echo & 15)));
+}
+
+void hx_music_send(u16 echo, u16 reverb) {
+    hx_voice_send(HX_V_MUSIC, echo, reverb);
+    hx_voice_send(HX_V_MUSIC + 1, echo, reverb);
+}
+
+void hx_line_send(u16 echo, u16 reverb) {
+    hx_voice_send(HX_V_LINE, echo, reverb);
 }
 
 void hx_sfx_set_send(u16 handle, u16 vol, u16 echo, u16 reverb) {

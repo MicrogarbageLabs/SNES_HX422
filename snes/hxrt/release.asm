@@ -58,6 +58,7 @@ hx_rel_show    dsb 1                     ; 1 = paint the backdrop blue while par
 hx_nmitimen    dsb 1                     ; $4200 shadow ($4200 is write-only)
 hx_file_done   dsb 4                     ; bytes the last file op moved
 hx_file_size   dsb 4                     ; file size the ARM reported after it
+hx_load_off    dsb 4                     ; hx_load's file offset, used once then 0 (hx_asset_load_at)
 .ENDS
 
 .BASE $C0
@@ -104,6 +105,11 @@ hx_release_init:
         sta.l hx_rel_timeout
         sta.l hx_rel_show                ; no parked colour unless a test asks
         sta.l hx_nmitimen
+        rep #$20
+.accu 16
+        lda #0
+        sta.l hx_load_off
+        sta.l hx_load_off+2
         plp
         rtl
 
@@ -284,7 +290,9 @@ hx_release_hold:
 ;  u16 hx_load(const char *path, hx_addr dst, u32 len)
 ;
 ;  Asks the ARM to copy len bytes of a file into PSRAM at dst, inside a
-;  release. Returns 0 on success; hx_cmd_status carries the detail.
+;  release. Returns 0 on success; hx_cmd_status carries the detail. From
+;  file offset hx_load_off, which it sets back to 0 (any offset: an
+;  unaligned one costs the ARM one partial sector).
 ;    after php: 5,s path low   7,s path bank
 ;              9,s dst low    11,s dst high
 ;             13,s len low    15,s len high
@@ -300,9 +308,13 @@ hx_load:
         sta.b tcc__r9h
         jsr hx_put_path
 
-        lda #0
-        sta.l HX_CMD_ADDR+4              ; file offset, 32 bits
+        lda.l hx_load_off                ; file offset, 32 bits
+        sta.l HX_CMD_ADDR+4
+        lda.l hx_load_off+2
         sta.l HX_CMD_ADDR+6
+        lda #0
+        sta.l hx_load_off
+        sta.l hx_load_off+2
 
         lda 9,s                          ; destination, 24 bits
         sta.l HX_CMD_ADDR+8

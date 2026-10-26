@@ -18,6 +18,7 @@
 
 #include "hx_audio.h"
 #include "hx_audio_hw.h"
+#include "hx_internal.h"
 
 /* ---- music ---- */
 hx_wav hx_mus;

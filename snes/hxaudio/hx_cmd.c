@@ -11,6 +11,7 @@
 
 #include "hx_audio.h"
 #include "hx_audio_hw.h"
+#include "hx_internal.h"
 
 extern u8 hx_seq;               /* hxrt.asm */
 
@@ -102,5 +103,11 @@ u16 hx_wav_info(const char *path, hx_wav *w) {
 
 u16 hx_asset_load(const char *path, u32 psram, u32 len) {
     hx_cmd_wait();
+    return hx_load(path, psram, len);
+}
+
+u16 hx_asset_load_at(const char *path, u32 file_off, u32 psram, u32 len) {
+    hx_cmd_wait();
+    hx_load_off = file_off;             /* hx_load uses it once */
     return hx_load(path, psram, len);
 }

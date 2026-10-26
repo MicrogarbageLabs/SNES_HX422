@@ -16,6 +16,7 @@
 
 #include "hx_audio.h"
 #include "hx_audio_hw.h"
+#include "hx_internal.h"
 
 u32 hx_q_src[HX_DATA_QUEUE], hx_q_dst[HX_DATA_QUEUE];
 u16 hx_q_len[HX_DATA_QUEUE];
@@ -70,11 +71,6 @@ u16 hx_frame_begin(void) {
     if (hx_q_n) r |= HX_FB_PENDING;
     if (hx_move_stuck) r |= HX_FB_STUCK;
     return r;
-}
-
-void hx_frame_end(void) {
-    while (HX_AE_STATUS & HX_AE_BUSY) ;     /* GO is ignored while busy */
-    HX_AE_CMD = HX_AE_GO;
 }
 
 void hx_frame_budget(u16 bytes) {
@@ -133,9 +129,9 @@ void hx_data_reset(void) {
     hx_bank_top = hx_bank_kept_top();   /* what was kept keeps its place (hx_bank_restore) */
 }
 
-u32 hx_data_alloc(u16 len) {
+u32 hx_data_alloc(u32 len) {
     u32 at, room;
-    room = ((u32)len + 3UL) & ~3UL;
+    room = (len + 3UL) & ~3UL;
     if (room > hx_bank_free()) return 0;
     at = hx_bank_top;
     hx_bank_top += room;

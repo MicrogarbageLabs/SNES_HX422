@@ -28,7 +28,8 @@
 
 /* ---- the frame ---- */
 u16  hx_frame_begin(void);      /* HX_FB_* */
-void hx_frame_end(void);        /* waits for the engine to be idle, then GO */
+/* waits for the engine to be idle, then GO: a macro, no call */
+#define hx_frame_end()  do { while (HX_AE_STATUS & HX_AE_BUSY) ; HX_AE_CMD = HX_AE_GO; } while (0)
 void hx_frame_budget(u16 bytes);    /* copy bytes per hx_frame_begin; 0 = the default */
 
 #define HX_FB_RESULTS  0x01     /* last frame's collision results are complete, and latched */
@@ -49,7 +50,7 @@ u16  hx_data_copy(u32 psram_src, u32 sram_dst, u16 len);   /* queued for hx_fram
 u16  hx_data_pending(void);     /* copies not done yet */
 void hx_data_flush(void);       /* every queued copy now, in one longer release (a level load) */
 void hx_data_reset(void);       /* the queue dropped, the stack back to the kept copies' end (the FMV players call it) */
-u32  hx_data_alloc(u16 len);    /* the stack: 4-byte aligned; 0 when it doesn't fit */
+u32  hx_data_alloc(u32 len);    /* the stack: 4-byte aligned; 0 when it doesn't fit */
 #define hx_data_mark()       hx_bank_mark()
 #define hx_data_release(m)   hx_bank_release(m)
 #define hx_data_free()       hx_bank_free()

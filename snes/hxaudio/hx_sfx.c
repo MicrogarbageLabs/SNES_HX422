@@ -11,6 +11,7 @@
 
 #include "hx_audio.h"
 #include "hx_audio_hw.h"
+#include "hx_internal.h"
 
 u16 hx_sfx_claimed;             /* pool voices started this frame */
 u16 hx_sfx_claim_frame;
@@ -188,8 +189,7 @@ void hx_sfx_set_loop(u16 handle, const hx_sfx *s, u16 vol, s16 pan,
 }
 
 u16 hx_sfx_voice(void) {
-    u16 v = HX_TG_PLAY;
-    return (v == 0xFF) ? HX_NO_VOICE : v;
+    return HX_TG_PLAY;                  /* $FF = HX_NO_VOICE */
 }
 
 u16 hx_sfx_dropped(void) {

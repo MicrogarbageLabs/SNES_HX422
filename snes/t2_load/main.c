@@ -15,6 +15,7 @@
  * ============================================================ */
 
 #include "hx422.h"
+#include "hx422_int.h"
 
 #define REG_HVBJOY (*(volatile u8 *)0x004212)
 

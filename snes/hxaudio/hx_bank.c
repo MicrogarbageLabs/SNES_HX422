@@ -10,6 +10,7 @@
 
 #include "hx_audio.h"
 #include "hx_audio_hw.h"
+#include "hx_internal.h"
 
 u32 hx_bank_top;
 u32 hx_kp_src[HX_KEEP_MAX], hx_kp_dst[HX_KEEP_MAX], hx_kp_len[HX_KEEP_MAX];

@@ -45,6 +45,7 @@
 
 #include "hx422.h"
 #include "hx_audio.h"
+#include "hx_internal.h"
 #include "build_id.h"
 #include "hx_audio_hw.h"
 

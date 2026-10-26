@@ -49,8 +49,6 @@ void hx_bank_release(u32 mark);             /* drop everything loaded since mark
 u32  hx_bank_free(void);                    /* bytes left */
 extern u32 hx_bank_top;                     /* the stack's top */
 
-/* a span of a file onto the top (4-byte aligned); *at gets where it went */
-u16  hx_bank_load(const char *path, u32 file_off, u32 len, u32 *at);   /* blocks */
 
 /* copies to restore after an FMV: len bytes from PSRAM to the second bus
    (even addresses; the mover moves words) */
@@ -58,7 +56,6 @@ u16  hx_bank_load(const char *path, u32 file_off, u32 len, u32 *at);   /* blocks
 u16  hx_bank_keep(u32 psram_src, u32 sram_dst, u32 len);   /* 0 if the list is full */
 void hx_bank_restore(void);                 /* every kept copy, now (blocks: one release) */
 u32  hx_bank_kept_top(void);                /* the end of the highest kept copy (HX_BANK_BASE if none) */
-void hx_bank_copy_now(u32 psram_src, u32 sram_dst, u32 len);   /* the library's: one copy, now */
 extern u16 hx_kp_n;                         /* copies kept */
 
 #endif

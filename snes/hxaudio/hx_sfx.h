@@ -4,26 +4,35 @@
  *  Sound effects are WAV files, loaded as they are into the SFX bank:
  *  mono IMA ADPCM, 8-bit or 16-bit PCM, any rate up to 44.1 kHz.
  *
+ *  The whole API is the fast way: the FPGA does the work, the 65816 makes
+ *  a store or a few.
+ *
+ *    at load time  hx_sfx_load a WAV, hx_sfx_set it into a handle (0-255)
+ *                  with its volume and pan; _set_loop, _set_env and
+ *                  _set_send (hx_fx.h) give the handle more
+ *    to play       HX_SFX_PLAY(h): ONE store, ~0.2 us on the FPGA.
+ *                  HX_SFX_VOL / _PAN / _PITCH / _SEND first change that
+ *                  one play. v = HX_SFX_PLAY_V(h) also keeps the voice it
+ *                  got, to steer it
+ *    while it plays  HX_STEER(v, h, vol, pan, ratio), ~22 us from C, or
+ *                  hx_steer_list for many at once
+ *    to stop       HX_SFX_STOP(h): every voice playing handle h, one store
+ *
  *  Voices: 16 in the mixer. 0-1 play the music, 2 the voice line, and
- *  3-15 are the SFX pool. hx_sfx_play takes a free pool voice and returns
- *  its number, or HX_NO_VOICE when all 13 are busy -- the game then
- *  decides what to stop (hx_voice_stop) and plays again.
+ *  3-15 are the SFX pool: a play takes the lowest free one, or none when
+ *  all 13 are busy (HX_NO_VOICE, counted by hx_sfx_dropped()).
  *
- *  Volume: 0-511, 256 = as recorded. Pan: -128 left .. 0 centre .. 127
- *  right; centre is full volume on both sides, and panning turns the far
- *  side down (a balance law; constant-power can replace it later).
- *  Pitch: a step, 16-bit fraction; hx_rate_step(rate) plays at the rate
- *  the file says, and twice that is an octave up.
+ *  Units: volume 0-511, 256 = as recorded. Pan -128 left .. 0 centre ..
+ *  127 right; centre is full volume on both sides, and panning turns the
+ *  far side down (a balance law). Pitch a ratio on the sound's own rate,
+ *  2.14: HX_PITCH_ONE as recorded, HX_SEMITONE(n) n semitones (-24..24).
  *
- *  HANDLES (core rev 0.41+): a loaded sound goes into one of 256 handles
- *  with hx_sfx_set (a record in the FPGA), with a default volume and pan.
- *  A play is then ONE store, HX_SFX_PLAY(h): the FPGA takes the lowest
- *  free pool voice, works out the gains, writes the voice and keys it on
- *  (about 0.2 us). HX_SFX_VOL / HX_SFX_PAN first play the next one at
- *  another volume or pan (that play only). hx_sfx_voice() is the voice the
- *  last play got, or HX_NO_VOICE when every one was busy (counted:
- *  hx_sfx_dropped()). A handle can be set again at any time. hx_sfx_play
- *  is the slow way (C on the 65816, ~1 ms in 816-tcc) for one-offs.
+ *  (Voices the 65816 drives itself, a word at a time, are the library's
+ *  own and the bring-up ROMs': hx_voice.h. They take 0.1-1 ms a call.)
+ *
+ *  HANDLES (core rev 0.41+): a handle is a record in the FPGA, set again
+ *  whenever the game likes. hx_sfx_voice() reads the voice the last play
+ *  got, as HX_SFX_PLAY_V does.
  *
  *  LOOPS (core rev 0.44): hx_sfx_set_loop gives a handle a loop, from frame
  *  loop_from to loop_to (0 = the end), and a repeat count: HX_SFX_FOREVER
@@ -70,7 +79,7 @@ typedef struct {
     u32 block_align;            /* IMA */
 } hx_sfx;
 
-#define HX_NO_VOICE      0xFFFF
+#define HX_NO_VOICE      0xFF   /* no voice: every one was busy, or nothing playing */
 #define HX_V_MUSIC       0      /* 0 and 1 */
 #define HX_V_LINE        2
 #define HX_V_SFX_FIRST   3
@@ -78,9 +87,6 @@ typedef struct {
 
 u16  hx_sfx_load(const char *path, hx_sfx *s);          /* WAV info + bank load; blocks */
 u16  hx_sfx_load_kept(const char *path, u32 psram_dst, hx_sfx *s);  /* through PSRAM, kept; blocks */
-
-u16  hx_sfx_play(const hx_sfx *s, u16 vol, s16 pan);    /* a pool voice, or HX_NO_VOICE */
-u16  hx_sfx_loop(const hx_sfx *s, u32 loop_from, u16 vol, s16 pan);  /* until stopped */
 
 /* STEERING a playing sound (core rev 0.50): its volume, pan and pitch,
  * changed while it plays, every frame if need be (a sound that moves, an
@@ -127,24 +133,7 @@ typedef struct {
 void hx_steer_list(const hx_steer *list, u16 n);
 #define HX_SEMITONE(n)    (hx_semitone_tab[(n) + 24])      /* n -24..24: 2^(n/12), 2.14 */
 
-/* A voice the 65816 started itself (hx_sfx_play, hx_sfx_loop) has no
- * handle: these steer any voice, in asm on the FPGA's multiplier, about
- * 80-90 us a call from C; not from an interrupt handler while the game may
- * be using HX_MUL*. A voice is the game's to steer only while its sound
- * plays (hx_voices_active, bit n): these don't check.
- *   hx_voice_mix    volume 0-511 (256 as recorded) and pan, as for a play
- *   hx_voice_pitch  the step itself, 4.16 (hx_sfx.step, or hx_rate_step)
- *   hx_voice_bend   step * ratio (2.14): the sound's own step (hx_sfx.step)
- *                   and the bend; under 4.0 of step at most
- *   hx_semitone_ratio  HX_SEMITONE as a call */
-void hx_voice_stop(u16 voice);
-void hx_voice_mix(u16 voice, u16 vol, s16 pan);
-void hx_voice_pitch(u16 voice, u32 step);
-void hx_voice_bend(u16 voice, u32 step, u16 ratio);
-u16  hx_semitone_ratio(s16 semis);
 u16  hx_voices_active(void);    /* bit n: voice n is playing */
-
-u32  hx_rate_step(u32 rate);    /* Hz -> step at the mixer's 46,875 Hz */
 void hx_master(u16 vol);        /* 0-256; the mixer ramps to it, so it's also the fade */
 u16  hx_mixer_overruns(void);   /* passes that didn't finish in time: must stay 0 */
 
@@ -163,6 +152,7 @@ typedef struct {
 extern volatile hx_tg_regs hx_tg;
 
 #define HX_SFX_PLAY(h)    (hx_tg.play = (u8)(h))                        /* one store */
+#define HX_SFX_PLAY_V(h)  (hx_tg.play = (u8)(h), hx_tg.play)            /* and the voice it got (HX_NO_VOICE: none) */
 #define HX_SFX_VOL(v)     (hx_tg.vol_lo = (u8)(v), hx_tg.vol_hi = (u8)((v) >> 8))   /* next play only, 0-511 */
 #define HX_SFX_PAN(p)     (hx_tg.pan = (u8)(p))                         /* next play only, -128..127 */
 #define hx_sfx_play_at(h, v, p)  (HX_SFX_VOL(v), HX_SFX_PAN(p), HX_SFX_PLAY(h))   /* four stores */
