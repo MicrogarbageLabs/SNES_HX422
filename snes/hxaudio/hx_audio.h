@@ -2,6 +2,7 @@
  *  hx_audio.h -- the HX-422 lean-audio library: include this one.
  *
  *    hx_cmd.h     commands to the ARM, WAV info, asset loads into PSRAM
+ *                 and where to put them (hx_psram_alloc)
  *    hx_bank.h    the second bus's layout and its SFX bank (the arena)
  *    hx_sfx.h     sound effects, voices, pitch, volume and pan
  *    hx_stream.h  music (head + ring) and voice lines (from any frame)

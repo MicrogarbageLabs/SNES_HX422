@@ -144,7 +144,7 @@ static void load_wav(u16 i, const char *name, u16 row, u32 *at) {
         put24(8, *at);
         put24(11, size);
         st2 = post_wait(OP_LOAD2);
-        *at += (size + 3UL) & ~3UL;
+        *at += (size + 3UL) & 0xFFFFFFFCUL;
     }
     blanked_hex8(4, row, st); blanked_hex8(6, row, st2);
     blanked_hex8(9, row, f_fmt[i]);

@@ -33,7 +33,7 @@ void hx_fx_reset(void) {
 }
 
 void hx_echo_on(u32 at, u16 frames, u16 flags) {
-    hx_fx_p2 &= ~(1UL << 18);
+    hx_fx_p2 &= 0xFFFBFFFFUL;          /* not ~(1UL << 18): 816-tcc flips only the low word */
     if (flags & HX_FX_CLEAR) hx_fx_p2 |= 1UL << 18;
     hx_fx_param(2, hx_fx_p2);
     hx_fx_echo_at = at & 0x7FFFCUL;
@@ -91,13 +91,13 @@ void hx_fx_resume(void) {
     if (!hx_fx_held) return;
     hx_fx_held = 0;
     if (hx_fx_echo_n) {
-        hx_fx_p2 &= ~(1UL << 18);
+        hx_fx_p2 &= 0xFFFBFFFFUL;          /* not ~(1UL << 18): 816-tcc flips only the low word */
         hx_fx_param(2, hx_fx_p2);
         hx_fx_param(0, hx_fx_echo_at);
         hx_fx_param(1, (u32)hx_fx_echo_n);
     }
     if (hx_fx_p6) {
-        hx_fx_p6 &= ~(1UL << 25);
+        hx_fx_p6 &= 0xFDFFFFFFUL;
         hx_fx_param(6, hx_fx_p6);
     }
 }

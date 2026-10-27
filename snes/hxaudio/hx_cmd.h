@@ -61,4 +61,34 @@ u16  hx_wav_info(const char *path, hx_wav *w);          /* blocks */
 u16  hx_asset_load(const char *path, u32 psram, u32 len);   /* the file's start; blocks */
 u16  hx_asset_load_at(const char *path, u32 file_off, u32 psram, u32 len);   /* from any offset (a pack file); blocks */
 
+/* ---- PSRAM placement: where to put what the game loads ----
+ *  Addresses here are PSRAM byte addresses, what hx_asset_load,
+ *  hx_sfx_load_kept and hx_data_copy take. Two stacks:
+ *
+ *    HX_PSRAM_FAST  $C8:0000-$FE:FFFF  3.4 MB  the 65816 reads it at FastROM
+ *                   speed: tables and maps the game walks itself
+ *    HX_PSRAM_BULK  $41:0000-$7D:FFFF  3.8 MB  2.68 MHz like any DMA: kept
+ *                   sounds, graphics to DMA, pack files, data to copy
+ *
+ *  The rest is taken: $C0-$C7 is the ROM (the 65816 can't write it),
+ *  $FF:0000 the shadow text, $40:0000 the FMV header. hx_psram_alloc
+ *  rounds to 4 bytes, and a block of 64 KB or less never crosses a bank
+ *  (DMA and C pointers can't), so a bank's tail may be skipped. Marks
+ *  work as hx_bank_mark's: take one before a scene's loads, release it
+ *  after. The stacks only keep count: nothing is cleared or checked.
+ *  hx_psram_ptr turns an address into a C pointer (the fast stack's are
+ *  $C0 up; the bulk stack's are as they are). */
+#define HX_PSRAM_FAST       0
+#define HX_PSRAM_BULK       1
+#define HX_PSRAM_FAST_BASE  0x080000UL
+#define HX_PSRAM_FAST_END   0x3F0000UL
+#define HX_PSRAM_BULK_BASE  0x410000UL
+#define HX_PSRAM_BULK_END   0x7E0000UL
+u32  hx_psram_alloc(u16 arena, u32 len);     /* 0 when it doesn't fit */
+u32  hx_psram_free(u16 arena);               /* bytes left (a bank skip may take some) */
+u32  hx_psram_mark(u16 arena);               /* the top, to release back to */
+void hx_psram_release(u16 arena, u32 mark);
+void hx_psram_reset(void);                   /* both stacks empty */
+u8  *hx_psram_ptr(u32 psram);                /* the 65816's address for it */
+
 #endif

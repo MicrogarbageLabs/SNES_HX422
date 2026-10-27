@@ -331,7 +331,7 @@ static u16 chunk_bad(u32 f) {
         if (win_byte(ra) != win_byte(CHECK_BASE + k)) {
             if (!first_k_set) {
                 first_k_set = 1;
-                first_ring = ra & ~3UL;
+                first_ring = ra & 0xFFFFFFFCUL;
                 first_frame = f + (k >> 2);
             }
             bad++;

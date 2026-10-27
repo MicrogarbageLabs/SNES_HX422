@@ -131,7 +131,7 @@ void hx_data_reset(void) {
 
 u32 hx_data_alloc(u32 len) {
     u32 at, room;
-    room = (len + 3UL) & ~3UL;
+    room = (len + 3UL) & 0xFFFFFFFCUL;
     if (room > hx_bank_free()) return 0;
     at = hx_bank_top;
     hx_bank_top += room;

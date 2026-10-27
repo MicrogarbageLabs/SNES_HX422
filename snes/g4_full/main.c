@@ -168,7 +168,7 @@ static u16 load_sfx(u16 i, const char *name, u32 *at) {
     put24(8, *at);
     put24(11, size);
     st = post_wait(OP_LOAD2);
-    *at += (size + 3UL) & ~3UL;
+    *at += (size + 3UL) & 0xFFFFFFFCUL;
     return st;
 }
 

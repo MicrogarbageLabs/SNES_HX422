@@ -66,7 +66,7 @@ u16 hx_sfx_load_kept(const char *path, u32 psram_dst, hx_sfx *s) {
     if (st) return st;
     if (!sfx_ok(&w)) return HX_ST_FORMAT;
     if ((w.data_off & 1UL) || (psram_dst & 1UL)) return HX_ST_FORMAT;   /* the mover moves words */
-    room = (w.size + 3UL) & ~3UL;
+    room = (w.size + 3UL) & 0xFFFFFFFCUL;
     if (room > hx_bank_free() || hx_kp_n == HX_KEEP_MAX) return HX_ST_NOSPACE;
     st = hx_asset_load(path, psram_dst, w.data_off + w.size);
     if (st) return st;

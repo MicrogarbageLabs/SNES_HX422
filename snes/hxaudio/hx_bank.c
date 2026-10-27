@@ -47,7 +47,7 @@ u16 hx_bank_keep(u32 psram_src, u32 sram_dst, u32 len) {
     hx_kx = hx_kp_n;
     hx_kp_src[hx_kx] = psram_src;
     hx_kp_dst[hx_kx] = sram_dst;
-    hx_kp_len[hx_kx] = (len + 1UL) & ~1UL;
+    hx_kp_len[hx_kx] = (len + 1UL) & 0xFFFFFFFEUL;
     hx_kp_n++;
     return 1;
 }
@@ -58,7 +58,7 @@ u32 hx_bank_kept_top(void) {
     top = HX_BANK_BASE;
     for (i = 0; i < hx_kp_n; i++) {
         hx_kx = i;
-        e = (hx_kp_dst[hx_kx] + hx_kp_len[hx_kx] + 3UL) & ~3UL;
+        e = (hx_kp_dst[hx_kx] + hx_kp_len[hx_kx] + 3UL) & 0xFFFFFFFCUL;
         if (e > top) top = e;
     }
     return top;
@@ -97,7 +97,7 @@ u32 hx_bank_free(void) {
 u16 hx_bank_load(const char *path, u32 file_off, u32 len, u32 *at) {
     u16 st;
     u32 room;
-    room = (len + 3UL) & ~3UL;
+    room = (len + 3UL) & 0xFFFFFFFCUL;
     if (room > hx_bank_free()) return HX_ST_NOSPACE;
     hx_cmd_wait();
     hx_cmd_path(path);

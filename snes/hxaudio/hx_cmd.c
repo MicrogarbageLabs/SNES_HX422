@@ -111,3 +111,73 @@ u16 hx_asset_load_at(const char *path, u32 file_off, u32 psram, u32 len) {
     hx_load_off = file_off;             /* hx_load uses it once */
     return hx_load(path, psram, len);
 }
+
+/* ---- PSRAM placement: two stacks, as used bytes from each base (0 =
+ *      empty, so a cleared .bss needs no init) ---- */
+
+static u32 hx_ps_used_f, hx_ps_used_b;
+
+static u32 ps_base(u16 arena) {
+    if (arena) return HX_PSRAM_BULK_BASE;
+    return HX_PSRAM_FAST_BASE;
+}
+
+static u32 ps_used(u16 arena) {        /* if/else, not a 32-bit ?: (816-tcc) */
+    if (arena) return hx_ps_used_b;
+    return hx_ps_used_f;
+}
+
+static u32 ps_size(u16 arena) {
+    if (arena) return HX_PSRAM_BULK_END - HX_PSRAM_BULK_BASE;
+    return HX_PSRAM_FAST_END - HX_PSRAM_FAST_BASE;
+}
+
+u32 hx_psram_alloc(u16 arena, u32 len) {
+    u32 used, at, room, skip;
+    used = ps_used(arena);
+    room = (len + 3UL) & 0xFFFFFFFCUL;  /* not ~3UL: 816-tcc flips only the low word */
+    at = ps_base(arena);
+    at += used;                         /* not base + used in one go: the bank goes */
+    skip = 0;
+    if (room <= 0x10000UL) {            /* nested, not &&: a 32-bit compare there inverts */
+        if ((at & 0xFFFFUL) + room > 0x10000UL) skip = 0x10000UL - (at & 0xFFFFUL);
+    }
+    if (used + skip + room > ps_size(arena)) return 0;
+    at += skip;
+    used += skip + room;
+    if (arena) hx_ps_used_b = used; else hx_ps_used_f = used;
+    return at;
+}
+
+u32 hx_psram_free(u16 arena) {
+    return ps_size(arena) - ps_used(arena);
+}
+
+u32 hx_psram_mark(u16 arena) {
+    u32 at;
+    at = ps_base(arena);
+    at += ps_used(arena);
+    return at;
+}
+
+void hx_psram_release(u16 arena, u32 mark) {
+    u32 base;
+    base = ps_base(arena);
+    if (mark < base) return;
+    mark -= base;
+    if (arena) {
+        if (mark <= hx_ps_used_b) hx_ps_used_b = mark;
+    } else {
+        if (mark <= hx_ps_used_f) hx_ps_used_f = mark;
+    }
+}
+
+void hx_psram_reset(void) {
+    hx_ps_used_f = 0;
+    hx_ps_used_b = 0;
+}
+
+u8 *hx_psram_ptr(u32 p) {
+    if (p < 0x400000UL) p |= 0xC00000UL;    /* the fast window is $C0-$FF */
+    return (u8 *)p;
+}

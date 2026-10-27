@@ -64,7 +64,8 @@
  *  hx_sfx_set_loop, which clear it.
  *
  *  KEPT sounds: hx_sfx_load_kept loads the file into PSRAM (the game picks
- *  where: hx_wav_info's data_off + size bytes, even), copies its audio
+ *  where: hx_wav_info's data_off + size bytes, even; hx_psram_alloc(
+ *  HX_PSRAM_BULK, ...) finds a place, hx_cmd.h), copies its audio
  *  into the bank and remembers both, so hx_bank_restore puts it back after
  *  an FMV (hx_bank.h) without the card.
  *
