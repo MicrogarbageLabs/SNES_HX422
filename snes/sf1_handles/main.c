@@ -141,17 +141,21 @@ static void load_all(void) {
     }
     hx_sfx_set_loop(2, &snd[2], 256, 0, 11025UL, 22050UL, 2);          /* the ramp: twice more, then on */
     hx_sfx_set_loop(4, &snd[4], 256, 0, 3333UL, 0UL, HX_SFX_FOREVER);  /* until stopped */
-    /* the envelopes (codes from the table in hx_sfx.h) */
+    /* the envelopes */
     hx_sfx_set_loop(5, &snd[4], 256, 0, 3333UL, 0UL, HX_SFX_FOREVER);
-    hx_sfx_set_env(5, HX_ADSR(HX_ENV_TIME, 81, 89, 128, 100), 0UL);
+    hx_sfx_set_env(5, HX_ADSR(HX_ENV_TIME, HX_ENV_MS(100), HX_ENV_MS(200), 128, HX_ENV_MS(500)), 0UL);
     hx_sfx_set_loop(6, &snd[4], 256, 0, 3333UL, 0UL, HX_SFX_FOREVER);
-    hx_sfx_set_env(6, HX_ADSR(HX_ENV_TIME, 46, 94, 0, 46), HX_SWEEP(HX_ENV_TIME, 86, 64, -64));
+    hx_sfx_set_env(6, HX_ADSR(HX_ENV_TIME, HX_ENV_MS(5), HX_ENV_MS(310), 0, HX_ENV_MS(5)),
+                   HX_SWEEP(HX_ENV_TIME, HX_ENV_MS(155), HX_ENV_SEMIS(12), HX_ENV_SEMIS(-12)));
     hx_sfx_set_loop(7, &snd[1], 256, 0, 0UL, 0UL, 2);
-    hx_sfx_set_env(7, HX_ADSR(HX_ENV_WHOLE, 82, 127, 0, 82), HX_SWEEP(HX_ENV_WHOLE, 127, 0, -64));
+    hx_sfx_set_env(7, HX_ADSR(HX_ENV_WHOLE, HX_ENV_SHARE(1, 50), HX_ENV_SHARE(1, 1), 0, HX_ENV_SHARE(1, 50)),
+                   HX_SWEEP(HX_ENV_WHOLE, HX_ENV_SHARE(1, 1), 0, HX_ENV_SEMIS(-12)));
     hx_sfx_set_loop(8, &snd[1], 256, 0, 0UL, 0UL, 7);
-    hx_sfx_set_env(8, HX_ADSR(HX_ENV_WHOLE, 82, 127, 0, 82), HX_SWEEP(HX_ENV_WHOLE, 127, 0, -64));
+    hx_sfx_set_env(8, HX_ADSR(HX_ENV_WHOLE, HX_ENV_SHARE(1, 50), HX_ENV_SHARE(1, 1), 0, HX_ENV_SHARE(1, 50)),
+                   HX_SWEEP(HX_ENV_WHOLE, HX_ENV_SHARE(1, 1), 0, HX_ENV_SEMIS(-12)));
     hx_sfx_set_loop(9, &snd[4], 256, 0, 3333UL, 0UL, 3);
-    hx_sfx_set_env(9, HX_ADSR(HX_ENV_WHOLE, 111, 127, 255, 101), HX_SWEEP(HX_ENV_WHOLE, 127, -64, 64));
+    hx_sfx_set_env(9, HX_ADSR(HX_ENV_WHOLE, HX_ENV_SHARE(1, 4), HX_ENV_SHARE(1, 1), 255, HX_ENV_SHARE(1, 10)),
+                   HX_SWEEP(HX_ENV_WHOLE, HX_ENV_SHARE(1, 1), HX_ENV_SEMIS(-12), HX_ENV_SEMIS(12)));
     bank_len = hx_bank_top - HX_BANK_BASE;
 }
 

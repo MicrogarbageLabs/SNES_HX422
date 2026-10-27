@@ -48,13 +48,17 @@
  *  (HX_ADSR) and a pitch sweep (HX_SWEEP), each by time (HX_ENV_TIME) or
  *  over the whole effect, repeats and all (HX_ENV_WHOLE): two handles on
  *  one sound with different repeat counts get the same shapes, stretched.
- *  Times are 7-bit codes on a log scale (the sound tool works them out):
- *  by time a stage takes about 0.09 ms (0) to 5.6 s (127), e.g. 46 = 5 ms,
- *  67 = 30 ms, 81 = 100 ms, 89 = 200 ms, 100 = 500 ms, 108 = 1 s; over the
- *  whole effect, a share of it: 127 = all, 119 = 1/2, 111 = 1/4, 101 =
- *  1/10, 82 = 1/50. Sustain is a level, 0-255. A sweep's ends are signed,
- *  in 1/64 octave (64 = an octave up), from the record's pitch (and any
- *  HX_SFX_PITCH). By time the release starts at HX_SFX_STOP (a stop then
+ *  Times are 7-bit codes on a log scale; write them with HX_ENV_MS(ms) by
+ *  time and HX_ENV_SHARE(n, d) over the whole effect, which pick the
+ *  nearest code when it compiles. By time a stage takes 0.17 ms (code 0)
+ *  to 5.6 s (127), about 9% a step: HX_ENV_MS(5) = 46 (4.9 ms), 30 = 67,
+ *  100 = 81, 200 = 89, 500 = 100, 1000 = 108. Over the whole effect a
+ *  stage takes a share of it: HX_ENV_SHARE(1, 1) = 127 (all of it), 1/2 =
+ *  119, 1/4 = 111, 1/10 = 101, 1/50 = 82. A stage's time is from full to
+ *  0, so a decay to sustain s takes (255 - s) / 255 of it and a release
+ *  from below full is shorter too. Sustain is a level, 0-255. A sweep's
+ *  ends are signed, in 1/64 octave (64 = an octave up; HX_ENV_SEMIS(n) for
+ *  n semitones), from the record's pitch (and any HX_SFX_PITCH). By time the release starts at HX_SFX_STOP (a stop then
  *  fades instead of cutting off, and frees the voice at 0); over the whole
  *  effect it also lands on the effect's end. Call it after hx_sfx_set /
  *  hx_sfx_set_loop, which clear it.
@@ -172,11 +176,52 @@ extern volatile hx_tg_regs hx_tg;
                                      ((u32)(s) << 8) | (u32)(r))
 #define HX_SWEEP(mode, t, from, to) (((u32)(mode) << 30) | ((u32)(t) << 23) | \
                                      ((u32)(u8)(from) << 8) | (u32)(u8)(to))
+/* UNITS for the codes: constants only (each is 127 compares, folded away
+ * when it compiles; a variable would make it real code). HX_ENV_MS takes
+ * 0-5600 ms; HX_ENV_SHARE n/d with n up to 65 (n * 1000 in 16 bits);
+ * HX_ENV_SEMIS -23..23. */
+#define HX_ENV_MS(ms)       HX__ENV_MS(ms)
+#define HX_ENV_SHARE(n, d)  HX__ENV_PM((n) * 1000u / (d))
+#define HX_ENV_SEMIS(n)     ((((n) + 24) * 16 + 1) / 3 - 128)   /* to 1/64 octave, rounded */
 void hx_sfx_set_env(u16 handle, u32 vol_env, u32 pitch_env);     /* rev 0.46; 0 = none */
 void hx_sfx_set_loop(u16 handle, const hx_sfx *s, u16 vol, s16 pan,
                      u32 loop_from, u32 loop_to, u16 repeats);   /* rev 0.44; loop_to 0 = the end */
 u16  hx_sfx_voice(void);        /* the voice the last HX_SFX_PLAY got, or HX_NO_VOICE */
 u16  hx_sfx_dropped(void);      /* plays with no voice free (saturating at $FF) */
 void hx_sfx_dropped_clear(void);
+
+
+/* the thresholds behind HX_ENV_MS and HX_ENV_SHARE: x reaches the midpoint
+ * between two codes' times (geometric, rounded up to a whole ms or 1/1000)
+ * once per code, so the count is the nearest code. Made from mix_ref.c's
+ * rate law: a stage is ceil(2^19 / inc(c, 1)) updates of 85.33 us; a
+ * share is 8 / inc(c, 1). */
+#define HX__ENV_MS(x_) ( \
+    28 * ((x_) >= 1) + 8 * ((x_) >= 2) + 4 * ((x_) >= 3) + 4 * ((x_) >= 4) + 2 * ((x_) >= 5) + 2 * ((x_) >= 6) + \
+    2 * ((x_) >= 7) + 2 * ((x_) >= 8) + ((x_) >= 9) + ((x_) >= 10) + ((x_) >= 11) + ((x_) >= 12) + \
+    ((x_) >= 13) + ((x_) >= 14) + ((x_) >= 15) + ((x_) >= 16) + ((x_) >= 17) + ((x_) >= 19) + \
+    ((x_) >= 21) + ((x_) >= 23) + ((x_) >= 25) + ((x_) >= 26) + ((x_) >= 29) + ((x_) >= 31) + \
+    ((x_) >= 34) + ((x_) >= 37) + ((x_) >= 42) + ((x_) >= 46) + ((x_) >= 49) + ((x_) >= 52) + \
+    ((x_) >= 57) + ((x_) >= 61) + ((x_) >= 67) + ((x_) >= 74) + ((x_) >= 83) + ((x_) >= 91) + \
+    ((x_) >= 97) + ((x_) >= 104) + ((x_) >= 112) + ((x_) >= 122) + ((x_) >= 134) + ((x_) >= 148) + \
+    ((x_) >= 165) + ((x_) >= 181) + ((x_) >= 193) + ((x_) >= 208) + ((x_) >= 224) + ((x_) >= 244) + \
+    ((x_) >= 267) + ((x_) >= 295) + ((x_) >= 330) + ((x_) >= 362) + ((x_) >= 386) + ((x_) >= 415) + \
+    ((x_) >= 448) + ((x_) >= 487) + ((x_) >= 534) + ((x_) >= 590) + ((x_) >= 660) + ((x_) >= 723) + \
+    ((x_) >= 772) + ((x_) >= 830) + ((x_) >= 896) + ((x_) >= 974) + ((x_) >= 1067) + ((x_) >= 1180) + \
+    ((x_) >= 1319) + ((x_) >= 1444) + ((x_) >= 1544) + ((x_) >= 1659) + ((x_) >= 1792) + ((x_) >= 1948) + \
+    ((x_) >= 2133) + ((x_) >= 2359) + ((x_) >= 2637) + ((x_) >= 2888) + ((x_) >= 3088) + ((x_) >= 3317) + \
+    ((x_) >= 3583) + ((x_) >= 3895) + ((x_) >= 4266) + ((x_) >= 4716) + ((x_) >= 5273))
+#define HX__ENV_PM(x_) ( \
+    47 * ((x_) >= 1) + 8 * ((x_) >= 2) + 6 * ((x_) >= 3) + 2 * ((x_) >= 4) + 3 * ((x_) >= 5) + 3 * ((x_) >= 6) + \
+    ((x_) >= 7) + ((x_) >= 8) + 2 * ((x_) >= 9) + ((x_) >= 10) + 2 * ((x_) >= 11) + ((x_) >= 12) + \
+    ((x_) >= 14) + ((x_) >= 15) + ((x_) >= 17) + ((x_) >= 18) + ((x_) >= 19) + ((x_) >= 21) + \
+    ((x_) >= 22) + ((x_) >= 24) + ((x_) >= 27) + ((x_) >= 30) + ((x_) >= 33) + ((x_) >= 35) + \
+    ((x_) >= 38) + ((x_) >= 41) + ((x_) >= 44) + ((x_) >= 48) + ((x_) >= 53) + ((x_) >= 59) + \
+    ((x_) >= 65) + ((x_) >= 70) + ((x_) >= 75) + ((x_) >= 81) + ((x_) >= 88) + ((x_) >= 96) + \
+    ((x_) >= 106) + ((x_) >= 118) + ((x_) >= 130) + ((x_) >= 139) + ((x_) >= 149) + ((x_) >= 161) + \
+    ((x_) >= 175) + ((x_) >= 191) + ((x_) >= 211) + ((x_) >= 236) + ((x_) >= 259) + ((x_) >= 277) + \
+    ((x_) >= 297) + ((x_) >= 321) + ((x_) >= 349) + ((x_) >= 382) + ((x_) >= 422) + ((x_) >= 472) + \
+    ((x_) >= 517) + ((x_) >= 553) + ((x_) >= 593) + ((x_) >= 641) + ((x_) >= 697) + ((x_) >= 763) + \
+    ((x_) >= 844) + ((x_) >= 943))
 
 #endif
