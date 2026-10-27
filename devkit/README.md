@@ -66,6 +66,27 @@ Unused code is dropped at link time, so `minimal` comes out at about 4 KB.
 - **No inline asm** in 816-tcc. Put assembly in a `.asm` file in the project. The ABI is in the
   runtime's comments (arguments on the stack, after `php` at `5,s`; results in `tcc__r0`).
 
+## Compiler traps
+
+816-tcc miscompiles some ordinary C, silently. Each of these was found on the cart. Sizes first:
+`int` and `long` are 16 bits, `long long` (and so `u32`/`s32`) is 32, a pointer is 24 bits in 4 bytes.
+
+| Don't | Do | Why |
+|---|---|---|
+| `x & ~3UL` | `x & 0xFFFFFFFCUL` | `~` on a 32-bit constant flips only the low word: `~3UL` is `$0000FFFC`. |
+| `f(c ? 0x7F0000UL : 0x410000UL)` | `if (c) f(0x7F0000UL); else f(0x410000UL);` | A `?:` between 32-bit values comes out 16 bits: the bank is lost. |
+| `#define M(n) ((n) < 0 ? -1 : 1)` in a constant | arithmetic only (`+ - * / >=`) | A `?:` of constants isn't folded: it becomes runtime branches. |
+| `p = 0x410000UL + off;` (`u16 off`) | `p = 0x410000UL; p += off;` | A big constant plus a 16-bit variable loses the high word. Pass whole addresses from the call site. |
+| `static u8 *p = (u8 *)0xC80000UL;` | `p = (u8 *)0xC80000UL;` inside a function | A static pointer initialiser keeps the low 16 bits only. |
+| `u32 a = (u32)&var;` | an asm label, or keep it a pointer | `(u32)&var` rebuilds the bank from the address: anything at `$2000` and up lands in bank `$00`. |
+| `void set(u16 reg, u16 v) { REG(reg) = v; }`, `REG(0x2BC0 + i)` | a macro on a constant address, one per register | A register address from a variable gets a garbage bank. A constant address is one `sta.l`. |
+| `if (x != 0xFFFFFFFFUL && x >= y)` | nested `if`s | A 32-bit `!=` on the left of `&&` is inverted. |
+| `p[i]` with a `u32 i`; one object across a bank line | `u16` indexes; objects inside one 64 KB bank | Pointer + `long long` miscompiles, and pointer + `u16` never carries into the bank. `hx_psram_alloc` keeps blocks of 64 KB or less inside a bank. |
+| `REG(0x2137);` to latch or acknowledge | `dummy = REG(0x2137);` | A bare volatile read is dropped. |
+
+When something reads wrong, look at what the compiler made of it: `out/obj/<project>/main.asm`, and
+search for the function. A `pea.w`, `lda.w #` or `stz` of the high word shows a bank being kept or lost.
+
 ## For a release (later)
 
 `build.ps1` takes the SDK from `devkit/sdk/{hxrt,hxaudio}` when that folder exists, and from the
