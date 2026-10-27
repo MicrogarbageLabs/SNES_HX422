@@ -271,4 +271,9 @@ void tm_dec2(u16 x, u16 y, u16 value);        /* two decimal digits, zero padded
  * handler: no forced blank needed to print with the screen on. Call after
  * tm_setup; needs hx_init (the handler) and a lean core. */
 void tm_shadow_on(void);
+/* A fatal error: a plain text screen, whatever the screen was doing, with
+ * what (one line, the font's characters) and STATUS and the status in hex
+ * (HX_ST_*, or any number of the game's), then a stop. Interrupts and
+ * HDMA go off; sound plays on. Works without the HX-422 too. */
+void hx_fail(const char *what, u16 status);
 #endif /* HX422_H */

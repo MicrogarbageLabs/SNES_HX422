@@ -61,26 +61,19 @@ u16 state, st, nw, held, music;
 u16 px, py, opx, opy, hum_voice, shake;
 s16 pan;
 
-static void fail(const char *what, u16 code) {
-    tm_print(1, 3, what);
-    tm_print(1, 4, "STATUS");
-    tm_hex8(8, 4, code);
-    for (;;) hx_wait_vblank();
-}
-
 /* ---- boot: once ---- */
 
 static void boot(void) {
     st = hx_boot(0);            /* the console's DSP woken (it mutes cart audio until then), the mixer up */
-    if (st) fail("BOOT FAILED", st);
+    if (st) hx_fail("BOOT FAILED", st);
     st = hx_sfx_load("jingle.wav", &snd_jingle);
-    if (st) fail("JINGLE.WAV FAILED", st);
+    if (st) hx_fail("JINGLE.WAV FAILED", st);
     st = hx_sfx_load("hum.wav", &snd_hum);
-    if (st) fail("HUM.WAV FAILED", st);
+    if (st) hx_fail("HUM.WAV FAILED", st);
     st = hx_sfx_load("blip.wav", &snd_blip);
-    if (st) fail("BLIP.WAV FAILED", st);
+    if (st) hx_fail("BLIP.WAV FAILED", st);
     st = hx_sfx_load("zap.wav", &snd_zap);
-    if (st) fail("ZAP.WAV FAILED", st);
+    if (st) hx_fail("ZAP.WAV FAILED", st);
     /* handle, sound, volume (0-511, 256 as recorded), pan (-128..127) */
     hx_sfx_set(H_JINGLE, &snd_jingle, 256, 0);
     hx_sfx_set_loop(H_HUM, &snd_hum, 160, 0, 3333UL, 0UL, HX_SFX_FOREVER);   /* loops from frame 3333 to the end */
@@ -146,7 +139,7 @@ int main(void) {
     tm_print(1, 1, "HX-422 GAME");
     tm_print(24, 1, HX_BUILD);
     tm_screen_on();
-    if (!hx_sig_ok) fail("NO HX-422 CORE", 0);
+    if (!hx_sig_ok) hx_fail("NO HX-422 CORE", 0);
     vb_inidisp = 0x0F;          /* the shadows first, then the callback */
     vb_bg1_hofs = 0;
     vb_bg1_vofs = 0;

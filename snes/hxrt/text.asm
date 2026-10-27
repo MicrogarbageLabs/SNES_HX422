@@ -447,6 +447,87 @@ tm_hexdigit:
 ++      jmp tm_putc                     ; its rts returns to our caller
 
 ; ---------------------------------------------------------------
+;  void hx_fail(const char *what, u16 status)   never returns
+;    after php: 5,s what low   7,s what bank   9,s status
+;
+;  Whatever the screen was doing (mode 7, HDMA, an FMV's leftovers, a
+;  callback holding it blank), this puts up a plain text screen with what
+;  on line 10 and STATUS and four hex digits on line 12, and stops there.
+;  Interrupts go off first, so nothing writes the PPU after it: no NMI, no
+;  IRQ, no HDMA, no game callback, no staged upload. Sound is left
+;  playing. Works without the HX-422 too (no core, no shadow text).
+; ---------------------------------------------------------------
+hx_fail:
+        php
+        sep #$20
+.accu 8
+        rep #$10
+.index 16
+        lda #$80
+        sta.l $002100                    ; forced blank
+        lda #0
+        sta.l $004200                    ; no NMI, no IRQ
+        sta.l hx_nmitimen                ; nor after a release
+        sta.l $00420C                    ; no HDMA
+        sta.l hx_stage_ready
+        sta.l hx_nmi_cb_on
+        sta.l $002106                    ; no mosaic
+        sta.l $002123                    ; no windows
+        sta.l $002124
+        sta.l $002125
+        sta.l $00212E
+        sta.l $00212F
+        sta.l $002130                    ; no colour math
+        sta.l $002131
+        sta.l $002133                    ; no interlace, no overscan
+        sta.l $00210D                    ; BG1 scroll 0, written twice each
+        sta.l $00210D
+        sta.l $00210E
+        sta.l $00210E
+        jsl tm_setup                     ; mode 0, the font, the map cleared; direct to VRAM
+
+        rep #$20
+.accu 16
+        lda 5,s
+        sta.b tcc__r9
+        lda 7,s
+        sta.b tcc__r9h
+        sep #$20
+.accu 8
+        lda #2
+        sta.l tm_col
+        lda #10
+        sta.l tm_row
+        ldy #0
+-       lda [tcc__r9],y
+        beq +
+        jsr tm_putc
+        iny
+        cpy #28                          ; one line at most
+        bne -
++
+        lda #2
+        sta.l tm_col
+        lda #12
+        sta.l tm_row
+        ldx #0
+-       lda.l hx_fail_status,x
+        beq +
+        jsr tm_putc
+        inx
+        bra -
++       lda 10,s                         ; the status, high byte first
+        jsr tm_hexbyte
+        lda 9,s
+        jsr tm_hexbyte
+
+        jsl tm_screen_on
+-       bra -
+
+hx_fail_status:
+        .db "STATUS ", 0
+
+; ---------------------------------------------------------------
 ;  8x8 1bpp font: space, 0-9, A-Z, an arrow, - . : /
 ; ---------------------------------------------------------------
 tm_font:

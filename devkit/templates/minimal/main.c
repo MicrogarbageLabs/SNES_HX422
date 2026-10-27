@@ -26,10 +26,7 @@ int main(void) {
     tm_print(1, 1, "HX-422 MINIMAL");
     tm_print(24, 1, HX_BUILD);
     tm_screen_on();
-    if (!hx_sig_ok) {           /* not an HX-422 (or the wrong core on the card) */
-        tm_print(1, 3, "NO HX-422 CORE");
-        for (;;) hx_wait_vblank();
-    }
+    if (!hx_sig_ok) hx_fail("NO HX-422 CORE", 0);   /* not an HX-422, or the wrong core on the card */
     tm_print(1, 3, "CORE REV");
     tm_hex8(10, 3, hx_core_rev);
     tm_print(1, 5, "PAD");
