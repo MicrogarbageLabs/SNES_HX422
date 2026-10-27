@@ -36,14 +36,14 @@ static void print_dec(u16 x, u16 y, u32 v) {
         buf[i] = '0' + d;
     }
     buf[8] = 0;
-    tm_print(x, y, buf);
+    hx_text_print(x, y, buf);
 }
 
 static void verdict(u16 row, u16 ok) {
     if (ok) {
-        tm_print(28, row, "OK");
+        hx_text_print(28, row, "OK");
     } else {
-        tm_print(28, row, "NO");
+        hx_text_print(28, row, "NO");
         fails++;
     }
 }
@@ -53,26 +53,26 @@ static void verdict(u16 row, u16 ok) {
 static void live(void) {
     u32 t;
     switch (live_k) {
-    case 0: tm_hex16(8, 6, hx_frames); break;
-    case 1: tm_hex16(8, 7, hx_lag_frames); break;
+    case 0: hx_text_hex16(8, 6, hx_frames); break;
+    case 1: hx_text_hex16(8, 7, hx_lag_frames); break;
     case 2:
         t = hx_vblank_ticks;
-        tm_hex16(8, 8, (u16)(t >> 16));
-        tm_hex16(12, 8, (u16)t);
+        hx_text_hex16(8, 8, (u16)(t >> 16));
+        hx_text_hex16(12, 8, (u16)t);
         break;
     case 3:
-        tm_hex16(8, 9, hx_pad_held[0]);
-        tm_hex16(18, 9, hx_pad_held[1]);
+        hx_text_hex16(8, 9, hx_pad_held[0]);
+        hx_text_hex16(18, 9, hx_pad_held[1]);
         break;
     default:
         mouse_x += hx_mouse_dx[0] + hx_mouse_dx[1];
         mouse_y += hx_mouse_dy[0] + hx_mouse_dy[1];
         if (hx_mouse_present[0] | hx_mouse_present[1]) {
-            tm_hex16(8, 10, (u16)mouse_x);
-            tm_hex16(13, 10, (u16)mouse_y);
-            tm_hex16(18, 10, hx_mouse_buttons[0] | hx_mouse_buttons[1]);
+            hx_text_hex16(8, 10, (u16)mouse_x);
+            hx_text_hex16(13, 10, (u16)mouse_y);
+            hx_text_hex16(18, 10, hx_mouse_buttons[0] | hx_mouse_buttons[1]);
         } else {
-            tm_print(8, 10, "NONE          ");
+            hx_text_print(8, 10, "NONE          ");
         }
         break;
     }
@@ -89,37 +89,37 @@ int main(void) {
     u32 ta, tb, dt, period, e;
     u8 s;
 
-    tm_setup();
-    tm_print(1, 1, "HX422 T4 VBLANK");
+    hx_text_init();
+    hx_text_print(1, 1, "HX422 T4 VBLANK");
     if (!hx_sig_ok || hx_core_rev < 3) {
-        tm_print(1, 3, "NEEDS LEAN CORE 0 3 STOPPED");
-        tm_print(1, 4, "CORE REV");
-        tm_dec2(10, 4, hx_core_rev);
-        tm_screen_on();
+        hx_text_print(1, 3, "NEEDS LEAN CORE 0 3 STOPPED");
+        hx_text_print(1, 4, "CORE REV");
+        hx_text_dec2(10, 4, hx_core_rev);
+        hx_text_screen_on();
         for (;;) ;
     }
-    tm_print(1, 3, "CORE REV");
-    tm_dec2(10, 3, hx_core_rev);
-    tm_print(1, 4, "ARMED");
-    tm_hex8(7, 4, HX_REG_ARMED);
-    tm_print(11, 4, "AT RESET");
-    tm_hex8(20, 4, hx_boot_armed);
+    hx_text_print(1, 3, "CORE REV");
+    hx_text_dec2(10, 3, hx_core_rev);
+    hx_text_print(1, 4, "ARMED");
+    hx_text_hex8(7, 4, HX_REG_ARMED);
+    hx_text_print(11, 4, "AT RESET");
+    hx_text_hex8(20, 4, hx_boot_armed);
 
-    tm_print(1, 6, "FRAMES");
-    tm_print(1, 7, "LAG");
-    tm_print(1, 8, "TICKS");
-    tm_print(1, 9, "PAD1");
-    tm_print(13, 9, "PAD2");
-    tm_print(1, 10, "MOUSE");
-    tm_print(1, 24, "PRESS RESET: AT RESET MUST");
-    tm_print(1, 25, "READ 01 AFTER THE REBOOT");
-    tm_screen_on();
+    hx_text_print(1, 6, "FRAMES");
+    hx_text_print(1, 7, "LAG");
+    hx_text_print(1, 8, "TICKS");
+    hx_text_print(1, 9, "PAD1");
+    hx_text_print(13, 9, "PAD2");
+    hx_text_print(1, 10, "MOUSE");
+    hx_text_print(1, 24, "PRESS RESET: AT RESET MUST");
+    hx_text_print(1, 25, "READ 01 AFTER THE REBOOT");
+    hx_text_screen_on();
 
     period = (REG_STAT78 & 0x10) ? 19997UL : 16639UL;   /* PAL : NTSC, us */
     for (i = 0; i < 30; i++) frame();
 
     /* ---- 1. the handler through a 3 s release ---- */
-    tm_print(1, 12, "HOLD 3 S");
+    hx_text_print(1, 12, "HOLD 3 S");
     frame();
     f0 = hx_frames + hx_lag_frames;
     ta = hx_ticks();
@@ -130,41 +130,41 @@ int main(void) {
     want = 0;
     while (dt >= period) { dt -= period; want++; }
     n = f1 - f0;
-    tm_print(10, 12, "ST");
-    tm_hex8(13, 12, st);
-    tm_print(1, 13, "VBLANKS");
-    tm_hex16(9, 13, n);
-    tm_print(14, 13, "WANT");
-    tm_hex16(19, 13, want);
+    hx_text_print(10, 12, "ST");
+    hx_text_hex8(13, 12, st);
+    hx_text_print(1, 13, "VBLANKS");
+    hx_text_hex16(9, 13, n);
+    hx_text_print(14, 13, "WANT");
+    hx_text_hex16(19, 13, want);
     ok = (st == 0) && (want >= 150) && (n + 2 >= want) && (n <= want + 2);
     verdict(13, ok);
 
     /* ---- 2. ticks against the RTC's second edges, 60 s apart ---- */
-    tm_print(1, 15, "RTC 60 S");
-    tm_print(10, 15, "SYNC");
+    hx_text_print(1, 15, "RTC 60 S");
+    hx_text_print(10, 15, "SYNC");
     s = CLOCK_SEC;
     ta = hx_ticks();
     /* tight, to catch the edge closely, but never for ever: a clock that
      * has stopped is a result, not a reason to hang */
     while (CLOCK_SEC == s) {
         if (hx_ticks() - ta > 4000000UL) {
-            tm_print(10, 15, "CLOCK STOPPED");
+            hx_text_print(10, 15, "CLOCK STOPPED");
             fails++;
-            tm_print(1, 19, "T4 FAIL");
-            tm_hex16(9, 19, fails);
+            hx_text_print(1, 19, "T4 FAIL");
+            hx_text_hex16(9, 19, fails);
             for (;;) frame();
         }
     }
     ta = hx_ticks();
     s = CLOCK_SEC;
     n = 0;
-    tm_print(10, 15, "    ");
+    hx_text_print(10, 15, "    ");
     while (n < 59) {
         frame();
         if (CLOCK_SEC != s) {
             s = CLOCK_SEC;
             n++;
-            tm_dec2(10, 15, n);
+            hx_text_dec2(10, 15, n);
         }
     }
     tb = hx_ticks();
@@ -172,23 +172,23 @@ int main(void) {
         if (hx_ticks() - tb > 4000000UL) break;
     }
     tb = hx_ticks();
-    tm_dec2(10, 15, 60);
+    hx_text_dec2(10, 15, 60);
     dt = tb - ta;
-    tm_print(1, 16, "TICKS");
+    hx_text_print(1, 16, "TICKS");
     print_dec(7, 16, dt);
-    tm_print(1, 17, "ERR US");
+    hx_text_print(1, 17, "ERR US");
     if (dt >= 60000000UL) {
         e = dt - 60000000UL;
-        tm_print(8, 17, "+");
+        hx_text_print(8, 17, "+");
     } else {
         e = 60000000UL - dt;
-        tm_print(8, 17, "-");
+        hx_text_print(8, 17, "-");
     }
     print_dec(9, 17, e);
     verdict(17, e <= 20000UL);             /* 333 ppm: both crystals plus loop jitter */
 
-    tm_print(1, 19, fails ? "T4 FAIL" : "T4 PASS");
-    if (fails) tm_hex16(9, 19, fails);
+    hx_text_print(1, 19, fails ? "T4 FAIL" : "T4 PASS");
+    if (fails) hx_text_hex16(9, 19, fails);
 
     for (;;) frame();
     return 0;

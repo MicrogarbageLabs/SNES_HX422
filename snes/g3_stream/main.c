@@ -132,13 +132,13 @@ u32 first_ring, first_frame;
 u32 ring_start;                       /* the frame in ring slot 0: HEAD_FRAMES, or 0 when prepared */
 
 static void blanked_print(u16 x, u16 y, const char *t) {
-    tm_print(x, y, t);        /* shadow mode: the vblank handler uploads it */
+    hx_text_print(x, y, t);        /* shadow mode: the vblank handler uploads it */
 }
 static void blanked_hex8(u16 x, u16 y, u16 v) {
-    tm_hex8(x, y, v);
+    hx_text_hex8(x, y, v);
 }
 static void blanked_hex16(u16 x, u16 y, u16 v) {
-    tm_hex16(x, y, v);
+    hx_text_hex16(x, y, v);
 }
 
 static void vw(u16 v, u16 w, u32 val) {
@@ -427,38 +427,38 @@ int main(void) {
 
     blk = (volatile u8 *)0x002B00UL;
 
-    tm_setup();
-    if (hx_sig_ok) tm_shadow_on();        /* print to PSRAM, uploaded in vblank: no flicker */
-    tm_print(1, 1, "G3 BUILD");
-    tm_print(10, 1, HX_BUILD);
+    hx_text_init();
+    if (hx_sig_ok) hx_text_shadow_on();        /* print to PSRAM, uploaded in vblank: no flicker */
+    hx_text_print(1, 1, "G3 BUILD");
+    hx_text_print(10, 1, HX_BUILD);
     if (!hx_sig_ok || hx_core_rev < 29) {
-        tm_print(1, 3, "NEEDS LEAN CORE 0 29 STOPPED");
-        tm_print(1, 4, "CORE REV");
-        tm_dec2(10, 4, hx_core_rev);
-        tm_screen_on();
+        hx_text_print(1, 3, "NEEDS LEAN CORE 0 29 STOPPED");
+        hx_text_print(1, 4, "CORE REV");
+        hx_text_dec2(10, 4, hx_core_rev);
+        hx_text_screen_on();
         for (;;) ;
     }
-    tm_print(1, 3, "CORE REV");
-    tm_dec2(10, 3, hx_core_rev);
-    tm_print(1, 4,  "HEAD LOAD");
-    tm_print(1, 6,  "A RESTART  Y PREPARED");
-    tm_print(1, 7,  "X STALL 300MS  B STALL 1S");
-    tm_print(1, 8,  "START STOP  SEL SD  R VERIFY");
-    tm_print(1, 10, "MIX WR");
-    tm_print(1, 11, "MIX RD");
-    tm_print(1, 12, "MIX UND");
-    tm_print(1, 13, "BUFFERED");
-    tm_print(1, 15, "ARM REFILLS");
-    tm_print(1, 16, "ARM WR");
-    tm_print(1, 17, "ARM RD");
-    tm_print(1, 18, "ARM FLAGS");
-    tm_print(1, 20, "LAST OP");
-    tm_print(1, 21, "PASS OVR");
-    tm_print(1, 22, "B2");
-    tm_print(1, 23, "BUS LEN");
-    tm_print(1, 24, "SD FIFO");
-    tm_print(1, 25, "BUF MIN");
-    tm_screen_on();
+    hx_text_print(1, 3, "CORE REV");
+    hx_text_dec2(10, 3, hx_core_rev);
+    hx_text_print(1, 4,  "HEAD LOAD");
+    hx_text_print(1, 6,  "A RESTART  Y PREPARED");
+    hx_text_print(1, 7,  "X STALL 300MS  B STALL 1S");
+    hx_text_print(1, 8,  "START STOP  SEL SD  R VERIFY");
+    hx_text_print(1, 10, "MIX WR");
+    hx_text_print(1, 11, "MIX RD");
+    hx_text_print(1, 12, "MIX UND");
+    hx_text_print(1, 13, "BUFFERED");
+    hx_text_print(1, 15, "ARM REFILLS");
+    hx_text_print(1, 16, "ARM WR");
+    hx_text_print(1, 17, "ARM RD");
+    hx_text_print(1, 18, "ARM FLAGS");
+    hx_text_print(1, 20, "LAST OP");
+    hx_text_print(1, 21, "PASS OVR");
+    hx_text_print(1, 22, "B2");
+    hx_text_print(1, 23, "BUS LEN");
+    hx_text_print(1, 24, "SD FIFO");
+    hx_text_print(1, 25, "BUF MIN");
+    hx_text_screen_on();
 
     hx_apu_init();
     bus_len = 5;

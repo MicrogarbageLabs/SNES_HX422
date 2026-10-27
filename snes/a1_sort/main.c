@@ -190,7 +190,7 @@ static void show_path(u16 row) {
             pbuf[q] = c;
         }
         pbuf[q] = 0;
-        tm_print(1, row++, pbuf);
+        hx_text_print(1, row++, pbuf);
     }
 }
 
@@ -201,25 +201,25 @@ static void halt(void) {
 int main(void) {
     u16 st, n;
 
-    tm_setup();
-    if (hx_sig_ok) tm_shadow_on();
-    tm_print(1, 1, "A1 ACTOR SORT");
-    tm_print(22, 1, HX_BUILD);
+    hx_text_init();
+    if (hx_sig_ok) hx_text_shadow_on();
+    hx_text_print(1, 1, "A1 ACTOR SORT");
+    hx_text_print(22, 1, HX_BUILD);
     sprites_setup();
-    tm_screen_on();
+    hx_text_screen_on();
     REG_TM = 0x11;                                      /* BG1 and sprites */
 
     if (!hx_sig_ok || hx_core_rev < 34) {
-        tm_print(1, 3, "NEEDS CORE REV 0.34+   REV");
-        tm_hex8(28, 3, hx_core_rev);
+        hx_text_print(1, 3, "NEEDS CORE REV 0.34+   REV");
+        hx_text_hex8(28, 3, hx_core_rev);
         halt();
     }
     st = hx_audio_init();                               /* second-bus timing, the bank */
     if (!st) st = hx_bank_load("a1frames.bin", 0, 8, &frame_at);
     if (st) {
-        tm_print(1, 3, "A1FRAMES.BIN LOAD FAILED ST");
-        tm_hex8(29, 3, st);
-        tm_print(1, 5, "PATH TRIED");          /* what the ARM resolved */
+        hx_text_print(1, 3, "A1FRAMES.BIN LOAD FAILED ST");
+        hx_text_hex8(29, 3, st);
+        hx_text_print(1, 5, "PATH TRIED");          /* what the ARM resolved */
         show_path(6);
         halt();
     }
@@ -230,18 +230,18 @@ int main(void) {
     HX_AE_CMD = HX_AE_GO;
     for (n = 0; n < 30 && !(HX_AE_STATUS & HX_AE_OAM_READY); n++) hx_wait_vblank();
     if (!(HX_AE_STATUS & HX_AE_OAM_READY)) {
-        tm_print(1, 3, "ENGINE NEVER READY  STATUS");
-        tm_hex8(28, 3, HX_AE_STATUS);
+        hx_text_print(1, 3, "ENGINE NEVER READY  STATUS");
+        hx_text_hex8(28, 3, HX_AE_STATUS);
         halt();
     }
     hx_ae_oam(1);
 
-    tm_print(1, 3, "SEL    X      Y      Z");
-    tm_print(1, 4, "DRAWN    FRAME      LAG");
-    tm_print(1, 5, "STATUS   WALK");
-    tm_print(1, 24, "DPAD MOVE  A FAST  L/R SELECT");
-    tm_print(1, 25, "B LIFT  Y WALK");
-    tm_print(1, 26, "LOWER FEET = IN FRONT");
+    hx_text_print(1, 3, "SEL    X      Y      Z");
+    hx_text_print(1, 4, "DRAWN    FRAME      LAG");
+    hx_text_print(1, 5, "STATUS   WALK");
+    hx_text_print(1, 24, "DPAD MOVE  A FAST  L/R SELECT");
+    hx_text_print(1, 25, "B LIFT  Y WALK");
+    hx_text_print(1, 26, "LOWER FEET = IN FRONT");
 
     for (;;) {
         hx_wait_vblank();
@@ -261,15 +261,15 @@ int main(void) {
         table_write();
         HX_AE_CMD = HX_AE_GO;                           /* the frame's logic is done */
 
-        tm_dec2(5, 3, sel);
-        tm_hex16(10, 3, ax[sel]);
-        tm_hex16(17, 3, ay[sel]);
-        tm_dec2(24, 3, lifted ? 12 : 0);
-        tm_dec2(7, 4, drawn);
-        tm_hex16(15, 4, HX_AE_FRAME);
-        tm_hex16(25, 4, hx_lag_frames);
-        tm_hex8(8, 5, HX_AE_STATUS);
-        tm_print(15, 5, walk ? "ON " : "OFF");
+        hx_text_dec2(5, 3, sel);
+        hx_text_hex16(10, 3, ax[sel]);
+        hx_text_hex16(17, 3, ay[sel]);
+        hx_text_dec2(24, 3, lifted ? 12 : 0);
+        hx_text_dec2(7, 4, drawn);
+        hx_text_hex16(15, 4, HX_AE_FRAME);
+        hx_text_hex16(25, 4, hx_lag_frames);
+        hx_text_hex8(8, 5, HX_AE_STATUS);
+        hx_text_print(15, 5, walk ? "ON " : "OFF");
     }
     return 0;
 }

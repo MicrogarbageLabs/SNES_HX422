@@ -40,7 +40,7 @@ s16 pan;
 
 static void show_status(u16 st) {
     last_status = st;
-    tm_hex8(26, 3, st);
+    hx_text_hex8(26, 3, st);
 }
 
 static void scene_toggle(void) {
@@ -58,35 +58,35 @@ static void scene_toggle(void) {
 int main(void) {
     u16 st, nw, held, frame;
 
-    tm_setup();
-    if (hx_sig_ok) tm_shadow_on();
-    tm_print(1, 1, "EX SFX");
-    tm_print(10, 1, HX_BUILD);
-    tm_screen_on();
+    hx_text_init();
+    if (hx_sig_ok) hx_text_shadow_on();
+    hx_text_print(1, 1, "EX SFX");
+    hx_text_print(10, 1, HX_BUILD);
+    hx_text_screen_on();
 
     hx_apu_init();                          /* unmutes the console's audio */
     st = hx_audio_init();
-    if (st) { tm_print(1, 3, "NEEDS LEAN CORE 0 30"); for (;;) ; }
+    if (st) { hx_text_print(1, 3, "NEEDS LEAN CORE 0 30"); for (;;) ; }
 
     /* the sounds every scene uses: loaded first, below any mark */
     st  = hx_sfx_load("g2bone.wav", &chime);
     st |= hx_sfx_load("g2b8k.wav", &zap);
     st |= hx_sfx_load("g2bpcm8.wav", &blip);
     st |= hx_sfx_load("g2bloop.wav", &hum);
-    tm_print(1, 3, st ? "LOAD FAILED          ST" : "READY                ST");
+    hx_text_print(1, 3, st ? "LOAD FAILED          ST" : "READY                ST");
     show_status(st);
 
-    tm_print(1, 5,  "PAN");
-    tm_print(1, 6,  "VOICE");
-    tm_print(1, 7,  "ACTIVE");
-    tm_print(1, 8,  "BANK FREE");
-    tm_print(1, 9,  "SCENE");
-    tm_print(1, 10, "HUM STEP");
-    tm_print(1, 11, "OVERRUNS");
-    tm_print(1, 14, "A CHIME  B ZAP  Y BLIP");
-    tm_print(1, 15, "LEFT RIGHT PAN");
-    tm_print(1, 16, "X HUM  L R BEND");
-    tm_print(1, 17, "SELECT SCENE  START ITS CHIME");
+    hx_text_print(1, 5,  "PAN");
+    hx_text_print(1, 6,  "VOICE");
+    hx_text_print(1, 7,  "ACTIVE");
+    hx_text_print(1, 8,  "BANK FREE");
+    hx_text_print(1, 9,  "SCENE");
+    hx_text_print(1, 10, "HUM STEP");
+    hx_text_print(1, 11, "OVERRUNS");
+    hx_text_print(1, 14, "A CHIME  B ZAP  Y BLIP");
+    hx_text_print(1, 15, "LEFT RIGHT PAN");
+    hx_text_print(1, 16, "X HUM  L R BEND");
+    hx_text_print(1, 17, "SELECT SCENE  START ITS CHIME");
 
     hum_voice = HX_NO_VOICE;
     frame = 0;
@@ -123,20 +123,20 @@ int main(void) {
 
         frame++;
         if ((frame & 3) == 0) {
-            tm_print(12, 5, pan < 0 ? "LEFT " : pan > 0 ? "RIGHT" : "     ");
-            tm_hex8(18, 5, (u16)(pan < 0 ? -pan : pan));
-            if (last_voice == HX_NO_VOICE) tm_print(12, 6, "NONE");
-            else { tm_print(12, 6, "    "); tm_hex8(12, 6, last_voice); }
-            tm_hex16(12, 7, hx_voices_active());
+            hx_text_print(12, 5, pan < 0 ? "LEFT " : pan > 0 ? "RIGHT" : "     ");
+            hx_text_hex8(18, 5, (u16)(pan < 0 ? -pan : pan));
+            if (last_voice == HX_NO_VOICE) hx_text_print(12, 6, "NONE");
+            else { hx_text_print(12, 6, "    "); hx_text_hex8(12, 6, last_voice); }
+            hx_text_hex16(12, 7, hx_voices_active());
             {
                 u32 f = hx_bank_free();
-                tm_hex8(12, 8, (u16)(f >> 16));
-                tm_hex16(14, 8, (u16)f);
+                hx_text_hex8(12, 8, (u16)(f >> 16));
+                hx_text_hex16(14, 8, (u16)f);
             }
-            tm_print(12, 9, scene_loaded ? "LOADED " : "DROPPED");
-            tm_hex8(12, 10, (u16)(hum_step >> 16));
-            tm_hex16(14, 10, (u16)hum_step);
-            tm_hex8(12, 11, hx_mixer_overruns());
+            hx_text_print(12, 9, scene_loaded ? "LOADED " : "DROPPED");
+            hx_text_hex8(12, 10, (u16)(hum_step >> 16));
+            hx_text_hex16(14, 10, (u16)hum_step);
+            hx_text_hex8(12, 11, hx_mixer_overruns());
         }
     }
     return 0;

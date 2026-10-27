@@ -84,16 +84,16 @@ static u16 check(u16 a, u16 b, u16 all) {
 
 static void show_bad(void) {
     if (!bad_what) return;
-    tm_print(1, 9, "LAST BAD");
-    tm_hex8(10, 9, bad_what);
-    tm_hex16(13, 9, bad_a);
-    tm_hex16(18, 9, bad_b);
-    tm_print(1, 10, "GOT");
-    tm_hex16(6, 10, (u16)(bad_got >> 16));
-    tm_hex16(10, 10, (u16)bad_got);
-    tm_print(16, 10, "WANT");
-    tm_hex16(21, 10, (u16)(bad_want >> 16));
-    tm_hex16(25, 10, (u16)bad_want);
+    hx_text_print(1, 9, "LAST BAD");
+    hx_text_hex8(10, 9, bad_what);
+    hx_text_hex16(13, 9, bad_a);
+    hx_text_hex16(18, 9, bad_b);
+    hx_text_print(1, 10, "GOT");
+    hx_text_hex16(6, 10, (u16)(bad_got >> 16));
+    hx_text_hex16(10, 10, (u16)bad_got);
+    hx_text_print(16, 10, "WANT");
+    hx_text_hex16(21, 10, (u16)(bad_want >> 16));
+    hx_text_hex16(25, 10, (u16)bad_want);
 }
 
 static void timings(void) {
@@ -116,15 +116,15 @@ static void timings(void) {
 int main(void) {
     u16 i, j;
 
-    tm_setup();
-    if (hx_sig_ok) tm_shadow_on();
-    tm_print(1, 1, "M1 HARDWARE MULTIPLY");
-    tm_print(22, 1, HX_BUILD);
-    tm_screen_on();
+    hx_text_init();
+    if (hx_sig_ok) hx_text_shadow_on();
+    hx_text_print(1, 1, "M1 HARDWARE MULTIPLY");
+    hx_text_print(22, 1, HX_BUILD);
+    hx_text_screen_on();
 
     if (!hx_sig_ok || hx_core_rev < 35) {
-        tm_print(1, 3, "NEEDS CORE REV 0.35+   REV");
-        tm_hex8(28, 3, hx_core_rev);
+        hx_text_print(1, 3, "NEEDS CORE REV 0.35+   REV");
+        hx_text_hex8(28, 3, hx_core_rev);
         halt();
     }
 
@@ -136,19 +136,19 @@ int main(void) {
 
     timings();
 
-    tm_print(1, 3, "EDGES   OK");
-    tm_hex16(12, 3, edge_ok);
-    tm_print(17, 3, "FAIL");
-    tm_hex16(22, 3, edge_fail);
-    tm_print(1, 4, "RANDOM  OK");
-    tm_print(17, 4, "FAIL");
+    hx_text_print(1, 3, "EDGES   OK");
+    hx_text_hex16(12, 3, edge_ok);
+    hx_text_print(17, 3, "FAIL");
+    hx_text_hex16(22, 3, edge_fail);
+    hx_text_print(1, 4, "RANDOM  OK");
+    hx_text_print(17, 4, "FAIL");
 
-    tm_print(1, 6, "256 MULS, US IN HEX   HW");
-    tm_hex16(26, 6, (u16)t_hw);
-    tm_print(1, 7, "    C");
-    tm_hex16(7, 7, (u16)t_cc);
-    tm_print(13, 7, "SHIFT ADD");
-    tm_hex16(23, 7, (u16)t_sw);
+    hx_text_print(1, 6, "256 MULS, US IN HEX   HW");
+    hx_text_hex16(26, 6, (u16)t_hw);
+    hx_text_print(1, 7, "    C");
+    hx_text_hex16(7, 7, (u16)t_cc);
+    hx_text_print(13, 7, "SHIFT ADD");
+    hx_text_hex16(23, 7, (u16)t_sw);
     show_bad();
 
     lfsr = 0xACE1;
@@ -157,8 +157,8 @@ int main(void) {
             if (check(next(), next(), 0)) rnd_fail++;
             else rnd_ok++;
         }
-        tm_hex16(12, 4, rnd_ok);
-        tm_hex16(22, 4, rnd_fail);
+        hx_text_hex16(12, 4, rnd_ok);
+        hx_text_hex16(22, 4, rnd_fail);
         show_bad();
         hx_wait_vblank();
     }

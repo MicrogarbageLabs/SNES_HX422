@@ -40,62 +40,62 @@ int main(void) {
     u8 *p;
     u8 want;
 
-    tm_setup();
-    tm_print(1, 1, "HX422 T2 RELEASE");
+    hx_text_init();
+    hx_text_print(1, 1, "HX422 T2 RELEASE");
 
-    tm_print(1, 3, "SIG");
-    for (i = 0; i < 8; i++) tm_hex8(5 + i * 3, 3, hx_sig[i]);
+    hx_text_print(1, 3, "SIG");
+    for (i = 0; i < 8; i++) hx_text_hex8(5 + i * 3, 3, hx_sig[i]);
     if (!hx_sig_ok) {
-        tm_print(1, 4, "NOT THE HX422 CORE STOPPED");
-        tm_screen_on();
+        hx_text_print(1, 4, "NOT THE HX422 CORE STOPPED");
+        hx_text_screen_on();
         for (;;) wait_frame();
     }
-    tm_print(1, 4, "LEAN CORE REV");
-    tm_dec2(15, 4, hx_core_rev);
+    hx_text_print(1, 4, "LEAN CORE REV");
+    hx_text_dec2(15, 4, hx_core_rev);
 
     hx_rel_show = 1;                     /* the stub's parked colours (bringup.md): this test reads them */
-    tm_screen_on();
+    hx_text_screen_on();
 
     /* Step 1, an empty release: park in WRAM and come back, with the ARM
      * touching nothing. Proves the park and the return on their own. */
-    tm_print(1, 6, "EMPTY RELEASE");
+    hx_text_print(1, 6, "EMPTY RELEASE");
     for (i = 0; i < 30; i++) wait_frame();
     st = hx_release_test();
-    tm_print(1, 7, "STATUS");
-    tm_hex8(9, 7, hx_cmd_status);
-    tm_print(13, 7, "STAGE");
-    tm_hex8(19, 7, HX_REL_STAGE);
-    if (hx_rel_timeout) tm_print(22, 7, "TIMEOUT");
+    hx_text_print(1, 7, "STATUS");
+    hx_text_hex8(9, 7, hx_cmd_status);
+    hx_text_print(13, 7, "STAGE");
+    hx_text_hex8(19, 7, HX_REL_STAGE);
+    if (hx_rel_timeout) hx_text_print(22, 7, "TIMEOUT");
     if (st != 0) {
-        tm_print(1, 9, "RELEASE FAILED STOPPED");
+        hx_text_print(1, 9, "RELEASE FAILED STOPPED");
         for (;;) wait_frame();
     }
 
     /* Step 2, the load: the ARM owns PSRAM while the SD DMA runs, and
      * the call returns once it has restored the bus and posted DONE. */
-    tm_print(1, 9, "LOAD T2DATA BIN");
+    hx_text_print(1, 9, "LOAD T2DATA BIN");
     for (i = 0; i < 30; i++) wait_frame();
     /* relative to the ROM's own folder (the path sandbox, T3) */
     st = hx_load("t2data.bin", T2_PSRAM_DST, T2_LEN);
 
-    tm_print(1, 10, "STATUS");
-    tm_hex8(9, 10, hx_cmd_status);
-    tm_print(13, 10, "STAGE");
-    tm_hex8(19, 10, HX_REL_STAGE);
-    if (hx_rel_timeout) tm_print(22, 10, "TIMEOUT");
-    tm_print(1, 11, "BYTES");
-    tm_hex16(9, 11, HX_REL_DONE);
-    tm_print(1, 12, "PATH");          /* what the ARM resolved and tried */
-    tm_print(6, 12, HX_REL_PATH);
+    hx_text_print(1, 10, "STATUS");
+    hx_text_hex8(9, 10, hx_cmd_status);
+    hx_text_print(13, 10, "STAGE");
+    hx_text_hex8(19, 10, HX_REL_STAGE);
+    if (hx_rel_timeout) hx_text_print(22, 10, "TIMEOUT");
+    hx_text_print(1, 11, "BYTES");
+    hx_text_hex16(9, 11, HX_REL_DONE);
+    hx_text_print(1, 12, "PATH");          /* what the ARM resolved and tried */
+    hx_text_print(6, 12, HX_REL_PATH);
 
     if (st != 0) {
-        tm_print(1, 13, "LOAD FAILED STOPPED");
+        hx_text_print(1, 13, "LOAD FAILED STOPPED");
         for (;;) wait_frame();
     }
 
     /* Verify in the bank the load landed in. C pointer arithmetic never
      * carries into the bank byte, so this stays inside one 64 KB bank. */
-    tm_print(1, 13, "VERIFY");
+    hx_text_print(1, 13, "VERIFY");
     p = (u8 *)(((u32)T2_SNES_BANK << 16));
     for (i = 0; i < (u16)T2_LEN; i++) {
         want = (u8)(i * 13 + 7);
@@ -109,24 +109,24 @@ int main(void) {
         }
     }
 
-    tm_print(1, 14, "ERRS");
-    tm_hex16(7, 14, errs);
+    hx_text_print(1, 14, "ERRS");
+    hx_text_hex16(7, 14, errs);
     if (errs) {
-        tm_print(1, 15, "AT");
-        tm_hex16(5, 15, first_bad);
-        tm_print(11, 15, "GOT");
-        tm_hex8(16, 15, first_got);
-        tm_print(19, 15, "WANT");
-        tm_hex8(25, 15, first_want);
+        hx_text_print(1, 15, "AT");
+        hx_text_hex16(5, 15, first_bad);
+        hx_text_print(11, 15, "GOT");
+        hx_text_hex8(16, 15, first_got);
+        hx_text_print(19, 15, "WANT");
+        hx_text_hex8(25, 15, first_want);
     } else {
-        tm_print(9, 13, "OK");
+        hx_text_print(9, 13, "OK");
     }
 
     for (;;) {
         wait_frame();
         frame_count++;
         /* proof of life, and that the ROM is running from PSRAM again */
-        tm_hex16(25, 1, frame_count);
+        hx_text_hex16(25, 1, frame_count);
     }
     return 0;
 }

@@ -62,7 +62,7 @@ u16 sel;
 static void arrow(void) {
     u16 c;
     REG(0x002100) = 0x80;
-    for (c = 0; c < NCLIPS; c++) tm_print(ARROWX, ROW0 + c * 2, c == sel ? ">" : " ");
+    for (c = 0; c < NCLIPS; c++) hx_text_print(ARROWX, ROW0 + c * 2, c == sel ? ">" : " ");
     REG(0x002100) = 0x0F;
 }
 
@@ -72,25 +72,25 @@ static void menu(void) {
     REG(0x00420C) = 0;
     REG(0x002125) = 0; REG(0x002130) = 0; REG(0x002131) = 0;   /* a clip's window and colour math, off */
     REG(0x00212D) = 0;
-    tm_setup();
+    hx_text_init();
     REG(0x002121) = 0;                    /* a black screen: backdrop colour 0 */
     REG(0x002122) = 0; REG(0x002122) = 0;
     REG(0x00210D) = 0; REG(0x00210D) = 0;         /* a clip's scroll, undone */
     REG(0x00210E) = 0xFF; REG(0x00210E) = 0x03;
 
-    tm_print(3, 4, "HX-422  FULL MOTION VIDEO");
+    hx_text_print(3, 4, "HX-422  FULL MOTION VIDEO");
     for (c = 0; c < NCLIPS; c++) {
-        tm_print(NAMEX, ROW0 + c * 2, clip_name[c]);
-        if (c_st[c]) tm_print(NAMEX + 14, ROW0 + c * 2, "MISSING");
+        hx_text_print(NAMEX, ROW0 + c * 2, clip_name[c]);
+        if (c_st[c]) hx_text_print(NAMEX + 14, ROW0 + c * 2, "MISSING");
     }
-    tm_print(5, 18, "UP/DOWN   CHOOSE");
-    tm_print(5, 19, "A         PLAY");
-    tm_print(5, 21, "WHILE PLAYING:");
-    tm_print(5, 22, "L/R       SUBTITLES - HQ");
-    tm_print(5, 23, "UP/DOWN   SOUNDTRACK");
-    tm_print(5, 24, "SELECT    SUB BOX - HQ");
-    tm_print(5, 25, "START     MENU");
-    tm_screen_on();
+    hx_text_print(5, 18, "UP/DOWN   CHOOSE");
+    hx_text_print(5, 19, "A         PLAY");
+    hx_text_print(5, 21, "WHILE PLAYING:");
+    hx_text_print(5, 22, "L/R       SUBTITLES - HQ");
+    hx_text_print(5, 23, "UP/DOWN   SOUNDTRACK");
+    hx_text_print(5, 24, "SELECT    SUB BOX - HQ");
+    hx_text_print(5, 25, "START     MENU");
+    hx_text_screen_on();
     arrow();
 }
 
@@ -104,19 +104,19 @@ int main(void) {
     u16 c, st;
 
     REG(0x002100) = 0x80;
-    tm_setup();
+    hx_text_init();
     REG(0x002121) = 0;
     REG(0x002122) = 0; REG(0x002122) = 0;
-    tm_screen_on();
+    hx_text_screen_on();
     if (!hx_sig_ok || hx_core_rev < 36) {
         REG(0x002100) = 0x80;
-        tm_print(3, 12, "NEEDS THE HX-422 CORE 0.36");
+        hx_text_print(3, 12, "NEEDS THE HX-422 CORE 0.36");
         REG(0x002100) = 0x0F;
         for (;;) ;
     }
     hx_apu_init();
     st = hx_audio_init();
-    if (st) { REG(0x002100) = 0x80; tm_print(3, 12, "NEEDS THE LEAN-AUDIO CORE"); REG(0x002100) = 0x0F; for (;;) ; }
+    if (st) { REG(0x002100) = 0x80; hx_text_print(3, 12, "NEEDS THE LEAN-AUDIO CORE"); REG(0x002100) = 0x0F; for (;;) ; }
 
     for (c = 0; c < NCLIPS; c++) {               /* power-on WRAM is $55s, not zeros */
         c_sub[c] = 0; c_aud[c] = 0;

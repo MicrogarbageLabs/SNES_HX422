@@ -69,33 +69,33 @@ int main(void) {
     u16 st, nw, held, frame, i;
     u32 t0;
 
-    tm_setup();
-    if (hx_sig_ok) tm_shadow_on();
-    tm_print(1, 1, "EX MUSIC");
-    tm_print(10, 1, HX_BUILD);
-    tm_screen_on();
+    hx_text_init();
+    if (hx_sig_ok) hx_text_shadow_on();
+    hx_text_print(1, 1, "EX MUSIC");
+    hx_text_print(10, 1, HX_BUILD);
+    hx_text_screen_on();
 
     hx_apu_init();
     st = hx_audio_init();
-    if (st) { tm_print(1, 3, "NEEDS LEAN CORE 0 30"); for (;;) ; }
+    if (st) { hx_text_print(1, 3, "NEEDS LEAN CORE 0 30"); for (;;) ; }
 
     st = hx_music_load("g3song.wav", LOOP_FRAME);
-    tm_print(1, 3, st ? "LOAD FAILED          ST" : "READY                ST");
-    tm_hex8(24, 3, st);
+    hx_text_print(1, 3, st ? "LOAD FAILED          ST" : "READY                ST");
+    hx_text_hex8(24, 3, st);
     if (!st) st = hx_music_play();
 
-    tm_print(1, 5,  "PLAYING");
-    tm_print(1, 6,  "VOLUME");
-    tm_print(1, 7,  "MASTER");
-    tm_print(1, 8,  "UND");
-    tm_print(1, 10, "LOADS        MS       ST");
-    tm_print(1, 14, "START PLAY STOP");
-    tm_print(1, 15, "UP DOWN VOLUME  B FADE");
-    tm_print(1, 11, "SRAM");
-    tm_print(1, 16, "Y ASSET LOAD  X SRAM LOAD");
+    hx_text_print(1, 5,  "PLAYING");
+    hx_text_print(1, 6,  "VOLUME");
+    hx_text_print(1, 7,  "MASTER");
+    hx_text_print(1, 8,  "UND");
+    hx_text_print(1, 10, "LOADS        MS       ST");
+    hx_text_print(1, 14, "START PLAY STOP");
+    hx_text_print(1, 15, "UP DOWN VOLUME  B FADE");
+    hx_text_print(1, 11, "SRAM");
+    hx_text_print(1, 16, "Y ASSET LOAD  X SRAM LOAD");
 
-    tm_print(1, 17, "SELECT GREY");
-    tm_print(1, 18, "L FMV BLANKING");
+    hx_text_print(1, 17, "SELECT GREY");
+    hx_text_print(1, 18, "L FMV BLANKING");
 
     vol = 200;
     loads = 0; load_ms = 0; load_st = 0;  /* power-on WRAM is $55s, not zeros */
@@ -147,16 +147,16 @@ int main(void) {
 
         frame++;
         if ((frame & 3) == 0) {
-            tm_print(12, 5, hx_music_playing() ? "YES" : "NO ");
-            tm_hex16(12, 6, vol);
-            tm_print(12, 7, faded ? "FADED" : "FULL ");
-            tm_hex8(12, 8, hx_music_underruns());
-            tm_hex16(7, 10, loads);
-            tm_hex16(15, 10, load_ms);
-            tm_hex8(26, 10, load_st);
-            tm_hex16(7, 11, loads2);
-            tm_hex16(15, 11, load2_ms);
-            tm_hex8(26, 11, load2_st);
+            hx_text_print(12, 5, hx_music_playing() ? "YES" : "NO ");
+            hx_text_hex16(12, 6, vol);
+            hx_text_print(12, 7, faded ? "FADED" : "FULL ");
+            hx_text_hex8(12, 8, hx_music_underruns());
+            hx_text_hex16(7, 10, loads);
+            hx_text_hex16(15, 10, load_ms);
+            hx_text_hex8(26, 10, load_st);
+            hx_text_hex16(7, 11, loads2);
+            hx_text_hex16(15, 11, load2_ms);
+            hx_text_hex8(26, 11, load2_st);
         }
     }
     return 0;

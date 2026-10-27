@@ -162,8 +162,8 @@ static u16 check_run(u16 m, u16 k) {
 static u16 pops24lo(void) { return (u16)FS_POPS0 | ((u16)FS_POPS1 << 8); }
 
 static void line(u16 r, const char *t, u16 ok) {
-    tm_print(1, r, t);
-    tm_print(28, r, ok ? "OK" : "NO");
+    hx_text_print(1, r, t);
+    hx_text_print(28, r, ok ? "OK" : "NO");
     if (!ok) fails++;
 }
 
@@ -171,14 +171,14 @@ int main(void) {
     u16 st, i, j, k, s, p0lo, p0hi, plo, phi, und;
     u32 want, got;
 
-    tm_setup();
-    tm_print(1, 1, "FS2 FMV2 ENGINE");
-    tm_print(22, 1, HX_BUILD);
-    tm_screen_on();
+    hx_text_init();
+    hx_text_print(1, 1, "FS2 FMV2 ENGINE");
+    hx_text_print(22, 1, HX_BUILD);
+    hx_text_screen_on();
     if (!hx_sig_ok || hx_core_rev < 36) {
         REG_INIDISP = 0x8F;
-        tm_print(1, 3, "NEEDS CORE REV 0.36+   REV");
-        tm_hex8(28, 3, hx_core_rev);
+        hx_text_print(1, 3, "NEEDS CORE REV 0.36+   REV");
+        hx_text_hex8(28, 3, hx_core_rev);
         REG_INIDISP = 0x0F;
         for (;;) ;
     }
@@ -193,7 +193,7 @@ int main(void) {
             if (!(SR2_CMD & 0x01)) { s = 1; break; }
     if (!s || SR2_CMD != 0x04) {
         REG_INIDISP = 0x8F;
-        tm_print(1, 3, "SELFTEST FAILED");
+        hx_text_print(1, 3, "SELFTEST FAILED");
         REG_INIDISP = 0x0F;
         backdrop(0x001F);
         for (;;) ;
@@ -241,43 +241,43 @@ int main(void) {
     R8(0x00212D) = 0;
     R8(0x00210D) = 0; R8(0x00210D) = 0;
     R8(0x00210E) = 0xFF; R8(0x00210E) = 0x03;
-    tm_setup();
-    tm_print(1, 1, "FS2 FMV2 ENGINE");
-    tm_print(22, 1, HX_BUILD);
+    hx_text_init();
+    hx_text_print(1, 1, "FS2 FMV2 ENGINE");
+    hx_text_print(22, 1, HX_BUILD);
     line(3, "RUN TABLE", st == HX_OK);
-    tm_print(1, 4, "SHOWN"); tm_hex16(8, 4, hx_fv2_shown);
-    tm_print(14, 4, "OF"); tm_hex16(17, 4, FRAMES);
+    hx_text_print(1, 4, "SHOWN"); hx_text_hex16(8, 4, hx_fv2_shown);
+    hx_text_print(14, 4, "OF"); hx_text_hex16(17, 4, FRAMES);
     line(4, "", hx_fv2_shown == FRAMES);
-    tm_print(1, 5, "SKIP");  tm_hex16(6, 5, hx_fv2_skipped);
-    tm_print(12, 5, "STALL"); tm_hex16(18, 5, hx_fv2_stalls);
+    hx_text_print(1, 5, "SKIP");  hx_text_hex16(6, 5, hx_fv2_skipped);
+    hx_text_print(12, 5, "STALL"); hx_text_hex16(18, 5, hx_fv2_stalls);
     line(5, "", hx_fv2_skipped == 0 && hx_fv2_stalls == 0);
-    tm_print(1, 6, "LATE");  tm_hex16(6, 6, hx_fv2_late);
-    tm_print(12, 6, "SIPMISS"); tm_hex16(20, 6, hx_fv2_sipmiss);
+    hx_text_print(1, 6, "LATE");  hx_text_hex16(6, 6, hx_fv2_late);
+    hx_text_print(12, 6, "SIPMISS"); hx_text_hex16(20, 6, hx_fv2_sipmiss);
     line(6, "", hx_fv2_late == 0 && hx_fv2_sipmiss == 0);
-    tm_print(1, 7, "LINES V1"); tm_dec2(10, 7, hx_fv2_vmax[0]);
-    tm_print(13, 7, "V2"); tm_dec2(16, 7, hx_fv2_vmax[1]);
-    tm_print(19, 7, "V0"); tm_dec2(22, 7, hx_fv2_vmax[2]);
+    hx_text_print(1, 7, "LINES V1"); hx_text_dec2(10, 7, hx_fv2_vmax[0]);
+    hx_text_print(13, 7, "V2"); hx_text_dec2(16, 7, hx_fv2_vmax[1]);
+    hx_text_print(19, 7, "V0"); hx_text_dec2(22, 7, hx_fv2_vmax[2]);
     line(7, "", hx_fv2_vmax[2] < 69 && hx_fv2_vmax[0] < 69 && hx_fv2_vmax[1] < 69);
-    tm_print(1, 9, "VRAM BAD"); tm_hex16(10, 9, vbad);
+    hx_text_print(1, 9, "VRAM BAD"); hx_text_hex16(10, 9, vbad);
     line(9, "", vbad == 0 && st == HX_OK);
-    tm_print(1, 10, "CGRAM BAD"); tm_hex16(11, 10, cbad);
+    hx_text_print(1, 10, "CGRAM BAD"); hx_text_hex16(11, 10, cbad);
     line(10, "", cbad == 0 && st == HX_OK);
-    tm_print(1, 11, "POPS"); tm_hex8(6, 11, (u16)(got >> 16)); tm_hex16(8, 11, (u16)got);
-    tm_print(13, 11, "WANT"); tm_hex8(18, 11, (u16)(want >> 16)); tm_hex16(20, 11, (u16)want);
+    hx_text_print(1, 11, "POPS"); hx_text_hex8(6, 11, (u16)(got >> 16)); hx_text_hex16(8, 11, (u16)got);
+    hx_text_print(13, 11, "WANT"); hx_text_hex8(18, 11, (u16)(want >> 16)); hx_text_hex16(20, 11, (u16)want);
     line(11, "", got == want);
-    tm_print(1, 12, "UNDERRUNS"); tm_hex16(11, 12, und);
+    hx_text_print(1, 12, "UNDERRUNS"); hx_text_hex16(11, 12, und);
     line(12, "", und == 0);
     if (have_bad) {
-        tm_print(1, 14, "FIRST BAD REC"); tm_hex8(15, 14, bad_rec);
-        tm_print(18, 14, "RUN"); tm_hex8(22, 14, bad_run);
-        tm_print(1, 15, "AT"); tm_hex16(4, 15, bad_idx);
-        tm_print(9, 15, "EXP"); tm_hex8(13, 15, bad_exp);
-        tm_print(16, 15, "GOT"); tm_hex8(20, 15, bad_got);
+        hx_text_print(1, 14, "FIRST BAD REC"); hx_text_hex8(15, 14, bad_rec);
+        hx_text_print(18, 14, "RUN"); hx_text_hex8(22, 14, bad_run);
+        hx_text_print(1, 15, "AT"); hx_text_hex16(4, 15, bad_idx);
+        hx_text_print(9, 15, "EXP"); hx_text_hex8(13, 15, bad_exp);
+        hx_text_print(16, 15, "GOT"); hx_text_hex8(20, 15, bad_got);
     }
-    tm_print(1, 17, "V0 10880 B IN THE LINES ABOVE");
-    if (fails == 0) tm_print(1, 19, "FS2 PASS");
-    else { tm_print(1, 19, "FS2 FAIL"); tm_hex16(10, 19, fails); }
-    tm_screen_on();
+    hx_text_print(1, 17, "V0 10880 B IN THE LINES ABOVE");
+    if (fails == 0) hx_text_print(1, 19, "FS2 PASS");
+    else { hx_text_print(1, 19, "FS2 FAIL"); hx_text_hex16(10, 19, fails); }
+    hx_text_screen_on();
     backdrop(fails ? 0x001F : 0x03E0);
     for (;;) ;
     return 0;

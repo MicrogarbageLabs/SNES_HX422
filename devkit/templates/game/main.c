@@ -90,12 +90,12 @@ static void boot(void) {
 
 static void title_enter(void) {
     state = S_TITLE;
-    tm_print(1, 5, "PRESS START          ");
+    hx_text_print(1, 5, "PRESS START          ");
 }
 
 static void play_enter(void) {
     state = S_PLAY;
-    tm_print(1, 5, "A BLIP  B ZAP  START PAUSE");
+    hx_text_print(1, 5, "A BLIP  B ZAP  START PAUSE");
     hum_voice = HX_SFX_PLAY_V(H_HUM);   /* the play, and the voice it got: what HX_STEER steers */
     if (music) hx_music_volume(256);
     vb_inidisp = 0x0F;          /* full brightness, at the next vblank */
@@ -103,7 +103,7 @@ static void play_enter(void) {
 
 static void pause_enter(void) {
     state = S_PAUSE;
-    tm_print(1, 5, "PAUSED - START RESUMES    ");
+    hx_text_print(1, 5, "PAUSED - START RESUMES    ");
     HX_SFX_STOP(H_HUM);
     hum_voice = HX_NO_VOICE;
     if (music) hx_music_volume(96);
@@ -134,11 +134,11 @@ static void play_frame(void) {
 /* ---- the frame loop ---- */
 
 int main(void) {
-    tm_setup();
-    if (hx_sig_ok) tm_shadow_on();
-    tm_print(1, 1, "HX-422 GAME");
-    tm_print(24, 1, HX_BUILD);
-    tm_screen_on();
+    hx_text_init();
+    if (hx_sig_ok) hx_text_shadow_on();
+    hx_text_print(1, 1, "HX-422 GAME");
+    hx_text_print(24, 1, HX_BUILD);
+    hx_text_screen_on();
     if (!hx_sig_ok) hx_fail("NO HX-422 CORE", 0);
     vb_inidisp = 0x0F;          /* the shadows first, then the callback */
     vb_bg1_hofs = 0;
@@ -146,8 +146,8 @@ int main(void) {
     hx_nmi_set(game_vblank);
 
     boot();
-    tm_print(1, 3, music ? "MUSIC.WAV PLAYING" : "NO MUSIC.WAV");
-    tm_print(1, 22, "LAG");
+    hx_text_print(1, 3, music ? "MUSIC.WAV PLAYING" : "NO MUSIC.WAV");
+    hx_text_print(1, 22, "LAG");
     px = 15; py = 14; opx = px; opy = py;
     hum_voice = HX_NO_VOICE;
     title_enter();
@@ -172,9 +172,9 @@ int main(void) {
         }
 
         /* drawing */
-        if (px != opx || py != opy) { tm_print(opx, opy, " "); opx = px; opy = py; }
-        if (state != S_TITLE) tm_print(px, py, ">");
-        tm_hex16(5, 22, hx_lag_frames);
+        if (px != opx || py != opy) { hx_text_print(opx, opy, " "); opx = px; opy = py; }
+        if (state != S_TITLE) hx_text_print(px, py, ">");
+        hx_text_hex16(5, 22, hx_lag_frames);
         /* with actors (hx422.h, docs/actor-engine.md): hx_frame_end() here, after the logic */
     }
     return 0;

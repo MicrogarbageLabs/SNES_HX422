@@ -132,13 +132,13 @@ static void backdrop(u16 c) {
 }
 
 static void bprint(u16 x, u16 y, const char *t) {
-    REG_INIDISP = 0x8F; tm_print(x, y, t); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_print(x, y, t); REG_INIDISP = 0x0F;
 }
 static void bhex8(u16 x, u16 y, u16 v) {
-    REG_INIDISP = 0x8F; tm_hex8(x, y, v); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_hex8(x, y, v); REG_INIDISP = 0x0F;
 }
 static void bhex16(u16 x, u16 y, u16 v) {
-    REG_INIDISP = 0x8F; tm_hex16(x, y, v); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_hex16(x, y, v); REG_INIDISP = 0x0F;
 }
 
 static u16 level(void) { return (u16)FS_LEVEL0 | ((u16)FS_LEVEL1 << 8); }
@@ -338,10 +338,10 @@ int main(void) {
     wtab = (volatile u8 *)0x7FF000UL;
     cap_at = 0xFF;
 
-    tm_setup();
-    tm_print(1, 1, "FS1 STREAM PORT");
-    tm_print(22, 1, HX_BUILD);
-    tm_screen_on();
+    hx_text_init();
+    hx_text_print(1, 1, "FS1 STREAM PORT");
+    hx_text_print(22, 1, HX_BUILD);
+    hx_text_screen_on();
     if (!hx_sig_ok || hx_core_rev < 36) {
         bprint(1, 3, "NEEDS CORE REV 0.36+   REV");
         bhex8(28, 3, hx_core_rev);

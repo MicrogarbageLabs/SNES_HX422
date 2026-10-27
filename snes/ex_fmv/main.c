@@ -53,17 +53,17 @@ u16 plays, last_st, sub, aud;
 /* the track choice, on rows 21-24 (the screen is on: blank around it) */
 static void tracks(void) {
     REG(0x002100) = 0x80;
-    tm_print(1, 21, "SUBTITLES                     ");
-    if (!hx_fmv_nsub) tm_print(12, 21, "NONE IN THIS MODE");
+    hx_text_print(1, 21, "SUBTITLES                     ");
+    if (!hx_fmv_nsub) hx_text_print(12, 21, "NONE IN THIS MODE");
     else {
-        if (sub == HX_FMV2_SUBS_OFF) tm_print(12, 21, "OFF");
-        else { tm_dec2(12, 21, sub); tm_print(15, 21, hx_fmv_subtag[sub]); }
-        tm_print(20, 21, "OF"); tm_dec2(23, 21, hx_fmv_nsub);
+        if (sub == HX_FMV2_SUBS_OFF) hx_text_print(12, 21, "OFF");
+        else { hx_text_dec2(12, 21, sub); hx_text_print(15, 21, hx_fmv_subtag[sub]); }
+        hx_text_print(20, 21, "OF"); hx_text_dec2(23, 21, hx_fmv_nsub);
     }
-    tm_print(1, 22, "SOUNDTRACK                    ");
-    tm_dec2(12, 22, aud); tm_print(15, 22, hx_fmv_audtag[aud]);
-    tm_print(20, 22, "OF"); tm_dec2(23, 22, hx_fmv_naudio);
-    tm_print(1, 24, "L R SUBTITLES  SELECT SOUND");
+    hx_text_print(1, 22, "SOUNDTRACK                    ");
+    hx_text_dec2(12, 22, aud); hx_text_print(15, 22, hx_fmv_audtag[aud]);
+    hx_text_print(20, 22, "OF"); hx_text_dec2(23, 22, hx_fmv_naudio);
+    hx_text_print(1, 24, "L R SUBTITLES  SELECT SOUND");
     REG(0x002100) = 0x0F;
 }
 
@@ -74,42 +74,42 @@ static void screen(void) {
     REG(0x00420C) = 0;
     REG(0x002125) = 0; REG(0x002130) = 0; REG(0x002131) = 0;   /* the clip's window and colour math, off */
     REG(0x00212D) = 0;
-    tm_setup();
+    hx_text_init();
     REG(0x00210D) = 0; REG(0x00210D) = 0;         /* the clip's scroll, undone */
     REG(0x00210E) = 0xFF; REG(0x00210E) = 0x03;
-    tm_print(1, 1, "EX FMV");
-    tm_print(8, 1, HX_BUILD);
-    tm_print(1, 3, "PLAYS");     tm_hex16(12, 3, plays);
-    tm_print(1, 4, "ST");        tm_hex8(12, 4, last_st);
-    tm_print(18, 3, "MODE");
-    if (hx_fmv_mode == HX_FMV_200) tm_print(23, 3, "200");
-    else if (hx_fmv_mode == HX_FMV_192HQ) tm_print(23, 3, "192HQ");
-    tm_print(1, 11, "UND");      tm_hex8(12, 11, hx_music_underruns());
+    hx_text_print(1, 1, "EX FMV");
+    hx_text_print(8, 1, HX_BUILD);
+    hx_text_print(1, 3, "PLAYS");     hx_text_hex16(12, 3, plays);
+    hx_text_print(1, 4, "ST");        hx_text_hex8(12, 4, last_st);
+    hx_text_print(18, 3, "MODE");
+    if (hx_fmv_mode == HX_FMV_200) hx_text_print(23, 3, "200");
+    else if (hx_fmv_mode == HX_FMV_192HQ) hx_text_print(23, 3, "192HQ");
+    hx_text_print(1, 11, "UND");      hx_text_hex8(12, 11, hx_music_underruns());
     if (hx_fmv_mode == HX_FMV_192HQ) {
-        tm_print(1, 6, "FRAMES");    tm_hex16(12, 6, hx_fv2_frames);
-        tm_print(1, 7, "SHOWN");     tm_hex16(12, 7, hx_fv2_shown);
-        tm_print(1, 8, "SKIPPED");   tm_hex16(12, 8, hx_fv2_skipped);
-        tm_print(1, 9, "STALLS");    tm_hex16(12, 9, hx_fv2_stalls);
-        tm_print(1, 10, "WAITS");    tm_hex16(12, 10, hx_fv2_waits);
-        tm_print(1, 12, "QUIT");     tm_hex8(12, 12, hx_fv2_quit);
-        tm_print(1, 13, "LATE");     tm_hex16(12, 13, hx_fv2_late);
-        tm_print(1, 14, "SIPMISS");  tm_hex16(12, 14, hx_fv2_sipmiss);
-        tm_print(1, 15, "LINES");    tm_dec2(12, 15, hx_fv2_vmax[0]);
-        tm_dec2(15, 15, hx_fv2_vmax[1]); tm_dec2(18, 15, hx_fv2_vmax[2]);
-        tm_print(1, 16, "PORT UND"); tm_hex16(12, 16, und);
+        hx_text_print(1, 6, "FRAMES");    hx_text_hex16(12, 6, hx_fv2_frames);
+        hx_text_print(1, 7, "SHOWN");     hx_text_hex16(12, 7, hx_fv2_shown);
+        hx_text_print(1, 8, "SKIPPED");   hx_text_hex16(12, 8, hx_fv2_skipped);
+        hx_text_print(1, 9, "STALLS");    hx_text_hex16(12, 9, hx_fv2_stalls);
+        hx_text_print(1, 10, "WAITS");    hx_text_hex16(12, 10, hx_fv2_waits);
+        hx_text_print(1, 12, "QUIT");     hx_text_hex8(12, 12, hx_fv2_quit);
+        hx_text_print(1, 13, "LATE");     hx_text_hex16(12, 13, hx_fv2_late);
+        hx_text_print(1, 14, "SIPMISS");  hx_text_hex16(12, 14, hx_fv2_sipmiss);
+        hx_text_print(1, 15, "LINES");    hx_text_dec2(12, 15, hx_fv2_vmax[0]);
+        hx_text_dec2(15, 15, hx_fv2_vmax[1]); hx_text_dec2(18, 15, hx_fv2_vmax[2]);
+        hx_text_print(1, 16, "PORT UND"); hx_text_hex16(12, 16, und);
     } else {
-        tm_print(1, 6, "FRAMES");    tm_hex16(12, 6, hx_fmv_frames);
-        tm_print(1, 7, "SHOWN");     tm_hex16(12, 7, hx_fmv_shown);
-        tm_print(1, 8, "SKIPPED");   tm_hex16(12, 8, hx_fmv_skipped);
-        tm_print(1, 9, "STALLS");    tm_hex16(12, 9, hx_fmv_stalls);
-        tm_print(1, 10, "WAITS");    tm_hex16(12, 10, hx_fmv_waits);
-        tm_print(1, 12, "QUIT");     tm_hex8(12, 12, hx_fmv_quit);
-        tm_print(1, 13, "LATE");     tm_hex16(12, 13, hx_fmv_late);
-        tm_print(1, 14, "ENDV");     tm_hex16(12, 14, hx_fmv_endv);
-        tm_print(1, 15, "PORT UND"); tm_hex16(12, 15, und);
+        hx_text_print(1, 6, "FRAMES");    hx_text_hex16(12, 6, hx_fmv_frames);
+        hx_text_print(1, 7, "SHOWN");     hx_text_hex16(12, 7, hx_fmv_shown);
+        hx_text_print(1, 8, "SKIPPED");   hx_text_hex16(12, 8, hx_fmv_skipped);
+        hx_text_print(1, 9, "STALLS");    hx_text_hex16(12, 9, hx_fmv_stalls);
+        hx_text_print(1, 10, "WAITS");    hx_text_hex16(12, 10, hx_fmv_waits);
+        hx_text_print(1, 12, "QUIT");     hx_text_hex8(12, 12, hx_fmv_quit);
+        hx_text_print(1, 13, "LATE");     hx_text_hex16(12, 13, hx_fmv_late);
+        hx_text_print(1, 14, "ENDV");     hx_text_hex16(12, 14, hx_fmv_endv);
+        hx_text_print(1, 15, "PORT UND"); hx_text_hex16(12, 15, und);
     }
-    tm_print(1, 19, "START PLAYS FMV HXV");
-    tm_screen_on();
+    hx_text_print(1, 19, "START PLAYS FMV HXV");
+    hx_text_screen_on();
 }
 
 int main(void) {
@@ -117,19 +117,19 @@ int main(void) {
 
     plays = 0; last_st = 0;              /* power-on WRAM is $55s, not zeros */
     REG(0x002100) = 0x80;
-    tm_setup();
-    tm_print(1, 1, "EX FMV");
-    tm_print(8, 1, HX_BUILD);
+    hx_text_init();
+    hx_text_print(1, 1, "EX FMV");
+    hx_text_print(8, 1, HX_BUILD);
     if (!hx_sig_ok || hx_core_rev < 33) {
-        tm_print(1, 3, "NEEDS CORE 0 33");
-        tm_screen_on();
+        hx_text_print(1, 3, "NEEDS CORE 0 33");
+        hx_text_screen_on();
         for (;;) ;
     }
-    tm_screen_on();
+    hx_text_screen_on();
 
     hx_apu_init();
     st = hx_audio_init();
-    if (st) { REG(0x002100) = 0x80; tm_print(1, 3, "NEEDS LEAN CORE"); tm_screen_on(); for (;;) ; }
+    if (st) { REG(0x002100) = 0x80; hx_text_print(1, 3, "NEEDS LEAN CORE"); hx_text_screen_on(); for (;;) ; }
 
     sub = 0; aud = 0;
     for (;;) {

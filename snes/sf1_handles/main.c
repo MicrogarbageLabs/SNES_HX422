@@ -118,9 +118,9 @@ static void halt(void) {
 }
 
 static void fail(const char *what, u16 code) {
-    tm_print(1, 3, what);
-    tm_print(1, 4, "STATUS");
-    tm_hex8(8, 4, code);
+    hx_text_print(1, 3, what);
+    hx_text_print(1, 4, "STATUS");
+    hx_text_hex8(8, 4, code);
     halt();
 }
 
@@ -132,11 +132,11 @@ static void load_all(void) {
         st = hx_sfx_load_kept(name_of(k), ps_at, snd_of(k));
         if (st) fail("LOAD FAILED", st);
         ps_at += (wi.data_off + wi.size + 1UL) & 0xFFFFFFFEUL;
-        tm_print(1, 9 + k, label_of(k));
-        tm_hex16(7, 9 + k, (u16)(snd[k].at >> 16));
-        tm_hex16(11, 9 + k, (u16)snd[k].at);
-        tm_hex16(17, 9 + k, (u16)(wi.size >> 16));
-        tm_hex16(21, 9 + k, (u16)wi.size);
+        hx_text_print(1, 9 + k, label_of(k));
+        hx_text_hex16(7, 9 + k, (u16)(snd[k].at >> 16));
+        hx_text_hex16(11, 9 + k, (u16)snd[k].at);
+        hx_text_hex16(17, 9 + k, (u16)(wi.size >> 16));
+        hx_text_hex16(21, 9 + k, (u16)wi.size);
         hx_sfx_set(k, snd_of(k), 256, 0);               /* handle k */
     }
     hx_sfx_set_loop(2, &snd[2], 256, 0, 11025UL, 22050UL, 2);          /* the ramp: twice more, then on */
@@ -200,40 +200,40 @@ static const char *env_name(void) {
 }
 
 static void stats(void) {
-    tm_hex16(10, 3, dt);   tm_hex16(15, 3, dt_max);
-    tm_hex8(7, 4, hx_mixer_overruns());
-    tm_hex16(18, 4, hx_lag_frames - lag0);
-    tm_hex16(10, 5, play_us);
-    tm_hex8(24, 5, hx_sfx_dropped());
-    tm_hex16(8, 6, hx_voices_active());
-    tm_hex16(13, 15, restore_us);
-    tm_print(7, 14, music ? "ON " : "OFF");
-    tm_print(18, 14, looping ? "ON " : "OFF");
-    tm_hex16(7, 16, pitch);
-    tm_print(18, 16, env_name());
-    if (fb & HX_FB_STUCK) tm_print(1, 17, "MOVER STUCK");
+    hx_text_hex16(10, 3, dt);   hx_text_hex16(15, 3, dt_max);
+    hx_text_hex8(7, 4, hx_mixer_overruns());
+    hx_text_hex16(18, 4, hx_lag_frames - lag0);
+    hx_text_hex16(10, 5, play_us);
+    hx_text_hex8(24, 5, hx_sfx_dropped());
+    hx_text_hex16(8, 6, hx_voices_active());
+    hx_text_hex16(13, 15, restore_us);
+    hx_text_print(7, 14, music ? "ON " : "OFF");
+    hx_text_print(18, 14, looping ? "ON " : "OFF");
+    hx_text_hex16(7, 16, pitch);
+    hx_text_print(18, 16, env_name());
+    if (fb & HX_FB_STUCK) hx_text_print(1, 17, "MOVER STUCK");
 }
 
 static void show_bank(void) {
-    if (wiped) tm_print(10, 7, "WIPED   ");
-    tm_print(19, 7, bank_ok() ? "OK " : "BAD");
+    if (wiped) hx_text_print(10, 7, "WIPED   ");
+    hx_text_print(19, 7, bank_ok() ? "OK " : "BAD");
 }
 
 int main(void) {
-    tm_setup();
-    if (hx_sig_ok) tm_shadow_on();
-    tm_print(1, 1, "SF1 SOUND HANDLES");
-    tm_print(22, 1, HX_BUILD);
-    tm_screen_on();
+    hx_text_init();
+    if (hx_sig_ok) hx_text_shadow_on();
+    hx_text_print(1, 1, "SF1 SOUND HANDLES");
+    hx_text_print(22, 1, HX_BUILD);
+    hx_text_screen_on();
     if (!hx_sig_ok || hx_core_rev < 46) {
-        tm_print(1, 3, "NEEDS CORE REV 0.46+   REV");
-        tm_hex8(28, 3, hx_core_rev);
+        hx_text_print(1, 3, "NEEDS CORE REV 0.46+   REV");
+        hx_text_hex8(28, 3, hx_core_rev);
         halt();
     }
     hx_apu_init();                              /* unmutes the console's audio */
     st = hx_audio_init();
     if (st) fail("AUDIO INIT FAILED", st);
-    tm_print(1, 8, "SOUND  BANK AT    BYTES");
+    hx_text_print(1, 8, "SOUND  BANK AT    BYTES");
     load_all();
     st = hx_music_load("g3song.wav", 88200UL);
     if (st) fail("MUSIC LOAD FAILED", st);
@@ -242,23 +242,23 @@ int main(void) {
     sum2 = b2_s2;
     lag0 = hx_lag_frames;                       /* the loads above were long releases */
 
-    tm_print(1, 3, "FRAME US      MAX");
-    tm_print(1, 4, "OVR      LAG");
-    tm_print(1, 5, "PLAY US         DROPPED");
-    tm_print(1, 6, "ACTIVE");
-    tm_print(1, 7, "BANK SUM LOADED");
+    hx_text_print(1, 3, "FRAME US      MAX");
+    hx_text_print(1, 4, "OVR      LAG");
+    hx_text_print(1, 5, "PLAY US         DROPPED");
+    hx_text_print(1, 6, "ACTIVE");
+    hx_text_print(1, 7, "BANK SUM LOADED");
     show_bank();
-    tm_print(1, 14, "MUSIC        LOOP");
-    tm_print(1, 15, "RESTORE US");
-    tm_print(1, 16, "PITCH      ENV");
+    hx_text_print(1, 14, "MUSIC        LOOP");
+    hx_text_print(1, 15, "RESTORE US");
+    hx_text_print(1, 16, "PITCH      ENV");
     pitch = HX_PITCH_ONE;
-    tm_print(1, 19, "A SWEEP  B ARPEG  Y RAMP x3  X BLIP");
-    tm_print(1, 20, "L LOOP ON/OFF  R MUSIC");
-    tm_print(1, 21, "SELECT STORM OF 12");
-    tm_print(1, 22, "START WIPE THE BANK / RESTORE IT");
-    tm_print(1, 23, "UP/DN B AT PITCH  RIGHT 4000");
-    tm_print(1, 25, "LEFT NEXT ENVELOPE");
-    tm_print(1, 24, "OVR MUST STAY 00");
+    hx_text_print(1, 19, "A SWEEP  B ARPEG  Y RAMP x3  X BLIP");
+    hx_text_print(1, 20, "L LOOP ON/OFF  R MUSIC");
+    hx_text_print(1, 21, "SELECT STORM OF 12");
+    hx_text_print(1, 22, "START WIPE THE BANK / RESTORE IT");
+    hx_text_print(1, 23, "UP/DN B AT PITCH  RIGHT 4000");
+    hx_text_print(1, 25, "LEFT NEXT ENVELOPE");
+    hx_text_print(1, 24, "OVR MUST STAY 00");
 
     for (;;) {
         hx_wait_vblank();
@@ -310,7 +310,7 @@ int main(void) {
                 hx_bank_restore();
                 restore_us = (u16)(hx_ticks() - t1);
                 wiped = 0;
-                tm_print(10, 7, "RESTORED");
+                hx_text_print(10, 7, "RESTORED");
                 dt_max = 0;
                 hx_sfx_dropped_clear();
                 lag0 = hx_lag_frames;

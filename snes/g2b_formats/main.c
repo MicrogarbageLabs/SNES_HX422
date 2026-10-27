@@ -83,13 +83,13 @@ u32 f_at[4], f_n[4], f_step[4], f_ba[4];
 u16 f_fmt[4];
 
 static void blanked_print(u16 x, u16 y, const char *t) {
-    REG_INIDISP = 0x8F; tm_print(x, y, t); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_print(x, y, t); REG_INIDISP = 0x0F;
 }
 static void blanked_hex8(u16 x, u16 y, u16 v) {
-    REG_INIDISP = 0x8F; tm_hex8(x, y, v); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_hex8(x, y, v); REG_INIDISP = 0x0F;
 }
 static void blanked_hex16(u16 x, u16 y, u16 v) {
-    REG_INIDISP = 0x8F; tm_hex16(x, y, v); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_hex16(x, y, v); REG_INIDISP = 0x0F;
 }
 
 static void vw(u16 v, u16 w, u32 val) {
@@ -170,30 +170,30 @@ int main(void) {
 
     blk = (volatile u8 *)0x002B00UL;
 
-    tm_setup();
-    tm_print(1, 1, "G2B BUILD");
-    tm_print(11, 1, HX_BUILD);
+    hx_text_init();
+    hx_text_print(1, 1, "G2B BUILD");
+    hx_text_print(11, 1, HX_BUILD);
     if (!hx_sig_ok || hx_core_rev < 30) {
-        tm_print(1, 3, "NEEDS LEAN CORE 0 30 STOPPED");
-        tm_print(1, 4, "CORE REV");
-        tm_dec2(10, 4, hx_core_rev);
-        tm_screen_on();
+        hx_text_print(1, 3, "NEEDS LEAN CORE 0 30 STOPPED");
+        hx_text_print(1, 4, "CORE REV");
+        hx_text_dec2(10, 4, hx_core_rev);
+        hx_text_screen_on();
         for (;;) ;
     }
-    tm_print(1, 3, "SFX FROM WAV  ST FMT RATE BA N AT");
-    tm_print(1, 5, "1");
-    tm_print(1, 6, "L");
-    tm_print(1, 7, "8");
-    tm_print(1, 8, "P");
-    tm_print(1, 10, "A ONE B LOOP LR BEND");
-    tm_print(1, 11, "X 8K ZAP  Y 8BIT  SEL TWELVE");
-    tm_print(1, 13, "PASS CLK");
-    tm_print(1, 14, "PEAK CLK");
-    tm_print(1, 15, "OVERRUNS");
-    tm_print(1, 16, "ACTIVE");
-    tm_print(1, 17, "LOOP POS");
-    tm_print(1, 18, "IN BLOCK");
-    tm_screen_on();
+    hx_text_print(1, 3, "SFX FROM WAV  ST FMT RATE BA N AT");
+    hx_text_print(1, 5, "1");
+    hx_text_print(1, 6, "L");
+    hx_text_print(1, 7, "8");
+    hx_text_print(1, 8, "P");
+    hx_text_print(1, 10, "A ONE B LOOP LR BEND");
+    hx_text_print(1, 11, "X 8K ZAP  Y 8BIT  SEL TWELVE");
+    hx_text_print(1, 13, "PASS CLK");
+    hx_text_print(1, 14, "PEAK CLK");
+    hx_text_print(1, 15, "OVERRUNS");
+    hx_text_print(1, 16, "ACTIVE");
+    hx_text_print(1, 17, "LOOP POS");
+    hx_text_print(1, 18, "IN BLOCK");
+    hx_text_screen_on();
 
     hx_apu_init();
     SR2_LEN = 5;

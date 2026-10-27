@@ -47,8 +47,8 @@ static void halt(void) {
 /* four decimal digits, zero padded */
 static void dec4(u16 x, u16 y, u16 v) {
     if (v > 9999) v = 9999;
-    tm_dec2(x, y, v / 100);
-    tm_dec2(x + 2, y, v % 100);
+    hx_text_dec2(x, y, v / 100);
+    hx_text_dec2(x + 2, y, v % 100);
 }
 
 /* the checksum of SRAM [at, at+len): starts it and waits */
@@ -83,15 +83,15 @@ static void case_row(const char *label, u16 off, u32 src, u32 dst, u16 len) {
     kb  = clk ? (u16)((u32)n * 28800UL / clk) : 0;       /* bytes in 300 us */
 
     REG(0x002100) = 0x80;
-    tm_print(1, row, label);
-    tm_hex16(8, row, len);
-    tm_hex16(13, row, (u16)(clk >> 16)); tm_hex16(17, row, (u16)clk);
-    tm_dec2(22, row, mbs / 100); tm_print(24, row, "."); tm_dec2(25, row, mbs % 100);
+    hx_text_print(1, row, label);
+    hx_text_hex16(8, row, len);
+    hx_text_hex16(13, row, (u16)(clk >> 16)); hx_text_hex16(17, row, (u16)clk);
+    hx_text_dec2(22, row, mbs / 100); hx_text_print(24, row, "."); hx_text_dec2(25, row, mbs % 100);
     dec4(28, row, kb);
-    if (s1 == w1 && s2 == w2 && moved == n && !hx_move_stuck) tm_print(1, row + 1, "   OK");
-    else { tm_print(1, row + 1, "   BAD"); bad_rows++; }
-    tm_hex16(8, row + 1, moved);
-    tm_hex16(13, row + 1, s1); tm_hex16(18, row + 1, w1);
+    if (s1 == w1 && s2 == w2 && moved == n && !hx_move_stuck) hx_text_print(1, row + 1, "   OK");
+    else { hx_text_print(1, row + 1, "   BAD"); bad_rows++; }
+    hx_text_hex16(8, row + 1, moved);
+    hx_text_hex16(13, row + 1, s1); hx_text_hex16(18, row + 1, w1);
     REG(0x002100) = 0x0F;
     row += 2;
 }
@@ -124,17 +124,17 @@ int main(void) {
     u16 i;
     u8 *ps;
 
-    tm_setup();
-    tm_print(1, 1, "HX422 MV1 MOVER");
-    tm_print(22, 1, HX_BUILD);
+    hx_text_init();
+    hx_text_print(1, 1, "HX422 MV1 MOVER");
+    hx_text_print(22, 1, HX_BUILD);
     if (!hx_sig_ok || hx_core_rev < 38) {
-        tm_print(1, 3, "NEEDS THE HX-422 CORE 0.38");
-        tm_print(1, 4, "REV");
-        tm_dec2(5, 4, hx_core_rev);
-        tm_screen_on();
+        hx_text_print(1, 3, "NEEDS THE HX-422 CORE 0.38");
+        hx_text_print(1, 4, "REV");
+        hx_text_dec2(5, 4, hx_core_rev);
+        hx_text_screen_on();
         halt();
     }
-    tm_screen_on();
+    hx_text_screen_on();
 
     /* the pattern, written into PSRAM by the CPU */
     ps = (u8 *)SRC;
@@ -142,8 +142,8 @@ int main(void) {
     REG(0x003C72) = 5;                   /* the SRAM's access length, as games set it */
 
     REG(0x002100) = 0x80;
-    tm_print(1, 3, "CASE   SIZE CLOCKS    MB/S KB300");
-    tm_print(1, 4, "       MOVD SUM  WANT");
+    hx_text_print(1, 3, "CASE   SIZE CLOCKS    MB/S KB300");
+    hx_text_print(1, 4, "       MOVD SUM  WANT");
     REG(0x002100) = 0x0F;
     row = 6; bad_rows = 0;
 
@@ -160,8 +160,8 @@ int main(void) {
     mixer_load(0);
 
     REG(0x002100) = 0x80;
-    tm_print(1, 22, bad_rows ? "FAIL" : "ALL OK");
-    tm_print(1, 23, "RETRIES"); tm_hex8(9, 23, HX_MV_RETRIES);
+    hx_text_print(1, 22, bad_rows ? "FAIL" : "ALL OK");
+    hx_text_print(1, 23, "RETRIES"); hx_text_hex8(9, 23, HX_MV_RETRIES);
     REG(0x002100) = 0x0F;
     halt();
     return 0;

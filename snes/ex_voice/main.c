@@ -59,25 +59,25 @@ int main(void) {
     u16 st, nw, state, mouth, frame;
     u32 pos, k;
 
-    tm_setup();
-    if (hx_sig_ok) tm_shadow_on();
-    tm_print(1, 1, "EX VOICE");
-    tm_print(10, 1, HX_BUILD);
-    tm_screen_on();
+    hx_text_init();
+    if (hx_sig_ok) hx_text_shadow_on();
+    hx_text_print(1, 1, "EX VOICE");
+    hx_text_print(10, 1, HX_BUILD);
+    hx_text_screen_on();
 
     hx_apu_init();
     st = hx_audio_init();
-    if (st) { tm_print(1, 3, "NEEDS LEAN CORE 0 30"); for (;;) ; }
-    tm_print(1, 3, "READY");
+    if (st) { hx_text_print(1, 3, "NEEDS LEAN CORE 0 30"); for (;;) ; }
+    hx_text_print(1, 3, "READY");
 
-    tm_print(1, 5,  "FROM SYLLABLE");
-    tm_print(1, 6,  "STATE");
-    tm_print(1, 7,  "POS");
-    tm_print(1, 8,  "MOUTH");
-    tm_print(1, 9,  "UND        ERR");
-    tm_print(1, 14, "UP DOWN SYLLABLE");
-    tm_print(1, 15, "A PREPARE  B PLAY");
-    tm_print(1, 16, "START BOTH  X STOP");
+    hx_text_print(1, 5,  "FROM SYLLABLE");
+    hx_text_print(1, 6,  "STATE");
+    hx_text_print(1, 7,  "POS");
+    hx_text_print(1, 8,  "MOUTH");
+    hx_text_print(1, 9,  "UND        ERR");
+    hx_text_print(1, 14, "UP DOWN SYLLABLE");
+    hx_text_print(1, 15, "A PREPARE  B PLAY");
+    hx_text_print(1, 16, "START BOTH  X STOP");
 
     frame = 0;
     for (;;) {
@@ -104,16 +104,16 @@ int main(void) {
             while (k >= SYL_PERIOD) k -= SYL_PERIOD;
             mouth = (k < SYL_ON);
         }
-        tm_print(12, 8, mouth ? "OOOOO" : "     ");
+        hx_text_print(12, 8, mouth ? "OOOOO" : "     ");
 
         frame++;
         if ((frame & 3) == 0) {
-            tm_dec2(16, 5, syl);
-            tm_print(12, 6, state_name(state));
-            tm_hex8(12, 7, (u16)(pos >> 16));
-            tm_hex16(14, 7, (u16)pos);
-            tm_hex8(12, 9, hx_line_underruns());
-            tm_hex8(19, 9, hx_line_error());
+            hx_text_dec2(16, 5, syl);
+            hx_text_print(12, 6, state_name(state));
+            hx_text_hex8(12, 7, (u16)(pos >> 16));
+            hx_text_hex16(14, 7, (u16)pos);
+            hx_text_hex8(12, 9, hx_line_underruns());
+            hx_text_hex8(19, 9, hx_line_error());
         }
     }
     return 0;

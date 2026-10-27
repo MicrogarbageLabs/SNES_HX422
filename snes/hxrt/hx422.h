@@ -260,19 +260,23 @@ extern u16 hx_time_year;
 extern u8  hx_time_month, hx_time_day, hx_time_wday;
 extern u8  hx_time_hour, hx_time_min, hx_time_sec;
 
-/* ---- text output (hxrt/text.asm) ---- */
-void tm_setup(void);                          /* call in forced blank */
-void tm_screen_on(void);
-void tm_print(u16 x, u16 y, const char *s);
-void tm_hex8(u16 x, u16 y, u16 value);        /* two hex digits */
-void tm_hex16(u16 x, u16 y, u16 value);       /* four hex digits */
-void tm_dec2(u16 x, u16 y, u16 value);        /* two decimal digits, zero padded */
+/* ---- text (hxrt/text.asm) ----
+ *  BG1 in mode 0: a 32x28 grid of 8x8 characters, printable ASCII ($20-$7E;
+ *  anything else prints as a space). x is the column 0-31, y the row 0-27.
+ *  The tilemap is VRAM word $0000, the font word $1000-$12F7, palette 0.
+ */
+void hx_text_init(void);                          /* mode 0 + the font + a clear map; call in forced blank */
+void hx_text_screen_on(void);                     /* BG1 on the main screen, full brightness */
+void hx_text_print(u16 x, u16 y, const char *s);
+void hx_text_hex8(u16 x, u16 y, u16 value);       /* two hex digits */
+void hx_text_hex16(u16 x, u16 y, u16 value);      /* four hex digits */
+void hx_text_dec2(u16 x, u16 y, u16 value);       /* two decimal digits, zero padded */
 /* Print to a shadow tilemap in PSRAM ($FF:0000), DMA'd to VRAM by the vblank
  * handler: no forced blank needed to print with the screen on. Call after
- * tm_setup; needs hx_init (the handler) and a lean core. */
-void tm_shadow_on(void);
+ * hx_text_init; needs hx_init (the handler) and a lean core. */
+void hx_text_shadow_on(void);
 /* A fatal error: a plain text screen, whatever the screen was doing, with
- * what (one line, the font's characters) and STATUS and the status in hex
+ * what (one line) and STATUS and the status in hex
  * (HX_ST_*, or any number of the game's), then a stop. Interrupts and
  * HDMA go off; sound plays on. Works without the HX-422 too. */
 void hx_fail(const char *what, u16 status);

@@ -36,25 +36,25 @@ static u16 expected_reply(u16 payload) {
 int main(void) {
     u16 i, payload, reply;
 
-    tm_setup();
-    tm_print(1, 1, "HX422 T1 PING");
+    hx_text_init();
+    hx_text_print(1, 1, "HX422 T1 PING");
 
-    tm_print(1, 3, "SIG");
-    for (i = 0; i < 8; i++) tm_hex8(5 + i * 3, 3, hx_sig[i]);
+    hx_text_print(1, 3, "SIG");
+    for (i = 0; i < 8; i++) hx_text_hex8(5 + i * 3, 3, hx_sig[i]);
 
     if (hx_sig_ok) {
-        tm_print(1, 4, "LEAN CORE REV");
-        tm_dec2(15, 4, hx_core_rev);
+        hx_text_print(1, 4, "LEAN CORE REV");
+        hx_text_dec2(15, 4, hx_core_rev);
     } else {
-        tm_print(1, 4, "NOT THE HX422 CORE STOPPED");
+        hx_text_print(1, 4, "NOT THE HX422 CORE STOPPED");
     }
 
-    tm_print(1, 6, "PING");
-    tm_print(1, 7, "SENT");
-    tm_print(1, 8, "OK");
-    tm_print(1, 9, "FAIL");
-    tm_print(1, 11, "CLOCK");
-    tm_screen_on();
+    hx_text_print(1, 6, "PING");
+    hx_text_print(1, 7, "SENT");
+    hx_text_print(1, 8, "OK");
+    hx_text_print(1, 9, "FAIL");
+    hx_text_print(1, 11, "CLOCK");
+    hx_text_screen_on();
 
     if (!hx_sig_ok) for (;;) wait_frame();
 
@@ -70,24 +70,24 @@ int main(void) {
             if (hx_cmd_status == 0 && reply == expected_reply(payload)) ping_ok++;
             else ping_fail++;
 
-            tm_hex16(7, 6, payload);
-            tm_hex16(13, 6, reply);
-            tm_hex8(19, 6, hx_cmd_status);
-            tm_hex16(7, 7, ping_sent);
-            tm_hex16(7, 8, ping_ok);
-            tm_hex16(7, 9, ping_fail);
+            hx_text_hex16(7, 6, payload);
+            hx_text_hex16(13, 6, reply);
+            hx_text_hex8(19, 6, hx_cmd_status);
+            hx_text_hex16(7, 7, ping_sent);
+            hx_text_hex16(7, 8, ping_ok);
+            hx_text_hex16(7, 9, ping_fail);
         }
 
         if ((frame_count & 15) == 0) {
             hx_time_poll();
             if (hx_time_valid) {
-                tm_dec2(7, 11, hx_time_hour);
-                tm_dec2(10, 11, hx_time_min);
-                tm_dec2(13, 11, hx_time_sec);
-                tm_dec2(17, 11, hx_time_day);
-                tm_dec2(20, 11, hx_time_month);
+                hx_text_dec2(7, 11, hx_time_hour);
+                hx_text_dec2(10, 11, hx_time_min);
+                hx_text_dec2(13, 11, hx_time_sec);
+                hx_text_dec2(17, 11, hx_time_day);
+                hx_text_dec2(20, 11, hx_time_month);
             } else {
-                tm_print(7, 11, "NOT SET");
+                hx_text_print(7, 11, "NOT SET");
             }
         }
     }

@@ -134,7 +134,7 @@ static void black(void) {
     REG(0x00420C) = 0;
     REG(0x002125) = 0; REG(0x002130) = 0; REG(0x002131) = 0;   /* a clip's window and colour math, off */
     REG(0x00212D) = 0;
-    tm_setup();
+    hx_text_init();
     color(0, 0);                         /* black */
     REG(0x00210D) = 0; REG(0x00210D) = 0;         /* a clip's scroll, undone */
     REG(0x00210E) = 0xFF; REG(0x00210E) = 0x03;
@@ -144,35 +144,35 @@ static void results(u16 mode) {
     u16 frames, lag;
     frames = hx_frames - f0; lag = hx_lag_frames - l0;
     black();
-    tm_print(3, 3, mode == HX_FMV_192HQ ? "192 HQ UNDER A GAME" : "200 UNDER A GAME");
-    if (st) { tm_print(3, 4, "COULD NOT START"); tm_hex8(20, 4, st); }
-    tm_print(3, 6, "GAME FRAMES");  tm_hex16(17, 6, frames);
-    tm_print(3, 7, "LAG");          tm_hex16(17, 7, lag);
+    hx_text_print(3, 3, mode == HX_FMV_192HQ ? "192 HQ UNDER A GAME" : "200 UNDER A GAME");
+    if (st) { hx_text_print(3, 4, "COULD NOT START"); hx_text_hex8(20, 4, st); }
+    hx_text_print(3, 6, "GAME FRAMES");  hx_text_hex16(17, 6, frames);
+    hx_text_print(3, 7, "LAG");          hx_text_hex16(17, 7, lag);
     if (mode == HX_FMV_192HQ) {
-        tm_print(3, 9, "SHOWN");    tm_hex16(17, 9, hx_fv2_shown);
-        tm_print(3, 10, "OF");      tm_hex16(17, 10, hx_fv2_frames);
-        tm_print(3, 11, "SKIPPED"); tm_hex16(17, 11, hx_fv2_skipped);
-        tm_print(3, 12, "STALLS");  tm_hex16(17, 12, hx_fv2_stalls);
-        tm_print(3, 13, "STALE");   tm_hex16(17, 13, hx_fv2_stale);
-        tm_print(3, 14, "TM LATE"); tm_hex16(17, 14, hx_fv2_tmlate);
-        tm_print(3, 15, "LATE");    tm_hex16(17, 15, hx_fv2_late);
-        tm_print(3, 16, "SIP MISS"); tm_hex16(17, 16, hx_fv2_sipmiss);
-        tm_print(3, 18, "A PRESSES"); tm_hex16(17, 18, presses);
-        tm_print(3, 19, "RESTARTS"); tm_hex16(17, 19, restarts);
-        tm_print(3, 20, "WINDOWS"); tm_hex16(17, 20, hx_fv2_wins);
+        hx_text_print(3, 9, "SHOWN");    hx_text_hex16(17, 9, hx_fv2_shown);
+        hx_text_print(3, 10, "OF");      hx_text_hex16(17, 10, hx_fv2_frames);
+        hx_text_print(3, 11, "SKIPPED"); hx_text_hex16(17, 11, hx_fv2_skipped);
+        hx_text_print(3, 12, "STALLS");  hx_text_hex16(17, 12, hx_fv2_stalls);
+        hx_text_print(3, 13, "STALE");   hx_text_hex16(17, 13, hx_fv2_stale);
+        hx_text_print(3, 14, "TM LATE"); hx_text_hex16(17, 14, hx_fv2_tmlate);
+        hx_text_print(3, 15, "LATE");    hx_text_hex16(17, 15, hx_fv2_late);
+        hx_text_print(3, 16, "SIP MISS"); hx_text_hex16(17, 16, hx_fv2_sipmiss);
+        hx_text_print(3, 18, "A PRESSES"); hx_text_hex16(17, 18, presses);
+        hx_text_print(3, 19, "RESTARTS"); hx_text_hex16(17, 19, restarts);
+        hx_text_print(3, 20, "WINDOWS"); hx_text_hex16(17, 20, hx_fv2_wins);
     } else {
-        tm_print(3, 9, "SHOWN");    tm_hex16(17, 9, hx_fmv_shown);
-        tm_print(3, 10, "OF");      tm_hex16(17, 10, hx_fmv_frames);
-        tm_print(3, 11, "SKIPPED"); tm_hex16(17, 11, hx_fmv_skipped);
-        tm_print(3, 12, "STALLS");  tm_hex16(17, 12, hx_fmv_stalls);
-        tm_print(3, 13, "STALE");   tm_hex16(17, 13, hx_fmv_stale);
-        tm_print(3, 14, "UB LATE"); tm_hex16(17, 14, hx_fmv_ublate);
-        tm_print(3, 15, "UB MAX");  tm_hex16(17, 15, hx_fmv_ubmax);
-        tm_print(3, 18, "WORK");    tm_hex8(17, 18, work);
+        hx_text_print(3, 9, "SHOWN");    hx_text_hex16(17, 9, hx_fmv_shown);
+        hx_text_print(3, 10, "OF");      hx_text_hex16(17, 10, hx_fmv_frames);
+        hx_text_print(3, 11, "SKIPPED"); hx_text_hex16(17, 11, hx_fmv_skipped);
+        hx_text_print(3, 12, "STALLS");  hx_text_hex16(17, 12, hx_fmv_stalls);
+        hx_text_print(3, 13, "STALE");   hx_text_hex16(17, 13, hx_fmv_stale);
+        hx_text_print(3, 14, "UB LATE"); hx_text_hex16(17, 14, hx_fmv_ublate);
+        hx_text_print(3, 15, "UB MAX");  hx_text_hex16(17, 15, hx_fmv_ubmax);
+        hx_text_print(3, 18, "WORK");    hx_text_hex8(17, 18, work);
     }
-    tm_print(3, 16 + (mode == HX_FMV_192HQ ? 1 : 0), "MUSIC UND"); tm_hex8(17, 16 + (mode == HX_FMV_192HQ ? 1 : 0), hx_music_underruns());
-    tm_print(3, 23, "START: MENU");
-    tm_screen_on();
+    hx_text_print(3, 16 + (mode == HX_FMV_192HQ ? 1 : 0), "MUSIC UND"); hx_text_hex8(17, 16 + (mode == HX_FMV_192HQ ? 1 : 0), hx_music_underruns());
+    hx_text_print(3, 23, "START: MENU");
+    hx_text_screen_on();
 }
 static void setup_sprites(void) {
     REG(0x002100) = 0x80;
@@ -204,24 +204,24 @@ u16 c_st[NCLIPS], sel;
 static void arrow(void) {
     u16 c;
     REG(0x002100) = 0x80;
-    for (c = 0; c < NCLIPS; c++) tm_print(5, ROW0 + c * 2, c == sel ? ">" : " ");
+    for (c = 0; c < NCLIPS; c++) hx_text_print(5, ROW0 + c * 2, c == sel ? ">" : " ");
     REG(0x002100) = 0x0F;
 }
 
 static void menu(void) {
     u16 c;
     black();
-    tm_print(3, 4, "FMV UNDER A GAME");
+    hx_text_print(3, 4, "FMV UNDER A GAME");
     for (c = 0; c < NCLIPS; c++) {
-        tm_print(7, ROW0 + c * 2, clip_name[c]);
-        if (c_st[c]) tm_print(7, ROW0 + c * 2 + 1, "MISSING");
+        hx_text_print(7, ROW0 + c * 2, clip_name[c]);
+        if (c_st[c]) hx_text_print(7, ROW0 + c * 2 + 1, "MISSING");
     }
-    tm_print(3, 15, "200: DPAD SHIP  X/Y WORK");
-    tm_print(3, 16, "     L/R SOUNDTRACK");
-    tm_print(3, 18, "HQ:  L/R SOUNDTRACK  X SUBS");
-    tm_print(3, 19, "     B RESTART  A COUNT");
-    tm_print(3, 21, "START STOPS EITHER");
-    tm_screen_on();
+    hx_text_print(3, 15, "200: DPAD SHIP  X/Y WORK");
+    hx_text_print(3, 16, "     L/R SOUNDTRACK");
+    hx_text_print(3, 18, "HQ:  L/R SOUNDTRACK  X SUBS");
+    hx_text_print(3, 19, "     B RESTART  A COUNT");
+    hx_text_print(3, 21, "START STOPS EITHER");
+    hx_text_screen_on();
     arrow();
 }
 
@@ -292,15 +292,15 @@ int main(void) {
     u16 c, mode;
 
     REG(0x002100) = 0x80;
-    tm_setup();
+    hx_text_init();
     color(0, 0);
-    tm_screen_on();
+    hx_text_screen_on();
     if (!hx_sig_ok || hx_core_rev < 36) {
-        REG(0x002100) = 0x80; tm_print(3, 12, "NEEDS THE HX-422 CORE 0.36"); REG(0x002100) = 0x0F;
+        REG(0x002100) = 0x80; hx_text_print(3, 12, "NEEDS THE HX-422 CORE 0.36"); REG(0x002100) = 0x0F;
         for (;;) ;
     }
     hx_apu_init();
-    if (hx_audio_init()) { REG(0x002100) = 0x80; tm_print(3, 12, "NEEDS THE LEAN-AUDIO CORE"); REG(0x002100) = 0x0F; for (;;) ; }
+    if (hx_audio_init()) { REG(0x002100) = 0x80; hx_text_print(3, 12, "NEEDS THE LEAN-AUDIO CORE"); REG(0x002100) = 0x0F; for (;;) ; }
 
     work = 0; aud = 0; sub = 0; presses = 0; restarts = 0;
     for (c = 0; c < NCLIPS; c++) c_st[c] = hx_fmv_info(clip_file[c]);

@@ -58,9 +58,9 @@ static void halt(void) {
 }
 
 static void fail(const char *what, u16 code) {
-    tm_print(1, 3, what);
-    tm_print(1, 4, "STATUS");
-    tm_hex8(8, 4, code);
+    hx_text_print(1, 3, what);
+    hx_text_print(1, 4, "STATUS");
+    hx_text_hex8(8, 4, code);
     halt();
 }
 
@@ -123,14 +123,14 @@ static const char *rev_name(void) {
 }
 
 int main(void) {
-    tm_setup();
-    if (hx_sig_ok) tm_shadow_on();
-    tm_print(1, 1, "FX1 ECHO AND REVERB");
-    tm_print(22, 1, HX_BUILD);
-    tm_screen_on();
+    hx_text_init();
+    if (hx_sig_ok) hx_text_shadow_on();
+    hx_text_print(1, 1, "FX1 ECHO AND REVERB");
+    hx_text_print(22, 1, HX_BUILD);
+    hx_text_screen_on();
     if (!hx_sig_ok || hx_core_rev < 49) {
-        tm_print(1, 3, "NEEDS CORE REV 0.49+   REV");
-        tm_hex8(28, 3, hx_core_rev);
+        hx_text_print(1, 3, "NEEDS CORE REV 0.49+   REV");
+        hx_text_hex8(28, 3, hx_core_rev);
         halt();
     }
     hx_apu_init();                              /* unmutes the console's audio */
@@ -150,13 +150,13 @@ int main(void) {
     hx_sfx_set_send(2, 256, 0, 15);
     hx_sfx_set(3, &blip, 256, 0);
 
-    tm_print(1, 3, "ECHO          REVERB");
-    tm_print(1, 4, "MUSIC         SENDS");
-    tm_print(1, 5, "PASS      MAX       OVR");
-    tm_print(1, 19, "A DRY  B ECHO  Y REVERB  X BOTH");
-    tm_print(1, 20, "L NEXT ECHO  R NEXT REVERB");
-    tm_print(1, 21, "SELECT MUSIC  START MUSIC SENDS");
-    tm_print(1, 23, "OVR MUST STAY 00");
+    hx_text_print(1, 3, "ECHO          REVERB");
+    hx_text_print(1, 4, "MUSIC         SENDS");
+    hx_text_print(1, 5, "PASS      MAX       OVR");
+    hx_text_print(1, 19, "A DRY  B ECHO  Y REVERB  X BOTH");
+    hx_text_print(1, 20, "L NEXT ECHO  R NEXT REVERB");
+    hx_text_print(1, 21, "SELECT MUSIC  START MUSIC SENDS");
+    hx_text_print(1, 23, "OVR MUST STAY 00");
 
     for (;;) {
         hx_wait_vblank();
@@ -179,13 +179,13 @@ int main(void) {
         }
         pass = (u16)MX_PASS_LO | ((u16)MX_PASS_HI << 8);
         if (pass > pass_max) pass_max = pass;
-        tm_print(6, 3, echo_name());
-        tm_print(22, 3, rev_name());
-        tm_print(7, 4, music ? "ON " : "OFF");
-        tm_print(21, 4, msend ? "REVERB" : "DRY   ");
-        tm_hex16(6, 5, pass);
-        tm_hex16(15, 5, pass_max);
-        tm_hex8(25, 5, hx_mixer_overruns());
+        hx_text_print(6, 3, echo_name());
+        hx_text_print(22, 3, rev_name());
+        hx_text_print(7, 4, music ? "ON " : "OFF");
+        hx_text_print(21, 4, msend ? "REVERB" : "DRY   ");
+        hx_text_hex16(6, 5, pass);
+        hx_text_hex16(15, 5, pass_max);
+        hx_text_hex8(25, 5, hx_mixer_overruns());
     }
     return 0;
 }

@@ -52,13 +52,13 @@ static volatile u8 *blk;
 static u8 cmd_seq;
 
 static void blanked_print(u16 x, u16 y, const char *t) {
-    REG_INIDISP = 0x8F; tm_print(x, y, t); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_print(x, y, t); REG_INIDISP = 0x0F;
 }
 static void blanked_hex8(u16 x, u16 y, u16 v) {
-    REG_INIDISP = 0x8F; tm_hex8(x, y, v); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_hex8(x, y, v); REG_INIDISP = 0x0F;
 }
 static void blanked_hex16(u16 x, u16 y, u16 v) {
-    REG_INIDISP = 0x8F; tm_hex16(x, y, v); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_hex16(x, y, v); REG_INIDISP = 0x0F;
 }
 
 static u8 rd_win(u32 a) { return b2_byte(a); }
@@ -109,30 +109,30 @@ int main(void) {
 
     blk = (volatile u8 *)0x002B00UL;
 
-    tm_setup();
-    tm_print(1, 1, "G3B BUILD");
-    tm_print(11, 1, HX_BUILD);
+    hx_text_init();
+    hx_text_print(1, 1, "G3B BUILD");
+    hx_text_print(11, 1, HX_BUILD);
     if (!hx_sig_ok || hx_core_rev < 27) {
-        tm_print(1, 3, "NEEDS LEAN CORE 0 27 STOPPED");
-        tm_screen_on();
+        hx_text_print(1, 3, "NEEDS LEAN CORE 0 27 STOPPED");
+        hx_text_screen_on();
         for (;;) ;
     }
-    tm_print(1, 3, "SPI BURST PATH  BAD AT G E P");
+    hx_text_print(1, 3, "SPI BURST PATH  BAD AT G E P");
     /* what we inherited -- before touching anything */
-    tm_print(1, 18, "ACT");
-    tm_hex8(5, 18, *(volatile u8 *)0x003C96); tm_hex8(7, 18, *(volatile u8 *)0x003C95);
-    tm_print(10, 18, "PS");
-    tm_hex8(13, 18, *(volatile u8 *)0x003C9F);
-    tm_print(16, 18, "WR");
-    tm_hex8(19, 18, *(volatile u8 *)0x003CA2);
-    tm_hex16(21, 18, (u16)(*(volatile u8 *)0x003CA0) | ((u16)(*(volatile u8 *)0x003CA1) << 8));
-    tm_print(26, 18, "FL");
-    tm_hex8(29, 18, blk[0x7C]);
-    tm_print(1, 20, "OWN");
-    tm_hex8(5, 20, *(volatile u8 *)0x003C88);
-    tm_print(11, 20, "S");
-    tm_print(22, 20, "E");
-    tm_screen_on();
+    hx_text_print(1, 18, "ACT");
+    hx_text_hex8(5, 18, *(volatile u8 *)0x003C96); hx_text_hex8(7, 18, *(volatile u8 *)0x003C95);
+    hx_text_print(10, 18, "PS");
+    hx_text_hex8(13, 18, *(volatile u8 *)0x003C9F);
+    hx_text_print(16, 18, "WR");
+    hx_text_hex8(19, 18, *(volatile u8 *)0x003CA2);
+    hx_text_hex16(21, 18, (u16)(*(volatile u8 *)0x003CA0) | ((u16)(*(volatile u8 *)0x003CA1) << 8));
+    hx_text_print(26, 18, "FL");
+    hx_text_hex8(29, 18, blk[0x7C]);
+    hx_text_print(1, 20, "OWN");
+    hx_text_hex8(5, 20, *(volatile u8 *)0x003C88);
+    hx_text_print(11, 20, "S");
+    hx_text_print(22, 20, "E");
+    hx_text_screen_on();
     SR2_LEN = 5;
 
     /* T0: the checksum engine against sums computed here */

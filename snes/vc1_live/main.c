@@ -73,9 +73,9 @@ static void halt(void) {
 }
 
 static void fail(const char *what, u16 code) {
-    tm_print(1, 3, what);
-    tm_print(1, 4, "STATUS");
-    tm_hex8(8, 4, code);
+    hx_text_print(1, 3, what);
+    hx_text_print(1, 4, "STATUS");
+    hx_text_hex8(8, 4, code);
     halt();
 }
 
@@ -117,34 +117,34 @@ static void reset_all(void) {
 }
 
 static void stats(void) {
-    tm_print(9, 5, on ? "ON " : "OFF");
-    if (voice == HX_NO_VOICE) tm_print(21, 5, "--"); else tm_hex8(21, 5, voice);
-    tm_hex16(9, 6, vol);
-    tm_hex8(21, 6, (u8)pan);
-    tm_hex8(9, 7, (u8)semi);
-    tm_hex16(21, 7, ratio);
-    tm_print(9, 8, orbit ? "ON " : "OFF");
-    tm_print(21, 8, storm ? "ON " : "OFF");
-    tm_print(25, 8, way == 2 ? "FUNCS" : way == 1 ? "LIST " : "STEER");
-    tm_hex16(9, 10, steer_us);
-    tm_hex16(21, 10, fn_us);
-    tm_hex16(9, 11, all_us);
-    tm_hex16(21, 11, null_us);
-    tm_hex16(9, 12, hx_lag_frames - lag0);
-    tm_hex8(21, 12, hx_mixer_overruns());
-    tm_hex16(9, 13, hx_voices_active());
-    tm_hex8(21, 13, ok);
+    hx_text_print(9, 5, on ? "ON " : "OFF");
+    if (voice == HX_NO_VOICE) hx_text_print(21, 5, "--"); else hx_text_hex8(21, 5, voice);
+    hx_text_hex16(9, 6, vol);
+    hx_text_hex8(21, 6, (u8)pan);
+    hx_text_hex8(9, 7, (u8)semi);
+    hx_text_hex16(21, 7, ratio);
+    hx_text_print(9, 8, orbit ? "ON " : "OFF");
+    hx_text_print(21, 8, storm ? "ON " : "OFF");
+    hx_text_print(25, 8, way == 2 ? "FUNCS" : way == 1 ? "LIST " : "STEER");
+    hx_text_hex16(9, 10, steer_us);
+    hx_text_hex16(21, 10, fn_us);
+    hx_text_hex16(9, 11, all_us);
+    hx_text_hex16(21, 11, null_us);
+    hx_text_hex16(9, 12, hx_lag_frames - lag0);
+    hx_text_hex8(21, 12, hx_mixer_overruns());
+    hx_text_hex16(9, 13, hx_voices_active());
+    hx_text_hex8(21, 13, ok);
 }
 
 int main(void) {
-    tm_setup();
-    if (hx_sig_ok) tm_shadow_on();
-    tm_print(1, 1, "VC1 STEERING SOUNDS");
-    tm_print(24, 1, HX_BUILD);
-    tm_screen_on();
+    hx_text_init();
+    if (hx_sig_ok) hx_text_shadow_on();
+    hx_text_print(1, 1, "VC1 STEERING SOUNDS");
+    hx_text_print(24, 1, HX_BUILD);
+    hx_text_screen_on();
     if (!hx_sig_ok || hx_core_rev < 50) {
-        tm_print(1, 3, "NEEDS CORE REV 0.50+   REV");
-        tm_hex8(28, 3, hx_core_rev);
+        hx_text_print(1, 3, "NEEDS CORE REV 0.50+   REV");
+        hx_text_hex8(28, 3, hx_core_rev);
         halt();
     }
     hx_apu_init();
@@ -158,20 +158,20 @@ int main(void) {
     hx_sfx_set_loop(H_ARP, &arp_snd, 80, 0, 0UL, 0UL, HX_SFX_FOREVER);
     lag0 = hx_lag_frames;
 
-    tm_print(1, 5, "LOOP           VOICE");
-    tm_print(1, 6, "VOL            PAN");
-    tm_print(1, 7, "SEMI           RATIO");
-    tm_print(1, 8, "ORBIT          STORM");
-    tm_print(1, 10, "STEER US       FN US");
-    tm_print(1, 11, "ALL US         NULL US");
-    tm_print(1, 12, "LAG            OVR");
-    tm_print(1, 13, "ACTIVE         OK");
-    tm_print(1, 16, "A LOOP ON/OFF");
-    tm_print(1, 17, "LEFT/RIGHT PAN  UP/DOWN VOL");
-    tm_print(1, 18, "L/R A SEMITONE DOWN/UP");
-    tm_print(1, 19, "X ORBIT  B STORM OF 12  Y ITS WAY");
-    tm_print(1, 20, "SELECT RESET");
-    tm_print(1, 22, "LAG 0000 AND OVR 00 ALWAYS");
+    hx_text_print(1, 5, "LOOP           VOICE");
+    hx_text_print(1, 6, "VOL            PAN");
+    hx_text_print(1, 7, "SEMI           RATIO");
+    hx_text_print(1, 8, "ORBIT          STORM");
+    hx_text_print(1, 10, "STEER US       FN US");
+    hx_text_print(1, 11, "ALL US         NULL US");
+    hx_text_print(1, 12, "LAG            OVR");
+    hx_text_print(1, 13, "ACTIVE         OK");
+    hx_text_print(1, 16, "A LOOP ON/OFF");
+    hx_text_print(1, 17, "LEFT/RIGHT PAN  UP/DOWN VOL");
+    hx_text_print(1, 18, "L/R A SEMITONE DOWN/UP");
+    hx_text_print(1, 19, "X ORBIT  B STORM OF 12  Y ITS WAY");
+    hx_text_print(1, 20, "SELECT RESET");
+    hx_text_print(1, 22, "LAG 0000 AND OVR 00 ALWAYS");
     reset_all();
 
     for (;;) {

@@ -33,7 +33,7 @@
  *    BANK         the SFX bank re-summed every second by the core's
  *                 checksum engine: checks, mismatches (must stay 0000)
  *
- *  Text goes through the shadow tilemap (tm_shadow_on): no flicker.
+ *  Text goes through the shadow tilemap (hx_text_shadow_on): no flicker.
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -273,19 +273,19 @@ int main(void) {
 
     blk = (volatile u8 *)0x002B00UL;
 
-    tm_setup();
-    if (hx_sig_ok) tm_shadow_on();
-    tm_print(1, 1, "G4 BUILD");
-    tm_print(10, 1, HX_BUILD);
+    hx_text_init();
+    if (hx_sig_ok) hx_text_shadow_on();
+    hx_text_print(1, 1, "G4 BUILD");
+    hx_text_print(10, 1, HX_BUILD);
     if (!hx_sig_ok || hx_core_rev < 30) {
-        tm_print(1, 3, "NEEDS LEAN CORE 0 30 STOPPED");
-        tm_print(1, 4, "CORE REV");
-        tm_dec2(10, 4, hx_core_rev);
-        tm_screen_on();
+        hx_text_print(1, 3, "NEEDS LEAN CORE 0 30 STOPPED");
+        hx_text_print(1, 4, "CORE REV");
+        hx_text_dec2(10, 4, hx_core_rev);
+        hx_text_screen_on();
         for (;;) ;
     }
-    tm_print(1, 3, "LOADING");
-    tm_screen_on();
+    hx_text_print(1, 3, "LOADING");
+    hx_text_screen_on();
 
     hx_apu_init();
     SR2_LEN = 5;
@@ -309,25 +309,25 @@ int main(void) {
     st |= load_sfx(1, "g2b8k.wav", &at);
     st |= load_sfx(2, "g2bpcm8.wav", &at);
     sfx_end = at;
-    tm_print(1, 3, st ? "LOAD FAILED" : "READY      ");
-    tm_hex8(13, 3, st);
+    hx_text_print(1, 3, st ? "LOAD FAILED" : "READY      ");
+    hx_text_hex8(13, 3, st);
 
     /* the bank's sums now; re-checked every second while everything runs */
     k = sfx_end - SFX_BASE;
     b2_sum(SFX_BASE, k);
     bank_s1 = b2_s1; bank_s2 = b2_s2;
 
-    tm_print(1, 5,  "PASS      PEAK      OVR");
-    tm_print(1, 6,  "MUS BUF       UND    REF");
-    tm_print(1, 7,  "VOI POS        MS     UND");
-    tm_print(1, 8,  "MOUTH");
-    tm_print(1, 10, "SFX");
-    tm_print(1, 11, "LOAD N    OK    BAD");
-    tm_print(1, 12, "     MS        UND");
-    tm_print(1, 13, "BANK CHK      BAD");
-    tm_print(1, 16, "START MUSIC  A VOICE  L APU");
-    tm_print(1, 17, "B SFX  X STORM");
-    tm_print(1, 18, "Y LOAD  SELECT AUTO LOAD");
+    hx_text_print(1, 5,  "PASS      PEAK      OVR");
+    hx_text_print(1, 6,  "MUS BUF       UND    REF");
+    hx_text_print(1, 7,  "VOI POS        MS     UND");
+    hx_text_print(1, 8,  "MOUTH");
+    hx_text_print(1, 10, "SFX");
+    hx_text_print(1, 11, "LOAD N    OK    BAD");
+    hx_text_print(1, 12, "     MS        UND");
+    hx_text_print(1, 13, "BANK CHK      BAD");
+    hx_text_print(1, 16, "START MUSIC  A VOICE  L APU");
+    hx_text_print(1, 17, "B SFX  X STORM");
+    hx_text_print(1, 18, "Y LOAD  SELECT AUTO LOAD");
 
     MX_MASTER_LO = 0; MX_MASTER_HI = 1;
     MX_CTRL = 1;
@@ -370,25 +370,25 @@ int main(void) {
             if (b2_s1 != bank_s1 || b2_s2 != bank_s2) bank_bad++;
         }
 
-        tm_print(7, 8, mouth ? "OOOOO" : "-----");
+        hx_text_print(7, 8, mouth ? "OOOOO" : "-----");
         if ((frame & 7) == 0) {
             u32 wr = rd20(&LN0_WR0), rd = rd20(&LN0_RD0);
-            tm_hex16(6, 5, pl);
-            tm_hex16(16, 5, peak);
-            tm_hex8(25, 5, MX_OVERRUNS);
-            tm_hex16(9, 6, (u16)((wr - rd) & 0xFFFFUL));
-            tm_hex8(19, 6, LN0_UND);
-            tm_hex16(26, 6, (u16)get32(0x70));
-            tm_hex8(9, 7, (u16)(vpos >> 16)); tm_hex16(11, 7, (u16)vpos);
+            hx_text_hex16(6, 5, pl);
+            hx_text_hex16(16, 5, peak);
+            hx_text_hex8(25, 5, MX_OVERRUNS);
+            hx_text_hex16(9, 6, (u16)((wr - rd) & 0xFFFFUL));
+            hx_text_hex8(19, 6, LN0_UND);
+            hx_text_hex16(26, 6, (u16)get32(0x70));
+            hx_text_hex8(9, 7, (u16)(vpos >> 16)); hx_text_hex16(11, 7, (u16)vpos);
             ms = vpos;
             ms *= 93UL;
             ms >>= 11;                      /* frames / 22.05 = ms */
-            tm_hex16(19, 7, (u16)ms);
-            tm_hex8(28, 7, LN1_UND);
-            tm_hex8(6, 10, MX_ON_HI); tm_hex8(8, 10, MX_ON_LO);
-            tm_hex16(8, 11, loads); tm_hex16(14, 11, loads_ok); tm_hex16(21, 11, loads_bad);
-            tm_hex16(8, 12, load_ms); tm_hex8(19, 12, load_und);
-            tm_hex16(10, 13, bank_checks); tm_hex16(19, 13, bank_bad);
+            hx_text_hex16(19, 7, (u16)ms);
+            hx_text_hex8(28, 7, LN1_UND);
+            hx_text_hex8(6, 10, MX_ON_HI); hx_text_hex8(8, 10, MX_ON_LO);
+            hx_text_hex16(8, 11, loads); hx_text_hex16(14, 11, loads_ok); hx_text_hex16(21, 11, loads_bad);
+            hx_text_hex16(8, 12, load_ms); hx_text_hex8(19, 12, load_und);
+            hx_text_hex16(10, 13, bank_checks); hx_text_hex16(19, 13, bank_bad);
         }
     }
     return 0;

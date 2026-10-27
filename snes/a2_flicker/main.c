@@ -299,7 +299,7 @@ static void show_path(u16 row) {
             pbuf[q] = c;
         }
         pbuf[q] = 0;
-        tm_print(1, row++, pbuf);
+        hx_text_print(1, row++, pbuf);
     }
 }
 
@@ -310,15 +310,15 @@ static void halt(void) {
 int main(void) {
     u16 st, n;
 
-    tm_setup();
-    if (hx_sig_ok) tm_shadow_on();
-    tm_print(1, 1, "A2 FLICKER");
-    tm_print(22, 1, HX_BUILD);
+    hx_text_init();
+    if (hx_sig_ok) hx_text_shadow_on();
+    hx_text_print(1, 1, "A2 FLICKER");
+    hx_text_print(22, 1, HX_BUILD);
 
     if (!hx_sig_ok || hx_core_rev < 47) {
-        tm_screen_on();
-        tm_print(1, 3, "NEEDS CORE REV 0.47+   REV");
-        tm_hex8(28, 3, hx_core_rev);
+        hx_text_screen_on();
+        hx_text_print(1, 3, "NEEDS CORE REV 0.47+   REV");
+        hx_text_hex8(28, 3, hx_core_rev);
         halt();
     }
     /* the load first, before the long tile build; once more if it fails,
@@ -336,23 +336,23 @@ int main(void) {
     }
 
     sprites_setup();
-    tm_screen_on();
+    hx_text_screen_on();
     REG_TM = 0x11;                                      /* BG1 and sprites */
 
     if (st1) {
-        tm_print(1, 10, "FIRST LOAD ST    SEQ ACK STA");
-        tm_hex8(15, 10, st1);
-        tm_print(1, 11, "START    PEND");
-        tm_hex8(7, 11, seq0);
-        tm_hex8(15, 11, hx_cmd_pend_seq);
-        tm_hex8(19, 11, b0);
-        tm_hex8(23, 11, b2);
-        tm_hex8(27, 11, b3);
+        hx_text_print(1, 10, "FIRST LOAD ST    SEQ ACK STA");
+        hx_text_hex8(15, 10, st1);
+        hx_text_print(1, 11, "START    PEND");
+        hx_text_hex8(7, 11, seq0);
+        hx_text_hex8(15, 11, hx_cmd_pend_seq);
+        hx_text_hex8(19, 11, b0);
+        hx_text_hex8(23, 11, b2);
+        hx_text_hex8(27, 11, b3);
     }
     if (st) {
-        tm_print(1, 3, "A1FRAMES.BIN LOAD FAILED ST");
-        tm_hex8(29, 3, st);
-        tm_print(1, 5, "PATH TRIED");          /* what the ARM resolved */
+        hx_text_print(1, 3, "A1FRAMES.BIN LOAD FAILED ST");
+        hx_text_hex8(29, 3, st);
+        hx_text_print(1, 5, "PATH TRIED");          /* what the ARM resolved */
         show_path(6);
         halt();
     }
@@ -367,27 +367,27 @@ int main(void) {
     HX_AE_CMD = HX_AE_GO;
     for (n = 0; n < 30 && !(HX_AE_STATUS & HX_AE_OAM_READY); n++) hx_wait_vblank();
     if (!(HX_AE_STATUS & HX_AE_OAM_READY)) {
-        tm_print(1, 3, "ENGINE NEVER READY  STATUS");
-        tm_hex8(28, 3, HX_AE_STATUS);
+        hx_text_print(1, 3, "ENGINE NEVER READY  STATUS");
+        hx_text_hex8(28, 3, HX_AE_STATUS);
         halt();
     }
     hx_ae_oam(1);
     meters_clear();
     min_shown = WINDOW;
 
-    tm_print(1, 3, "ACTORS    BAND    PAIRS");
-    tm_print(1, 4, "DRAWN    LEFT    PIN");
-    tm_print(1, 5, "MIN SHOWN    SLOT    OF 60");
-    tm_print(1, 6, "ALWAYS    NEVER    STAT");
-    tm_print(1, 7, "SPLIT      HUD MISS");
-    tm_print(1, 8, "LAG");
-    tm_print(1, 9, "MODE         LOCK     MISS");
-    tm_print(1, 22, "UP DN ACTORS 1  LT RT 8");
-    tm_print(1, 23, "X BAND  Y PAIRS  SELECT PIN");
-    tm_print(1, 24, "B FREEZE  START CLEAR METERS");
-    tm_print(1, 25, "PINNED NEVER BLINK");
-    tm_print(1, 26, "PAIRS BLINK TOGETHER");
-    tm_print(1, 21, "A MODE  L LOCK ACTOR 00");
+    hx_text_print(1, 3, "ACTORS    BAND    PAIRS");
+    hx_text_print(1, 4, "DRAWN    LEFT    PIN");
+    hx_text_print(1, 5, "MIN SHOWN    SLOT    OF 60");
+    hx_text_print(1, 6, "ALWAYS    NEVER    STAT");
+    hx_text_print(1, 7, "SPLIT      HUD MISS");
+    hx_text_print(1, 8, "LAG");
+    hx_text_print(1, 9, "MODE         LOCK     MISS");
+    hx_text_print(1, 22, "UP DN ACTORS 1  LT RT 8");
+    hx_text_print(1, 23, "X BAND  Y PAIRS  SELECT PIN");
+    hx_text_print(1, 24, "B FREEZE  START CLEAR METERS");
+    hx_text_print(1, 25, "PINNED NEVER BLINK");
+    hx_text_print(1, 26, "PAIRS BLINK TOGETHER");
+    hx_text_print(1, 21, "A MODE  L LOCK ACTOR 00");
 
     for (;;) {
         hx_wait_vblank();
@@ -417,24 +417,24 @@ int main(void) {
         table_write();
         HX_AE_CMD = HX_AE_GO;                           /* the frame's logic is done */
 
-        tm_dec2(8, 3, n_act);
-        tm_dec2(16, 3, band_h[band]);
-        tm_print(25, 3, pairs ? "ON " : "OFF");
-        tm_dec2(7, 4, kept);
-        tm_dec2(15, 4, n_act + N_HUD - kept);
-        tm_print(22, 4, pinned ? "ON " : "OFF");
-        tm_dec2(11, 5, min_shown);
-        tm_dec2(19, 5, min_slot);
-        tm_dec2(8, 6, always);
-        tm_dec2(17, 6, never);
-        tm_hex8(25, 6, status);
-        tm_hex16(7, 7, split);
-        tm_hex16(21, 7, hudmiss);
-        tm_hex16(5, 8, hx_lag_frames);
-        tm_print(11, 8, frozen ? "FROZEN" : "MOVING");
-        tm_print(6, 9, mode == 0 ? "DEPTH  " : mode == 1 ? "SHUFFLE" : "DIRECT ");
-        tm_print(19, 9, locked ? "ON " : "OFF");
-        tm_hex16(28, 9, lockmiss);
+        hx_text_dec2(8, 3, n_act);
+        hx_text_dec2(16, 3, band_h[band]);
+        hx_text_print(25, 3, pairs ? "ON " : "OFF");
+        hx_text_dec2(7, 4, kept);
+        hx_text_dec2(15, 4, n_act + N_HUD - kept);
+        hx_text_print(22, 4, pinned ? "ON " : "OFF");
+        hx_text_dec2(11, 5, min_shown);
+        hx_text_dec2(19, 5, min_slot);
+        hx_text_dec2(8, 6, always);
+        hx_text_dec2(17, 6, never);
+        hx_text_hex8(25, 6, status);
+        hx_text_hex16(7, 7, split);
+        hx_text_hex16(21, 7, hudmiss);
+        hx_text_hex16(5, 8, hx_lag_frames);
+        hx_text_print(11, 8, frozen ? "FROZEN" : "MOVING");
+        hx_text_print(6, 9, mode == 0 ? "DEPTH  " : mode == 1 ? "SHUFFLE" : "DIRECT ");
+        hx_text_print(19, 9, locked ? "ON " : "OFF");
+        hx_text_hex16(28, 9, lockmiss);
     }
     return 0;
 }

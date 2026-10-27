@@ -21,18 +21,22 @@
 u16 x, y, presses, held, nw;    /* globals: 816-tcc is much faster with them than with locals */
 
 int main(void) {
-    tm_setup();                 /* the text layer, in forced blank */
-    if (hx_sig_ok) tm_shadow_on();   /* print anywhere: the vblank uploads the text */
-    tm_print(1, 1, "HX-422 MINIMAL");
-    tm_print(24, 1, HX_BUILD);
-    tm_screen_on();
+    hx_text_init();                 /* the text layer, in forced blank */
+    if (hx_sig_ok) hx_text_shadow_on();   /* print anywhere: the vblank uploads the text */
+    hx_text_print(1, 1, "HX-422 MINIMAL");
+    hx_text_print(24, 1, HX_BUILD);
+    hx_text_screen_on();
     if (!hx_sig_ok) hx_fail("NO HX-422 CORE", 0);   /* not an HX-422, or the wrong core on the card */
-    tm_print(1, 3, "CORE REV");
-    tm_hex8(10, 3, hx_core_rev);
-    tm_print(1, 5, "PAD");
-    tm_print(1, 6, "PRESSES");
-    tm_print(1, 7, "LAG");
-    tm_print(1, 12, "D-PAD MOVES THE ARROW");
+    hx_text_print(1, 3, "CORE REV");
+    hx_text_hex8(10, 3, hx_core_rev);
+    hx_text_print(1, 5, "PAD");
+    hx_text_print(1, 6, "PRESSES");
+    hx_text_print(1, 7, "LAG");
+    hx_text_print(1, 12, "D-PAD MOVES THE ARROW");
+    hx_text_print(1, 15, "Hello, world! (a+b)=[c]");
+    hx_text_print(0, 17, " !\"#$%&'()*+,-./0123456789:;<=>?");   /* the whole font */
+    hx_text_print(0, 18, "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_");
+    hx_text_print(0, 19, "`abcdefghijklmnopqrstuvwxyz{|}~");
     x = 15; y = 9;
 
     for (;;) {
@@ -41,7 +45,7 @@ int main(void) {
         nw = hx_pad_new[0];     /* pressed since the last frame */
 
         /* the game */
-        tm_print(x, y, " ");
+        hx_text_print(x, y, " ");
         if ((nw & HX_PAD_LEFT) && x > 0) x--;
         if ((nw & HX_PAD_RIGHT) && x < 31) x++;
         if ((nw & HX_PAD_UP) && y > 9) y--;
@@ -49,10 +53,10 @@ int main(void) {
         if (nw) presses++;
 
         /* drawing */
-        tm_print(x, y, ">");
-        tm_hex16(10, 5, held);
-        tm_hex16(10, 6, presses);
-        tm_hex16(10, 7, hx_lag_frames);
+        hx_text_print(x, y, ">");
+        hx_text_hex16(10, 5, held);
+        hx_text_hex16(10, 6, presses);
+        hx_text_hex16(10, 7, hx_lag_frames);
     }
     return 0;
 }

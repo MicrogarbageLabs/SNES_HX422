@@ -1,15 +1,15 @@
 ; ============================================================
-;  text.asm — minimal BG1 text for HX-422 test ROMs.
+;  text.asm — BG1 text: the runtime's hx_text_* calls and hx_fail.
 ;
-;  Mode 0, BG1 2bpp, an 8x8 font covering space, 0-9 and A-Z: enough for
-;  labels and hex, which is the only diagnostic channel a sealed FXPak
-;  Pro has. Ported from the ca65 textmode.inc used by the memtest, with
-;  C-callable entry points.
+;  Mode 0, BG1 2bpp, an 8x8 font of printable ASCII ($20-$7E). Started
+;  as the ca65 textmode.inc used by the memtest, with C-callable entry
+;  points.
 ;
-;  BG1 tilemap at VRAM word $0000, CHR at word $1000, palette 0.
-;  Call tm_setup in forced blank, print, then tm_screen_on.
+;  BG1 tilemap at VRAM word $0000, CHR at word $1000 (95 tiles, to
+;  $12F7), palette 0. Call hx_text_init in forced blank, print, then
+;  hx_text_screen_on.
 ;
-;  SHADOW MODE (tm_shadow_on, lean-audio cores): printing goes to a 2 KB
+;  SHADOW MODE (hx_text_shadow_on, lean-audio cores): printing goes to a 2 KB
 ;  copy of the tilemap in FastROM PSRAM at $FF:0000 (writable: P >= 512 KB,
 ;  shown by the memtest), and each print arms the vblank handler to DMA
 ;  the whole copy into VRAM. Nothing touches VRAM mid-frame, so the screen
@@ -26,27 +26,27 @@
 
 .include "memmap.asm"
 
-.DEFINE TM_MAP_W $0000
-.DEFINE TM_CHR_W $1000
-.DEFINE TM_GLYPHS 42
-.DEFINE TM_SHADOW $FF0000                ; the shadow tilemap, 2 KB of PSRAM
+.DEFINE HX_TEXT_MAP_W $0000
+.DEFINE HX_TEXT_CHR_W $1000
+.DEFINE HX_TEXT_GLYPHS 95
+.DEFINE HX_TEXT_SHADOW $FF0000                ; the shadow tilemap, 2 KB of PSRAM
 
 .BASE $00
 .RAMSECTION ".text_vars" BANK 0 SLOT 1
-tm_col      dsb 1
-tm_row      dsb 1
-tm_tmp      dsb 2
-tm_shadow   dsb 1                       ; 1 = print to the shadow tilemap
-tm_tile     dsb 1                       ; shadow mode: the tile being put
+hx_text_col      dsb 1
+hx_text_row      dsb 1
+hx_text_tmp      dsb 2
+hx_text_shadow   dsb 1                       ; 1 = print to the shadow tilemap
+hx_text_tile     dsb 1                       ; shadow mode: the tile being put
 .ENDS
 
 .BASE $C0
 .SECTION "hx_text" SEMIFREE ORG ORG_0
 
 ; ---------------------------------------------------------------
-;  void tm_setup(void)   — forced blank required
+;  void hx_text_init(void)   — forced blank required
 ; ---------------------------------------------------------------
-tm_setup:
+hx_text_init:
         php
         rep #$10
         sep #$20
@@ -83,41 +83,41 @@ tm_setup:
         cpx #1024
         bne -
 
-        lda #TM_CHR_W
+        lda #HX_TEXT_CHR_W
         sta.l $2116
         ldx #0
 -       sep #$20
 .accu 8
-        lda.l tm_font,x                 ; one 1bpp row
+        lda.l hx_text_font,x                 ; one 1bpp row
         sta.l $2118                     ; plane 0
         lda #0
         sta.l $2119                     ; plane 1: set pixels become colour 1
         rep #$20
 .accu 16
         inx
-        cpx #(TM_GLYPHS * 8)
+        cpx #(HX_TEXT_GLYPHS * 8)
         bne -
 
         sep #$20
 .accu 8
         lda #0
-        sta.l tm_col
-        sta.l tm_row
-        sta.l tm_shadow                 ; direct to VRAM until tm_shadow_on
+        sta.l hx_text_col
+        sta.l hx_text_row
+        sta.l hx_text_shadow                 ; direct to VRAM until hx_text_shadow_on
         plp
         rtl
 
 ; ---------------------------------------------------------------
-;  void tm_shadow_on(void)   clears the shadow; prints go there from now
+;  void hx_text_shadow_on(void)   clears the shadow; prints go there from now
 ; ---------------------------------------------------------------
-tm_shadow_on:
+hx_text_shadow_on:
         php
         rep #$30
 .accu 16
 .index 16
         ldx #0
         lda #0
--       sta.l TM_SHADOW,x
+-       sta.l HX_TEXT_SHADOW,x
         inx
         inx
         cpx #2048
@@ -125,34 +125,34 @@ tm_shadow_on:
         sep #$20
 .accu 8
         lda #1
-        sta.l tm_shadow
-        jsr tm_arm
+        sta.l hx_text_shadow
+        jsr hx_text_arm
         plp
         rtl
 
 ; arm the vblank handler to copy the whole shadow into VRAM
 .accu 8
-tm_arm:
+hx_text_arm:
         rep #$20
 .accu 16
-        lda #TM_MAP_W
+        lda #HX_TEXT_MAP_W
         sta.l hx_stage_vram
-        lda #(TM_SHADOW & $FFFF)
+        lda #(HX_TEXT_SHADOW & $FFFF)
         sta.l hx_stage_src
         lda #2048
         sta.l hx_stage_len
         sep #$20
 .accu 8
-        lda #(TM_SHADOW >> 16)
+        lda #(HX_TEXT_SHADOW >> 16)
         sta.l hx_stage_bank
         lda #1
         sta.l hx_stage_ready
         rts
 
 ; ---------------------------------------------------------------
-;  void tm_screen_on(void)
+;  void hx_text_screen_on(void)
 ; ---------------------------------------------------------------
-tm_screen_on:
+hx_text_screen_on:
         php
         sep #$20
 .accu 8
@@ -166,10 +166,10 @@ tm_screen_on:
         rtl
 
 ; ---------------------------------------------------------------
-;  void tm_print(u16 x, u16 y, const char *s)
+;  void hx_text_print(u16 x, u16 y, const char *s)
 ;    after php: 5,s x   7,s y   9,s string low word   11,s string bank
 ; ---------------------------------------------------------------
-tm_print:
+hx_text_print:
         php
         rep #$30
 .accu 16
@@ -177,13 +177,13 @@ tm_print:
         lda 5,s                         ; x
         sep #$20
 .accu 8
-        sta.l tm_col
+        sta.l hx_text_col
         rep #$20
 .accu 16
         lda 7,s                         ; y
         sep #$20
 .accu 8
-        sta.l tm_row
+        sta.l hx_text_row
         rep #$20
 .accu 16
         lda 9,s                         ; string, low word
@@ -196,7 +196,7 @@ tm_print:
 .accu 8
         lda [tcc__r9],y
         beq +
-        jsr tm_putc
+        jsr hx_text_putc
         rep #$20
 .accu 16
         iny
@@ -205,12 +205,12 @@ tm_print:
         rtl
 
 ; ---------------------------------------------------------------
-;  void tm_hex16(u16 x, u16 y, u16 value)   four hex digits
-;  void tm_hex8 (u16 x, u16 y, u16 value)   two hex digits
-;  void tm_dec2 (u16 x, u16 y, u16 value)   two decimal digits
+;  void hx_text_hex16(u16 x, u16 y, u16 value)   four hex digits
+;  void hx_text_hex8 (u16 x, u16 y, u16 value)   two hex digits
+;  void hx_text_dec2 (u16 x, u16 y, u16 value)   two decimal digits
 ;    after php: 5,s x   7,s y   9,s value
 ; ---------------------------------------------------------------
-tm_hex16:
+hx_text_hex16:
         php
         rep #$30
 .accu 16
@@ -218,30 +218,30 @@ tm_hex16:
         lda 5,s
         sep #$20
 .accu 8
-        sta.l tm_col
+        sta.l hx_text_col
         rep #$20
 .accu 16
         lda 7,s
         sep #$20
 .accu 8
-        sta.l tm_row
+        sta.l hx_text_row
         rep #$20
 .accu 16
         lda 9,s
         xba                             ; high byte first
         sep #$20
 .accu 8
-        jsr tm_hexbyte
+        jsr hx_text_hexbyte
         rep #$20
 .accu 16
         lda 9,s
         sep #$20
 .accu 8
-        jsr tm_hexbyte
+        jsr hx_text_hexbyte
         plp
         rtl
 
-tm_hex8:
+hx_text_hex8:
         php
         rep #$30
 .accu 16
@@ -249,23 +249,23 @@ tm_hex8:
         lda 5,s
         sep #$20
 .accu 8
-        sta.l tm_col
+        sta.l hx_text_col
         rep #$20
 .accu 16
         lda 7,s
         sep #$20
 .accu 8
-        sta.l tm_row
+        sta.l hx_text_row
         rep #$20
 .accu 16
         lda 9,s
         sep #$20
 .accu 8
-        jsr tm_hexbyte
+        jsr hx_text_hexbyte
         plp
         rtl
 
-tm_dec2:
+hx_text_dec2:
         php
         rep #$30
 .accu 16
@@ -273,13 +273,13 @@ tm_dec2:
         lda 5,s
         sep #$20
 .accu 8
-        sta.l tm_col
+        sta.l hx_text_col
         rep #$20
 .accu 16
         lda 7,s
         sep #$20
 .accu 8
-        sta.l tm_row
+        sta.l hx_text_row
         rep #$20
 .accu 16
         lda 9,s
@@ -297,78 +297,78 @@ tm_dec2:
         txa                             ; tens
         clc
         adc #'0'
-        jsr tm_putc
+        jsr hx_text_putc
         pla
         clc
         adc #'0'
-        jsr tm_putc
+        jsr hx_text_putc
         plp
         rtl
 
 ; ---------------------------------------------------------------
 ;  Internal: put one character.
-;    A (8 bit) = ASCII, at tm_col/tm_row. Advances tm_col, preserves A.
+;    A (8 bit) = ASCII, at hx_text_col/hx_text_row. Advances hx_text_col, preserves A.
 ; ---------------------------------------------------------------
 .accu 8
 .index 16
-tm_putc:
+hx_text_putc:
         pha
-        jsr tm_char_to_tile             ; A = tile index
+        jsr hx_text_char_to_tile             ; A = tile index
         pha
 
-        lda.l tm_shadow
-        beq tm_putc_vram
+        lda.l hx_text_shadow
+        beq hx_text_putc_vram
         pla                             ; shadow: the tile off the stack FIRST
-        sta.l tm_tile                   ; (it was under the saved X: mangled text)
+        sta.l hx_text_tile                   ; (it was under the saved X: mangled text)
         phx                             ; tile index at (row*32+col)*2
         rep #$20
 .accu 16
-        lda.l tm_row
+        lda.l hx_text_row
         and #$00FF
         asl a
         asl a
         asl a
         asl a
         asl a
-        sta.l tm_tmp
-        lda.l tm_col
+        sta.l hx_text_tmp
+        lda.l hx_text_col
         and #$00FF
         clc
-        adc.l tm_tmp
+        adc.l hx_text_tmp
         asl a
         tax
         sep #$20
 .accu 8
-        lda.l tm_tile
-        sta.l TM_SHADOW,x               ; tile index; the high byte stays 0
-        jsr tm_arm
+        lda.l hx_text_tile
+        sta.l HX_TEXT_SHADOW,x               ; tile index; the high byte stays 0
+        jsr hx_text_arm
         plx
-        lda.l tm_col
+        lda.l hx_text_col
         inc a
-        sta.l tm_col
+        sta.l hx_text_col
         pla
         rts
 
 .accu 8
-tm_putc_vram:
+hx_text_putc_vram:
         lda #$80
         sta.l $2115
         rep #$20
 .accu 16
-        lda.l tm_row
+        lda.l hx_text_row
         and #$00FF
         asl a
         asl a
         asl a
         asl a
         asl a                           ; row * 32
-        sta.l tm_tmp
-        lda.l tm_col
+        sta.l hx_text_tmp
+        lda.l hx_text_col
         and #$00FF
         clc
-        adc.l tm_tmp
+        adc.l hx_text_tmp
         clc
-        adc #TM_MAP_W
+        adc #HX_TEXT_MAP_W
         sta.l $2116                     ; VRAM word address
         sep #$20
 .accu 8
@@ -376,67 +376,34 @@ tm_putc_vram:
         sta.l $2118                     ; tile index
         lda #0
         sta.l $2119                     ; palette 0, no flip
-        lda.l tm_col
+        lda.l hx_text_col
         inc a
-        sta.l tm_col
+        sta.l hx_text_col
         pla
         rts
 
-; ASCII -> tile: space 0, 0-9 1..10, A-Z 11..36, > (an arrow) 37, - 38, . 39,
-; : 40, / 41; anything else a space.
-tm_char_to_tile:
-        cmp #'0'
-        bcc @punct
-        cmp #'9'+1
-        bcs @alpha
-        sec
-        sbc #'0'
-        clc
-        adc #1
-        rts
-@alpha: cmp #'A'
-        bcc @punct
-        cmp #'Z'+1
+; ASCII -> tile: $20-$7E are tiles 0-94; anything else a space.
+hx_text_char_to_tile:
+        cmp #$7F
         bcs @space
         sec
-        sbc #'A'
-        clc
-        adc #11
-        rts
-@punct: cmp #'>'
-        bne +
-        lda #37
-        rts
-+       cmp #'-'
-        bne +
-        lda #38
-        rts
-+       cmp #'.'
-        bne +
-        lda #39
-        rts
-+       cmp #':'
-        bne +
-        lda #40
-        rts
-+       cmp #'/'
-        bne @space
-        lda #41
+        sbc #$20
+        bcc @space
         rts
 @space: lda #0
         rts
 
 ; A (8 bit) = byte: prints two hex digits.
-tm_hexbyte:
+hx_text_hexbyte:
         pha
         lsr a
         lsr a
         lsr a
         lsr a
-        jsr tm_hexdigit
+        jsr hx_text_hexdigit
         pla
         and #$0F
-tm_hexdigit:
+hx_text_hexdigit:
         cmp #10
         bcc +
         clc
@@ -444,7 +411,7 @@ tm_hexdigit:
         bra ++
 +       clc
         adc #'0'
-++      jmp tm_putc                     ; its rts returns to our caller
+++      jmp hx_text_putc                     ; its rts returns to our caller
 
 ; ---------------------------------------------------------------
 ;  void hx_fail(const char *what, u16 status)   never returns
@@ -484,7 +451,7 @@ hx_fail:
         sta.l $00210D
         sta.l $00210E
         sta.l $00210E
-        jsl tm_setup                     ; mode 0, the font, the map cleared; direct to VRAM
+        jsl hx_text_init                     ; mode 0, the font, the map cleared; direct to VRAM
 
         rep #$20
 .accu 16
@@ -495,43 +462,58 @@ hx_fail:
         sep #$20
 .accu 8
         lda #2
-        sta.l tm_col
+        sta.l hx_text_col
         lda #10
-        sta.l tm_row
+        sta.l hx_text_row
         ldy #0
 -       lda [tcc__r9],y
         beq +
-        jsr tm_putc
+        jsr hx_text_putc
         iny
         cpy #28                          ; one line at most
         bne -
 +
         lda #2
-        sta.l tm_col
+        sta.l hx_text_col
         lda #12
-        sta.l tm_row
+        sta.l hx_text_row
         ldx #0
 -       lda.l hx_fail_status,x
         beq +
-        jsr tm_putc
+        jsr hx_text_putc
         inx
         bra -
 +       lda 10,s                         ; the status, high byte first
-        jsr tm_hexbyte
+        jsr hx_text_hexbyte
         lda 9,s
-        jsr tm_hexbyte
+        jsr hx_text_hexbyte
 
-        jsl tm_screen_on
+        jsl hx_text_screen_on
 -       bra -
 
 hx_fail_status:
         .db "STATUS ", 0
 
 ; ---------------------------------------------------------------
-;  8x8 1bpp font: space, 0-9, A-Z, an arrow, - . : /
+;  8x8 1bpp font: printable ASCII, $20 (space) to $7E (~); tile = char - $20
 ; ---------------------------------------------------------------
-tm_font:
+hx_text_font:
     .db $00,$00,$00,$00,$00,$00,$00,$00   ; space
+    .db $18,$18,$18,$18,$18,$00,$18,$00   ; !
+    .db $66,$66,$24,$00,$00,$00,$00,$00   ; "
+    .db $66,$66,$FF,$66,$FF,$66,$66,$00   ; #
+    .db $18,$3E,$60,$3C,$06,$7C,$18,$00   ; $
+    .db $62,$66,$0C,$18,$30,$66,$46,$00   ; %
+    .db $38,$6C,$38,$76,$DC,$CC,$76,$00   ; &
+    .db $18,$18,$30,$00,$00,$00,$00,$00   ; '
+    .db $0C,$18,$30,$30,$30,$18,$0C,$00   ; (
+    .db $30,$18,$0C,$0C,$0C,$18,$30,$00   ; )
+    .db $00,$66,$3C,$FF,$3C,$66,$00,$00   ; *
+    .db $00,$18,$18,$7E,$18,$18,$00,$00   ; +
+    .db $00,$00,$00,$00,$00,$18,$18,$30   ; ,
+    .db $00,$00,$00,$7E,$00,$00,$00,$00   ; -
+    .db $00,$00,$00,$00,$00,$18,$18,$00   ; .
+    .db $02,$06,$0C,$18,$30,$60,$40,$00   ; /
     .db $3C,$66,$6E,$7E,$76,$66,$3C,$00   ; 0
     .db $18,$38,$18,$18,$18,$18,$7E,$00   ; 1
     .db $3C,$66,$06,$0C,$18,$30,$7E,$00   ; 2
@@ -542,6 +524,13 @@ tm_font:
     .db $7E,$06,$0C,$18,$30,$30,$30,$00   ; 7
     .db $3C,$66,$66,$3C,$66,$66,$3C,$00   ; 8
     .db $3C,$66,$66,$3E,$06,$0C,$38,$00   ; 9
+    .db $00,$18,$18,$00,$18,$18,$00,$00   ; :
+    .db $00,$18,$18,$00,$18,$18,$30,$00   ; ;
+    .db $06,$0C,$18,$30,$18,$0C,$06,$00   ; <
+    .db $00,$00,$7E,$00,$7E,$00,$00,$00   ; =
+    .db $60,$30,$18,$0C,$18,$30,$60,$00   ; >
+    .db $3C,$66,$06,$0C,$18,$00,$18,$00   ; ?
+    .db $3C,$66,$6E,$6E,$60,$62,$3C,$00   ; @
     .db $3C,$66,$66,$7E,$66,$66,$66,$00   ; A
     .db $7C,$66,$66,$7C,$66,$66,$7C,$00   ; B
     .db $3C,$66,$60,$60,$60,$66,$3C,$00   ; C
@@ -568,10 +557,41 @@ tm_font:
     .db $66,$66,$3C,$18,$3C,$66,$66,$00   ; X
     .db $66,$66,$3C,$18,$18,$18,$18,$00   ; Y
     .db $7E,$06,$0C,$18,$30,$60,$7E,$00   ; Z
-    .db $40,$70,$7C,$7F,$7C,$70,$40,$00   ; > (an arrow)
-    .db $00,$00,$00,$7E,$00,$00,$00,$00   ; -
-    .db $00,$00,$00,$00,$00,$18,$18,$00   ; .
-    .db $00,$18,$18,$00,$18,$18,$00,$00   ; :
-    .db $02,$06,$0C,$18,$30,$60,$40,$00   ; /
+    .db $3C,$30,$30,$30,$30,$30,$3C,$00   ; [
+    .db $40,$60,$30,$18,$0C,$06,$02,$00   ; backslash
+    .db $3C,$0C,$0C,$0C,$0C,$0C,$3C,$00   ; ]
+    .db $18,$3C,$66,$00,$00,$00,$00,$00   ; ^
+    .db $00,$00,$00,$00,$00,$00,$00,$FF   ; _
+    .db $30,$18,$08,$00,$00,$00,$00,$00   ; `
+    .db $00,$00,$3C,$06,$3E,$66,$3E,$00   ; a
+    .db $60,$60,$7C,$66,$66,$66,$7C,$00   ; b
+    .db $00,$00,$3C,$60,$60,$60,$3C,$00   ; c
+    .db $06,$06,$3E,$66,$66,$66,$3E,$00   ; d
+    .db $00,$00,$3C,$66,$7E,$60,$3C,$00   ; e
+    .db $1C,$30,$7C,$30,$30,$30,$30,$00   ; f
+    .db $00,$00,$3E,$66,$66,$3E,$06,$3C   ; g
+    .db $60,$60,$7C,$66,$66,$66,$66,$00   ; h
+    .db $18,$00,$38,$18,$18,$18,$3C,$00   ; i
+    .db $06,$00,$0E,$06,$06,$06,$66,$3C   ; j
+    .db $60,$60,$66,$6C,$78,$6C,$66,$00   ; k
+    .db $38,$18,$18,$18,$18,$18,$3C,$00   ; l
+    .db $00,$00,$66,$7F,$6B,$6B,$63,$00   ; m
+    .db $00,$00,$7C,$66,$66,$66,$66,$00   ; n
+    .db $00,$00,$3C,$66,$66,$66,$3C,$00   ; o
+    .db $00,$00,$7C,$66,$66,$7C,$60,$60   ; p
+    .db $00,$00,$3E,$66,$66,$3E,$06,$06   ; q
+    .db $00,$00,$6C,$76,$60,$60,$60,$00   ; r
+    .db $00,$00,$3E,$60,$3C,$06,$7C,$00   ; s
+    .db $30,$30,$7C,$30,$30,$30,$1C,$00   ; t
+    .db $00,$00,$66,$66,$66,$66,$3E,$00   ; u
+    .db $00,$00,$66,$66,$66,$3C,$18,$00   ; v
+    .db $00,$00,$63,$6B,$6B,$7F,$36,$00   ; w
+    .db $00,$00,$66,$3C,$18,$3C,$66,$00   ; x
+    .db $00,$00,$66,$66,$66,$3E,$06,$3C   ; y
+    .db $00,$00,$7E,$0C,$18,$30,$7E,$00   ; z
+    .db $0E,$18,$18,$70,$18,$18,$0E,$00   ; {
+    .db $18,$18,$18,$18,$18,$18,$18,$00   ; |
+    .db $70,$18,$18,$0E,$18,$18,$70,$00   ; }
+    .db $00,$00,$32,$6C,$4C,$00,$00,$00   ; ~
 
 .ENDS

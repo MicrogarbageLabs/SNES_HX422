@@ -91,13 +91,13 @@ u16 master_low, stereo_on, tone_on, peak;
 u32 tone_step;
 
 static void blanked_print(u16 x, u16 y, const char *t) {
-    REG_INIDISP = 0x8F; tm_print(x, y, t); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_print(x, y, t); REG_INIDISP = 0x0F;
 }
 static void blanked_hex8(u16 x, u16 y, u16 v) {
-    REG_INIDISP = 0x8F; tm_hex8(x, y, v); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_hex8(x, y, v); REG_INIDISP = 0x0F;
 }
 static void blanked_hex16(u16 x, u16 y, u16 v) {
-    REG_INIDISP = 0x8F; tm_hex16(x, y, v); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_hex16(x, y, v); REG_INIDISP = 0x0F;
 }
 
 static void vw(u16 v, u16 w, u32 val) {
@@ -147,31 +147,31 @@ int main(void) {
 
     blk = (volatile u8 *)0x002B00UL;
 
-    tm_setup();
-    tm_print(1, 1, "G2 BUILD");
-    tm_print(10, 1, HX_BUILD);
+    hx_text_init();
+    hx_text_print(1, 1, "G2 BUILD");
+    hx_text_print(10, 1, HX_BUILD);
     if (!hx_sig_ok || hx_core_rev < 22) {
-        tm_print(1, 3, "NEEDS LEAN CORE 0 22 STOPPED");
-        tm_print(1, 4, "CORE REV");
-        tm_dec2(10, 4, hx_core_rev);
-        tm_screen_on();
+        hx_text_print(1, 3, "NEEDS LEAN CORE 0 22 STOPPED");
+        hx_text_print(1, 4, "CORE REV");
+        hx_text_dec2(10, 4, hx_core_rev);
+        hx_text_screen_on();
         for (;;) ;
     }
-    tm_print(1, 3, "CORE REV");
-    tm_dec2(10, 3, hx_core_rev);
-    tm_print(1, 5, "LOAD G2SFX");
-    tm_print(1, 7,  "A PLUCK  B BLIP  X NOISE");
-    tm_print(1, 8,  "Y STEREO L R HOLD BEND");
-    tm_print(1, 9,  "SELECT TEN  START VOLUME");
-    tm_print(1, 11, "PASS CLK");
-    tm_print(1, 12, "PEAK CLK");
-    tm_print(1, 13, "OVERRUNS");
-    tm_print(1, 14, "ACTIVE");
-    tm_print(1, 15, "PASSES");
-    tm_print(1, 16, "SD FIFO");
-    tm_print(1, 17, "V0 POS");
-    tm_print(1, 18, "BEND");
-    tm_screen_on();
+    hx_text_print(1, 3, "CORE REV");
+    hx_text_dec2(10, 3, hx_core_rev);
+    hx_text_print(1, 5, "LOAD G2SFX");
+    hx_text_print(1, 7,  "A PLUCK  B BLIP  X NOISE");
+    hx_text_print(1, 8,  "Y STEREO L R HOLD BEND");
+    hx_text_print(1, 9,  "SELECT TEN  START VOLUME");
+    hx_text_print(1, 11, "PASS CLK");
+    hx_text_print(1, 12, "PEAK CLK");
+    hx_text_print(1, 13, "OVERRUNS");
+    hx_text_print(1, 14, "ACTIVE");
+    hx_text_print(1, 15, "PASSES");
+    hx_text_print(1, 16, "SD FIFO");
+    hx_text_print(1, 17, "V0 POS");
+    hx_text_print(1, 18, "BEND");
+    hx_text_screen_on();
 
     hx_apu_init();                      /* or the console mutes cart audio */
     SR2_LEN = 5;                        /* G0: clean at 4, run at 5 */

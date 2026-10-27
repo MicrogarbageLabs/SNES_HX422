@@ -253,27 +253,27 @@ static void sums_check(void) {
 }
 
 static void data_line(void) {
-    tm_print(1, 12, use_b ? "SET B" : "SET A");
-    tm_print(7, 12, "COPY");
-    if (b_done) { tm_dec2(12, 12, b_frames > 99 ? 99 : b_frames); tm_print(15, 12, "FR"); }
-    else tm_print(12, 12, "...  ");
-    tm_print(18, 12, "COLLIDE");
-    tm_print(26, 12, collide ? "ON " : "OFF");
+    hx_text_print(1, 12, use_b ? "SET B" : "SET A");
+    hx_text_print(7, 12, "COPY");
+    if (b_done) { hx_text_dec2(12, 12, b_frames > 99 ? 99 : b_frames); hx_text_print(15, 12, "FR"); }
+    else hx_text_print(12, 12, "...  ");
+    hx_text_print(18, 12, "COLLIDE");
+    hx_text_print(26, 12, collide ? "ON " : "OFF");
     if (b_done) {
-        tm_print(1, 13, sums_ok ? "SUMS OK  " : "SUMS BAD ");
-        tm_hex16(10, 13, sa1); tm_hex16(15, 13, sa2);
-        tm_hex16(20, 13, sb1); tm_hex16(25, 13, sb2);
+        hx_text_print(1, 13, sums_ok ? "SUMS OK  " : "SUMS BAD ");
+        hx_text_hex16(10, 13, sa1); hx_text_hex16(15, 13, sa2);
+        hx_text_hex16(20, 13, sb1); hx_text_hex16(25, 13, sb2);
     }
 }
 
 static void shape_name(void) {
     switch (ps) {
-    case 0: tm_print(7, 5, "ORB "); break;
-    case 1: tm_print(7, 5, "DOT "); break;
-    case 2: tm_print(7, 5, "RING"); break;
-    case 3: tm_print(7, 5, "BAR "); break;
-    case 4: tm_print(7, 5, "BOX "); break;
-    default: tm_print(7, 5, "PLUS"); break;
+    case 0: hx_text_print(7, 5, "ORB "); break;
+    case 1: hx_text_print(7, 5, "DOT "); break;
+    case 2: hx_text_print(7, 5, "RING"); break;
+    case 3: hx_text_print(7, 5, "BAR "); break;
+    case 4: hx_text_print(7, 5, "BOX "); break;
+    default: hx_text_print(7, 5, "PLUS"); break;
     }
 }
 
@@ -291,7 +291,7 @@ static void show_path(u16 row) {
             pbuf[q] = c;
         }
         pbuf[q] = 0;
-        tm_print(1, row++, pbuf);
+        hx_text_print(1, row++, pbuf);
     }
 }
 
@@ -302,15 +302,15 @@ static void halt(void) {
 int main(void) {
     u16 st, n;
 
-    tm_setup();
-    if (hx_sig_ok) tm_shadow_on();
-    tm_print(1, 1, "A3 COLLIDE");
-    tm_print(22, 1, HX_BUILD);
+    hx_text_init();
+    if (hx_sig_ok) hx_text_shadow_on();
+    hx_text_print(1, 1, "A3 COLLIDE");
+    hx_text_print(22, 1, HX_BUILD);
 
     if (!hx_sig_ok || hx_core_rev < 39) {
-        tm_screen_on();
-        tm_print(1, 3, "NEEDS CORE REV 0.39+   REV");
-        tm_hex8(28, 3, hx_core_rev);
+        hx_text_screen_on();
+        hx_text_print(1, 3, "NEEDS CORE REV 0.39+   REV");
+        hx_text_hex8(28, 3, hx_core_rev);
         halt();
     }
     /* the loads first, right after boot (a load late in boot has failed,
@@ -322,10 +322,10 @@ int main(void) {
     if (!st) st = hx_asset_load("a3frames.bin", A3_PSRAM, A3_LEN);
     frame_at = set_a;
     if (st) {
-        tm_screen_on();
-        tm_print(1, 3, "A3FRAMES.BIN LOAD FAILED ST");
-        tm_hex8(29, 3, st);
-        tm_print(1, 5, "PATH TRIED");
+        hx_text_screen_on();
+        hx_text_print(1, 3, "A3FRAMES.BIN LOAD FAILED ST");
+        hx_text_hex8(29, 3, st);
+        hx_text_print(1, 5, "PATH TRIED");
         show_path(6);
         halt();
     }
@@ -336,16 +336,16 @@ int main(void) {
     /* the PSRAM copy must be the file: shape 0's pixel frame starts right
        after the 28-byte header, and is a 16x16 with stride 2 */
     if (poff[0] != 28 || A3F[28] != 16 || A3F[29] != 16 || A3F[30] != 2) {
-        tm_screen_on();
-        tm_print(1, 3, "PSRAM COPY OF A3FRAMES BAD");
-        for (k = 0; k < 8; k++) tm_hex8(1 + k * 3, 5, A3F[k]);
-        for (k = 0; k < 8; k++) tm_hex8(1 + k * 3, 6, A3F[28 + k]);
-        tm_print(1, 8, "WANT 1C 00 44 00 54 00 7C 00");
-        tm_print(1, 9, "     10 10 02 F8 F0 F8 F0 00");
+        hx_text_screen_on();
+        hx_text_print(1, 3, "PSRAM COPY OF A3FRAMES BAD");
+        for (k = 0; k < 8; k++) hx_text_hex8(1 + k * 3, 5, A3F[k]);
+        for (k = 0; k < 8; k++) hx_text_hex8(1 + k * 3, 6, A3F[28 + k]);
+        hx_text_print(1, 8, "WANT 1C 00 44 00 54 00 7C 00");
+        hx_text_print(1, 9, "     10 10 02 F8 F0 F8 F0 00");
         halt();
     }
     sprites_setup();
-    tm_screen_on();
+    hx_text_screen_on();
     REG_TM = 0x11;                                      /* BG1 and sprites */
 
     hx_ae_init(OBSEL_VAL, 0);
@@ -354,20 +354,20 @@ int main(void) {
     HX_AE_CMD = HX_AE_GO;
     for (n = 0; n < 30 && !(HX_AE_STATUS & HX_AE_OAM_READY); n++) hx_wait_vblank();
     if (!(HX_AE_STATUS & HX_AE_OAM_READY)) {
-        tm_print(1, 3, "ENGINE NEVER READY  STATUS");
-        tm_hex8(28, 3, HX_AE_STATUS);
+        hx_text_print(1, 3, "ENGINE NEVER READY  STATUS");
+        hx_text_hex8(28, 3, HX_AE_STATUS);
         halt();
     }
     hx_ae_oam(1);
 
-    tm_print(1, 3, "CONTACTS     STAT    RES");
-    tm_print(1, 4, "PLAYER X      Y      TOUCH");
-    tm_print(1, 5, "SHAPE      COARSE    HID");
-    tm_print(1, 6, "CONTACT  A  B   X    Y");
-    tm_print(1, 23, "DPAD MOVE  A FAST  LR SHAPE");
-    tm_print(1, 24, "SELECT COARSE  X HIDE  B NO MASK");
-    tm_print(1, 25, "START MASK SET  Y COLLIDE");
-    tm_print(1, 26, "RED HIT  CROSS CONTACT");
+    hx_text_print(1, 3, "CONTACTS     STAT    RES");
+    hx_text_print(1, 4, "PLAYER X      Y      TOUCH");
+    hx_text_print(1, 5, "SHAPE      COARSE    HID");
+    hx_text_print(1, 6, "CONTACT  A  B   X    Y");
+    hx_text_print(1, 23, "DPAD MOVE  A FAST  LR SHAPE");
+    hx_text_print(1, 24, "SELECT COARSE  X HIDE  B NO MASK");
+    hx_text_print(1, 25, "START MASK SET  Y COLLIDE");
+    hx_text_print(1, 26, "RED HIT  CROSS CONTACT");
 
     /* set B: the PSRAM copy into the data region by the mover, a few
        frames' worth at 256 bytes a frame */
@@ -413,25 +413,25 @@ int main(void) {
         table_write();
         hx_frame_end();                                 /* the frame's logic is done: GO */
         data_line();
-        if (fb & HX_FB_STUCK) tm_print(1, 14, "MOVER STUCK");
+        if (fb & HX_FB_STUCK) hx_text_print(1, 14, "MOVER STUCK");
 
-        tm_dec2(10, 3, ncont > 99 ? 99 : ncont);
-        tm_hex8(19, 3, stat);
-        tm_hex16(26, 3, rframe);
-        tm_hex16(10, 4, px);
-        tm_hex16(17, 4, py);
-        tm_hex8(28, 4, touched[0]);
+        hx_text_dec2(10, 3, ncont > 99 ? 99 : ncont);
+        hx_text_hex8(19, 3, stat);
+        hx_text_hex16(26, 3, rframe);
+        hx_text_hex16(10, 4, px);
+        hx_text_hex16(17, 4, py);
+        hx_text_hex8(28, 4, touched[0]);
         shape_name();
-        tm_print(19, 5, coarse ? "ON " : "OFF");
-        tm_print(26, 5, hidden ? "ON " : "OFF");
+        hx_text_print(19, 5, coarse ? "ON " : "OFF");
+        hx_text_print(26, 5, hidden ? "ON " : "OFF");
         for (k = 0; k < N_CUR; k++) {
             if (k < ncont) {
-                tm_hex8(10, 7 + k, ca[k]);
-                tm_hex8(13, 7 + k, cb[k]);
-                tm_hex16(16, 7 + k, cx[k]);
-                tm_hex16(21, 7 + k, cy[k]);
+                hx_text_hex8(10, 7 + k, ca[k]);
+                hx_text_hex8(13, 7 + k, cb[k]);
+                hx_text_hex16(16, 7 + k, cx[k]);
+                hx_text_hex16(21, 7 + k, cy[k]);
             } else {
-                tm_print(10, 7 + k, "                ");
+                hx_text_print(10, 7 + k, "                ");
             }
         }
     }

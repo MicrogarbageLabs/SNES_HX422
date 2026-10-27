@@ -105,22 +105,22 @@ static void line_frame(void) {
 int main(void) {
     u16 st, nw;
 
-    tm_setup();
-    if (hx_sig_ok) tm_shadow_on();
-    tm_print(1, 1, "GAME SKELETON");
-    tm_print(16, 1, HX_BUILD);
-    tm_screen_on();
+    hx_text_init();
+    if (hx_sig_ok) hx_text_shadow_on();
+    hx_text_print(1, 1, "GAME SKELETON");
+    hx_text_print(16, 1, HX_BUILD);
+    hx_text_screen_on();
 
     st = boot();
     if (!st) st = scene_enter(0);
-    tm_print(1, 3, st ? "START FAILED  ST" : "RUNNING       ST");
-    tm_hex8(18, 3, st);
+    hx_text_print(1, 3, st ? "START FAILED  ST" : "RUNNING       ST");
+    hx_text_hex8(18, 3, st);
 
-    tm_print(1, 5, "SCENE");
-    tm_print(1, 6, "LINE");
-    tm_print(1, 7, "MUSIC UND      VOICE UND");
-    tm_print(1, 14, "A NEXT LINE  B SOUND");
-    tm_print(1, 15, "SELECT NEXT SCENE");
+    hx_text_print(1, 5, "SCENE");
+    hx_text_print(1, 6, "LINE");
+    hx_text_print(1, 7, "MUSIC UND      VOICE UND");
+    hx_text_print(1, 14, "A NEXT LINE  B SOUND");
+    hx_text_print(1, 15, "SELECT NEXT SCENE");
 
     for (;;) {
         hx_wait_vblank();
@@ -133,18 +133,18 @@ int main(void) {
             hx_sfx_play(&sfx_confirm, 200, 0);
             scene ^= 1;
             st = scene_enter(scene);
-            tm_hex8(18, 3, st);
+            hx_text_hex8(18, 3, st);
         }
 
         /* the audio's once-a-frame work */
         line_frame();
 
         /* drawing */
-        tm_dec2(12, 5, scene);
-        if (line_out) tm_dec2(12, 6, (line_n + LINES - 1) % LINES);
-        else tm_print(12, 6, "  ");
-        tm_hex8(11, 7, hx_music_underruns());
-        tm_hex8(26, 7, hx_line_underruns());
+        hx_text_dec2(12, 5, scene);
+        if (line_out) hx_text_dec2(12, 6, (line_n + LINES - 1) % LINES);
+        else hx_text_print(12, 6, "  ");
+        hx_text_hex8(11, 7, hx_music_underruns());
+        hx_text_hex8(26, 7, hx_line_underruns());
     }
     return 0;
 }

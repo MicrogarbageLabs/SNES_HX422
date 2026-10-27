@@ -72,13 +72,13 @@ static const u16 offs[15] = { 0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512,
                               1024, 2048, 4096, 8191 };
 
 static void blanked_print(u16 x, u16 y, const char *t) {
-    REG_INIDISP = 0x8F; tm_print(x, y, t); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_print(x, y, t); REG_INIDISP = 0x0F;
 }
 static void blanked_hex8(u16 x, u16 y, u16 v) {
-    REG_INIDISP = 0x8F; tm_hex8(x, y, v); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_hex8(x, y, v); REG_INIDISP = 0x0F;
 }
 static void blanked_hex16(u16 x, u16 y, u16 v) {
-    REG_INIDISP = 0x8F; tm_hex16(x, y, v); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_hex16(x, y, v); REG_INIDISP = 0x0F;
 }
 
 /* T4's printer: eight decimal digits by subtraction, no 32-bit divide */
@@ -94,7 +94,7 @@ static void print_dec(u16 x, u16 y, u32 v) {
         buf[i] = '0' + d;
     }
     buf[8] = 0;
-    REG_INIDISP = 0x8F; tm_print(x, y, buf); REG_INIDISP = 0x0F;
+    REG_INIDISP = 0x8F; hx_text_print(x, y, buf); REG_INIDISP = 0x0F;
 }
 
 static void backdrop(u16 c) {
@@ -179,32 +179,32 @@ int main(void) {
     blk   = (volatile u8 *)0x002B00UL;
     psram = (volatile u8 *)0xD00000UL;
 
-    tm_setup();
-    tm_print(1, 1, "G1 BUILD");
-    tm_print(10, 1, HX_BUILD);
+    hx_text_init();
+    hx_text_print(1, 1, "G1 BUILD");
+    hx_text_print(10, 1, HX_BUILD);
     if (!hx_sig_ok || hx_core_rev < 21 || hx_core_rev > 26) {
-        tm_print(1, 3, "NEEDS CORE 0 21-0 26 WINDOW");
-        tm_print(1, 4, "CORE REV");
-        tm_dec2(10, 4, hx_core_rev);
-        tm_screen_on();
+        hx_text_print(1, 3, "NEEDS CORE 0 21-0 26 WINDOW");
+        hx_text_print(1, 4, "CORE REV");
+        hx_text_dec2(10, 4, hx_core_rev);
+        hx_text_screen_on();
         for (;;) ;
     }
-    tm_print(1, 3, "CORE REV");
-    tm_dec2(10, 3, hx_core_rev);
-    tm_print(1, 4,  "PING");
-    tm_print(1, 5,  "WHOLE FILE");
-    tm_print(1, 6,  "SD BYTES");
-    tm_print(1, 7,  "TIME US");
-    tm_print(1, 8,  "KB S");
-    tm_print(1, 9,  "PSRAM DURING");
-    tm_print(1, 10, "VERIFY DENSE");
-    tm_print(1, 11, "VERIFY SPARSE");
-    tm_print(1, 12, "UNALIGNED");
-    tm_print(1, 13, "GUARDS");
-    tm_print(1, 14, "RANGE");
-    tm_print(1, 15, "MISSING FILE");
-    tm_print(1, 16, "PSRAM AFTER");
-    tm_screen_on();
+    hx_text_print(1, 3, "CORE REV");
+    hx_text_dec2(10, 3, hx_core_rev);
+    hx_text_print(1, 4,  "PING");
+    hx_text_print(1, 5,  "WHOLE FILE");
+    hx_text_print(1, 6,  "SD BYTES");
+    hx_text_print(1, 7,  "TIME US");
+    hx_text_print(1, 8,  "KB S");
+    hx_text_print(1, 9,  "PSRAM DURING");
+    hx_text_print(1, 10, "VERIFY DENSE");
+    hx_text_print(1, 11, "VERIFY SPARSE");
+    hx_text_print(1, 12, "UNALIGNED");
+    hx_text_print(1, 13, "GUARDS");
+    hx_text_print(1, 14, "RANGE");
+    hx_text_print(1, 15, "MISSING FILE");
+    hx_text_print(1, 16, "PSRAM AFTER");
+    hx_text_screen_on();
     backdrop(0x5000);                     /* blue: running */
 
     /* ---- the PSRAM pattern the CPU checks while the card is read ---- */

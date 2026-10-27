@@ -67,22 +67,22 @@ static void fill(u8 *p, u16 len, u8 v) {
 /* One line per step: label, the status, and OK or NO against the status
  * the step should give. */
 static void step(u16 row, const char *label, u16 st, u16 want) {
-    tm_print(1, row, label);
-    tm_print(15, row, "ST");
-    tm_hex8(18, row, (u8)st);
+    hx_text_print(1, row, label);
+    hx_text_print(15, row, "ST");
+    hx_text_hex8(18, row, (u8)st);
     if (st == want) {
-        tm_print(21, row, "OK");
+        hx_text_print(21, row, "OK");
     } else {
-        tm_print(21, row, "NO");
+        hx_text_print(21, row, "NO");
         fails++;
     }
 }
 
 /* a value shown after the step, and counted as a failure if it's wrong */
 static void value(u16 row, u16 v, u16 good) {
-    tm_hex16(24, row, v);
+    hx_text_hex16(24, row, v);
     if (!good) {
-        tm_print(29, row, "X");
+        hx_text_print(29, row, "X");
         fails++;
     }
 }
@@ -95,15 +95,15 @@ int main(void) {
     u8 *part = BANK_PTR(0xD2);      /* PSRAM 0x120000: the partial read */
     u8 *pat  = BANK_PTR(0xD3);      /* PSRAM 0x130000: the patch bytes */
 
-    tm_setup();
-    tm_print(1, 1, "HX422 T3 FILES");
+    hx_text_init();
+    hx_text_print(1, 1, "HX422 T3 FILES");
     if (!hx_sig_ok) {
-        tm_print(1, 3, "NOT THE HX422 CORE STOPPED");
-        tm_screen_on();
+        hx_text_print(1, 3, "NOT THE HX422 CORE STOPPED");
+        hx_text_screen_on();
         for (;;) wait_frame();
     }
-    tm_print(1, 26, "PLEASE WAIT");
-    tm_screen_on();
+    hx_text_print(1, 26, "PLEASE WAIT");
+    hx_text_screen_on();
 
     /* Stale PSRAM from an earlier run must not pass for a good read. */
     fill(in, T3_LEN, 0xEE);
@@ -168,18 +168,18 @@ int main(void) {
     st = hx_read(1, 0UL, 0x120000UL, 16UL);
     step(19, "CLOSED SLOT", st, 0x04);
 
-    tm_print(1, 26, "           ");
+    hx_text_print(1, 26, "           ");
     if (fails) {
-        tm_print(1, 21, "T3 FAIL");
-        tm_hex16(9, 21, fails);
+        hx_text_print(1, 21, "T3 FAIL");
+        hx_text_hex16(9, 21, fails);
     } else {
-        tm_print(1, 21, "T3 PASS");
+        hx_text_print(1, 21, "T3 PASS");
     }
 
     for (;;) {
         wait_frame();
         frame_count++;
-        tm_hex16(25, 1, frame_count);
+        hx_text_hex16(25, 1, frame_count);
     }
     return 0;
 }

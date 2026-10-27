@@ -199,19 +199,19 @@ static void wait_unit(void) {
 }
 
 int main(void) {
-    tm_setup();
-    tm_print(1, 1, "M71 MODE 7 FLOOR");
-    tm_print(22, 1, HX_BUILD);
+    hx_text_init();
+    hx_text_print(1, 1, "M71 MODE 7 FLOOR");
+    hx_text_print(22, 1, HX_BUILD);
     if (!hx_sig_ok || hx_core_rev < 48) {
-        tm_screen_on();
-        tm_print(1, 3, "NEEDS CORE REV 0.48+   REV");
-        tm_hex8(28, 3, hx_core_rev);
+        hx_text_screen_on();
+        hx_text_print(1, 3, "NEEDS CORE REV 0.48+   REV");
+        hx_text_hex8(28, 3, hx_core_rev);
         halt();
     }
     if (HX_M7_STATUS & HX_M7_ABSENT) {
-        tm_screen_on();
-        tm_print(1, 3, "CORE BUILT WITHOUT MODE 7");
-        tm_print(1, 4, "BUILD-FPGA -M7 ADDS IT");
+        hx_text_screen_on();
+        hx_text_print(1, 3, "CORE BUILT WITHOUT MODE 7");
+        hx_text_print(1, 4, "BUILD-FPGA -M7 ADDS IT");
         halt();
     }
 
