@@ -41,6 +41,10 @@ int main(void) {
     u8 want;
 
     hx_text_init();
+    /* prints go through the vblank (shadow text): printed straight to VRAM
+     * with the screen on, whichever lines fell outside vblank were lost, so
+     * what showed depended on the code's timing */
+    if (hx_sig_ok) hx_text_shadow_on();
     hx_text_print(1, 1, "HX422 T2 RELEASE");
 
     hx_text_print(1, 3, "SIG");
