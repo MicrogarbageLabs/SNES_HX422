@@ -49,7 +49,8 @@ param(
     [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort", "a2_flicker", "a3_collide", "m71_floor", "m1_mul", "mv1_mover", "ps1_alloc", "sf1_handles", "fx1_effects", "vc1_live", "fs1_stream", "fs2_engine", "fmv_demo", "fmv_game")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib",
-    [string] $Tcc
+    [string] $Tcc,
+    [switch] $NoHwMul
 )
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -119,6 +120,10 @@ try {
         [Text.Encoding]::ASCII)
     Step "build stamp $stamp"
     Step "compiler $tcc"
+    # The fork multiplies on the cart's multiplier (-mhx422) unless -NoHwMul;
+    # PVSnesLib's compiler doesn't know the option.
+    $mulflag = @()
+    if (-not $NoHwMul -and $tcc -notlike "*pvsneslib*") { $mulflag = @("-mhx422"); Step "multiplies: the HX-422 multiplier (-mhx422)" }
     Step "optimizer $opt"
 
     # ---- C sources: tcc -> 816-opt -> constify -> wla ----
@@ -140,7 +145,7 @@ try {
         $asm = "$obj\$name.asm"
         $o   = "$obj\$name.obj"
         Step "compiling $c"
-        Invoke-Tool $tcc @("-Wall", "-I", $rt, "-I", $lib, "-I", $pvinc, "-c", $c, "-H", "-F", "-o", $ps) "816-tcc"
+        Invoke-Tool $tcc (@("-Wall") + $mulflag + @("-I", $rt, "-I", $lib, "-I", $pvinc, "-c", $c, "-H", "-F", "-o", $ps)) "816-tcc"
         if ($opt -eq $optFork) { Invoke-Tool $opt @("-q", "-i", $ps, "-o", $asp) "816-opt" }
         else { Invoke-ToolToFile $opt @($ps) "816-opt" $asp }
         Invoke-Tool $ctf @($c, $asp, $asm) "constify"

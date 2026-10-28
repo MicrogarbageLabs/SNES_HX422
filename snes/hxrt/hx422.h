@@ -176,6 +176,9 @@ void hx_ae_oam(u16 on);                /* 1: vblanks upload the engine's OAM; 0:
  *
  *  One user at a time: a vblank handler that multiplies between a game's
  *  write and its read changes the result, so the handler mustn't use it.
+ *  The builds compile C with -mhx422 (816-tcc fork), so C's own `a * b`
+ *  uses it too: a vblank callback written in C mustn't multiply (or build
+ *  with -NoHwMul).
  */
 #define HX_MUL_A      (*(volatile u16 *)0x003C30)
 #define HX_MUL_B      (*(volatile u16 *)0x003C32)

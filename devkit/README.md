@@ -59,10 +59,15 @@ Unused code is dropped at link time, so `minimal` comes out at about 4 KB.
 
 - **The ROM is 128 KB** (`memmap.asm`'s `.ROMBANKS 2`). Data belongs on the card anyway: sounds,
   music, graphics and FMV are files the game loads.
-- **816-tcc is slow at some things**: locals are slower than globals; `array[i]` costs about 20 µs;
-  32-bit multiplies and shifts by more than 4 become library calls or loops. Keep the frame loop on
-  plain variables, and leave the heavy lifting to the FPGA's units (multiplier, mixer, actor
-  engine, mode 7) and their macros.
+- **816-tcc is slow at some things**: locals are slower than globals (they live on the stack);
+  divides, 32-bit shifts and shifts by more than 4 become library calls or loops. Keep the frame
+  loop on plain variables, and leave the heavy lifting to the FPGA's units (mixer, actor engine,
+  mode 7) and their macros. With the fork, a global array indexed by a variable is
+  `ldx` + `lda arr,x`, and a multiply runs on the cart's multiplier:
+- **`-mhx422`**: the builds compile with it (the fork only): C's `a * b`, and the 16×16→32 step of
+  32-bit multiplies, use the HX-422 multiplier at `$3C30` (about 30 cycles, where `tcc__mul` took
+  about 125); `__HX422_MUL__` is defined. There is one multiplier, so a vblank callback written in C
+  mustn't multiply, or build with `-NoHwMul`.
 - **Inline asm is raw text only**: the fork's `__asmraw__("...")` pastes lines into the output but
   can't name C variables. For more, put assembly in a `.asm` file in the project. The ABI is in the
   runtime's comments (arguments on the stack, after `php` at `5,s`; results in `tcc__r0`).

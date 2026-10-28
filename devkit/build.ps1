@@ -41,7 +41,8 @@ param(
     [Parameter(Mandatory = $true, Position = 0)] [string] $Project,
     [string] $Name,
     [string] $Pvsneslib,
-    [string] $Tcc
+    [string] $Tcc,
+    [switch] $NoHwMul
 )
 $ErrorActionPreference = "Stop"
 $devkit = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -141,6 +142,10 @@ try {
         [Text.Encoding]::ASCII)
     Step "$Name, build stamp $stamp"
     Step "compiler $tcc"
+    # The fork multiplies on the cart's multiplier (-mhx422) unless -NoHwMul;
+    # PVSnesLib's compiler doesn't know the option.
+    $mulflag = @()
+    if (-not $NoHwMul -and $tcc -notlike "*pvsneslib*") { $mulflag = @("-mhx422"); Step "multiplies: the HX-422 multiplier (-mhx422)" }
     Step "optimizer $opt"
 
     # ---- C: tcc -> 816-opt -> constify -> wla ----
@@ -157,7 +162,7 @@ try {
     foreach ($f in $cfiles) {
         $n = $f.name
         Step "compiling $($f.c)"
-        Invoke-Tool $tcc @("-Wall", "-I", $obj, "-I", $src, "-I", $rt, "-I", $lib, "-I", $pvinc, "-c", $f.c, "-H", "-F", "-o", "$obj\$n.ps") "816-tcc ($($f.c))"
+        Invoke-Tool $tcc (@("-Wall") + $mulflag + @("-I", $obj, "-I", $src, "-I", $rt, "-I", $lib, "-I", $pvinc, "-c", $f.c, "-H", "-F", "-o", "$obj\$n.ps")) "816-tcc ($($f.c))"
         if ($optFork -and $opt -eq $optFork) { Invoke-Tool $opt @("-q", "-i", "$obj\$n.ps", "-o", "$obj\$n.asp") "816-opt ($($f.c))" }
         else { Invoke-ToolToFile $opt @("$obj\$n.ps") "816-opt ($($f.c))" "$obj\$n.asp" }
         Invoke-Tool $ctf @($f.c, "$obj\$n.asp", "$obj\$n.asm") "constify ($($f.c))"
