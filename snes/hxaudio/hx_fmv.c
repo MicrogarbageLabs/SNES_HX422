@@ -61,12 +61,13 @@ static void dma7(u8 mode, u8 breg, u32 src, u16 len) {
 static void ppu_setup(u16 maps, u16 bg) {
     u16 i;
     u32 zsrc, msrc;
-    /* the clears read one zero byte: in bank-0 low RAM, since 816-tcc's (u32)&
-     * sign-extends the address instead of taking the bank (a .bss byte came
-     * out as $00:2xxx, open bus: the clear filled VRAM with noise) */
+    /* the clears read one zero byte, in bank-0 low RAM: PVSnesLib's 816-tcc
+     * builds (u32)& by sign-extending the address instead of taking the bank
+     * (a .bss byte came out as $00:2xxx, open bus: the clear filled VRAM with
+     * noise). Our fork takes the bank; the byte stays put for either. */
     hx_fv2_zero = 0;
     zsrc = (u32)&hx_fv2_zero;
-    /* 816-tcc drops the bank of HX_FMV_HDR + maps in one expression */
+    /* PVSnesLib's 816-tcc drops the bank of HX_FMV_HDR + maps in one expression */
     msrc = HX_FMV_HDR;
     msrc += maps;
 

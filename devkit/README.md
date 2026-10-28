@@ -74,17 +74,19 @@ Unused code is dropped at link time, so `minimal` comes out at about 4 KB.
 
 The build uses our 816-tcc fork when it's there (`build.ps1` prints which compiler ran). The fork
 types constants the C99 way for those sizes, so `0x410000UL` is a 32-bit `unsigned long long`.
-PVSnesLib's own 816-tcc doesn't: there, anything up to `$7FFFFFFF` is a 16-bit `int`, so a `?:`
-between two such constants, or one plus a 16-bit variable, loses the bank. With it, use if/else
-and `p = 0x410000UL; p += off;`.
+The fork also keeps the bank in static pointer initialisers and in `(u32)` casts of pointers.
+PVSnesLib's own 816-tcc does none of this. With it:
+- anything up to `$7FFFFFFF` is a 16-bit `int`, so a `?:` between two such constants, or one plus
+  a 16-bit variable, loses the bank: use if/else and `p = 0x410000UL; p += off;`;
+- `static u8 *p = (u8 *)0xC80000UL;` keeps the low 16 bits only: assign it inside a function;
+- `(u32)&var` sign-extends the address instead of taking the bank, so anything at `$2000` and up
+  lands in bank `$00`.
 
 | Don't | Do | Why |
 |---|---|---|
 | `x & ~3UL` | `x & ~3ULL`, or `x & 0xFFFFFFFCUL` | `UL` is 16 bits here (`long` is), so `~3UL` is `$FFFC` and the mask clears the high word. A small 32-bit constant needs `ULL`. |
 | `j < 65000` with a `u16 j` | `j < 65000u`, or hex | A decimal constant over 32767 is `long long`: the compare becomes 32-bit and slow. |
 | `#define M(n) ((n) < 0 ? -1 : 1)` in a constant | arithmetic only (`+ - * / >=`) | A `?:` of constants isn't folded: it becomes runtime branches. |
-| `static u8 *p = (u8 *)0xC80000UL;` | `p = (u8 *)0xC80000UL;` inside a function | A static pointer initialiser keeps the low 16 bits only. |
-| `u32 a = (u32)&var;` | an asm label, or keep it a pointer | `(u32)&var` rebuilds the bank from the address: anything at `$2000` and up lands in bank `$00`. |
 | `void set(u16 reg, u16 v) { REG(reg) = v; }`, `REG(0x2BC0 + i)` | a macro on a constant address, one per register | A register address from a variable gets a garbage bank. A constant address is one `sta.l`. |
 | `if (x != 0xFFFFFFFFUL && x >= y)` | nested `if`s | A 32-bit `!=` on the left of `&&` is inverted. |
 | `p[i]` with a `u32 i`; one object across a bank line | `u16` indexes; objects inside one 64 KB bank | Pointer + `long long` miscompiles, and pointer + `u16` never carries into the bank. `hx_psram_alloc` keeps blocks of 64 KB or less inside a bank. |

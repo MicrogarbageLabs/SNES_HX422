@@ -40,9 +40,11 @@ static u16 payload;                      /* the record's bytes before its paddin
 
 /* one general DMA on channel 7 (A to B): setup only, before the loop */
 /* The clears read one zero byte. It lives in bank-0 low RAM (fmv2.asm):
- * 816-tcc's (u32)& sign-extends the low address instead of taking the bank,
- * so a byte in $7E:2000+ came out as $00:2xxx, open bus, and the "clear"
- * filled VRAM with noise (the striped blank subtitle tile on the cart). */
+ * PVSnesLib's 816-tcc builds (u32)& by sign-extending the low address
+ * instead of taking the bank, so a byte in $7E:2000+ came out as $00:2xxx,
+ * open bus, and the "clear" filled VRAM with noise (the striped blank
+ * subtitle tile on the cart). Our fork takes the bank; the byte stays put
+ * so either compiler works. */
 extern u16 hx_fv2_zero;
 static void dma7(u8 mode, u8 breg, u32 src, u16 len) {
     REG(0x004370) = mode;
@@ -111,7 +113,7 @@ void hx_fmv2_ppu(const u8 *hd) {
     u32 zsrc;
     u16 v;
     hx_fv2_zero = 0;
-    zsrc = (u32)&hx_fv2_zero;            /* below $2000: the sign extension gives bank 0 */
+    zsrc = (u32)&hx_fv2_zero;            /* $00:03CF, from either compiler */
 
     REG(0x002100) = 0x80;
     REG(0x00420C) = 0;                   /* no HDMA */
