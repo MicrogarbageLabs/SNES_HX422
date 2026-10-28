@@ -81,7 +81,12 @@ $tcc    = @($Tcc, $env:HX_TCC, (Join-Path $devkit "tools\816-tcc\816-tcc.exe"),
     Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 $wla    = Join-Path $pv "devkitsnes\bin\wla-65816.exe"
 $link   = Join-Path $pv "devkitsnes\bin\wlalink.exe"
-$opt    = Join-Path $pv "devkitsnes\tools\816-opt.exe"
+# 816-opt: the fork's (upstream 2.0 + fixes; takes -i/-o) when it's built, else
+# PVSnesLib's 4.5 (writes to stdout)
+$optFork = @((Join-Path $devkit "tools\816-tcc\tools\816-opt\816-opt.exe"),
+             (Join-Path (Split-Path -Parent $repo) "816-tcc\tools\816-opt\816-opt.exe")) |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+$opt    = if ($optFork) { $optFork } else { Join-Path $pv "devkitsnes\tools\816-opt.exe" }
 $ctf    = Join-Path $pv "devkitsnes\tools\constify.exe"
 $libtcc = Join-Path $pv "pvsneslib\lib\HiROM_FastROM\libtcc.obj"
 $pvinc  = Join-Path $pv "pvsneslib\include"
@@ -136,6 +141,7 @@ try {
         [Text.Encoding]::ASCII)
     Step "$Name, build stamp $stamp"
     Step "compiler $tcc"
+    Step "optimizer $opt"
 
     # ---- C: tcc -> 816-opt -> constify -> wla ----
     # 816-tcc puts `.include "hdr.asm"` into every C file's assembly. The
@@ -152,7 +158,8 @@ try {
         $n = $f.name
         Step "compiling $($f.c)"
         Invoke-Tool $tcc @("-Wall", "-I", $obj, "-I", $src, "-I", $rt, "-I", $lib, "-I", $pvinc, "-c", $f.c, "-H", "-F", "-o", "$obj\$n.ps") "816-tcc ($($f.c))"
-        Invoke-ToolToFile $opt @("$obj\$n.ps") "816-opt ($($f.c))" "$obj\$n.asp"
+        if ($optFork -and $opt -eq $optFork) { Invoke-Tool $opt @("-q", "-i", "$obj\$n.ps", "-o", "$obj\$n.asp") "816-opt ($($f.c))" }
+        else { Invoke-ToolToFile $opt @("$obj\$n.ps") "816-opt ($($f.c))" "$obj\$n.asp" }
         Invoke-Tool $ctf @($f.c, "$obj\$n.asp", "$obj\$n.asm") "constify ($($f.c))"
         Invoke-Tool $wla @("-d", "-s", "-x", "-I", $f.hdr, "-I", $rt, "-o", "$obj\$n.obj", "$obj\$n.asm") "wla-65816 ($($f.c))"
         $objs += "$obj\$n.obj"

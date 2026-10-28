@@ -63,7 +63,10 @@ $tcc    = @($Tcc, $env:HX_TCC, (Join-Path (Split-Path -Parent $repo) "816-tcc\81
 if (-not $tcc) { $tcc = Join-Path $bin "816-tcc.exe" }
 $wla    = Join-Path $bin "wla-65816.exe"
 $link   = Join-Path $bin "wlalink.exe"
-$opt    = Join-Path $tools "816-opt.exe"
+# 816-opt: the fork's (816-tcc\tools\816-opt, upstream 2.0 + fixes; takes -i/-o) when
+# it's built, else PVSnesLib's 4.5 (writes to stdout)
+$optFork = Join-Path (Split-Path -Parent $repo) "816-tcc\tools\816-opt\816-opt.exe"
+$opt    = if (Test-Path $optFork) { $optFork } else { Join-Path $tools "816-opt.exe" }
 $ctf    = Join-Path $tools "constify.exe"
 $libtcc = Join-Path $PvsneslibHome "pvsneslib\lib\HiROM_FastROM\libtcc.obj"
 $pvinc  = Join-Path $PvsneslibHome "pvsneslib\include"
@@ -116,6 +119,7 @@ try {
         [Text.Encoding]::ASCII)
     Step "build stamp $stamp"
     Step "compiler $tcc"
+    Step "optimizer $opt"
 
     # ---- C sources: tcc -> 816-opt -> constify -> wla ----
     # The examples and the game skeleton also build the hxaudio library
@@ -137,7 +141,8 @@ try {
         $o   = "$obj\$name.obj"
         Step "compiling $c"
         Invoke-Tool $tcc @("-Wall", "-I", $rt, "-I", $lib, "-I", $pvinc, "-c", $c, "-H", "-F", "-o", $ps) "816-tcc"
-        Invoke-ToolToFile $opt @($ps) "816-opt" $asp
+        if ($opt -eq $optFork) { Invoke-Tool $opt @("-q", "-i", $ps, "-o", $asp) "816-opt" }
+        else { Invoke-ToolToFile $opt @($ps) "816-opt" $asp }
         Invoke-Tool $ctf @($c, $asp, $asm) "constify"
         # -I both: the generated assembly includes hdr.asm (project, or the
         # library's), which includes memmap.asm (runtime).
