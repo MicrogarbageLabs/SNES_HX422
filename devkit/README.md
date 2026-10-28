@@ -68,6 +68,11 @@ Unused code is dropped at link time, so `minimal` comes out at about 4 KB.
   32-bit multiplies, use the HX-422 multiplier at `$3C30` (about 30 cycles, where `tcc__mul` took
   about 125); `__HX422_MUL__` is defined. There is one multiplier, so a vblank callback written in C
   mustn't multiply, or build with `-NoHwMul`.
+- **`HX_FAST`** (`hx422.h`, the fork only): `u16 HX_FAST step(u16 x, u16 y);` passes the first 4
+  parameters of 2 bytes or less in direct page slots instead of on the stack, about 4 cycles less
+  an argument and no pop after the call. Put it on the prototype and the definition. Its parameters
+  have no address (`&x` won't compile: copy it to a local). Worth it on small functions called
+  every frame; an assembly function can't be `HX_FAST` unless it reads `tcc__a0`.. itself.
 - **Inline asm is raw text only**: the fork's `__asmraw__("...")` pastes lines into the output but
   can't name C variables. For more, put assembly in a `.asm` file in the project. The ABI is in the
   runtime's comments (arguments on the stack, after `php` at `5,s`; results in `tcc__r0`).

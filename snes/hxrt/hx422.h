@@ -15,6 +15,17 @@
 
 #include <snes/snestypes.h>
 
+/* ---- calling a function faster (816-tcc fork) ----
+ *    u16 HX_FAST step(u16 x, u16 y);
+ *  passes the first 4 parameters of 2 bytes or less (u8, s8, u16, s16) in
+ *  direct page slots instead of on the stack: about 4 cycles less an
+ *  argument, and no pop after the call. Longer ones (u32, pointers,
+ *  structs) and any past the fourth still go on the stack. Put it on the
+ *  prototype and the definition alike. A HX_FAST function's parameters
+ *  have no address (&x is a compile error: copy x to a local). With
+ *  PVSnesLib's own compiler it means nothing, on both sides. */
+#define HX_FAST __attribute__((fastcall))
+
 /* ---- start-up ---- */
 void hx_init(void);            /* run by crt0 before main */
 
