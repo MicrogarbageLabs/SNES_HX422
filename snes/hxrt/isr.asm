@@ -63,7 +63,7 @@ hx_stage_len      dsw 1                  ; bytes
 hx_oam_src        dsw 1                  ; the OAM image's address: hx_oam, or the
 hx_oam_bank       dsb 1                  ;   actor engine's window ($32:6000)
 hx_ae_latch       dsb 1                  ; 1 = write LATCH OAM before the DMA
-hx_nmi_dp         dsb 64                 ; the callback's direct page (crt0's register page, 56 bytes: tcc__r*, tcc__a*)
+hx_nmi_dp         dsb 64                 ; the callback's direct page (crt0's register page, all 64 bytes: tcc__r*, tcc__a*, tcc__l*)
 .ENDS
 
 .BASE $C0
