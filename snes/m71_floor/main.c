@@ -64,7 +64,7 @@ s16 cam_x, cam_y, cam_z;
 u16 cam_yaw, cam_pitch;
 u16 i, k, tx, ty, v, held, nw, floor_line, fl;
 s16 sx, sy, sn, cs;
-u8  tm_hdma[8];
+u8  HX_WRAM tm_hdma[8];           /* HDMA reads it: WRAM ($7E, below), not cart RAM */
 
 static void halt(void) {
     for (;;) hx_wait_vblank();

@@ -42,7 +42,13 @@ param(
     [string] $Name,
     [string] $Pvsneslib,
     [string] $Tcc,
-    [switch] $NoHwMul
+    [switch] $NoHwMul,
+    # Cart RAM: the C globals in PSRAM bank $CartRam, the first $CartRamSize
+    # bytes of it (hex), DB pointing there (816-tcc fork's -mcartram; hx422.h
+    # HX_WRAM keeps one in WRAM). On unless -NoCartRam, or PVSnesLib's compiler.
+    [string] $CartRam = "C8",
+    [string] $CartRamSize = "10000",
+    [switch] $NoCartRam
 )
 $ErrorActionPreference = "Stop"
 $devkit = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -90,6 +96,10 @@ $optFork = @((Join-Path $devkit "tools\816-tcc\tools\816-opt\816-opt.exe"),
 $opt    = if ($optFork) { $optFork } else { Join-Path $pv "devkitsnes\tools\816-opt.exe" }
 $ctf    = Join-Path $pv "devkitsnes\tools\constify.exe"
 $libtcc = Join-Path $pv "pvsneslib\lib\HiROM_FastROM\libtcc.obj"
+# the fork's copy of libtcc's source (fixed for cart RAM), assembled per build
+$libtccFork = @((Join-Path $devkit "tools\816-tcc\lib816\libtcc.asm"),
+                (Join-Path (Split-Path -Parent $repo) "816-tcc\lib816\libtcc.asm")) |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
 $pvinc  = Join-Path $pv "pvsneslib\include"
 foreach ($t in @($tcc, $wla, $link, $opt, $ctf, $libtcc, $pvinc)) {
     if (-not (Test-Path $t)) { throw "missing from the PVSnesLib install: $t" }
@@ -129,9 +139,13 @@ try {
     New-Item -ItemType Directory -Force $obj, $sd, "out\sd\sd2snes" | Out-Null
     $objs = @()
 
-    # libtcc comes from the install, whose path may have spaces: stage a
-    # copy so the linkfile can name it relatively.
-    Copy-Item $libtcc (Join-Path $obj "libtcc.obj") -Force
+    # libtcc: with the fork, its copy assembled below; else the install's,
+    # whose path may have spaces: stage a copy so the linkfile can name it
+    # relatively.
+    $fork = $tcc -notlike "*pvsneslib*"
+    if (-not ($fork -and $libtccFork)) {
+        Copy-Item $libtcc (Join-Path $obj "libtcc.obj") -Force
+    }
 
     # The build stamp the ROM can print (HX_BUILD), so "I copied it" can be
     # checked rather than assumed. In the object folder, first on the
@@ -146,6 +160,14 @@ try {
     # PVSnesLib's compiler doesn't know the option.
     $mulflag = @()
     if (-not $NoHwMul -and $tcc -notlike "*pvsneslib*") { $mulflag = @("-mhx422"); Step "multiplies: the HX-422 multiplier (-mhx422)" }
+    # Cart RAM: the compiler's -mcartram, and every assembly file told the
+    # bank and size (crt0 and isr.asm set DB to it; the rest ignore them)
+    $wladefs = @()
+    if (-not $NoCartRam -and $fork) {
+        $mulflag += @("-mcartram=$CartRam")
+        $wladefs = @("-DHX_CARTRAM=`$$CartRam", "-DHX_CARTRAM_SIZE=`$$CartRamSize")
+        Step "globals: cart RAM, `$$($CartRam):0000 + `$$CartRamSize (-mcartram=$CartRam)"
+    }
     Step "optimizer $opt"
 
     # ---- C: tcc -> 816-opt -> constify -> wla ----
@@ -166,7 +188,7 @@ try {
         if ($optFork -and $opt -eq $optFork) { Invoke-Tool $opt @("-q", "-i", "$obj\$n.ps", "-o", "$obj\$n.asp") "816-opt ($($f.c))" }
         else { Invoke-ToolToFile $opt @("$obj\$n.ps") "816-opt ($($f.c))" "$obj\$n.asp" }
         Invoke-Tool $ctf @($f.c, "$obj\$n.asp", "$obj\$n.asm") "constify ($($f.c))"
-        Invoke-Tool $wla @("-d", "-s", "-x", "-I", $f.hdr, "-I", $rt, "-o", "$obj\$n.obj", "$obj\$n.asm") "wla-65816 ($($f.c))"
+        Invoke-Tool $wla (@("-d", "-s", "-x") + $wladefs + @("-I", $f.hdr, "-I", $rt, "-o", "$obj\$n.obj", "$obj\$n.asm")) "wla-65816 ($($f.c))"
         $objs += "$obj\$n.obj"
     }
 
@@ -180,8 +202,12 @@ try {
     }
     foreach ($f in $afiles) {
         Step "assembling $($f.s)"
-        Invoke-Tool $wla @("-d", "-s", "-x", "-I", $src, "-I", $rt, "-o", "$obj\$($f.name).obj", $f.s) "wla-65816 ($($f.s))"
+        Invoke-Tool $wla (@("-d", "-s", "-x") + $wladefs + @("-I", $src, "-I", $rt, "-o", "$obj\$($f.name).obj", $f.s)) "wla-65816 ($($f.s))"
         $objs += "$obj\$($f.name).obj"
+    }
+    if ($fork -and $libtccFork) {
+        Step "assembling libtcc.asm (816-tcc fork)"
+        Invoke-Tool $wla (@("-d", "-s", "-x", "-DHIROM", "-DFASTROM") + $wladefs + @("-I", "$lib\asmhdr", "-I", $rt, "-o", "$obj\libtcc.obj", (Rel $libtccFork))) "wla-65816 (libtcc.asm)"
     }
 
     # ---- link ----
@@ -190,6 +216,23 @@ try {
     $rom = "$sd\$Name.sfc"
     Step "linking $Name.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $rom) "wlalink"
+    if ($wladefs.Count) {
+        # the globals must end inside the cart RAM area: the last label in
+        # its bank (the linker only knows the slot's 64 KB)
+        $bank = [Convert]::ToInt32($CartRam, 16)
+        $size = [Convert]::ToInt32($CartRamSize, 16)
+        $top = 0
+        foreach ($l in Get-Content (Join-Path $devkit ([IO.Path]::ChangeExtension($rom, ".sym")))) {
+            if ($l -match '^[0-9a-fA-F]{2}([0-9a-fA-F]{2})([0-9a-fA-F]{4}) ') {      # 00BBAAAA name
+                if ([Convert]::ToInt32($matches[1], 16) -eq $bank) {
+                    $a = [Convert]::ToInt32($matches[2], 16)
+                    if ($a -gt $top) { $top = $a }
+                }
+            }
+        }
+        if ($top -ge $size) { throw ("cart RAM: a global at `$$CartRam`:{0:X4}, past the area's `${1:X} bytes (-CartRamSize)" -f $top, $size) }
+        Step ("cart RAM: globals up to `$$CartRam`:{0:X4} of `${1:X}" -f $top, $size)
+    }
 
     # ---- check the header the firmware matches on ----
     $b = [IO.File]::ReadAllBytes((Join-Path $devkit $rom))

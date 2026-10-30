@@ -10,6 +10,31 @@ Two cores share the `/sd2snes/fpga_hx422.bi3` slot:
 The lean core maps the reset vector from PSRAM `0x00FFFC`, so it needs **HiROM-layout** ROMs. The
 LoROM probe ROM works only on the ref core, and the memtest only on the lean core.
 
+## Running everything: the test menu
+
+`hx422_menu.sfc` runs every test ROM from one list, for a validation pass. Put it in the same folder
+as the other ROMs and load it from the FXPak's menu.
+
+| Button | What it does |
+|---|---|
+| Up / Down, Left / Right | choose a test; a page at a time |
+| A or Start | run it |
+| B / Y | mark it passed / failed, and move to the next |
+| X | clear its mark |
+| L+R+Select | clear every mark |
+
+The bottom of the screen says what to look for. In a test, press the console's **RESET** to come back
+to the list; the cursor and the marks are kept. T4 tests that button, so its first RESET restarts it
+and the second comes back. Hold RESET for the FXPak's own menu, as usual.
+
+- **How it works:** `hx_chain` loads the chosen ROM over PSRAM 0 and jumps through its RESET vector.
+  A session at `$7F:FFC0` (WRAM survives RESET) tells `hx_init` it was started from the menu. With no
+  session, nothing changes: a ROM loaded directly behaves as it always did.
+- **The APU:** a jump doesn't reset it, and `hx_apu_init` needs the SPC at its boot ROM. The menu never
+  starts it, and the way back is a real RESET, so each test finds it as after power-on.
+- **A backdrop stuck on a colour** means the load itself failed: red, no answer from the ARM; magenta,
+  the ARM reported an error. There's no ROM left to return to, so hold RESET.
+
 ## Build
 
 From PowerShell at the repo root (Quartus 25.1std, MSYS2 mingw64 with arm-none-eabi-gcc, cc65):

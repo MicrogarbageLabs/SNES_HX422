@@ -260,12 +260,30 @@ microseconds.
 | Region | Use |
 |---|---|
 | `$C0–$C7` (low 512 KB) | Read-only to the SNES. Code and constant data go here, protected from stray writes. |
-| `$C8–$FF` (0.5–4 MB) | Writable at FastROM speed. Whatever the ROM image doesn't use is game RAM. |
+| `$C8` (cart RAM) | With the fork (the default), every C global lives here, and DB points here. See "Cart RAM" below. |
+| `$C8–$FF` (0.5–4 MB) | Writable at FastROM speed. Whatever the ROM image and cart RAM don't use is game RAM. |
 | `$40–$7D` (4–8 MB) | Writable, but always SlowROM speed, since FastROM only applies at `$80` and up. For bulk data that the engines or DMA read, not the CPU. |
 | `$00:3400–$3BFF` (2 KB BRAM scratch, T5) | FPGA block RAM at 3.58 MHz, readable and writable any time, releases included. Every engine accepts it as a source or destination and reaches it at full speed. A good home for HDMA tables and small engine results. |
-| WRAM | Laid out by our crt0 the way PVSnesLib's is: `tcc__r*` registers at `$0000`, stack at `$1FFF`, bss from `$7E:2000`, heap in `$7F`. The handler's register page, `hx_oam` and the release stub live in RAM sections, so the linker places them. |
+| WRAM | Laid out by our crt0 the way PVSnesLib's is: `tcc__r*` registers at `$0000`, stack at `$1FFF`, bss from `$7E:2000`, heap in `$7F`. The handler's register page, `hx_oam` and the release stub live in RAM sections, so the linker places them. Without cart RAM, the C globals are here too. With it, only `HX_WRAM` variables are. |
 
 C objects must each fit inside one 64 KB bank.
+
+**Cart RAM** (the 816-tcc fork's `-mcartram`; `build-rom.ps1` and `devkit\build.ps1` turn it on
+unless `-NoCartRam`): every C global lives in PSRAM bank `$C8`. `-CartRam` names another bank and
+`-CartRamSize` limits how many bytes from its start the globals may use (hex).
+- **What changes at start-up:** `crt0` sets DB to that bank, clears the area, and copies the
+  initialised globals into it. The vblank handler sets the same DB before calling the game's C
+  callback.
+- **Speed:** a file's own globals are read DB-relative at FastROM speed, 30 master cycles a 16-bit
+  load against 34 from WRAM (40 for initialised globals, which used to need long addressing).
+  Externs and `const` data stay long, so they can live anywhere.
+- **What must stay in WRAM:** a release takes PSRAM away from the SNES, so anything a release
+  touches gets `HX_WRAM` (`u8 HX_WRAM table[64];`). That means HDMA tables and DMA sources read
+  during a release. Such variables start zeroed and take no initial value.
+- **The allocator:** `hx_psram_alloc`'s fast stack starts at the bank after cart RAM, `$09:0000`
+  for `$C8` (`HX_PSRAM_FAST_BASE`).
+- **The helper library:** the build assembles the fork's copy of `libtcc` instead of PVSnesLib's.
+  Its divide routine read the direct page through DB, which was only right while DB was `$7E`.
 
 **Using the scratch:** it's plain memory from C, and engines take the same addresses the 65816
 uses (`HX_SCRATCH`). The only rule is that the 65816 and an engine mustn't write the same bytes at

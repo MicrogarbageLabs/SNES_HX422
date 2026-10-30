@@ -26,6 +26,25 @@
  *  PVSnesLib's own compiler it means nothing, on both sides. */
 #define HX_FAST __attribute__((fastcall))
 
+/* ---- where globals live (816-tcc fork, -mcartram) ----
+ *  Built with cart RAM (the default: build-rom.ps1 / devkit build.ps1
+ *  -CartRam C8), every C global lives in PSRAM bank $C8, which DB points
+ *  at: a file's own globals are reached DB-relative at FastROM speed (30
+ *  master cycles a 16-bit load, against 34 from WRAM). HX_WRAM keeps one
+ *  in WRAM bank $7E instead, zeroed at start-up (no initial value):
+ *    u8 HX_WRAM hdma_table[64];
+ *  Use it for what must not be in PSRAM: an HDMA table, a DMA source the
+ *  hardware reads during a release, anything a release's code touches
+ *  (a release takes PSRAM away from the SNES). HX_CARTRAM is the bank
+ *  (0 without cart RAM). Externs (the runtime's assembly variables, say)
+ *  are reached long, so they may be anywhere. */
+#define HX_WRAM __attribute__((section(".wram")))
+#ifdef __TCC816_CARTRAM__
+#define HX_CARTRAM __TCC816_CARTRAM__
+#else
+#define HX_CARTRAM 0
+#endif
+
 /* ---- start-up ---- */
 void hx_init(void);            /* run by crt0 before main */
 

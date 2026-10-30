@@ -130,7 +130,53 @@ hx_init:
         sta.l $003C97                   ; keyoff mask, low (latched)
         sta.l $003C98                   ; high: applies at the next pass
 +       plp
+
+        ; The test menu (snes/menu): WRAM survives the console's RESET, so a
+        ; session there is how a test ROM knows it was run from the menu.
+        ; State 1, just started: 2. State 2, so started once already: that
+        ; was RESET, back to the menu. State 3 (T4, which tests RESET) gets
+        ; one RESET more. With no session, none of this does anything.
+.DEFINE HX_MENU_SESSION $7FFFC0
+        php
+        rep #$30
+.accu 16
+.index 16
+        lda.l HX_MENU_SESSION
+        cmp #$4D48                      ; "HM"
+        bne hx_menu_none
+        lda.l HX_MENU_SESSION+2
+        cmp #$4E45                      ; "EN"
+        bne hx_menu_none
+        lda.l HX_MENU_SESSION+4
+        cmp #2
+        beq hx_menu_back
+        cmp #1
+        bne +
+        lda #2
+        sta.l HX_MENU_SESSION+4
+        bra hx_menu_none
++       cmp #3
+        bne hx_menu_none
+        lda #1
+        sta.l HX_MENU_SESSION+4
+hx_menu_none:
+        plp
         rtl
+
+hx_menu_back:
+        lda #0
+        sta.l HX_MENU_SESSION+4
+        pea $0002                       ; hx_chain(hx_menu_rom, 131072)
+        pea $0000
+        pea :hx_menu_rom
+        pea hx_menu_rom
+        jsl hx_chain                    ; doesn't return
+-       bra -
+.accu 8
+.index 8
+
+hx_menu_rom:
+        .db "hx422_menu.sfc", 0
 
 hx_sig_expect:
         .db 'H', 'X', '4', '2', '2'

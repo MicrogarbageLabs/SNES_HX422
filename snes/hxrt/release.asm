@@ -516,4 +516,99 @@ hx_size:
         plp
         rtl
 
+; ---------------------------------------------------------------
+;  void hx_chain(const char *path, u32 len)
+;
+;  Replaces the running ROM with another from its folder and starts it, as
+;  a reset would: the test menu's launch. Never returns. A LOAD over the
+;  image the CPU came from, so the wait can't be hx_stub: that one proves
+;  the bus is back by reading a mark in this ROM, which is then gone, and
+;  returns into it. This one goes through the new RESET vector instead,
+;  in emulation mode, the state crt0 expects. DONE comes after the ARM has
+;  given the bus back. It copies over hx_stub at the last moment, so it
+;  costs ROMs that never use it nothing but these bytes.
+;
+;  A failed load leaves no ROM to go back to: the backdrop shows which
+;  (COL_TIMEOUT, no DONE; COL_NOBUS, the ARM's error), and the caller
+;  checks the file exists first.
+;
+;  What a jump doesn't do is reset the APU (see snes/menu/main.c).
+;    after php: 5,s path low   7,s path bank   9,s len low   11,s len high
+; ---------------------------------------------------------------
+.accu 16
+.index 16
+hx_chain:
+        php
+        rep #$30
+        lda 5,s
+        sta.b tcc__r9
+        lda 7,s
+        sta.b tcc__r9h
+        jsr hx_put_path
+
+        lda #0
+        sta.l HX_CMD_ADDR+4              ; file offset 0
+        sta.l HX_CMD_ADDR+6
+        sta.l HX_CMD_ADDR+8              ; destination: PSRAM 0, the image
+        lda 9,s                          ; length, 24 bits
+        sta.l HX_CMD_ADDR+11
+        sep #$20
+.accu 8
+        lda #0
+        sta.l HX_CMD_ADDR+10
+        lda 11,s
+        sta.l HX_CMD_ADDR+13
+
+        ldx #0
+-       lda.l hx_chain_src,x
+        sta.l hx_stub,x
+        inx
+        cpx #(hx_chain_end - hx_chain_src)
+        bne -
+
+        lda #HX_OP_LOAD
+        jsr hx_release_run               ; jsl hx_stub: it doesn't come back
+-       bra -
+
+; Runs from WRAM, in hx_stub: long addressing and relative branches only.
+hx_chain_src:
+        sep #$20
+        rep #$10
+        lda #HX_BUSY
+        sta.l HX_SENTINEL                ; parked: the ARM may take the bus now
+
+        ldy #40                          ; watchdog, about 15 seconds
+hx_ch_outer:
+        ldx #0
+hx_ch_inner:
+        lda.l HX_SENTINEL
+        cmp #HX_DONE
+        beq hx_ch_done
+        dex
+        bne hx_ch_inner
+        dey
+        bne hx_ch_outer
+        ldx #COL_TIMEOUT
+        bra hx_ch_halt
+hx_ch_done:
+        lda.l HX_CMD_ADDR+3              ; the ARM's status
+        beq hx_ch_go
+        ldx #COL_NOBUS
+hx_ch_halt:
+        STUB_COLOUR
+hx_ch_forever:
+        bra hx_ch_forever
+
+hx_ch_go:
+        lda #0
+        sta.l $004200                    ; NMI off: the handler belongs to the old ROM
+        sta.l $00420C                    ; HDMA off
+        sep #$30
+        sec
+        xce                              ; emulation mode, as after RESET
+        .db $6C, $FC, $FF                ; jmp ($FFFC): read in bank 0, new image
+hx_chain_end:
+
+.accu 16
+.index 16
 .ENDS

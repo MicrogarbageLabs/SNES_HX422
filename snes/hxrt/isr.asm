@@ -271,9 +271,13 @@ hx_isr_callback:
         tcd                              ; its own tcc__r* page
         sep #$20
 .accu 8
+.IFDEF HX_CARTRAM
+        lda #HX_CARTRAM                  ; C expects DB = the cart RAM bank
+.ELSE
         lda #$7E
+.ENDIF
         pha
-        plb                              ; C expects DB = $7E
+        plb                              ; C expects DB = $7E (cart RAM: its bank)
         rep #$30
 .accu 16
         phk

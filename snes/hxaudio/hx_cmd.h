@@ -77,10 +77,16 @@ u16  hx_asset_load_at(const char *path, u32 file_off, u32 psram, u32 len);   /* 
  *  work as hx_bank_mark's: take one before a scene's loads, release it
  *  after. The stacks only keep count: nothing is cleared or checked.
  *  hx_psram_ptr turns an address into a C pointer (the fast stack's are
- *  $C0 up; the bulk stack's are as they are). */
+ *  $C0 up; the bulk stack's are as they are). With cart RAM (hx422.h,
+ *  HX_CARTRAM: the C globals in bank $C8), the fast stack starts at the
+ *  bank after it. */
 #define HX_PSRAM_FAST       0
 #define HX_PSRAM_BULK       1
+#ifdef __TCC816_CARTRAM__
+#define HX_PSRAM_FAST_BASE  ((u32) (__TCC816_CARTRAM__ - 0xBF) << 16)
+#else
 #define HX_PSRAM_FAST_BASE  0x080000UL
+#endif
 #define HX_PSRAM_FAST_END   0x3F0000UL
 #define HX_PSRAM_BULK_BASE  0x410000UL
 #define HX_PSRAM_BULK_END   0x7E0000UL

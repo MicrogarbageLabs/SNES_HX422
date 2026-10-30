@@ -78,8 +78,27 @@ tcc__l3 dsb 2                           ; the page is 64 bytes: the vblank callb
 
 ; Initialised globals live in ROM ("glob.data") and are copied to WRAM
 ; ("globram.data") at start-up. Both sections must exist even when empty.
+;
+; Cart RAM (the build's -CartRam, the compiler's -mcartram): assembled with
+; HX_CARTRAM = a PSRAM bank ($C8) and HX_CARTRAM_SIZE = the bytes from its
+; start the globals may use ($10000), the C globals live there instead:
+; this file's anchors take every object's .bss and the initialised copy,
+; DB points at the bank (C reaches its own globals DB-relative, at FastROM
+; speed), and start-up clears the area before copying the initial values
+; in. Slot 3 is any bank's $0000-$FFFF: a new slot would break the memory
+; map libtcc.obj must share. What must stay in WRAM is HX_WRAM (hx422.h).
+.IFDEF HX_CARTRAM
+.IFNDEF HX_CARTRAM_SIZE
+.DEFINE HX_CARTRAM_SIZE $10000
+.ENDIF
+.RAMSECTION "globram.data" BANK HX_CARTRAM SLOT 3 KEEP
+.ENDS
+.RAMSECTION "cartram.bss" BANK HX_CARTRAM SLOT 3 KEEP
+.ENDS
+.ELSE
 .RAMSECTION "globram.data" BANK $7f SLOT 3 KEEP
 .ENDS
+.ENDIF
 
 .BANK 0
 .BASE $C0
@@ -223,14 +242,10 @@ hx_fast:
         lda.w #tcc__registers
         tad                             ; direct page = the tcc register page
 
+.IFNDEF HX_CARTRAM
         ; copy initialised globals from ROM to WRAM
-        ldx #0
--       lda.l SECTIONSTART_glob.data,x
-        sta.l SECTIONSTART_globram.data,x
-        inx
-        inx
-        cpx #(SECTIONEND_glob.data-SECTIONSTART_glob.data)
-        bcc -
+        jsr copy_globals
+.ENDIF
 
         ; clear .bss: ALL of slot 2, $7E:2000-$FFFF (about 70 ms). Every C
         ; object has its own .bss section, so SECTIONSTART_/SECTIONEND_.bss
@@ -247,6 +262,22 @@ hx_fast:
         dex
         stz.w $2000, x
         bne -
+
+.IFDEF HX_CARTRAM
+        ; cart RAM: DB = its bank from here on (C expects it), the area
+        ; cleared (.bss; PSRAM holds whatever it held), then the initialised
+        ; globals copied in. 64 KB is about 0.1 s.
+        pea (HX_CARTRAM << 8) | HX_CARTRAM
+        plb
+        plb
+        ldx #0
+-       stz.w $0000, x
+        inx
+        inx
+        cpx #(HX_CARTRAM_SIZE & $FFFF)
+        bne -
+        jsr copy_globals
+.ENDIF
 
         ; the stubs memcpy and memmove call
         lda #$0054                      ; mvn + first byte
@@ -270,4 +301,25 @@ hx_fast:
 -       wai
         bra -
 
+
+; copy the initialised globals, glob.data (ROM) to globram.data, byte by
+; byte and only as many as there are. The old word loop copied 2 bytes
+; even when there were none, and one past an odd count: with cart RAM,
+; where globram.data starts where .bss does, that put ROM bytes in the
+; first .bss variable after it was cleared (T2's errs read $C208). Last in
+; the section: its .accu directives must not change how the code after it
+; assembles (hx_snesinit's lda #imm is 8 bit).
+copy_globals:
+        sep #$20
+.accu 8
+        ldx #0
+        bra ++
+-       lda.l SECTIONSTART_glob.data,x
+        sta.l SECTIONSTART_globram.data,x
+        inx
+++      cpx #(SECTIONEND_glob.data-SECTIONSTART_glob.data)
+        bcc -
+        rep #$20
+.accu 16
+        rts
 .ENDS

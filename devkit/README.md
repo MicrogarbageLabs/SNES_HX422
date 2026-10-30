@@ -73,9 +73,22 @@ Unused code is dropped at link time, so `minimal` comes out at about 4 KB.
   an argument and no pop after the call. Put it on the prototype and the definition. Its parameters
   have no address (`&x` won't compile: copy it to a local). Worth it on small functions called
   every frame; an assembly function can't be `HX_FAST` unless it reads `tcc__a0`.. itself.
-- **Inline asm is raw text only**: the fork's `__asmraw__("...")` pastes lines into the output but
-  can't name C variables. For more, put assembly in a `.asm` file in the project. The ABI is in the
-  runtime's comments (arguments on the stack, after `php` at `5,s`; results in `tcc__r0`).
+- **Globals live in cart RAM** (the fork only, on by default). Every C global lives in PSRAM bank
+  `$C8`, not WRAM, and the data bank register points there:
+  - **Faster:** a file's own globals are read DB-relative at FastROM speed, about 12% faster than
+    from WRAM, and 25% for initialised ones.
+  - **More room:** a whole 64 KB bank.
+  - **The switches:** `build.ps1 -CartRam C8 -CartRamSize 10000` sets the bank and how much of it
+    the globals may use (hex). The build fails if they outgrow it. `-NoCartRam` puts them back in
+    WRAM.
+  - **`HX_WRAM`** (`hx422.h`) keeps one variable in WRAM, zeroed at start-up:
+    `u8 HX_WRAM hdma_table[64];`. Use it for an HDMA table, a DMA source read during a release,
+    or anything a release touches, because a release takes PSRAM away from the SNES.
+  - **The allocator:** the fast PSRAM stack starts at the bank after cart RAM.
+- **Inline asm works with operands** (the fork only): GCC-style
+  `asm("lda.b %1\n sta.b %0" : "=r"(x) : "r"(y));`. The constraints are in the fork's Readme. For
+  bigger routines, put assembly in a `.asm` file in the project. The ABI is in the runtime's
+  comments (arguments on the stack, after `php` at `5,s`; results in `tcc__r0`).
 
 ## Compiler traps
 

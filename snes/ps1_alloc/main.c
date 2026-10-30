@@ -22,6 +22,8 @@
 #include "hx_audio.h"
 #include "build_id.h"
 
+#define FB HX_PSRAM_FAST_BASE      /* the fast stack's base (moves with cart RAM) */
+
 u16 row, bad;
 u32 got_v;
 
@@ -75,23 +77,24 @@ int main(void) {
     if (st) hx_fail("BOOT FAILED", st);
     row = 3;
 
-    /* the stacks start empty: first blocks at each base, rounded to 4 */
-    check("FAST FIRST", hx_psram_alloc(HX_PSRAM_FAST, 10UL), 0x080000UL);
-    check("FAST NEXT", hx_psram_alloc(HX_PSRAM_FAST, 4UL), 0x08000CUL);
-    /* $08:0010 + $FFF0 ends exactly at the bank's end: no skip */
-    check("BANK EXACT", hx_psram_alloc(HX_PSRAM_FAST, 0xFFF0UL), 0x080010UL);
-    check("BANK NEXT", hx_psram_alloc(HX_PSRAM_FAST, 0x100UL), 0x090000UL);
-    /* $09:0100 + $FF80 would cross: to $0A:0000 */
-    check("BANK SKIP", hx_psram_alloc(HX_PSRAM_FAST, 0xFF80UL), 0x0A0000UL);
-    /* over 64 KB: from where it is, $0A:FF80 */
-    check("OVER 64K", hx_psram_alloc(HX_PSRAM_FAST, 0x18000UL), 0x0AFF80UL);
+    /* the stacks start empty: first blocks at each base, rounded to 4. FB is
+       the fast stack's base: $08:0000, or $09:0000 with cart RAM in $C8 */
+    check("FAST FIRST", hx_psram_alloc(HX_PSRAM_FAST, 10UL), FB);
+    check("FAST NEXT", hx_psram_alloc(HX_PSRAM_FAST, 4UL), FB + 0xCUL);
+    /* FB + $10 + $FFF0 ends exactly at the bank's end: no skip */
+    check("BANK EXACT", hx_psram_alloc(HX_PSRAM_FAST, 0xFFF0UL), FB + 0x10UL);
+    check("BANK NEXT", hx_psram_alloc(HX_PSRAM_FAST, 0x100UL), FB + 0x10000UL);
+    /* +$1:0100 + $FF80 would cross: to the next bank */
+    check("BANK SKIP", hx_psram_alloc(HX_PSRAM_FAST, 0xFF80UL), FB + 0x20000UL);
+    /* over 64 KB: from where it is */
+    check("OVER 64K", hx_psram_alloc(HX_PSRAM_FAST, 0x18000UL), FB + 0x2FF80UL);
 
     m = hx_psram_mark(HX_PSRAM_FAST);
-    check("MARK", m, 0x0C7F80UL);
+    check("MARK", m, FB + 0x47F80UL);
     hx_psram_alloc(HX_PSRAM_FAST, 0x1234UL);
     hx_psram_release(HX_PSRAM_FAST, m);
     check("RELEASE", hx_psram_mark(HX_PSRAM_FAST), m);
-    check("FREE", hx_psram_free(HX_PSRAM_FAST), 0x328080UL);   /* $3F0000 - $0C7F80 */
+    check("FREE", hx_psram_free(HX_PSRAM_FAST), HX_PSRAM_FAST_END - (FB + 0x47F80UL));
     check("TOO BIG", hx_psram_alloc(HX_PSRAM_FAST, 0x400000UL), 0UL);
     check("UNCHANGED", hx_psram_mark(HX_PSRAM_FAST), m);
 
@@ -101,7 +104,7 @@ int main(void) {
     /* the pointers: written through hx_psram_ptr, read at the 65816's own address */
     a = hx_psram_alloc(HX_PSRAM_FAST, 256UL);
     p = hx_psram_ptr(a);
-    q = (u8 *)0xCC7F80UL;               /* $0C7F80 seen from $C0 up */
+    q = (u8 *)(0xC00000UL | (FB + 0x47F80UL));    /* the mark, seen from $C0 up */
     check("FAST PTR", pattern(p, q, 0x5A), 0UL);
     a = hx_psram_alloc(HX_PSRAM_BULK, 256UL);
     p = hx_psram_ptr(a);
@@ -109,7 +112,7 @@ int main(void) {
     check("BULK PTR", pattern(p, q, 0xA5), 0UL);
 
     hx_psram_reset();
-    check("RESET", hx_psram_alloc(HX_PSRAM_FAST, 1UL), 0x080000UL);
+    check("RESET", hx_psram_alloc(HX_PSRAM_FAST, 1UL), FB);
 
     /* the data region: a block over 64 KB moves the top by all of it */
     m = hx_data_mark();

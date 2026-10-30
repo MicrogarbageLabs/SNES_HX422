@@ -27,6 +27,7 @@
     .\snes\build-rom.ps1 -Project vc1_live    # live voice control: volume, pan, pitch every frame (+ g2bloop, g2bone)
     .\snes\build-rom.ps1 -Project fs1_stream  # the FMV stream port, core rev 0.36
     .\snes\build-rom.ps1 -Project fs2_engine  # the two-layer FMV loop on known data, core rev 0.36
+    .\snes\build-rom.ps1 -Project menu        # every test ROM from one menu; RESET comes back to it
 
   Produces build\sd\hx422\hx422_<project>.sfc (HiROM, map $31, carttype
   $E3), plus the known files the tests use: t2data.bin for t2_load;
@@ -46,11 +47,17 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort", "a2_flicker", "a3_collide", "m71_floor", "m1_mul", "mv1_mover", "ps1_alloc", "sf1_handles", "fx1_effects", "vc1_live", "fs1_stream", "fs2_engine", "fmv_demo", "fmv_game")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort", "a2_flicker", "a3_collide", "m71_floor", "m1_mul", "mv1_mover", "ps1_alloc", "sf1_handles", "fx1_effects", "vc1_live", "fs1_stream", "fs2_engine", "fmv_demo", "fmv_game", "menu")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib",
     [string] $Tcc,
-    [switch] $NoHwMul
+    [switch] $NoHwMul,
+    # Cart RAM: the C globals in PSRAM bank $CartRam, the first $CartRamSize
+    # bytes of it (hex), DB pointing there (816-tcc fork's -mcartram; hx422.h
+    # HX_WRAM keeps one in WRAM). On unless -NoCartRam, or PVSnesLib's compiler.
+    [string] $CartRam = "C8",
+    [string] $CartRamSize = "10000",
+    [switch] $NoCartRam
 )
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -106,9 +113,15 @@ try {
     New-Item -ItemType Directory -Force $obj, $sd | Out-Null
     $objs = @()
 
-    # libtcc comes from the install, whose path has spaces: stage a copy so
-    # the linkfile can name it relatively.
-    Copy-Item $libtcc (Join-Path $obj "libtcc.obj") -Force
+    # libtcc (the compiler's helper routines): with the fork, its copy
+    # (..\816-tcc\lib816, fixed for cart RAM), assembled for this memory map
+    # below; else the install's, whose path has spaces: stage a copy so the
+    # linkfile can name it relatively.
+    $fork = $tcc -notlike "*pvsneslib*"
+    $libtccFork = "..\816-tcc\lib816\libtcc.asm"
+    if (-not ($fork -and (Test-Path $libtccFork))) {
+        Copy-Item $libtcc (Join-Path $obj "libtcc.obj") -Force
+    }
 
     # A build stamp each ROM prints on screen, so "I copied it" can be
     # checked rather than assumed. Built with concatenation, not escapes:
@@ -124,6 +137,14 @@ try {
     # PVSnesLib's compiler doesn't know the option.
     $mulflag = @()
     if (-not $NoHwMul -and $tcc -notlike "*pvsneslib*") { $mulflag = @("-mhx422"); Step "multiplies: the HX-422 multiplier (-mhx422)" }
+    # Cart RAM: the compiler's -mcartram, and every assembly file told the
+    # bank and size (crt0 and isr.asm set DB to it; the rest ignore them)
+    $wladefs = @()
+    if (-not $NoCartRam -and $fork) {
+        $mulflag += @("-mcartram=$CartRam")
+        $wladefs = @("-DHX_CARTRAM=`$$CartRam", "-DHX_CARTRAM_SIZE=`$$CartRamSize")
+        Step "globals: cart RAM, `$$($CartRam):0000 + `$$CartRamSize (-mcartram=$CartRam)"
+    }
     Step "optimizer $opt"
 
     # ---- C sources: tcc -> 816-opt -> constify -> wla ----
@@ -151,7 +172,7 @@ try {
         Invoke-Tool $ctf @($c, $asp, $asm) "constify"
         # -I both: the generated assembly includes hdr.asm (project, or the
         # library's), which includes memmap.asm (runtime).
-        Invoke-Tool $wla @("-d", "-s", "-x", "-I", $f.hdr, "-I", $rt, "-o", $o, $asm) "wla-65816"
+        Invoke-Tool $wla (@("-d", "-s", "-x") + $wladefs + @("-I", $f.hdr, "-I", $rt, "-o", $o, $asm)) "wla-65816"
         $objs += $o
     }
 
@@ -159,8 +180,12 @@ try {
     foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "mover", "sfxhw", "apu", "fmv", "fmv2", "actor")) {
         $o = "$obj\$a.obj"
         Step "assembling $a.asm"
-        Invoke-Tool $wla @("-d", "-s", "-x", "-I", $rt, "-o", $o, "$rt\$a.asm") "wla-65816"
+        Invoke-Tool $wla (@("-d", "-s", "-x") + $wladefs + @("-I", $rt, "-o", $o, "$rt\$a.asm")) "wla-65816"
         $objs += $o
+    }
+    if ($fork -and (Test-Path $libtccFork)) {
+        Step "assembling libtcc.asm (816-tcc fork)"
+        Invoke-Tool $wla (@("-d", "-s", "-x", "-DHIROM", "-DFASTROM") + $wladefs + @("-I", "snes\hxaudio\asmhdr", "-I", $rt, "-o", "$obj\libtcc.obj", $libtccFork)) "wla-65816"
     }
 
     # ---- link ----
@@ -168,10 +193,27 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "ex_fmv" = "hx422_exfmv"; "game_skeleton" = "hx422_game"; "a1_sort" = "hx422_a1"; "a2_flicker" = "hx422_a2"; "a3_collide" = "hx422_a3"; "m71_floor" = "hx422_m71"; "m1_mul" = "hx422_m1"; "mv1_mover" = "hx422_mv1"; "ps1_alloc" = "hx422_ps1"; "sf1_handles" = "hx422_sf1"; "fx1_effects" = "hx422_fx1"; "vc1_live" = "hx422_vc1"; "fs1_stream" = "hx422_fs1"; "fs2_engine" = "hx422_fs2"; "fmv_demo" = "hx422_fmvdemo"; "fmv_game" = "hx422_fmvgame" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "ex_fmv" = "hx422_exfmv"; "game_skeleton" = "hx422_game"; "a1_sort" = "hx422_a1"; "a2_flicker" = "hx422_a2"; "a3_collide" = "hx422_a3"; "m71_floor" = "hx422_m71"; "m1_mul" = "hx422_m1"; "mv1_mover" = "hx422_mv1"; "ps1_alloc" = "hx422_ps1"; "sf1_handles" = "hx422_sf1"; "fx1_effects" = "hx422_fx1"; "vc1_live" = "hx422_vc1"; "fs1_stream" = "hx422_fs1"; "fs2_engine" = "hx422_fs2"; "fmv_demo" = "hx422_fmvdemo"; "fmv_game" = "hx422_fmvgame"; "menu" = "hx422_menu" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"
+    if ($wladefs.Count) {
+        # the globals must end inside the cart RAM area: the last label in
+        # its bank (the linker only knows the slot's 64 KB)
+        $bank = [Convert]::ToInt32($CartRam, 16)
+        $size = [Convert]::ToInt32($CartRamSize, 16)
+        $top = 0
+        foreach ($l in Get-Content ([IO.Path]::ChangeExtension($out, ".sym"))) {
+            if ($l -match '^[0-9a-fA-F]{2}([0-9a-fA-F]{2})([0-9a-fA-F]{4}) ') {      # 00BBAAAA name
+                if ([Convert]::ToInt32($matches[1], 16) -eq $bank) {
+                    $a = [Convert]::ToInt32($matches[2], 16)
+                    if ($a -gt $top) { $top = $a }
+                }
+            }
+        }
+        if ($top -ge $size) { throw ("cart RAM: a global at `$$CartRam`:{0:X4}, past the area's `${1:X} bytes (-CartRamSize)" -f $top, $size) }
+        Step ("cart RAM: globals up to `$$CartRam`:{0:X4} of `${1:X}" -f $top, $size)
+    }
 
     # ---- A1's frame descriptor, loaded onto the second bus: one 16x16
     # box-only frame (stride 0), mask box and sprite both at (-8, -16) from

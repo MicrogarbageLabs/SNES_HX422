@@ -84,6 +84,9 @@ void hx_apu_tone(void);     /* G4: key on the APU's own 220 Hz test tone (after 
  * with the bus-seizing SD DMA, from file offset hx_load_off (then set back
  * to 0), and returns once DONE is posted. */
 u16 hx_load(const char *path, u32 dst, u32 len);   /* 0 = OK */
+/* Replaces the running ROM with another from its folder and starts it, as a
+ * reset would, but with the APU as it was. Never returns (release.asm). */
+void hx_chain(const char *path, u32 len);
 
 /* file -> PSRAM through an open slot (a game uses hx_asset_load_at: one release, not three) */
 u16 hx_read(u16 slot, u32 offset, u32 dst, u32 len);    /* file -> PSRAM, SD DMA */
