@@ -1,29 +1,46 @@
 # HX-422 devkit
 
-Everything needed to make an HX-422 game in one place: a build that turns a
-project folder into a ROM plus its files on the SD card, templates to
-start from, and folders to drop the tools into.
+Everything needed to make an HX-422 game in one place: the compiler, the libraries, the cart's core
+and firmware, a build that turns a project folder into a ROM plus its files on the SD card, and
+templates to start from. Windows 10 or later. There's nothing to install.
 
-## Setting up (once)
+## Getting started
 
-1. **PVSnesLib 4.5.0**: unzip it into `devkit/tools/pvsneslib/`
-   ([tools/pvsneslib/README.md](tools/pvsneslib/README.md)). This is the only tool a game needs.
-2. **The core and firmware**: put `fpga_hx422.bi3`, `firmware.img` and `firmware.stm` in
-   `devkit/core/` ([core/README.md](core/README.md)). In the repo, the build already takes them from
-   `build/sd/sd2snes/`.
-3. For FMV only: ffmpeg, MSYS2 gcc and, for the 240×200 mode, the HX-421 encoder
-   ([tools/README.md](tools/README.md)).
-
-## A game in three commands
+1. Extract the zip. Any folder will do; a path with spaces is fine.
+2. Double-click **`HX422 Shell.bat`**. It opens a PowerShell window with the tools on its path. Only
+   that window is affected; nothing on the machine changes.
+3. Make a game and build it:
 
 ```powershell
-.\devkit\new-project.ps1 mygame              # templates\game -> devkit\projects\mygame
-.\devkit\build.ps1 projects\mygame           # -> devkit\out\sd
-# copy devkit\out\sd\* to the SD card's root, then run /mygame/mygame.sfc
+hx-new mygame        # templates\game -> projects\mygame
+hx-build mygame      # -> out\sd
 ```
 
-`build.ps1` builds any project folder, so the templates build as they are:
-`.\devkit\build.ps1 templates\minimal`.
+4. Copy everything in `out\sd` to the SD card's root, then run `/mygame/mygame.sfc` from the FXPak's
+   menu. The first copy puts the HX-422 core and firmware in `sd2snes`; the FXPak updates itself from
+   those on its next start.
+
+`hx-build` with no name builds the project in the current folder, and any folder with a `main.c` and
+an `hdr.asm` builds: `hx-build templates\minimal`. The options below work too:
+`hx-build mygame -NoCartRam`. The shell also has `816-tcc`, `816-opt`, `wla-65816`, `wlalink`,
+`gfx4snes`, `snesbrr` and the other asset tools on its path. `hx-help` lists the commands.
+
+The API is in `docs\api.md`. The compiler's own manual is `tools\816-tcc\Readme.md`.
+
+FMV needs tools that aren't in the kit: ffmpeg, MSYS2 gcc and, for the 240×200 mode, the HX-421
+encoder ([tools/README.md](tools/README.md)).
+
+## Working from the repo
+
+In a checkout, the same scripts run from `devkit\`. They need two things the zip brings along:
+
+1. **PVSnesLib 4.5.0**: unzip it into `devkit/tools/pvsneslib/`
+   ([tools/pvsneslib/README.md](tools/pvsneslib/README.md)), or pass `-Pvsneslib`.
+2. **The core and firmware**: the build takes them from `build/sd/sd2snes/`, or from `devkit/core/`
+   ([core/README.md](core/README.md)).
+
+The compiler is the 816-tcc fork, built next to the repo. `.\devkit\package.ps1` makes the zip, then
+unzips it into a clean environment and builds from it to check it stands on its own.
 
 ## Templates
 
@@ -49,16 +66,17 @@ sandbox: `".."`, `":"` and `"\"` are refused), so each game gets a folder of its
 
 | Part | What it is |
 |---|---|
-| **hxrt** (`snes/hxrt`) | The runtime: start-up, the vblank handler (pads, lag count, OAM, shadow text), file handles, bus releases, the actor engine, the multiplier, the mode 7 unit, and text. It's all in `hx422.h`. |
-| **hxaudio** (`snes/hxaudio`) | Sound effects and handles, music and voice-line streaming, echo and reverb, FMV, and the frame calls and data region. Include `hx_audio.h` for everything. |
+| **hxrt** (`sdk\hxrt`, in the repo `snes/hxrt`) | The runtime: start-up, the vblank handler (pads, lag count, OAM, shadow text), file handles, bus releases, the actor engine, the multiplier, the mode 7 unit, and text. It's all in `hx422.h`. |
+| **hxaudio** (`sdk\hxaudio`, in the repo `snes/hxaudio`) | Sound effects and handles, music and voice-line streaming, echo and reverb, FMV, and the frame calls and data region. Include `hx_audio.h` for everything. |
 | `libtcc.obj` | PVSnesLib's compiler helpers. |
 
 Unused code is dropped at link time, so `minimal` comes out at about 4 KB.
 
 ## Limits worth knowing now
 
-- **The ROM is 128 KB** (`memmap.asm`'s `.ROMBANKS 2`). Data belongs on the card anyway: sounds,
-  music, graphics and FMV are files the game loads.
+- **The ROM is 128 KB unless you say otherwise.** Sounds, music, graphics and FMV belong on the card
+  as files the game loads; `-RomSize` is for what the 65816 reads directly, such as lookup tables.
+  See "Big tables and -RomSize" below.
 - **816-tcc is slow at some things**: locals are slower than globals (they live on the stack);
   divides, 32-bit shifts and shifts by more than 4 become library calls or loops. Keep the frame
   loop on plain variables, and leave the heavy lifting to the FPGA's units (mixer, actor engine,
@@ -90,6 +108,33 @@ Unused code is dropped at link time, so `minimal` comes out at about 4 KB.
   bigger routines, put assembly in a `.asm` file in the project. The ABI is in the runtime's
   comments (arguments on the stack, after `php` at `5,s`; results in `tcc__r0`).
 
+## Big tables and -RomSize
+
+`hx-build mygame -RomSize 512K` sets the ROM's size: `128K` (the default), `256K`, `512K`, `1M` or
+`2M`. A build reports how much is free, and tells you if the ROM is too small.
+
+```c
+const u8 sine[65536ul] = { ... };      /* with the fork, any const table of 4 KB or more */
+```
+
+- **A `const` table of 4 KB or more gets a section of its own**, and the linker puts it in any bank
+  with room. A smaller one stays in bank 0's upper half, which also holds the vectors and start-up
+  code, so that area is 32 KB at most, shared.
+- **Each table must fit in one 64 KB bank.** A table of exactly 64 KB fills a bank and starts at
+  `$xx:0000`, so a `u16` index reaches all of it. Keep to that: `u8 t[65536ul]`, or `u16 t[32768u]`,
+  whose index is doubled and wraps at 32,768. A table can't span banks, and a pointer never carries
+  into the next bank.
+- **128K holds one 64 KB table, 256K three, 512K seven,** when the code fits in bank 0 with them.
+  `1M` has room for fifteen and `2M` for thirty-one.
+- **Up to 512K the ROM is write-protected.** Past that, the upper part isn't, so a stray write can
+  change it. The build warns you.
+- **Past 512K, cart RAM moves** to the first bank after the ROM: `$D0` for `1M`, `$E0` for `2M`.
+  `hx_psram_alloc` follows it, so its fast stack is that much smaller. `-CartRam` still picks another
+  bank, and the build refuses one inside the ROM. Reach your globals through C, not a fixed address.
+- **`hdr.asm` must say `ROMSIZE HX_ROMSIZE`,** as the templates do. A project made before this says
+  `$07`; the build tells you if the two disagree.
+- **Loading a large ROM takes longer** at power-on, because the FXPak reads all of it from the card.
+
 ## Compiler traps
 
 816-tcc miscompiles some ordinary C, silently. Each of these was found on the cart. Sizes first:
@@ -114,14 +159,13 @@ PVSnesLib's own 816-tcc does none of this. With it:
 | `if (x != 0xFFFFFFFFUL && x >= y)` | nested `if`s | A 32-bit `!=` on the left of `&&` is inverted. |
 | `p[i]` with a `u32 i`; one object across a bank line | `u16` indexes; objects inside one 64 KB bank | Pointer + `long long` miscompiles, and pointer + `u16` never carries into the bank. `hx_psram_alloc` keeps blocks of 64 KB or less inside a bank. |
 | `REG(0x2137);` to latch or acknowledge | `dummy = REG(0x2137);` | A bare volatile read is dropped. |
+| A global named `keep` | another name | It's a reserved word in the assembler's RAM sections, and the build fails with `Unexpected symbol`. |
 
 When something reads wrong, look at what the compiler made of it: `out/obj/<project>/main.asm`, and
 search for the function. A `pea.w`, `lda.w #` or `stz` of the high word shows a bank being kept or lost.
 
-## For a release (later)
+## Licences
 
-`build.ps1` takes the SDK from `devkit/sdk/{hxrt,hxaudio}` when that folder exists, and from the
-repo's `snes/` otherwise. A packaged devkit is this folder with `sdk/`, `core/` and `tools/` filled
-in and each tool's license alongside it.
+`licenses\NOTICE.md` lists every part of the kit, its licence and where its source is.
 
 Public domain (CC0). No warranty.

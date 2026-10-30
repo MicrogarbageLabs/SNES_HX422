@@ -23,7 +23,7 @@
   FASTROM
 
   CARTRIDGETYPE $E3             ; ROM + coprocessor, no cart RAM: the HX-422 marker
-  ROMSIZE $07                   ; 128 KB (memmap.asm's .ROMBANKS 2)
+  ROMSIZE HX_ROMSIZE            ; from build.ps1 -RomSize (memmap.asm)
   SRAMSIZE $00
   COUNTRY $01
   LICENSEECODE $00

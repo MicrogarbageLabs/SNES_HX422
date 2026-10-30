@@ -85,7 +85,11 @@ u16  hx_asset_load_at(const char *path, u32 file_off, u32 psram, u32 len);   /* 
 #ifdef __TCC816_CARTRAM__
 #define HX_PSRAM_FAST_BASE  ((u32) (__TCC816_CARTRAM__ - 0xBF) << 16)
 #else
+#ifdef HX_ROM_BANKS
+#define HX_PSRAM_FAST_BASE  ((u32) HX_ROM_BANKS << 16)  /* build.ps1 -RomSize past 512 KB */
+#else
 #define HX_PSRAM_FAST_BASE  0x080000UL
+#endif
 #endif
 #define HX_PSRAM_FAST_END   0x3F0000UL
 #define HX_PSRAM_BULK_BASE  0x410000UL

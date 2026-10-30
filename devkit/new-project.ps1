@@ -41,4 +41,5 @@ $s = [IO.File]::ReadAllText($hdr)
 $s = [regex]::Replace($s, '(?m)^(\s*NAME\s+)"[^"]*"', ('${1}"' + $Title.PadRight(21) + '"'))
 [IO.File]::WriteAllText($hdr, $s, (New-Object Text.UTF8Encoding $false))
 Write-Host "new-project: $dst (from $From, title `"$Title`")" -ForegroundColor Cyan
-Write-Host "new-project: build it with .\devkit\build.ps1 projects\$Name" -ForegroundColor Cyan
+$how = if ($env:HX422_DEVKIT) { "hx-build $Name" } else { ".\devkit\build.ps1 $Name" }
+Write-Host "new-project: build it with $how" -ForegroundColor Cyan

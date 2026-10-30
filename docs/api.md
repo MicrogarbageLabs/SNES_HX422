@@ -266,7 +266,10 @@ microseconds.
 | `$00:3400–$3BFF` (2 KB BRAM scratch, T5) | FPGA block RAM at 3.58 MHz, readable and writable any time, releases included. Every engine accepts it as a source or destination and reaches it at full speed. A good home for HDMA tables and small engine results. |
 | WRAM | Laid out by our crt0 the way PVSnesLib's is: `tcc__r*` registers at `$0000`, stack at `$1FFF`, bss from `$7E:2000`, heap in `$7F`. The handler's register page, `hx_oam` and the release stub live in RAM sections, so the linker places them. Without cart RAM, the C globals are here too. With it, only `HX_WRAM` variables are. |
 
-C objects must each fit inside one 64 KB bank.
+C objects must each fit inside one 64 KB bank. The ROM is 128 KB unless `devkit\build.ps1 -RomSize`
+sets it, up to 2 MB, and a `const` table of 4 KB or more can go in any of its banks
+(`devkit/README.md`). Past 512 KB the ROM isn't write-protected, and cart RAM moves up to the bank
+after it.
 
 **Cart RAM** (the 816-tcc fork's `-mcartram`; `build-rom.ps1` and `devkit\build.ps1` turn it on
 unless `-NoCartRam`): every C global lives in PSRAM bank `$C8`. `-CartRam` names another bank and

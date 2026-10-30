@@ -36,6 +36,14 @@
 .ENDME
 
 .ROMBANKSIZE $10000             ; HiROM: 64 KB banks
-.ROMBANKS 2                     ; 128 KB
+; 128 KB unless devkit\build.ps1 -RomSize says otherwise. HX_ROMSIZE is the
+; header's size byte for it: hdr.asm's ROMSIZE, 2^n KB.
+.IFNDEF HX_ROM_BANKS
+.DEFINE HX_ROM_BANKS 2
+.ENDIF
+.IFNDEF HX_ROMSIZE
+.DEFINE HX_ROMSIZE $07
+.ENDIF
+.ROMBANKS HX_ROM_BANKS
 
 .DEFINE ORG_0 $8000             ; where code sections start inside a bank

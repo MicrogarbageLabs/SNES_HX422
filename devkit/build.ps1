@@ -4,7 +4,9 @@
     .\devkit\build.ps1 templates\minimal
     .\devkit\build.ps1 templates\game
     .\devkit\build.ps1 projects\mygame
+    .\devkit\build.ps1 mygame                     # projects\mygame
     .\devkit\build.ps1 C:\games\mygame -Name mygame
+    .\devkit\build.ps1 mygame -RomSize 512K       # room for big const tables
 
   A project is a folder with:
     main.c        the game's main(); the only C file built against the
@@ -48,11 +50,18 @@ param(
     # HX_WRAM keeps one in WRAM). On unless -NoCartRam, or PVSnesLib's compiler.
     [string] $CartRam = "C8",
     [string] $CartRamSize = "10000",
-    [switch] $NoCartRam
+    [switch] $NoCartRam,
+    # The ROM: 128K, 256K, 512K, 1M or 2M. Past 512K it runs on into cart RAM's
+    # bank, so that moves to the first bank after the ROM.
+    [string] $RomSize = "128K"
 )
 $ErrorActionPreference = "Stop"
 $devkit = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = Split-Path -Parent $devkit
+# the fork, when it's built next to the repo. Not in a release, and a release
+# at a drive's root has no folder above it
+$forkHome = @($repo, (Split-Path -Parent $repo)) | Where-Object { $_ } | Select-Object -Last 1
+$forkHome = if ($forkHome) { Join-Path $forkHome "816-tcc" } else { Join-Path $devkit "tools\816-tcc" }
 function Step($m) { Write-Host "build: $m" -ForegroundColor Cyan }
 
 # A path from the devkit folder, with backslashes.
@@ -69,13 +78,30 @@ function Rel([string] $p) {
 # ---- the project ----
 $projFull = if ([IO.Path]::IsPathRooted($Project)) { $Project } else { Join-Path (Get-Location) $Project }
 if (-not (Test-Path (Join-Path $projFull "main.c"))) {
-    $alt = Join-Path $devkit $Project            # templates\game from anywhere
-    if (Test-Path (Join-Path $alt "main.c")) { $projFull = $alt } else { throw "no main.c in $Project" }
+    $alts = @((Join-Path $devkit $Project),      # templates\game from anywhere
+              (Join-Path $devkit "projects\$Project"))
+    $alt = $alts | Where-Object { Test-Path (Join-Path $_ "main.c") } | Select-Object -First 1
+    if ($alt) { $projFull = $alt } else { throw "no main.c in $Project" }
 }
 $projFull = [IO.Path]::GetFullPath($projFull).TrimEnd('\')
 if (-not (Test-Path (Join-Path $projFull "hdr.asm"))) { throw "no hdr.asm in $Project (copy one from devkit\templates)" }
 if (-not $Name) { $Name = Split-Path -Leaf $projFull }
 if ($Name -notmatch '^[A-Za-z0-9_]{1,24}$') { throw "the ROM name '$Name' must be letters, digits and _ (pass -Name)" }
+
+# ---- the ROM's size ----
+$sizes = [ordered]@{ "128K" = @(2, 0x07); "256K" = @(4, 0x08); "512K" = @(8, 0x09); "1M" = @(16, 0x0A); "2M" = @(32, 0x0B) }
+$sizeKey = $RomSize.ToUpper().Replace("KB", "K").Replace("MB", "M")
+if (-not $sizes.Contains($sizeKey)) {
+    throw "-RomSize $RomSize`: it must be one of $($sizes.Keys -join ', ') (the header holds a power of 2)"
+}
+$romBanks = $sizes[$sizeKey][0]
+$romByte = $sizes[$sizeKey][1]
+$romBig = $romBanks -ne 2
+if ($romBanks -gt 8 -and -not $PSBoundParameters.ContainsKey("CartRam")) { $CartRam = "{0:X2}" -f (0xC0 + $romBanks) }
+$crBank = [Convert]::ToInt32($CartRam, 16)
+if (-not $NoCartRam -and $crBank -ge 0xC0 -and $crBank -lt (0xC0 + $romBanks)) {
+    throw ("cart RAM at `$$CartRam is inside the ROM, which ends at `${0:X2}:FFFF: use -CartRam {1:X2} or higher" -f (0xBF + $romBanks), (0xC0 + $romBanks))
+}
 
 # ---- the toolchain ----
 $cands = @($Pvsneslib, (Join-Path $devkit "tools\pvsneslib"), $env:PVSNESLIB_HOME) | Where-Object { $_ }
@@ -84,23 +110,29 @@ if (-not $pv) {
     throw "PVSnesLib not found: unzip it so devkit\tools\pvsneslib\devkitsnes\bin\816-tcc.exe exists (devkit\tools\README.md), or pass -Pvsneslib"
 }
 $tcc    = @($Tcc, $env:HX_TCC, (Join-Path $devkit "tools\816-tcc\816-tcc.exe"),
-            (Join-Path (Split-Path -Parent $repo) "816-tcc\816-tcc.exe"), (Join-Path $pv "devkitsnes\bin\816-tcc.exe")) |
+            (Join-Path $forkHome "816-tcc.exe"), (Join-Path $pv "devkitsnes\bin\816-tcc.exe")) |
     Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 $wla    = Join-Path $pv "devkitsnes\bin\wla-65816.exe"
 $link   = Join-Path $pv "devkitsnes\bin\wlalink.exe"
 # 816-opt: the fork's (upstream 2.0 + fixes; takes -i/-o) when it's built, else
 # PVSnesLib's 4.5 (writes to stdout)
 $optFork = @((Join-Path $devkit "tools\816-tcc\tools\816-opt\816-opt.exe"),
-             (Join-Path (Split-Path -Parent $repo) "816-tcc\tools\816-opt\816-opt.exe")) |
+             (Join-Path $forkHome "tools\816-opt\816-opt.exe")) |
     Where-Object { Test-Path $_ } | Select-Object -First 1
 $opt    = if ($optFork) { $optFork } else { Join-Path $pv "devkitsnes\tools\816-opt.exe" }
 $ctf    = Join-Path $pv "devkitsnes\tools\constify.exe"
 $libtcc = Join-Path $pv "pvsneslib\lib\HiROM_FastROM\libtcc.obj"
 # the fork's copy of libtcc's source (fixed for cart RAM), assembled per build
 $libtccFork = @((Join-Path $devkit "tools\816-tcc\lib816\libtcc.asm"),
-                (Join-Path (Split-Path -Parent $repo) "816-tcc\lib816\libtcc.asm")) |
+                (Join-Path $forkHome "lib816\libtcc.asm")) |
     Where-Object { Test-Path $_ } | Select-Object -First 1
 $pvinc  = Join-Path $pv "pvsneslib\include"
+# PVSnesLib's own compiler or the fork, which takes more options. By where it
+# came from: a kit unzipped under a folder called pvsneslib is still the fork
+$fork = [IO.Path]::GetFullPath($tcc) -ne [IO.Path]::GetFullPath((Join-Path $pv "devkitsnes\bin\816-tcc.exe"))
+if ($romBig -and -not ($fork -and $libtccFork)) {
+    throw "-RomSize needs the 816-tcc fork: PVSnesLib's libtcc.obj is built for 128 KB, and its compiler keeps const data in bank 0"
+}
 foreach ($t in @($tcc, $wla, $link, $opt, $ctf, $libtcc, $pvinc)) {
     if (-not (Test-Path $t)) { throw "missing from the PVSnesLib install: $t" }
 }
@@ -119,6 +151,16 @@ function Invoke-Tool($exe, $argv, $what) {
     try { & $exe @argv } finally { $ErrorActionPreference = $prev }
     if ($LASTEXITCODE -ne 0) { throw "$what failed" }
 }
+# The chatty ones (the linker's -v lists every discarded section): to a log,
+# shown only if the tool fails.
+function Invoke-Quiet($exe, $argv, $what, $log) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { $out = & $exe @argv 2>&1 | ForEach-Object { "$_" } } finally { $ErrorActionPreference = $prev }
+    $code = $LASTEXITCODE
+    [IO.File]::WriteAllLines((Join-Path $devkit $log), [string[]]$out, [Text.Encoding]::ASCII)
+    if ($code -ne 0) { $out | Write-Host; throw "$what failed (the log: $log)" }
+}
 # Captured rather than redirected: PowerShell's > adds a BOM, and wla
 # rejects a BOM on the first directive.
 function Invoke-ToolToFile($exe, $argv, $what, $path) {
@@ -134,6 +176,8 @@ try {
     $src = Rel $projFull
     $rt  = Rel (Join-Path $sdk "hxrt")
     $lib = Rel (Join-Path $sdk "hxaudio")
+    # relative when it's in the kit: the kit's own path may have a space
+    $pvincArg = try { Rel $pvinc } catch { $pvinc }
     $obj = "out\obj\$Name"
     $sd  = "out\sd\$Name"
     New-Item -ItemType Directory -Force $obj, $sd, "out\sd\sd2snes" | Out-Null
@@ -142,7 +186,6 @@ try {
     # libtcc: with the fork, its copy assembled below; else the install's,
     # whose path may have spaces: stage a copy so the linkfile can name it
     # relatively.
-    $fork = $tcc -notlike "*pvsneslib*"
     if (-not ($fork -and $libtccFork)) {
         Copy-Item $libtcc (Join-Path $obj "libtcc.obj") -Force
     }
@@ -159,7 +202,7 @@ try {
     # The fork multiplies on the cart's multiplier (-mhx422) unless -NoHwMul;
     # PVSnesLib's compiler doesn't know the option.
     $mulflag = @()
-    if (-not $NoHwMul -and $tcc -notlike "*pvsneslib*") { $mulflag = @("-mhx422"); Step "multiplies: the HX-422 multiplier (-mhx422)" }
+    if (-not $NoHwMul -and $fork) { $mulflag = @("-mhx422"); Step "multiplies: the HX-422 multiplier (-mhx422)" }
     # Cart RAM: the compiler's -mcartram, and every assembly file told the
     # bank and size (crt0 and isr.asm set DB to it; the rest ignore them)
     $wladefs = @()
@@ -167,6 +210,12 @@ try {
         $mulflag += @("-mcartram=$CartRam")
         $wladefs = @("-DHX_CARTRAM=`$$CartRam", "-DHX_CARTRAM_SIZE=`$$CartRamSize")
         Step "globals: cart RAM, `$$($CartRam):0000 + `$$CartRamSize (-mcartram=$CartRam)"
+    }
+    if ($romBig) {
+        $wladefs += @("-DHX_ROM_BANKS=$romBanks", ("-DHX_ROMSIZE=`${0:X2}" -f $romByte))
+        if ($romBanks -gt 8) { $mulflag += @("-DHX_ROM_BANKS=$romBanks") }    # past the protected 512 KB: the allocator moves up
+        Step "ROM: $sizeKey, $romBanks banks"
+        if ($romBanks -gt 8) { Write-Warning "above 512 KB the ROM isn't protected: a stray write can change it" }
     }
     Step "optimizer $opt"
 
@@ -184,10 +233,10 @@ try {
     foreach ($f in $cfiles) {
         $n = $f.name
         Step "compiling $($f.c)"
-        Invoke-Tool $tcc (@("-Wall") + $mulflag + @("-I", $obj, "-I", $src, "-I", $rt, "-I", $lib, "-I", $pvinc, "-c", $f.c, "-H", "-F", "-o", "$obj\$n.ps")) "816-tcc ($($f.c))"
-        if ($optFork -and $opt -eq $optFork) { Invoke-Tool $opt @("-q", "-i", "$obj\$n.ps", "-o", "$obj\$n.asp") "816-opt ($($f.c))" }
+        Invoke-Tool $tcc (@("-Wall") + $mulflag + @("-I", $obj, "-I", $src, "-I", $rt, "-I", $lib, "-I", $pvincArg, "-c", $f.c, "-H", "-F", "-o", "$obj\$n.ps")) "816-tcc ($($f.c))"
+        if ($optFork -and $opt -eq $optFork) { Invoke-Quiet $opt @("-q", "-i", "$obj\$n.ps", "-o", "$obj\$n.asp") "816-opt ($($f.c))" "$obj\$n.opt.log" }
         else { Invoke-ToolToFile $opt @("$obj\$n.ps") "816-opt ($($f.c))" "$obj\$n.asp" }
-        Invoke-Tool $ctf @($f.c, "$obj\$n.asp", "$obj\$n.asm") "constify ($($f.c))"
+        Invoke-Quiet $ctf @($f.c, "$obj\$n.asp", "$obj\$n.asm") "constify ($($f.c))" "$obj\$n.constify.log"
         Invoke-Tool $wla (@("-d", "-s", "-x") + $wladefs + @("-I", $f.hdr, "-I", $rt, "-o", "$obj\$n.obj", "$obj\$n.asm")) "wla-65816 ($($f.c))"
         $objs += "$obj\$n.obj"
     }
@@ -215,7 +264,11 @@ try {
     [IO.File]::WriteAllLines((Join-Path $devkit $linkfile), [string[]](@("[objects]") + $objs + @("$obj\libtcc.obj")), [Text.Encoding]::ASCII)
     $rom = "$sd\$Name.sfc"
     Step "linking $Name.sfc"
-    Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $rom) "wlalink"
+    try {
+        Invoke-Quiet $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $rom) "wlalink" "$obj\link.log"
+    } catch {
+        throw "$($_.Exception.Message). If the ROM is full, the next -RomSize up makes room (it's $sizeKey now); each const object must fit in one 64 KB bank."
+    }
     if ($wladefs.Count) {
         # the globals must end inside the cart RAM area: the last label in
         # its bank (the linker only knows the slot's 64 KB)
@@ -238,6 +291,8 @@ try {
     $b = [IO.File]::ReadAllBytes((Join-Path $devkit $rom))
     $hdr = 0xFFC0
     if ($b[$hdr + 0x15] -ne 0x31) { throw ("map byte is {0:X2}, must be 31 (HiROM+FastROM): check hdr.asm" -f $b[$hdr + 0x15]) }
+    if ($b.Length -ne 0x10000 * $romBanks) { throw ("the ROM is {0} bytes, not {1}" -f $b.Length, (0x10000 * $romBanks)) }
+    if ($b[$hdr + 0x17] -ne $romByte) { throw ("the header's ROMSIZE is {0:X2}, should be {1:X2}: in hdr.asm write ROMSIZE HX_ROMSIZE, as the templates do" -f $b[$hdr + 0x17], $romByte) }
     if ($b[$hdr + 0x16] -ne 0xE3) { throw ("carttype is {0:X2}, must be E3 (what makes the firmware load the HX-422 core): check hdr.asm" -f $b[$hdr + 0x16]) }
     $rv = $b[0xFFFC] + 256 * $b[0xFFFD]
     if ($b[$rv] -ne 0x78) { throw ("the reset vector {0:X4} does not point at hx_start's sei: check hdr.asm" -f $rv) }
@@ -246,6 +301,9 @@ try {
     $sum = 0; foreach ($x in $b) { $sum += $x }; $sum = $sum -band 0xFFFF
     if ((($csum -bxor $comp) -ne 0xFFFF) -or ($csum -ne $sum)) { throw "the checksum is wrong" }
     Step ("{0} bytes, header 31/E3, checksum ok" -f $b.Length)
+    # how full it is, from the linker's report
+    $free = Select-String -Path (Join-Path $devkit "$obj\link.log") -Pattern '^ROM: (\d+) bytes .*free of total (\d+)' | Select-Object -Last 1
+    if ($free) { Step ("ROM: {0:N0} bytes free of {1:N0}" -f [int] $free.Matches[0].Groups[1].Value, [int] $free.Matches[0].Groups[2].Value) }
 
     # ---- the assets ----
     $assets = Join-Path $projFull "assets"
@@ -266,5 +324,5 @@ try {
         foreach ($f in $core) { Copy-Item $f.FullName (Join-Path $devkit "out\sd\sd2snes") -Force }
         Step ("core: " + (($core | ForEach-Object { $_.Name }) -join ", "))
     }
-    Step "done: copy devkit\out\sd\* to the card's root, run /$Name/$Name.sfc"
+    Step "done: copy what's in $(Join-Path $devkit 'out\sd') to the card's root, run /$Name/$Name.sfc"
 } finally { Pop-Location }
