@@ -81,7 +81,7 @@ New-Item -ItemType Directory -Force (Join-Path $stage "tools") | Out-Null
     '',
     '| `fmv` | The video encoders and the loudness tool, behind `hx-encode` and `hx-loudness`. |',
     '| `SNES_HX_421` | The tile encoder of the 240x200 video mode. |',
-    '| `ffmpeg` | Empty until you add `ffmpeg.exe`, which video and loudness need. |',
+    '| `ffmpeg` | Empty until you add `ffmpeg.exe` and `ffprobe.exe`, which video and loudness need. |',
     '',
     'The shell puts them on its path.'
 ), (New-Object Text.UTF8Encoding $false))
@@ -123,7 +123,7 @@ foreach ($s in "encode-hxv.ps1", "encode-fmv2l.ps1", "hx-audio-level.ps1", "audi
 }
 Copy-To (Join-Path $repo "third_party\shinonome\shnm12u.bdf") (Join-Path $f "third_party\shinonome\shnm12u.bdf")
 New-Item -ItemType Directory -Force (Join-Path $f "build"), (Join-Path $stage "tools\ffmpeg"), (Join-Path $stage "tools\SNES_HX_421\engine\build") | Out-Null
-[IO.File]::WriteAllText((Join-Path $stage "tools\ffmpeg\README.md"), "Put ffmpeg.exe here: the main README's section on video says where to get it.`r`n")
+[IO.File]::WriteAllText((Join-Path $stage "tools\ffmpeg\README.md"), "Put ffmpeg.exe and ffprobe.exe here: the main README's section on video says where to get them.`r`n")
 Copy-To (Join-Path $Hx421 "tools\encode-fmv.ps1") (Join-Path $stage "tools\SNES_HX_421\tools\encode-fmv.ps1")
 $oldPath = $env:PATH; $oldTmp = $env:TMP
 $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"; $env:TMP = Join-Path $env:SystemDrive "mgtmp"; $env:TEMP = $env:TMP
@@ -299,6 +299,13 @@ if (Test-Path "$mingw\ffmpeg.exe") {
     foreach ($c in "c192.hxv", "c200.hxv") {
         if (-not (Test-Path $c) -or (Get-Item $c).Length -lt 100000) { throw "no $c" }
     }
+    New-Item -ItemType Directory -Force music | Out-Null
+    & cmd /c "ffmpeg -hide_banner -loglevel error -y -f lavfi -i sine=frequency=440:sample_rate=44100:duration=3 -ac 2 -c:a pcm_s16le music\t.wav"
+    hx-loop music\t.wav -Start 1 -End 2
+    hx-loudness music
+    $l = Get-ChildItem loud -Recurse -Filter t.wav | Select-Object -First 1
+    if (-not $l) { throw "hx-loudness wrote nothing" }
+    if ((hx-loop $l.FullName) -notmatch "44100 to 88199") { throw "hx-loudness lost the loop" }
     Write-Host "KIT FMV OK"
 }
 Write-Host "KIT OK"
@@ -313,6 +320,6 @@ $okk = Select-String -Path $log -Pattern "^KIT OK" -Quiet
 if (-not $okk) { Get-Content $log -Tail 25; throw "the zip didn't build on its own: $log" }
 $tccs = Select-String -Path $log -Pattern "build: compiler (.*)" | ForEach-Object { $_.Matches[0].Groups[1].Value } | Select-Object -Unique
 Step "compiler used: $($tccs -join ', ')"
-$fmvOk = if (Select-String -Path $log -Pattern "^KIT FMV OK" -Quiet) { ", and video in both modes" } else { " (no ffmpeg here: video not tested)" }
+$fmvOk = if (Select-String -Path $log -Pattern "^KIT FMV OK" -Quiet) { ", video in both modes, and loudness" } else { " (no ffmpeg here: video not tested)" }
 Remove-Item $tmp -Recurse -Force
 Step "the zip builds on its own: all the templates and a new project$fmvOk"

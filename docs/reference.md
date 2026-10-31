@@ -39,6 +39,11 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `extern u8  hx_time_hour, hx_time_min, hx_time_sec;` |  |
 | `void hx_vram(u16 vaddr, u32 src, u16 len);` | to VRAM word address vaddr |
 | `void hx_cgram(u16 index, u32 src, u16 len);` | to the palette at colour index |
+| `u16  hx_vq_begin(void);` | 0, or 1: the last list is still waiting |
+| `u16  hx_vq_add(u16 vaddr, u32 src, u16 len, u16 vmain);` | 0, or 1: its group is full, or len is 0 |
+| `void hx_vq_scroll(u16 bg1h, u16 bg1v, u16 bg2h, u16 bg2v);` |  |
+| `void hx_vq_arm(void);` | last: the list goes at the next waited vblank |
+| `u16  hx_vq_end_line(void);` | the scanline the last list finished on |
 | `void hx_text_init(void);` | mode 0 + the font + a clear map; call in forced blank |
 | `void hx_text_screen_on(void);` | BG1 on the main screen, full brightness |
 | `void hx_text_print(u16 x, u16 y, const char *s);` |  |

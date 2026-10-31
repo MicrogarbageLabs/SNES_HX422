@@ -115,13 +115,16 @@ $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($
 New-Item -ItemType Directory -Force (Split-Path -Parent $Out) | Out-Null
 $stem = [IO.Path]::Combine((Split-Path -Parent $Out), [IO.Path]::GetFileNameWithoutExtension($Out))
 
-# mingw gcc needs a space-free TMP (the user's %TEMP% has a space in it)
-$tmp = Join-Path $env:SystemDrive "mgtmp"
-New-Item -ItemType Directory -Force $tmp | Out-Null
-$env:TMP = $tmp; $env:TEMP = $tmp; $env:TMPDIR = $tmp
 if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
   $mingw = "C:\msys64\mingw64\bin"
   if (Test-Path (Join-Path $mingw "gcc.exe")) { $env:PATH = "$mingw;C:\msys64\usr\bin;$env:PATH" }
+}
+# mingw gcc needs a space-free TMP (the user's %TEMP% has a space in it). No
+# gcc, as in the devkit, means nothing here compiles
+if (Get-Command gcc -ErrorAction SilentlyContinue) {
+  $tmp = Join-Path $env:SystemDrive "mgtmp"
+  New-Item -ItemType Directory -Force $tmp | Out-Null
+  $env:TMP = $tmp; $env:TEMP = $tmp; $env:TMPDIR = $tmp
 }
 if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
   $found = @($here, "C:\msys64\mingw64\bin") | Where-Object { Test-Path (Join-Path $_ "ffmpeg.exe") } | Select-Object -First 1

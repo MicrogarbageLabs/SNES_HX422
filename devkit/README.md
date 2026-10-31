@@ -17,9 +17,11 @@ templates to start from. Windows 10 or later. There's nothing to install.
 
 ## Getting started
 
-1. Extract the zip. Any folder will do; a path with spaces is fine.
+1. Extract the zip. Any folder will do, spaces and all, as long as its name uses your Windows
+   language's alphabet: from a Japanese folder on an English Windows, say, `hx-encode` can't work.
 2. Double-click **`HX422 Shell.bat`**. It opens a PowerShell window with the tools on its path. Only
-   that window is affected; nothing on the machine changes.
+   that window is affected; nothing on the machine changes. If Windows warns about a file from the
+   internet, choose **More info**, then **Run anyway**.
 3. Make a game and build it:
 
 ```powershell
@@ -142,11 +144,12 @@ hx-encode movie.mp4 -Subs en.srt,ja.srt -SubLang eng,jpn -Out intro.hxv
 | `200` | 240×200, 20 fps, one layer | Sprites or a HUD over the video. |
 
 Both carry 44.1 kHz stereo, and extra language soundtracks with `-Audio`. `hx-loudness assets` brings
-a game's WAVs to one level; music and voice files sort themselves by folder name.
+a game's WAVs to one level, writing the results to `loud\` in the current folder (or `-Out`) and
+leaving the originals alone. Music and voice files sort themselves by folder name.
 
-**Both need `ffmpeg.exe`,** which is too big to ship in the kit. Get a Windows build from
-[ffmpeg.org/download.html](https://ffmpeg.org/download.html), and put `ffmpeg.exe` in `tools\ffmpeg`.
-Nothing else needs it.
+**Both need ffmpeg,** which is too big to ship in the kit. Get a Windows build from
+[ffmpeg.org/download.html](https://ffmpeg.org/download.html), and put `ffmpeg.exe` and `ffprobe.exe` in
+`tools\ffmpeg`. Nothing else needs them.
 
 ## Music loops
 

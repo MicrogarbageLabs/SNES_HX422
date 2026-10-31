@@ -16,8 +16,9 @@
 ;    - stores the tick counter in hx_vblank_ticks;
 ;    - if the game is waiting in hx_wait_vblank: DMAs the OAM image to OAM
 ;      on channel 7 (hx_oam, or the actor engine's after a LATCH OAM once
-;      hx_ae_oam(1) has switched it), reads the four pads and both mice, counts a frame and
-;      releases the wait. Otherwise it counts a lag frame;
+;      hx_ae_oam(1) has switched it), runs the video queue if one is armed
+;      (hx_vq_*, gfx.asm), reads the four pads and both mice, counts a frame
+;      and releases the wait. Otherwise it counts a lag frame;
 ;    - outside a release, calls the game's callback (hx_nmi_set), on its
 ;      own direct page so the interrupted C code's tcc__r* survive.
 ;
@@ -63,6 +64,16 @@ hx_stage_len      dsw 1                  ; bytes
 hx_oam_src        dsw 1                  ; the OAM image's address: hx_oam, or the
 hx_oam_bank       dsb 1                  ;   actor engine's window ($32:6000)
 hx_ae_latch       dsb 1                  ; 1 = write LATCH OAM before the DMA
+hx_vq_go          dsb 1                  ; bit 0 run the queue, bit 1 write the scroll too
+hx_vq_opts        dsb 1                  ; what hx_vq_arm will add to bit 0
+hx_vq_ready       dsb 1                  ; 1 = the chains are in RAM
+hx_vq_o           dsw 3                  ; first used slot of each chain, from hx_vq_code
+hx_vq_e_large     dsb 3                  ; where each chain is entered: read with jml [...],
+hx_vq_e_col       dsb 3                  ;   so these stay in bank 0
+hx_vq_e_small     dsb 3
+hx_vq_line        dsw 1                  ; the scanline when the last queue finished
+hx_vq_sc_l        dsb 4                  ; BG1H, BG1V, BG2H, BG2V: low bytes
+hx_vq_sc_h        dsb 4                  ;   and high: $210D-$2110 take them in turn
 hx_nmi_dp         dsb 64                 ; the callback's direct page (crt0's register page, all 64 bytes: tcc__r*, tcc__a*, tcc__l*)
 .ENDS
 
@@ -161,6 +172,63 @@ hx_isr_frame:
 
         lda #$80
         sta.l $00420B
+
+        ; ---- the video queue, armed by the game: DMA channel 0 ----
+        ; The chains are in PSRAM (gfx.asm), so like the staged upload this
+        ; stays armed through a release. Their slots use D = $4300, DB = 0,
+        ; an 8-bit A of 1 and a 16-bit X. The scroll goes after, so a strip
+        ; and the scroll that shows it can't be split. D and DB stay changed:
+        ; all that's left addresses long, and the exit restores both.
+        lda.l hx_vq_go
+        beq +
+        lda.l hx_in_release
+        beq hx_isr_vq_run
++       brl hx_isr_novq
+hx_isr_vq_run:
+        lda #$01
+        sta.l $004300                    ; A -> B, two registers
+        lda #$18
+        sta.l $004301                    ; $2118/$2119
+        lda #$80
+        sta.l $002115                    ; step a word, after the high byte
+        lda #0
+        sta.l $004306                    ; length, high byte: the large slots set it
+        rep #$20
+.accu 16
+        lda #$4300
+        tcd
+        pea $0000
+        plb
+        plb
+        sep #$20
+.accu 8
+        lda #$01
+        phk
+        per hx_isr_vq_end - 1            ; the chain's rtl comes back here
+        jml [hx_vq_e_large]
+hx_isr_vq_end:
+        lda.l hx_vq_go
+        and #$02
+        beq hx_isr_vq_line
+        ldx #0
+-       lda.l hx_vq_sc_l,x
+        sta.l $00210D,x
+        lda.l hx_vq_sc_h,x
+        sta.l $00210D,x
+        inx
+        cpx #4
+        bne -
+hx_isr_vq_line:
+        lda.l $002137                    ; latch the counters ($4201 = $FF)
+        lda.l $00213F                    ; and start $213D at its low byte
+        lda.l $00213D
+        sta.l hx_vq_line
+        lda.l $00213D
+        and #$01
+        sta.l hx_vq_line+1
+        lda #0
+        sta.l hx_vq_go
+hx_isr_novq:
 
         ; ---- pads: wait for auto-joypad to finish ----
 -       lda.l $004212
@@ -353,6 +421,8 @@ hx_isr_install:
         ; VRAM every single vblank.
         sta.l hx_stage_ready
         sta.l hx_ae_latch
+        sta.l hx_vq_go
+        sta.l hx_vq_ready
         sta.l hx_fmvbg_on                ; no FMV under a game yet (fmv.asm): a
         sta.l hx_fmvbg_on+1              ; stray $5555 refused every hx_fmv_start
         lda #:hx_oam

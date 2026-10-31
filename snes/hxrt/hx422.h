@@ -312,6 +312,32 @@ extern u8  hx_time_hour, hx_time_min, hx_time_sec;
 void hx_vram(u16 vaddr, u32 src, u16 len);        /* to VRAM word address vaddr */
 void hx_cgram(u16 index, u32 src, u16 len);       /* to the palette at colour index */
 
+/* ---- the video queue (hxrt/gfx.asm) ----
+ *  DMAs the vblank handler runs at the next waited vblank, straight after
+ *  OAM, then the scroll, together. While a release has PSRAM the list waits,
+ *  and hx_vq_begin returns 1 until it has gone. Build one list a frame, and
+ *  keep it inside vblank: hx_vq_end_line is the scanline it finished on, and
+ *  225-261 is vblank. Not under an FMV.
+ *
+ *  Up to 2 DMAs of 256 bytes or more go first, then 2 columns, then 24
+ *  others, and the order inside each group isn't the order they were added.
+ *
+ *    if (!hx_vq_begin()) {
+ *        hx_vq_add(0x2000, block, 3072, 0x80);
+ *        hx_vq_scroll(x, y, x, y);
+ *        hx_vq_arm();
+ *    }
+ *    hx_wait_vblank();
+ */
+#define HX_VQ_MAX    28
+#define HX_VQ_WORDS  0x80    /* vmain: step a word */
+#define HX_VQ_COLUMN 0x81    /* vmain: step 32 words, for a tilemap column; under 256 bytes */
+u16  hx_vq_begin(void);                              /* 0, or 1: the last list is still waiting */
+u16  hx_vq_add(u16 vaddr, u32 src, u16 len, u16 vmain);   /* 0, or 1: its group is full, or len is 0 */
+void hx_vq_scroll(u16 bg1h, u16 bg1v, u16 bg2h, u16 bg2v);
+void hx_vq_arm(void);                                /* last: the list goes at the next waited vblank */
+u16  hx_vq_end_line(void);                           /* the scanline the last list finished on */
+
 /* ---- text (hxrt/text.asm) ----
  *  BG1 in mode 0: a 32x28 grid of 8x8 characters, printable ASCII ($20-$7E;
  *  anything else prints as a space). x is the column 0-31, y the row 0-27.

@@ -20,6 +20,19 @@ $kit = Split-Path -Parent $MyInvocation.MyCommand.Path
 $env:HX422_DEVKIT = $kit
 try { $Host.UI.RawUI.WindowTitle = "HX-422 devkit" } catch { }
 
+# wla and the other tools take paths in the Windows code page. A TEMP under a
+# user name outside it can't be reached ("CREATE_TMP_FILE"), so use a plain
+# one in this window. Builds work from a folder like that, but video doesn't
+$ansi = [Text.Encoding]::Default
+if ($ansi.GetString($ansi.GetBytes($kit)) -cne $kit) {
+    Write-Warning "this folder's name has letters Windows' language setting doesn't cover, and hx-encode can't work from here: move the kit, to C:\HX422 say"
+}
+if ($ansi.GetString($ansi.GetBytes($env:TEMP)) -cne $env:TEMP) {
+    $t = Join-Path $env:PUBLIC "HX422-temp"
+    New-Item -ItemType Directory -Force $t | Out-Null
+    $env:TEMP = $t; $env:TMP = $t
+}
+
 $pv = Join-Path $kit "tools\pvsneslib"
 $dirs = @($kit,
           (Join-Path $kit "tools\816-tcc"),
@@ -50,12 +63,15 @@ function global:Find-HxTool([string] $n) {
         Where-Object { Test-Path $_ } | Select-Object -First 1
 }
 
-function global:Test-HxFfmpeg {
-    if (Get-Command ffmpeg -ErrorAction SilentlyContinue) { return $true }
+function global:Test-HxFfmpeg([string[]] $Tools = @("ffmpeg")) {
     $d = Join-Path $env:HX422_DEVKIT "tools\ffmpeg"
-    if (Test-Path (Join-Path $d "ffmpeg.exe")) { $env:PATH = "$d;$env:PATH"; return $true }
-    Write-Host "this needs ffmpeg.exe: put it in tools\ffmpeg (README.md, `"Video`")" -ForegroundColor Red
-    return $false
+    foreach ($t in $Tools) {
+        if (Get-Command $t -ErrorAction SilentlyContinue) { continue }
+        if (Test-Path (Join-Path $d "$t.exe")) { $env:PATH = "$d;$env:PATH"; continue }
+        Write-Host "this needs $t.exe: put it in tools\ffmpeg (README.md, `"Video`")" -ForegroundColor Red
+        return $false
+    }
+    return $true
 }
 
 function global:hx-encode {
@@ -71,8 +87,11 @@ function global:hx-encode {
 }
 
 function global:hx-loudness {
-    if (-not (Test-HxFfmpeg)) { return }
-    try { & (Find-HxTool "audio-loudness.ps1") @args }
+    # the results go in loud\ where you are unless -Out says: the inputs stay as they are
+    if (-not (Test-HxFfmpeg "ffmpeg", "ffprobe")) { return }
+    $named = @{}
+    if (@($args) -notcontains "-Out") { $named.Out = Join-Path (Get-Location) "loud" }
+    try { & (Find-HxTool "audio-loudness.ps1") @args @named }
     catch { Write-Host "hx-loudness: $($_.Exception.Message)" -ForegroundColor Red }
 }
 
