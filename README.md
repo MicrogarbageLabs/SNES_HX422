@@ -1,26 +1,33 @@
 # HX-422
 
-Experimental successor to the HX-421 (FXPak Pro SNES coprocessor cart).
-- **SNES:** runs the game from PSRAM like a normal cart, at FastROM speed.
-- **FPGA:** a lean core that gains fixed-function engines one at a time: the mixer, the collider,
-  the metatile fetcher (the copy engine was one, and is gone: see below).
+A coprocessor cart for the Super Nintendo, as an FPGA core and firmware for the FXPak Pro.
+- **SNES:** runs the game from PSRAM like a normal cart, at FastROM speed, with up to 8 MB to work in.
+- **FPGA:** a 16-voice mixer with echo and reverb, an actor engine (128 sprites sorted, drawn and
+  pixel-collided), a multiplier, and a stream port for full-motion video.
 - **STM32:** only handles files and streams.
 - **Sharing PSRAM:** when the FPGA or ARM needs it, the SNES parks in WRAM for a "bus release".
 
-## Where `lean-audio` stands (core rev 0.37, 2026-10-22)
+**To make a game, start at [devkit/README.md](devkit/README.md).** `devkit/package.ps1` builds a zip
+with the compiler, libraries, tools and core, ready to unzip and use. The compiler is our
+[816-tcc fork](https://github.com/MicrogarbageLabs/tcc-6581SUCKS). Licences are in
+[LICENSE.md](LICENSE.md).
 
-- **Core:** 10,065 LE, **33 of 56 M9K**, timing met at 96 MHz. Bus-2 SRAM (stream rings, the FMV
-  ring), the 16-voice serial mixer and DAC, the actor engine, the multiplier, and the FMV stream
-  port. The staging copier went at rev 0.37 (18 M9K): nothing needs it any more.
-- **FMV:** one `.hxv` file in either of two modes, both through the stream port: 240×200 4bpp,
-  leaving the sprites free, or 240×192 "HQ" with a gray layer and subtitle tracks; language
-  soundtracks in both. `hx_fmv_play` blocks; `hx_fmv_start` plays a clip *under* the game, which
-  keeps its loop and owns the buttons. Encode with `tools/encode-hxv.ps1 -Mode 200|192hq`. Details
-  and the cart history: [docs/fmv-2layer.md](docs/fmv-2layer.md).
-- **Examples:** `snes/fmv_demo` (a menu of both clips, live track switching) and `snes/fmv_game`
-  (each mode under a game loop).
-- **Verification:** `fpga/hx422_lean/tb/run-tb.sh` now runs a directed bench for every block and
-  94 negative controls (rev 0.37).
+The rest of this page is for working on the cart itself. The API is in [docs/api.md](docs/api.md),
+and [docs/bringup.md](docs/bringup.md) is the history of what was proven on the hardware and how.
+
+## Where `lean-audio` stands (core rev 0.50)
+
+- **Core:** 14,342 of 15,408 LE (93%), timing met at 96 MHz. This is the core the kit ships.
+- **Mode 7 unit:** in the source but not in the released core. `tools/build-fpga.ps1 -M7` builds it
+  in, at 97% and +0.135 ns, but that core lost T3's text on the cart (2026-10-31), so it stays out.
+- **FMV:** one `.hxv` file in either of two modes, through the stream port: 240×200 4bpp, leaving
+  the sprites free, or 240×192 "HQ" with a gray layer and subtitle tracks; language soundtracks in
+  both. `hx_fmv_play` blocks; `hx_fmv_start` plays a clip *under* the game. Encode with
+  `tools/encode-hxv.ps1 -Mode 200|192hq`. Details: [docs/fmv-2layer.md](docs/fmv-2layer.md).
+- **Test ROMs:** `snes/*`, each built by `snes/build-rom.ps1`. `snes/menu` runs all of them from one
+  ROM.
+- **Verification:** `fpga/hx422_lean/tb/run-tb.sh` runs a directed bench for every block, with
+  negative controls.
 
 ## Starting from `leancore-base`
 

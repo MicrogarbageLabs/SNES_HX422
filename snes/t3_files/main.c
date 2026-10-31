@@ -96,6 +96,7 @@ int main(void) {
     u8 *pat  = BANK_PTR(0xD3);      /* PSRAM 0x130000: the patch bytes */
 
     hx_text_init();
+    if (hx_sig_ok) hx_text_shadow_on();    /* the screen stays on through the test */
     hx_text_print(1, 1, "HX422 T3 FILES");
     if (!hx_sig_ok) {
         hx_text_print(1, 3, "NOT THE HX422 CORE STOPPED");
@@ -130,6 +131,9 @@ int main(void) {
     for (k = 0x1000; k < 0x1400; k++) in[k] ^= 0x5A;
 
     st = hx_open(1, "t3out.bin", HX_WRITE | HX_TRUNC);
+    step(16, "LOCKED", st, 0x08);               /* the card starts locked */
+    hx_sd_unlock();
+    st = hx_open(1, "t3out.bin", HX_WRITE | HX_TRUNC);
     step(6, "OPEN OUT", st, 0);
     st = hx_write(1, 0UL, 0x100000UL, T3_LEN);
     step(7, "WRITE ALL", st, 0);
@@ -147,6 +151,11 @@ int main(void) {
     step(11, "WRITE PATCH", st, 0);
     st = hx_close(1);
     step(12, "CLOSE PATCH", st, 0);
+    hx_sd_lock();
+    /* locked again: this TRUNC must be refused, and the read-back below
+       shows it left the file whole */
+    st = hx_open(1, "t3out.bin", HX_WRITE | HX_TRUNC);
+    step(20, "RELOCKED", st, 0x08);
 
     /* ---- read it back ---- */
     st = hx_open(0, "/t3out.bin", HX_READ);   /* '/' = the ROM's folder */

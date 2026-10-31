@@ -169,7 +169,7 @@ if ($AudioLang -ne "") { $packArgs += " --audiolang $AudioLang" }
 # ---- 4) the HX-422 packer: records for the player, self-checked --------------
 $packSrc = Join-Path $here "hx422_fmvpack.c"
 $packer  = Join-Path $repo "build\hx422_fmvpack.exe"
-if (-not (Test-Path $packer) -or (Get-Item $packSrc).LastWriteTime -gt (Get-Item $packer).LastWriteTime) {
+if (-not (Test-Path $packer) -or ((Test-Path $packSrc) -and (Get-Item $packSrc).LastWriteTime -gt (Get-Item $packer).LastWriteTime)) {
   if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) { throw "hx422_fmvpack.exe needs building and there's no gcc (MSYS2 mingw64)" }
   Write-Host "building hx422_fmvpack ..."
   gcc -std=c11 -Wall -O2 -o $packer $packSrc

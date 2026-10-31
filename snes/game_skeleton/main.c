@@ -60,7 +60,7 @@ static u16 boot(void) {
         lines[i].to = from + 4UL * 5513UL - 2205UL;   /* the last syllable's end */
     }
     scene_mark = hx_bank_mark();
-    st = hx_music_load("g3song.wav", 88200UL);
+    st = hx_music_load_at("g3song.wav", 88200UL, 0UL);
     if (!st) st = hx_music_play();
     return st;
 }

@@ -62,13 +62,19 @@ extern u8 hx_cmd_status;
  */
 
 /* ---- file handles (T3) ----
- *  For SAVES: hx_open, hx_write, hx_close (and hx_size). Reading is
+ *  For SAVES: hx_sd_unlock, hx_open, hx_write, hx_close, hx_sd_lock (and
+ *  hx_size). The card is read-only to a game until it unlocks it, and the
+ *  firmware holds that: a write while locked is refused with status 08, so
+ *  a crashed game can't damage the card. Every ROM load and RESET locks it.
+ *  Stay unlocked only for the save itself: hx_sd_lock closes what's open for
+ *  writing and returns when that's on the card, so the game is halted
+ *  until the save is safe. Show "don't power off" until it returns. Reading is
  *  hx_asset_load_at (hx_cmd.h), one release where open + read + close are
  *  three. Two slots, 0 and 1. Each call is one release, so it blocks. Paths
  *  resolve inside the folder the ROM was loaded from; a leading '/' means
  *  that folder, and "..", ".", "\" and ":" are refused (status 05).
  *  Status: 00 OK, 01 timed out, 02 unknown op, 03 bad slot, 04 slot not
- *  open, 05 bad path, 20 short (end of file or disk full), 4x FatFs error x
+ *  open, 05 bad path, 08 card locked, 20 short (end of file or disk full), 4x FatFs error x
  *  (44 = no such file).
  */
 #define HX_READ    1
@@ -79,6 +85,8 @@ extern u8 hx_cmd_status;
 u16 hx_open(u16 slot, const char *path, u16 mode);
 u16 hx_write(u16 slot, u32 offset, u32 src, u32 len);   /* PSRAM -> file */
 u16 hx_close(u16 slot);                                 /* flushes */
+u16 hx_sd_unlock(void);        /* the card may be written, until hx_sd_lock */
+u16 hx_sd_lock(void);          /* blocks until what was being written is on the card */
 u32 hx_size(void);             /* file size after the last file op */
 extern u32 hx_file_done;       /* bytes the last file op moved */
 
@@ -224,6 +232,9 @@ void hx_ae_oam(u16 on);                /* 1: vblanks upload the engine's OAM; 0:
 #define HX_MUL88(a, b) (HX_MUL_A = (a), HX_MUL_B = (b), HX_MUL_S_88)
 
 /* ---- mode 7 math unit (core rev 0.48, DSP-1 style) ----
+ *  NOT IN THE RELEASED CORE: a core built with it (tools/build-fpga.ps1 -M7)
+ *  lost text writes on the cart. Without it, $3CC0 reads $80. The PPU's own
+ *  mode 7 works as on any SNES.
  *  Write the camera, then a command; poll HX_M7_STATUS & HX_M7_BUSY. While
  *  busy, writes are dropped and reads (but the status) mean nothing. Write
  *  16-bit registers whole (a 16-bit store; a low byte alone clears the

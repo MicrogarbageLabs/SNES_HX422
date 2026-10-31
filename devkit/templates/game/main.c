@@ -81,7 +81,7 @@ static void boot(void) {
     hx_sfx_set(H_ZAP, &snd_zap, 256, 0);
 
     /* music: optional */
-    st = hx_music_load("music.wav", 0UL);     /* loops back to frame 0 */
+    st = hx_music_load("music.wav");     /* loops as the WAV says: hx-loop */
     music = (u16)(st == HX_OK);
     if (music) hx_music_play();
 }

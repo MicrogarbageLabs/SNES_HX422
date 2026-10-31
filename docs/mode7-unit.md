@@ -1,5 +1,9 @@
 # HX-422 mode 7 math unit (DSP-1 style)
 
+**Not in the released core.** Rev 0.50 with the unit fits (14,887 LE, 97%, +0.135 ns), but on the cart
+T3's text came out mangled, then with rows missing, and T3 was fine on the same firmware with the
+core built without it (2026-10-31). The cause isn't known.
+
 Status: **RTL built and in the lean core** (rev 0.48, `fpga/cores/m7/`, 2026-10-24): bit-exact
 against the golden model (`fpga/cores/m7/ref/`) on 827 co-sim cases; the whole core fits at 14,622
 LE (95%) with +0.137 ns slack. Not yet run on the cart. Where this doc and `m7_ref.h` differ in

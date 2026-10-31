@@ -49,7 +49,7 @@
 param(
     [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort", "a2_flicker", "a3_collide", "m71_floor", "m1_mul", "mv1_mover", "ps1_alloc", "sf1_handles", "fx1_effects", "vc1_live", "fs1_stream", "fs2_engine", "fmv_demo", "fmv_game", "menu")]
     [string] $Project = "t2_load",
-    [string] $PvsneslibHome = "C:\Users\IP Freely\Documents\Source\pvsneslib_450_64b_windows\pvsneslib",
+    [string] $PvsneslibHome = $(if ($env:PVSNESLIB_HOME) { $env:PVSNESLIB_HOME } else { Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "pvsneslib_450_64b_windows\pvsneslib" }),
     [string] $Tcc,
     [switch] $NoHwMul,
     # Cart RAM: the C globals in PSRAM bank $CartRam, the first $CartRamSize

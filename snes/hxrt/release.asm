@@ -44,6 +44,7 @@
 .DEFINE HX_OP_WRITE   6
 .DEFINE HX_OP_CLOSE   7
 .DEFINE HX_OP_HOLD    8
+.DEFINE HX_OP_SDLOCK  19
 
 .DEFINE COL_PARKED    $5000
 .DEFINE COL_BACK      $0000
@@ -494,6 +495,37 @@ hx_close:
         lda 5,s
         sta.l HX_CMD_ADDR+19
         lda #HX_OP_CLOSE
+        jsr hx_file_run
+        rep #$30
+.accu 16
+        and #$00FF
+        sta.b tcc__r0
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  u16 hx_sd_unlock(void)   the card may be written, until hx_sd_lock
+;  u16 hx_sd_lock(void)     closes what's open for writing, which flushes it;
+;                           returns when that's on the card
+; ---------------------------------------------------------------
+hx_sd_unlock:
+        php
+        sep #$20
+.accu 8
+        rep #$10
+.index 16
+        lda #1
+        bra hx_sd_set
+hx_sd_lock:
+        php
+        sep #$20
+.accu 8
+        rep #$10
+.index 16
+        lda #0
+hx_sd_set:
+        sta.l HX_CMD_ADDR+20
+        lda #HX_OP_SDLOCK
         jsr hx_file_run
         rep #$30
 .accu 16

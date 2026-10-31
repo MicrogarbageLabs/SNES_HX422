@@ -16,6 +16,7 @@ own stream slots for music and FMV.
 | **READ** | 5 | slot, file offset (32-bit), PSRAM destination (24-bit), length (24-bit) | SD → PSRAM with the stock SD-to-PSRAM DMA (`ff_sd_offload`, the path `load_rom` uses). The first `f_read` covers only the rest of the start sector, so an unaligned offset costs one partial sector and everything after it moves as whole sectors. |
 | **WRITE** | 6 | slot, file offset, PSRAM source, length | PSRAM → SD. The ARM reads PSRAM 512 bytes at a time over its FPGA link (`sram_readblock`, the path stock firmware saves cart SRAM with), then `f_write`s them. |
 | **CLOSE** | 7 | slot | `f_close`, which flushes. Closing a closed slot is OK. |
+| **SDLOCK** | 19 | mode (+20): 1 unlock, 0 lock | The write lock, below. Locking closes every slot open for writing, which flushes it, and DONE comes after that. |
 | SPLIT_READ | — | slot, file offset, two PSRAM destinations, block size, length per destination | Block-interleaved stereo to two destinations. |
 
 Results: a status byte, the bytes transferred, and the file size after any op on an open slot.
@@ -28,8 +29,25 @@ Results: a status byte, the bytes transferred, and the file size after any op on
 | `03` | bad slot (not 0 or 1) |
 | `04` | slot not open |
 | `05` | bad path: the sandbox refused it |
+| `08` | the card is locked: a write, create or truncate without `hx_sd_unlock` |
 | `20` | short: fewer bytes than asked, at end of file or with the disk full |
 | `4x` | FatFs error `x` (`FRESULT`): `44` no such file, `45` no such folder, `47` denied, and so on |
+
+**The write lock.** The card is read-only to a game until `hx_sd_unlock`, and the firmware holds
+that, so a crashed game writing wild can't damage the card: OPEN for writing and WRITE answer `08`.
+Every ROM load and every RESET lock it again. Unlock only for the save itself. `hx_sd_lock` closes
+whatever is open for writing and returns when it's on the card, so the game is halted until the
+save is safe. Tell the player not to power off or reset until it returns.
+
+```c
+hx_text_print(2, 12, "SAVING - DO NOT POWER OFF OR RESET");
+hx_sd_unlock();
+st = hx_open(0, "save.dat", HX_TRUNC);
+if (!st) st = hx_write(0, 0UL, hx_psram_addr(&save), (u32) sizeof(save));
+if (!st) st = hx_close(0);
+s2 = hx_sd_lock();                      /* always, even after a failure */
+if (!st) st = s2;
+```
 
 OPEN modes, OR'd together: `HX_READ` 1, `HX_WRITE` 2, `HX_CREATE` 4 (create the file if it's
 missing), `HX_TRUNC` 8 (create it, or empty it if it exists). CREATE and TRUNC imply WRITE.

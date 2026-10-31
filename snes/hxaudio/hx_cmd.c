@@ -207,3 +207,10 @@ u8 *hx_psram_ptr(u32 p) {
     if (p < 0x400000UL) p |= 0xC00000UL;    /* the fast window is $C0-$FF */
     return (u8 *)p;
 }
+
+u32 hx_psram_addr(const void *p) {
+    u32 a;
+    a = (u32) p;
+    if (a >= 0xC00000UL) a -= 0xC00000UL;
+    return a;
+}

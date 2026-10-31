@@ -4,6 +4,17 @@ Everything needed to make an HX-422 game in one place: the compiler, the librari
 and firmware, a build that turns a project folder into a ROM plus its files on the SD card, and
 templates to start from. Windows 10 or later. There's nothing to install.
 
+## What you need
+
+- **An FXPak Pro** (the sd2snes mk3 board) and a real SNES. The HX-422 is an FPGA core and firmware
+  for that cart; it doesn't run on other flash carts, and **no emulator runs it**, so testing means
+  copying to the card.
+- **The kit's firmware on the cart.** It's stock sd2snes 1.11.2 plus the HX-422 additions, and every
+  other ROM on your card loads as it did. To go back, put a stock release's `firmware.img` and
+  `firmware.stm` in `sd2snes` and power-cycle. **Copy your card's `sd2snes` folder somewhere first.**
+- **A cold boot after copying a new firmware.** The FXPak flashes it at power-on, and the menu shows
+  the version it's running. If a game reports status `02` on a new call, the firmware is out of date.
+
 ## Getting started
 
 1. Extract the zip. Any folder will do; a path with spaces is fine.
@@ -25,10 +36,8 @@ an `hdr.asm` builds: `hx-build templates\minimal`. The options below work too:
 `hx-build mygame -NoCartRam`. The shell also has `816-tcc`, `816-opt`, `wla-65816`, `wlalink`,
 `gfx4snes`, `snesbrr` and the other asset tools on its path. `hx-help` lists the commands.
 
-The API is in `docs\api.md`. The compiler's own manual is `tools\816-tcc\Readme.md`.
-
-FMV needs tools that aren't in the kit: ffmpeg, MSYS2 gcc and, for the 240×200 mode, the HX-421
-encoder ([tools/README.md](tools/README.md)).
+The API is in `docs\api.md`, every call is listed in `docs\reference.md`, and the compiler's own
+manual is `tools\816-tcc\Readme.md`.
 
 ## Working from the repo
 
@@ -48,6 +57,9 @@ unzips it into a clean environment and builds from it to check it stands on its 
 |---|---|
 | `minimal` | Text, the pad and a frame loop. Nothing else in the way. |
 | `sprites` | Pictures from PNG files: a scrolling background and two sprites. Start here for anything with graphics. |
+| `actors` | Forty sprites sorted, drawn and pixel-collided by the FPGA. Start here for a crowd. |
+| `saves` | A save game: the card unlocked just long enough to write it. |
+| `fmv` | Plays a video from the card, with the screen set up again afterwards. |
 | `game` | A game's shape: boot, title, play, pause and the frame loop, with sound handles, a sound steered every frame with the player (`HX_STEER`), one-shots panned to where the player is, and optional looping music. |
 
 ## A project folder
@@ -60,6 +72,7 @@ unzips it into a clean environment and builds from it to check it stands on its 
 | `assets/` | Copied next to the ROM. Everything the game loads by name. |
 | `gfx/bg/*.png` | Backgrounds, converted at each build. |
 | `gfx/sprites/*.png` | Sprite sheets, converted at each build. |
+| `gfx/actors/*.png` | Sprite sheets for the actor engine, with frames and collision masks. |
 
 The output is `out/sd/sd2snes/` (the core) and `out/sd/<name>/`, which holds the ROM, its `.sym`
 (for a debugger) and the assets. A game's file calls can only see its own folder (the path
@@ -74,6 +87,7 @@ ROM, and the game loads them by name.
 |---|---|---|
 | `gfx/bg/` | Indexed, 16 colours, 256×256 | `name.pic` (tiles), `name.pal`, `name.map` |
 | `gfx/sprites/` | Indexed, 16 colours, 128 wide, cut into 16×16 blocks. Colour 0 is see-through. | `name.pic`, `name.pal` |
+| `gfx/actors/` | The same as sprites. | `name.pic`, `name.pal`, and `name.frm`: 40 bytes for each block, its frame and collision mask, loaded with `hx_data_load`. |
 
 ```c
 /* with the screen off */
@@ -91,11 +105,76 @@ hx_load_cgram("sprites.pal", 128);          /* sprite colours start at 128 */
 - **Already in memory:** `hx_vram` and `hx_cgram` take any ROM, PSRAM or WRAM address, so a `const`
   table works too. In vblank they're good for about 6 KB.
 
+## Saves
+
+A save is a file next to the ROM. The card is read-only to a game until it asks, and the firmware
+holds that, so a crashed game can't damage the card:
+
+```c
+hx_text_print(2, 12, "SAVING - DON'T POWER OFF");
+hx_sd_unlock();
+st = hx_open(0, "save.dat", HX_TRUNC);
+if (!st) st = hx_write(0, 0UL, hx_psram_addr(&save), (u32) sizeof(save));
+if (!st) st = hx_close(0);
+hx_sd_lock();                   /* returns when it's on the card */
+```
+
+- **Show the notice first, and wait a frame.** The game halts during the save. `hx_sd_lock` returns
+  when the data is on the card, so take the notice down after it.
+- **A write while locked** answers status `08`. Every ROM load and RESET locks the card.
+- **Keep a check value in the save,** as the `saves` template does, so a file cut short by a power
+  cut reads as no save.
+- **A save comes from PSRAM,** so it needs cart RAM (the default), not `HX_WRAM`.
+
+## Video
+
+`hx-encode` turns a video into an `.hxv`. Put it in the project's `assets`, and `hx_fmv_play` plays it.
+
+```powershell
+hx-encode movie.mp4 -Out projects\mygame\assets\intro.hxv
+hx-encode movie.mp4 -Mode 200 -Seconds 30 -Start 60 -Out intro.hxv
+hx-encode movie.mp4 -Subs en.srt,ja.srt -SubLang eng,jpn -Out intro.hxv
+```
+
+| `-Mode` | Picture | Good for |
+|---|---|---|
+| `192hq` (the default) | 240×192, 20 fps, two layers, subtitle tracks | The best picture. Takes all of VRAM and every HDMA channel. |
+| `200` | 240×200, 20 fps, one layer | Sprites or a HUD over the video. |
+
+Both carry 44.1 kHz stereo, and extra language soundtracks with `-Audio`. `hx-loudness assets` brings
+a game's WAVs to one level; music and voice files sort themselves by folder name.
+
+**Both need `ffmpeg.exe`,** which is too big to ship in the kit. Get a Windows build from
+[ffmpeg.org/download.html](https://ffmpeg.org/download.html), and put `ffmpeg.exe` in `tools\ffmpeg`.
+Nothing else needs it.
+
+## Music loops
+
+A song's loop lives in its WAV, in the standard `smpl` chunk, so it travels with the file and the
+game's code is just `hx_music_load("song.wav")`. The song plays its intro, runs to the loop's end and
+goes back to the loop's start, sample-exact. With no loop in the file, the whole track repeats.
+
+```powershell
+hx-loop assets\song.wav -Start 12.5 -End 74.25     # seconds
+hx-loop assets\song.wav -StartFrame 551250 -EndFrame 3274424   # or exact frames
+hx-loop assets\song.wav                            # show it
+hx-loop assets\song.wav -Clear                     # the whole track loops again
+```
+
+- **Any sound editor that writes `smpl` loop points works too,** and the first loop in the file is
+  the one used.
+- **Past the loop's end nothing plays,** so a file can keep its fade-out for other uses.
+- **A loop must end past the first half second,** which is what's loaded ahead of the file.
+- **`hx-loudness` keeps the loop.** Other tools may drop the chunk, ffmpeg among them: run `hx-loop`
+  after them.
+- **To play once, or set a loop in code:** `hx_music_load_at(path, HX_NO_LOOP, 0UL)`, or a frame in
+  place of `HX_NO_LOOP`.
+
 ## What a game links
 
 | Part | What it is |
 |---|---|
-| **hxrt** (`sdk\hxrt`, in the repo `snes/hxrt`) | The runtime: start-up, the vblank handler (pads, lag count, OAM, shadow text), file handles, bus releases, the actor engine, the multiplier, the mode 7 unit, and text. It's all in `hx422.h`. |
+| **hxrt** (`sdk\hxrt`, in the repo `snes/hxrt`) | The runtime: start-up, the vblank handler (pads, lag count, OAM, shadow text), file handles, bus releases, the actor engine, the multiplier, and text. It's all in `hx422.h`. |
 | **hxaudio** (`sdk\hxaudio`, in the repo `snes/hxaudio`) | Sound effects and handles, music and voice-line streaming, echo and reverb, FMV, and the frame calls and data region. Include `hx_audio.h` for everything. |
 | `libtcc.obj` | PVSnesLib's compiler helpers. |
 
@@ -108,8 +187,8 @@ Unused code is dropped at link time, so `minimal` comes out at about 4 KB.
   See "Big tables and -RomSize" below.
 - **816-tcc is slow at some things**: locals are slower than globals (they live on the stack);
   divides, 32-bit shifts and shifts by more than 4 become library calls or loops. Keep the frame
-  loop on plain variables, and leave the heavy lifting to the FPGA's units (mixer, actor engine,
-  mode 7) and their macros. With the fork, a global array indexed by a variable is
+  loop on plain variables, and leave the heavy lifting to the FPGA's units (the mixer and actor
+  engine) and their macros. With the fork, a global array indexed by a variable is
   `ldx` + `lda arr,x`, and a multiply runs on the cart's multiplier:
 - **`-mhx422`**: the builds compile with it (the fork only): C's `a * b`, and the 16×16→32 step of
   32-bit multiplies, use the HX-422 multiplier at `$3C30` (about 30 cycles, where `tcc__mul` took

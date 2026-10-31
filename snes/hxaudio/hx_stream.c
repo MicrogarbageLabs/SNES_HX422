@@ -42,8 +42,8 @@ static void music_gains(void) {
     }
 }
 
-u16 hx_music_load(const char *path, u32 loop_frame) {
-    return hx_music_load_at(path, loop_frame, 0UL);
+u16 hx_music_load(const char *path) {
+    return hx_music_load_at(path, HX_LOOP_FILE, 0UL);
 }
 
 /* track: the file offset of another soundtrack in the same file, with the
@@ -66,7 +66,9 @@ u16 hx_music_load_at(const char *path, u32 loop_frame, u32 track) {
     /* 816-tcc inverts a 32-bit != inside && (it returned RANGE for
      * HX_NO_LOOP): nested ifs */
     if (loop_frame != HX_NO_LOOP) {
-        if (loop_frame >= hx_mus.frames) return HX_ST_RANGE;
+        if (loop_frame != HX_LOOP_FILE) {       /* that one's the firmware's to read */
+            if (loop_frame >= hx_mus.frames) return HX_ST_RANGE;
+        }
     }
     hx_cmd_wait();
     hx_cmd_path(path);

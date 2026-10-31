@@ -6,6 +6,9 @@
 
     hx-new <name>      start a game in projects\<name>
     hx-build [name]    build it (no name: the project in this folder)
+    hx-encode <video>  a video into an .hxv (needs ffmpeg)
+    hx-loudness <dir>  bring a game's WAVs to one loudness (needs ffmpeg)
+    hx-loop <wav>      set or show a song's loop
     hx-help            this list
 
   The tools it finds are named when it opens. Any option build.ps1 and
@@ -41,15 +44,55 @@ function global:hx-build {
     catch { Write-Host "hx-build: $($_.Exception.Message)" -ForegroundColor Red }
 }
 
+# the FMV scripts: in the kit, or the repo's when run from a checkout
+function global:Find-HxTool([string] $n) {
+    @((Join-Path $env:HX422_DEVKIT "tools\fmv\tools\$n"), (Join-Path (Split-Path -Parent $env:HX422_DEVKIT) "tools\$n")) |
+        Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+
+function global:Test-HxFfmpeg {
+    if (Get-Command ffmpeg -ErrorAction SilentlyContinue) { return $true }
+    $d = Join-Path $env:HX422_DEVKIT "tools\ffmpeg"
+    if (Test-Path (Join-Path $d "ffmpeg.exe")) { $env:PATH = "$d;$env:PATH"; return $true }
+    Write-Host "this needs ffmpeg.exe: put it in tools\ffmpeg (README.md, `"Video`")" -ForegroundColor Red
+    return $false
+}
+
+function global:hx-encode {
+    # next to where you are unless -Out says, and the better mode unless -Mode says
+    if (-not (Test-HxFfmpeg)) { return }
+    $a = @($args)
+    if ($a.Count -eq 0) { Write-Host "hx-encode <video> [-Mode 192hq|200] [-Out name.hxv] [-Seconds n] [-Start n] [-Subs a.srt]"; return }
+    $named = @{}        # a hashtable: an option added to the array would arrive as a plain word
+    if ($a -notcontains "-Mode") { $named.Mode = "192hq" }
+    if ($a -notcontains "-Out") { $named.Out = Join-Path (Get-Location) ([IO.Path]::GetFileNameWithoutExtension("$($a[0])") + ".hxv") }
+    try { & (Find-HxTool "encode-hxv.ps1") @args @named }
+    catch { Write-Host "hx-encode: $($_.Exception.Message)" -ForegroundColor Red }
+}
+
+function global:hx-loudness {
+    if (-not (Test-HxFfmpeg)) { return }
+    try { & (Find-HxTool "audio-loudness.ps1") @args }
+    catch { Write-Host "hx-loudness: $($_.Exception.Message)" -ForegroundColor Red }
+}
+
+function global:hx-loop {
+    try { & (Find-HxTool "wav-loop.ps1") @args }
+    catch { Write-Host "hx-loop: $($_.Exception.Message)" -ForegroundColor Red }
+}
+
 function global:hx-help {
     Write-Host ""
     Write-Host "  hx-new <name>      start a game in projects\<name>" -ForegroundColor Cyan
     Write-Host "  hx-build [name]    build it (no name: the project in this folder)" -ForegroundColor Cyan
+    Write-Host "  hx-encode <video>  a video into an .hxv (needs ffmpeg)" -ForegroundColor Cyan
+    Write-Host "  hx-loudness <dir>  bring a game's WAVs to one loudness (needs ffmpeg)" -ForegroundColor Cyan
+    Write-Host "  hx-loop <wav>      set or show a song's loop" -ForegroundColor Cyan
     Write-Host "  hx-help            this list" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "  The result is in out\sd: copy what's in it to the SD card's root."
     Write-Host "  On the path: 816-tcc, 816-opt, wla-65816, wlalink, gfx4snes, snesbrr, ..."
-    Write-Host "  The manual is README.md, the API docs\api.md."
+    Write-Host "  The manual is README.md, the API docs\api.md, every call docs\reference.md."
     Write-Host ""
 }
 

@@ -14,6 +14,46 @@
   Public domain (CC0). No warranty.
 #>
 
+# A WAV's smpl chunk, which holds its loop. ffmpeg drops it, so what rewrites a
+# WAV carries it across. Get-HxSmpl: the whole chunk's bytes, or $null.
+# Set-HxSmpl: replaces it ($null removes it), at the end of the file.
+function Get-HxWavChunks([byte[]]$b) {
+  if ($b.Length -lt 12 -or [Text.Encoding]::ASCII.GetString($b, 0, 4) -ne "RIFF" -or [Text.Encoding]::ASCII.GetString($b, 8, 4) -ne "WAVE") { throw "not a WAV" }
+  $pos = 12
+  while ($pos + 8 -le $b.Length) {
+    $len = [BitConverter]::ToUInt32($b, $pos + 4)
+    [pscustomobject]@{ Id = [Text.Encoding]::ASCII.GetString($b, $pos, 4); Pos = $pos; Len = $len }
+    $pos += 8 + $len + ($len -band 1)
+  }
+}
+
+function Get-HxSmpl([string]$file) {
+  $b = [IO.File]::ReadAllBytes($file)
+  $c = Get-HxWavChunks $b | Where-Object { $_.Id -eq "smpl" } | Select-Object -First 1
+  if (-not $c) { return $null }
+  $o = New-Object byte[] (8 + $c.Len)
+  [Array]::Copy($b, $c.Pos, $o, 0, $o.Length)
+  return ,$o
+}
+
+function Set-HxSmpl([string]$file, [byte[]]$chunk) {
+  $b = [IO.File]::ReadAllBytes($file)
+  $out = New-Object IO.MemoryStream
+  $out.Write($b, 0, 12)
+  foreach ($c in (Get-HxWavChunks $b)) {
+    if ($c.Id -eq "smpl") { continue }
+    $n = [Math]::Min(8 + $c.Len + ($c.Len -band 1), $b.Length - $c.Pos)
+    $out.Write($b, $c.Pos, $n)
+  }
+  if ($chunk) {
+    $out.Write($chunk, 0, $chunk.Length)
+    if ($chunk.Length -band 1) { $out.WriteByte(0) }
+  }
+  $r = $out.ToArray()
+  [Array]::Copy([BitConverter]::GetBytes([uint32]($r.Length - 8)), 0, $r, 4, 4)
+  [IO.File]::WriteAllBytes($file, $r)
+}
+
 $script:HxComspec = if ($env:ComSpec) { $env:ComSpec } else { Join-Path $env:SystemRoot "system32\cmd.exe" }
 
 # $fmt is what ffmpeg needs before -i for a headerless file, e.g.

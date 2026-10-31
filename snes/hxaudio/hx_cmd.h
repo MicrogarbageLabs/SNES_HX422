@@ -27,6 +27,7 @@
 #define HX_ST_BADPATH    0x05   /* path refused ("..", ":", over 31 characters) */
 #define HX_ST_RANGE      0x06   /* a load would run past the end of the second bus */
 #define HX_ST_BADSTRM    0x07   /* a stream's ring, frames or offsets don't fit */
+#define HX_ST_LOCKED     0x08   /* a write with the card locked: hx_sd_unlock first */
 #define HX_ST_SHORT      0x20   /* fewer bytes than asked */
 #define HX_ST_FAT        0x40   /* | FatFs error: $44 is "no such file" */
 #define HX_ST_FORMAT     0x10   /* the WAV's format isn't one this call plays */
@@ -106,5 +107,6 @@ u32  hx_psram_mark(u16 arena);               /* the top, to release back to */
 void hx_psram_release(u16 arena, u32 mark);
 void hx_psram_reset(void);                   /* both stacks empty */
 u8  *hx_psram_ptr(u32 psram);                /* the 65816's address for it */
+u32  hx_psram_addr(const void *p);          /* and back: for hx_write of a C global in cart RAM */
 
 #endif

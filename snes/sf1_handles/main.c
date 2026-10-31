@@ -239,7 +239,7 @@ int main(void) {
     if (st) fail("AUDIO INIT FAILED", st);
     hx_text_print(1, 8, "SOUND  BANK AT    BYTES");
     load_all();
-    st = hx_music_load("g3song.wav", 88200UL);
+    st = hx_music_load_at("g3song.wav", 88200UL, 0UL);
     if (st) fail("MUSIC LOAD FAILED", st);
     b2_sum(HX_BANK_BASE, bank_len);
     sum1 = b2_s1;

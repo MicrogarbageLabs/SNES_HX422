@@ -140,7 +140,7 @@ int main(void) {
     if (st) fail("ARPEGGIO LOAD FAILED", st);
     st = hx_sfx_load("g2bpcm8.wav", &blip);
     if (st) fail("BLIP LOAD FAILED", st);
-    st = hx_music_load("g3song.wav", 88200UL);
+    st = hx_music_load_at("g3song.wav", 88200UL, 0UL);
     if (st) fail("MUSIC LOAD FAILED", st);
     if (hx_bank_top > ECHO_AT) fail("BANK OVER THE ECHO", 0);
     hx_sfx_set(0, &arp, 256, 0);

@@ -5,8 +5,15 @@
  *  MUSIC: 16-bit PCM, stereo or mono, any rate (44.1 kHz stereo is the
  *  plan). hx_music_load reads the file's first 80 KB into the head, so
  *  hx_music_play starts on the frame it's called; the ARM opens the file
- *  while the head plays. With a loop frame the music goes back there at
- *  the end, sample-exact (the ARM writes the seam into the ring).
+ *  while the head plays.
+ *
+ *  The loop is in the WAV: the first loop of its smpl chunk (hx-loop writes
+ *  one). The song plays its intro, runs to the loop's end, and goes back to
+ *  the loop's start, sample-exact (the ARM writes the seam into the ring);
+ *  anything after the loop's end isn't played. With no smpl chunk the whole
+ *  track loops. A loop must end past the head, about half a second in.
+ *  To play once, or to set the loop in code: hx_music_load_at(path, HX_NO_LOOP,
+ *  0UL) or hx_music_load_at(path, frame, 0UL), which loops from frame to the end.
  *
  *  VOICE LINES: mono PCM (16- or 8-bit), any rate (22 kHz is the plan),
  *  no head. hx_line_prepare opens the file at any frame and the ring
@@ -25,11 +32,12 @@
 
 #include "hx_sfx.h"
 
-#define HX_NO_LOOP  0xFFFFFFFFUL
+#define HX_NO_LOOP    0xFFFFFFFFUL
+#define HX_LOOP_FILE  0xFFFFFFFEUL   /* the WAV's smpl chunk, else the whole track */
 
 /* ---- music ---- */
-u16  hx_music_load(const char *path, u32 loop_frame);   /* the head; blocks */
-u16  hx_music_load_at(const char *path, u32 loop_frame, u32 track);  /* another soundtrack in the file, at offset track (0 = its own) */
+u16  hx_music_load(const char *path);   /* the head, looping as the WAV says; blocks */
+u16  hx_music_load_at(const char *path, u32 loop_frame, u32 track);  /* a loop in code; track: another soundtrack in the file, at that offset (0 = its own) */
 u16  hx_music_play(void);       /* from the head, at once; the open runs on */
 u16  hx_music_cue(void);        /* hx_music_play without the key-on */
 u16  hx_music_keys(void);       /* the voices to key on after hx_music_cue */

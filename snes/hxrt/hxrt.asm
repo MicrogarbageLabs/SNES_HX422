@@ -131,6 +131,16 @@ hx_init:
         sta.l $003C98                   ; high: applies at the next pass
 +       plp
 
+        ; The card starts locked. The firmware sees a new ROM but not RESET,
+        ; so a game reset in the middle of a save would otherwise stay unlocked.
+        php
+        sep #$20
+.accu 8
+        lda.l hx_sig_ok
+        beq +
+        jsl hx_sd_lock
++       plp
+
         ; The test menu (snes/menu): WRAM survives the console's RESET, so a
         ; session there is how a test ROM knows it was run from the menu.
         ; State 1, just started: 2. State 2, so started once already: that

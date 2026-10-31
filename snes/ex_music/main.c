@@ -79,7 +79,7 @@ int main(void) {
     st = hx_audio_init();
     if (st) { hx_text_print(1, 3, "NEEDS LEAN CORE 0 30"); for (;;) ; }
 
-    st = hx_music_load("g3song.wav", LOOP_FRAME);
+    st = hx_music_load_at("g3song.wav", LOOP_FRAME, 0UL);
     hx_text_print(1, 3, st ? "LOAD FAILED          ST" : "READY                ST");
     hx_text_hex8(24, 3, st);
     if (!st) st = hx_music_play();

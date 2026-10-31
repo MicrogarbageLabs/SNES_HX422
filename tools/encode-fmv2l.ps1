@@ -132,7 +132,7 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
 function Build-Tool($name, [string[]]$flags = @()) {
   $src = Join-Path $here "$name.c"
   $exe = Join-Path $repo "build\$name.exe"
-  if (-not (Test-Path $exe) -or (Get-Item $src).LastWriteTime -gt (Get-Item $exe).LastWriteTime) {
+  if (-not (Test-Path $exe) -or ((Test-Path $src) -and (Get-Item $src).LastWriteTime -gt (Get-Item $exe).LastWriteTime)) {
     if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) { throw "$name.exe needs building and there's no gcc (MSYS2 mingw64)" }
     Write-Host "building $name ..."
     gcc -std=c11 -Wall -O2 @flags -o $exe $src -lm

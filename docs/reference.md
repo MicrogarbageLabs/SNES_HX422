@@ -1,0 +1,203 @@
+# Reference
+
+Every public call, generated from the headers by `make-reference.ps1`. The comments above each
+group in the header say how the calls fit together; [api.md](api.md) is the place to start.
+
+## The runtime: boot, pads, vblank, files, actors, multiplier, text
+
+`hx422.h`
+
+| Call | |
+|---|---|
+| `void hx_init(void);` | run by crt0 before main |
+| `extern u8 hx_sig_ok;` | 1 when the signature matched |
+| `extern u8 hx_core_rev;` | signature byte 6: core revision |
+| `extern u8 hx_cmd_status;` |  |
+| `u16 hx_open(u16 slot, const char *path, u16 mode);` |  |
+| `u16 hx_write(u16 slot, u32 offset, u32 src, u32 len);` | PSRAM -> file |
+| `u16 hx_close(u16 slot);` | flushes |
+| `u16 hx_sd_unlock(void);` | the card may be written, until hx_sd_lock |
+| `u16 hx_sd_lock(void);` | blocks until what was being written is on the card |
+| `u32 hx_size(void);` | file size after the last file op |
+| `extern u32 hx_file_done;` | bytes the last file op moved |
+| `void hx_wait_vblank(void);` | waits until the next vblank has been handled |
+| `void hx_nmi_set(void (*fn)(void));` | the game's vblank callback, outside releases; 0 = none |
+| `extern u16 hx_frames, hx_lag_frames;` | waited frames, and vblanks the game missed |
+| `extern u16 hx_pad_held[4], hx_pad_new[4];` | HX_PAD_*: held now, and pressed since the last frame |
+| `extern s16 hx_mouse_dx[2], hx_mouse_dy[2];` |  |
+| `extern u16 hx_mouse_buttons[2], hx_mouse_present[2];` | HX_MOUSE_* |
+| `extern u8  hx_oam[544];` | uploaded at every waited vblank |
+| `u32  hx_ticks(void);` | microseconds: the counter's low 32 bits |
+| `void hx_ticks64(u32 *hi, u32 *lo);` |  |
+| `extern u32 hx_vblank_ticks;` | the count at the latest vblank |
+| `void hx_ae_init(u16 obsel, u16 opts);` | every slot inactive, camera 0, then CLEAR |
+| `void hx_ae_oam(u16 on);` | 1: vblanks upload the engine's OAM; 0: hx_oam |
+| `void hx_time_poll(void);` |  |
+| `extern u8  hx_time_valid;` | 0 when the RTC has never been set |
+| `extern u16 hx_time_year;` |  |
+| `extern u8  hx_time_month, hx_time_day, hx_time_wday;` |  |
+| `extern u8  hx_time_hour, hx_time_min, hx_time_sec;` |  |
+| `void hx_vram(u16 vaddr, u32 src, u16 len);` | to VRAM word address vaddr |
+| `void hx_cgram(u16 index, u32 src, u16 len);` | to the palette at colour index |
+| `void hx_text_init(void);` | mode 0 + the font + a clear map; call in forced blank |
+| `void hx_text_screen_on(void);` | BG1 on the main screen, full brightness |
+| `void hx_text_print(u16 x, u16 y, const char *s);` |  |
+| `void hx_text_hex8(u16 x, u16 y, u16 value);` | two hex digits |
+| `void hx_text_hex16(u16 x, u16 y, u16 value);` | four hex digits |
+| `void hx_text_dec2(u16 x, u16 y, u16 value);` | two decimal digits, zero padded |
+| `void hx_text_shadow_on(void);` |  |
+| `void hx_fail(const char *what, u16 status);` |  |
+
+## Loading, and PSRAM placement
+
+`hx_cmd.h`
+
+| Call | |
+|---|---|
+| `u16  hx_cmd_busy(void);` | 1 while the last command runs; 0 once it's done |
+| `u16  hx_cmd_wait(void);` | wait for it; its status (HX_OK if none ran) |
+| `u16  hx_wav_info(const char *path, hx_wav *w);` | blocks |
+| `u16  hx_asset_load(const char *path, u32 psram, u32 len);` | the file's start; blocks |
+| `u16  hx_asset_load_at(const char *path, u32 file_off, u32 psram, u32 len);` | from any offset (a pack file); blocks |
+| `u16  hx_load_vram(const char *path, u16 vaddr);` | to VRAM word address vaddr |
+| `u16  hx_load_cgram(const char *path, u16 index);` | to the palette at colour index |
+| `u32  hx_psram_alloc(u16 arena, u32 len);` | 0 when it doesn't fit |
+| `u32  hx_psram_free(u16 arena);` | bytes left (a bank skip may take some) |
+| `u32  hx_psram_mark(u16 arena);` | the top, to release back to |
+| `void hx_psram_release(u16 arena, u32 mark);` |  |
+| `void hx_psram_reset(void);` | both stacks empty |
+| `u8  *hx_psram_ptr(u32 psram);` | the 65816's address for it |
+| `u32  hx_psram_addr(const void *p);` | and back: for hx_write of a C global in cart RAM |
+
+## Start-up
+
+`hx_audio.h`
+
+| Call | |
+|---|---|
+| `u16 hx_boot(u16 flags);` | HX_OK, or HX_ST_CORE: no HX-422 core, or one older than rev 0.30 |
+
+## Sound effects
+
+`hx_sfx.h`
+
+| Call | |
+|---|---|
+| `u16  hx_sfx_load(const char *path, hx_sfx *s);` | WAV info + bank load; blocks |
+| `u16  hx_sfx_load_kept(const char *path, u32 psram_dst, hx_sfx *s);` | through PSRAM, kept; blocks |
+| `extern const u16 hx_semitone_tab[49];` |  |
+| `void hx_steer_list(const hx_steer *list, u16 n);` |  |
+| `u16  hx_voices_active(void);` | bit n: voice n is playing |
+| `void hx_master(u16 vol);` | 0-256; the mixer ramps to it, so it's also the fade |
+| `u16  hx_mixer_overruns(void);` | passes that didn't finish in time: must stay 0 |
+| `void hx_sfx_set(u16 handle, const hx_sfx *s, u16 vol, s16 pan);` | into a handle, with its defaults |
+| `hx_sfx_play_at(h, v, p)` | a macro |
+| `void hx_sfx_set_env(u16 handle, u32 vol_env, u32 pitch_env);` | rev 0.46; 0 = none |
+| `void hx_sfx_set_loop(u16 handle, const hx_sfx *s, u16 vol, s16 pan,` |  |
+| `u16  hx_sfx_voice(void);` | the voice the last HX_SFX_PLAY got, or HX_NO_VOICE |
+| `u16  hx_sfx_dropped(void);` | plays with no voice free (saturating at $FF) |
+| `void hx_sfx_dropped_clear(void);` |  |
+
+## The sound bank
+
+`hx_bank.h`
+
+| Call | |
+|---|---|
+| `void hx_bank_reset(void);` | empty: everything goes |
+| `u32  hx_bank_mark(void);` | the top, to release back to |
+| `void hx_bank_release(u32 mark);` | drop everything loaded since mark |
+| `u32  hx_bank_free(void);` | bytes left |
+| `u16  hx_bank_keep(u32 psram_src, u32 sram_dst, u32 len);` | 0 if the list is full |
+| `void hx_bank_restore(void);` | every kept copy, now (blocks: one release) |
+| `u32  hx_bank_kept_top(void);` | the end of the highest kept copy (HX_BANK_BASE if none) |
+
+## Music and voice lines
+
+`hx_stream.h`
+
+| Call | |
+|---|---|
+| `u16  hx_music_load(const char *path);` | the head, looping as the WAV says; blocks |
+| `u16  hx_music_load_at(const char *path, u32 loop_frame, u32 track);` | a loop in code; track: another soundtrack in the file, at that offset (0 = its own) |
+| `u16  hx_music_play(void);` | from the head, at once; the open runs on |
+| `u16  hx_music_cue(void);` | hx_music_play without the key-on |
+| `u16  hx_music_keys(void);` | the voices to key on after hx_music_cue |
+| `void hx_music_stop(void);` |  |
+| `void hx_music_volume(u16 vol);` | 0-511 |
+| `u16  hx_music_playing(void);` |  |
+| `u16  hx_music_underruns(void);` | saturating at $FF: must stay 0 |
+| `u16  hx_line_prepare(const char *path, u32 from_frame);` | WAV info blocks; the fill doesn't |
+| `u16  hx_line_ready(void);` | 1 when hx_line_play would start it |
+| `u16  hx_line_play(void);` | HX_OK, or HX_ST_NOTREADY |
+| `u16  hx_line_update(void);` | once a frame: the state |
+| `u32  hx_line_pos(void);` | the file frame being heard |
+| `u32  hx_line_frames(void);` | the file's length in frames |
+| `void hx_line_stop(void);` |  |
+| `void hx_line_volume(u16 vol, s16 pan);` |  |
+| `u16  hx_line_error(void);` |  |
+| `u16  hx_line_underruns(void);` | saturating at $FF: must stay 0 |
+
+## Echo and reverb
+
+`hx_fx.h`
+
+| Call | |
+|---|---|
+| `void hx_fx_reset(void);` | both off, a plain FIR (hx_boot calls it) |
+| `void hx_echo_on(u32 at, u16 frames, u16 flags);` | (re)starts it: silent until the line fills |
+| `void hx_echo_mix(s16 feedback, s16 vol_l, s16 vol_r, u16 flags);` |  |
+| `void hx_echo_fir(u32 taps0_3, u32 taps4_7);` | HX_FIR4 each |
+| `void hx_echo_off(void);` |  |
+| `void hx_reverb_on(u32 at, u16 flags);` | (re)starts it, likewise |
+| `void hx_reverb_mix(u16 room, u16 damp, u16 gain, s16 vol_l, s16 vol_r);` |  |
+| `void hx_reverb_off(void);` |  |
+| `void hx_sfx_set_send(u16 handle, u16 vol, u16 echo, u16 reverb);` | after hx_sfx_set: H2 holds both |
+| `void hx_music_send(u16 echo, u16 reverb);` | both music voices, now: after hx_music_play |
+| `void hx_line_send(u16 echo, u16 reverb);` | the voice line's, now: after hx_line_play |
+
+## The frame, the data region and collision
+
+`hx_frame.h`
+
+| Call | |
+|---|---|
+| `u16  hx_frame_begin(void);` | HX_FB_* |
+| `hx_frame_end()` | a macro |
+| `void hx_frame_budget(u16 bytes);` | copy bytes per hx_frame_begin; 0 = the default |
+| `void hx_apu_cmd(u16 port, u16 val);` |  |
+| `u16  hx_data_load(const char *path, u32 file_off, u32 len, u32 sram_dst);` | SD -> SRAM now (LOAD2, no release) |
+| `u16  hx_data_copy(u32 psram_src, u32 sram_dst, u16 len);` | queued for hx_frame_begin; 0 = the queue is full |
+| `u16  hx_data_pending(void);` | copies not done yet |
+| `void hx_data_flush(void);` | every queued copy now, in one longer release (a level load) |
+| `void hx_data_reset(void);` | the queue dropped, the stack back to the kept copies' end (the FMV players call it) |
+| `u32  hx_data_alloc(u32 len);` | the stack: 4-byte aligned; 0 when it doesn't fit |
+| `hx_data_mark()` | a macro |
+| `hx_data_release(m)` | a macro |
+| `hx_data_free()` | a macro |
+| `void hx_collide(u16 on);` | 0: GO only draws (core rev 0.39, $3C21 bit 2) |
+| `hx_actor_mask(a, at)` | a macro |
+
+## Video
+
+`hx_fmv.h`
+
+| Call | |
+|---|---|
+| `u16 hx_fmv_play(const char *path, u16 sub, u16 audio);` | HX_OK, or why it couldn't play |
+| `u16 hx_fmv_info(const char *path);` |  |
+| `u16  hx_fmv_start(const char *path, u16 sub, u16 audio);` | HX_OK, or why it couldn't start |
+| `u16  hx_fmv_running(void);` | 1 while it plays |
+| `void hx_fmv_stop(void);` | after the end, or to cut it short |
+| `void hx_fmv_set_audio(u16 track);` | another soundtrack, from the same moment |
+| `void hx_fmv_set_sub(u16 track);` | 192hq: another subtitle track, or HX_FMV_SUBS_OFF |
+| `void hx_fmv_set_box(u16 on);` | 192hq: the subtitle box on (the default) or off; live, or for the next play |
+| `extern u16 hx_fmv_sprites;` | 200: sprites uploaded a frame, set before the start (0 = all 128) |
+| `extern u16 hx_fmv_mode;` | HX_FMV_200 or HX_FMV_192HQ |
+| `extern u16 hx_fmv_nsub;` | subtitle tracks: 0 in the 200 mode, else 1-8 |
+| `extern u16 hx_fmv_naudio;` | soundtracks: 1-8 |
+| `extern u16 hx_fmv_frames;` | frames in the clip |
+| `extern u16 hx_fmv_aud;` | the soundtrack it ended on (Up/Down change it while it plays) |
+| `extern u16 hx_fmv_shown;` | frames flipped |
+| `extern u16 hx_fmv_skipped;` | frames skipped to keep up with the sound |
+| `extern u16 hx_fmv_quit;` | 1 = START ended it |

@@ -12,7 +12,7 @@
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 --- a/src/main.c
 +++ b/src/main.c
-@@ -54,6 +54,1273 @@
+@@ -54,6 +54,1345 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -62,6 +62,7 @@
 +#define HX_OP_FMV     16   /* one long release: keep the FMV's PSRAM video ring full */
 +#define HX_OP_SOPENTK 17   /* SOPEN of another soundtrack in the file: +28..31 its offset */
 +#define HX_OP_FMVBG   18   /* the FMV ring filled in the background: no release (op 16's fields) */
++#define HX_OP_SDLOCK  19   /* +20: 1 unlocks the card for writing, 0 locks it again */
 +
 +#define HX_B_OFF       (HX_CMD_BLOCK + 4)
 +#define HX_B_ADDR      (HX_CMD_BLOCK + 8)
@@ -94,6 +95,7 @@
 +#define HX_ST_BADPATH  0x05
 +#define HX_ST_RANGE    0x06   /* LOAD2 would run past the end of the second bus */
 +#define HX_ST_BADSTRM  0x07   /* a stream's ring, frame size or offsets don't fit */
++#define HX_ST_LOCKED   0x08   /* a write while the card is locked */
 +#define HX_ST_SHORT    0x20   /* fewer bytes than asked: end of file, or disk full */
 +#define HX_ST_FAT      0x40   /* | FRESULT */
 +
@@ -208,6 +210,33 @@
 +    if (hx_fil_open[s]) f_close(&hx_fil[s]);
 +    hx_fil_open[s] = 0;
 +  }
++}
++
++/* The write lock. The card is read-only to a game until it unlocks it, for
++ * the few moments of a save, so a crashed game writing wild can't damage
++ * the card. It's here rather than in the SDK so that holds whatever the
++ * 65816 runs. Locking closes what's open for writing, which flushes it, and
++ * the game is parked in its release until that's done. Every new ROM starts
++ * locked (hx422_game_start), and so does a RESET (hx_init locks at boot). */
++static int hx_sd_unlocked;
++
++static uint8_t hx_op_sdlock(void) {
++  int s;
++  FRESULT fr, first = FR_OK;
++
++  if (snescmd_readbyte(HX_B_MODE) & 1) {
++    hx_sd_unlocked = 1;
++    return HX_ST_OK;
++  }
++  for (s = 0; s < HX_SLOTS; s++) {
++    if (hx_fil_open[s] && (hx_fil[s].flag & FA_WRITE)) {
++      fr = f_close(&hx_fil[s]);
++      hx_fil_open[s] = 0;
++      if (first == FR_OK) first = fr;
++    }
++  }
++  hx_sd_unlocked = 0;
++  return (first == FR_OK) ? HX_ST_OK : (HX_ST_FAT | first);
 +}
 +
 +/* LOAD: copy a span of a file into PSRAM with the bus-seizing SD DMA,
@@ -377,6 +406,7 @@
 +#define HX_REFILL_MAX   16384u          /* the most a lane refills per service pass */
 +#define HX_SBUF         4096u           /* the ARM's own stream buffer */
 +#define HX_NO_LOOP      0xffffffffu
++#define HX_LOOP_FILE    0xfffffffeu   /* the WAV's smpl chunk; without one, the whole file */
 +
 +struct hx_lane {
 +  FIL fil;
@@ -490,6 +520,28 @@
 +    (void)id;
 +    pos += 8 + len + (len & 1);                           /* chunks are word-padded */
 +  }
++}
++
++/* The first loop of a WAV's smpl chunk, in frames; the end is the loop's
++ * last frame, as the format has it. The chunk can be either side of the data,
++ * so this walks them all. 0, or -1 when there's none. */
++static int hx_wav_smpl(FIL *fp, uint32_t *start, uint32_t *end) {
++  uint8_t h[60];
++  UINT br;
++  uint32_t pos = 12, len;
++  while (pos + 8 <= f_size(fp)) {
++    if (f_lseek(fp, pos) != FR_OK || f_read(fp, h, 8, &br) != FR_OK || br != 8) return -1;
++    len = h[4] | (h[5] << 8) | (h[6] << 16) | ((uint32_t)h[7] << 24);
++    if (!memcmp(h, "smpl", 4) && len >= sizeof(h)) {
++      if (f_read(fp, h, sizeof(h), &br) != FR_OK || br != sizeof(h)) return -1;
++      if (!(h[28] | h[29] | h[30] | h[31])) return -1;    /* no loops in it */
++      *start = h[44] | (h[45] << 8) | (h[46] << 16) | ((uint32_t)h[47] << 24);
++      *end   = h[48] | (h[49] << 8) | (h[50] << 16) | ((uint32_t)h[51] << 24);
++      return 0;
++    }
++    pos += 8 + len + (len & 1);
++  }
++  return -1;
 +}
 +
 +/* Fill up to max bytes of free ring space. Returns bytes written. */
@@ -645,6 +697,19 @@
 +    return HX_ST_BADSTRM;
 +  }
 +  L->data_end -= (L->data_end - L->data_off) % L->fb;    /* whole frames */
++  if (loop == HX_LOOP_FILE) {
++    /* An editor may write the end one past the last frame, so clamp it. A
++     * loop that makes no sense is no loop. Past its end the file isn't played. */
++    uint32_t ls, le, total = (L->data_end - L->data_off) / L->fb;
++    loop = 0;
++    if (!hx_wav_smpl(&L->fil, &ls, &le)) {
++      if (le >= total) le = total - 1;
++      if (ls < le) {
++        loop = ls;
++        L->data_end = L->data_off + (le + 1) * L->fb;
++      }
++    }
++  }
 +  L->ring_frames = L->ring_bytes / L->fb;
 +  L->start = start;
 +  /* Refill in fifths of the ring: a 16 KB refill is 93 ms of 44.1 kHz
@@ -702,6 +767,7 @@
 +    memset(&hx_lane[ln], 0, sizeof(hx_lane[ln]));
 +  }
 +  if (hx_fil_open[0] | hx_fil_open[1]) hx_close_all();
++  hx_sd_unlocked = 0;
 +  hx_seq_valid = 0;
 +}
 +
@@ -711,6 +777,7 @@
 +  FRESULT fr;
 +
 +  if (!hx_resolve()) return HX_ST_BADPATH;
++  if ((mode & (HX_M_WRITE | HX_M_CREATE | HX_M_TRUNC)) && !hx_sd_unlocked) return HX_ST_LOCKED;
 +  if (hx_fil_open[slot]) {                 /* reopening a slot closes it first */
 +    f_close(&hx_fil[slot]);
 +    hx_fil_open[slot] = 0;
@@ -783,6 +850,7 @@
 +  UINT n, bw;
 +  FRESULT fr;
 +
++  if (!hx_sd_unlocked) return HX_ST_LOCKED;
 +  if (!(fp->flag & FA_WRITE)) return HX_ST_FAT | FR_DENIED;
 +  fr = f_lseek(fp, off);
 +  if (fr != FR_OK) return HX_ST_FAT | fr;
@@ -1142,6 +1210,7 @@
 +    if (hx_lane[0].open) { f_close(&hx_lane[0].fil); hx_lane[0].open = 0; }
 +    if (hx_lane[1].open) { f_close(&hx_lane[1].fil); hx_lane[1].open = 0; }
 +    hx_fmv_bg_end();
++    hx_sd_unlocked = 0;
 +    hx_seq_valid = 0;
 +    return;
 +  }
@@ -1241,6 +1310,9 @@
 +      case HX_OP_CLOSE:
 +        status = hx_op_file(op);
 +        break;
++      case HX_OP_SDLOCK:
++        status = hx_op_sdlock();
++        break;
 +      default:
 +        status = HX_ST_BADOP;
 +        break;
@@ -1286,7 +1358,7 @@
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1748,20 @@
+@@ -481,12 +1820,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

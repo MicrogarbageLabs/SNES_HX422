@@ -1,8 +1,7 @@
 # HX-422 game API (C on PVSnesLib)
 
-Status: **draft for discussion. Nothing here is built yet.** Each part of the API gets written, and
-proven on the cart, in the task that builds the hardware under it ([plan.md](plan.md)). So the
-header grows one task at a time instead of being designed top down.
+How a game is built and how it runs on the cart. Every call is listed in
+[reference.md](reference.md), which is generated from the headers.
 
 ## Toolchain
 
@@ -290,12 +289,12 @@ voices panned hard left and right.
 
 ## The headers
 
-The headers are the API: every call is there, with its comment. `hx_audio.h` includes all of the
-library's.
+The headers are the API: every call is there, with its comment, and
+[reference.md](reference.md) lists them all. `hx_audio.h` includes all of the library's.
 
 | Header | What's in it |
 |---|---|
-| `hx422.h` | Start-up checks, the frame wait and pads, ticks and the clock, PPU uploads (`hx_vram`, `hx_cgram`), the multiplier, the actor engine, the mode 7 unit, text, `hx_fail` |
+| `hx422.h` | Start-up checks, the frame wait and pads, ticks and the clock, PPU uploads (`hx_vram`, `hx_cgram`), the multiplier, the actor engine, text, `hx_fail` |
 | `hx_cmd.h` | Status codes, files into PSRAM (`hx_asset_load`), graphics files into the PPU (`hx_load_vram`, `hx_load_cgram`), PSRAM placement (`hx_psram_alloc`) |
 | `hx_sfx.h` | Sound effects: handles, loops, pitch, envelopes, `HX_STEER` |
 | `hx_stream.h` | Music and voice lines |
@@ -305,7 +304,7 @@ library's.
 | `hx_fmv.h`, `hx_fmv2.h` | FMV |
 
 File handles are in [file-api.md](file-api.md), the actor engine in
-[actor-engine.md](actor-engine.md), the mode 7 unit in [mode7-unit.md](mode7-unit.md).
+[actor-engine.md](actor-engine.md).
 
 ## Decisions
 

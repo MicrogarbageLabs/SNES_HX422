@@ -157,6 +157,8 @@ foreach ($it in $items) {
       $code = $LASTEXITCODE
       $ErrorActionPreference = $prev
       if ($code -ne 0) { throw "ffmpeg failed on $($it.File)" }
+      $smpl = Get-HxSmpl $it.File        # ffmpeg drops the loop
+      if ($smpl) { Set-HxSmpl $dst $smpl }
       $lo = Get-HxLevel $dst
       $over = $lo.TP - $Ceiling
       if ([double]::IsNegativeInfinity($lo.TP) -or $over -le 0.05) { break }

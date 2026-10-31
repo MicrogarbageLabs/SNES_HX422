@@ -17,6 +17,8 @@
     gfx\bg\*.png        backgrounds: 16-colour indexed, made into .pic .pal .map
     gfx\sprites\*.png   sprite sheets: 128 wide, 16-colour indexed, 16x16
                         blocks, made into .pic .pal; next to the ROM, as assets
+    gfx\actors\*.png    the same for the actor engine, plus .frm: a frame and
+                        collision mask for each block
     assets\       copied next to the ROM on the card: everything the game
                   loads by name (hx_sfx_load("jump.wav"), hx_music_load ...)
 
@@ -76,6 +78,33 @@ function Rel([string] $p) {
     if ($r -match ':') { throw "$p is on another drive from the devkit" }
     if ($r -match ' ') { throw "the path from the devkit to $p has a space in it ($r): move it" }
     return $r
+}
+
+# The actor engine's frames for a sheet of 16x16 blocks: 8 bytes of frame
+# descriptor (docs\actor-engine.md) and a 16x16 mask of the opaque pixels, for
+# each block. Mask and sprite sit at (-8, -16), so the sprite stands on y.
+function Write-Frames([string] $png, [string] $out) {
+    Add-Type -AssemblyName System.Drawing
+    $bmp = New-Object System.Drawing.Bitmap $png
+    try {
+        if ($bmp.Width -ne 128 -or $bmp.Height % 16) { throw "$png`: an actor sheet is 128 wide, in rows of 16" }
+        $clear = $bmp.Palette.Entries[0].ToArgb()
+        $o = New-Object System.Collections.Generic.List[byte]
+        for ($by = 0; $by -lt $bmp.Height; $by += 16) {
+            for ($bx = 0; $bx -lt 128; $bx += 16) {
+                foreach ($v in 16, 16, 2, 0xF8, 0xF0, 0xF8, 0xF0, 0) { $o.Add([byte] $v) }
+                for ($y = 0; $y -lt 16; $y++) {
+                    $bits = 0
+                    for ($x = 0; $x -lt 16; $x++) {
+                        if ($bmp.GetPixel($bx + $x, $by + $y).ToArgb() -ne $clear) { $bits = $bits -bor (0x8000 -shr $x) }
+                    }
+                    $o.Add([byte] ($bits -shr 8))
+                    $o.Add([byte] ($bits -band 255))
+                }
+            }
+        }
+        [IO.File]::WriteAllBytes($out, $o.ToArray())
+    } finally { $bmp.Dispose() }
 }
 
 # ---- the project ----
@@ -311,7 +340,8 @@ try {
     # ---- the art: PNGs into what the PPU takes, next to the ROM ----
     $gfx4 = Join-Path $pv "devkitsnes\tools\gfx4snes.exe"
     $art = @(@{ dir = "bg"; opt = @("-s", "8", "-o", "16", "-u", "16", "-p", "-m") },
-             @{ dir = "sprites"; opt = @("-s", "16", "-o", "16", "-u", "16", "-p") })
+             @{ dir = "sprites"; opt = @("-s", "16", "-o", "16", "-u", "16", "-p") },
+             @{ dir = "actors"; opt = @("-s", "16", "-o", "16", "-u", "16", "-p") })
     foreach ($a in $art) {
         foreach ($f in @(Get-ChildItem (Join-Path $projFull "gfx\$($a.dir)\*.png") -ErrorAction SilentlyContinue)) {
             if ($f.BaseName -notmatch '^[A-Za-z0-9_-]{1,24}$') { throw "$($f.Name): letters, digits, _ and - only (the game loads it by name)" }
@@ -323,6 +353,7 @@ try {
                 $o = "$obj\gfx\$($f.BaseName)$e"
                 if (Test-Path $o) { Copy-Item $o $sd -Force }
             }
+            if ($a.dir -eq "actors") { Write-Frames $f.FullName (Join-Path $devkit "$sd\$($f.BaseName).frm") }
         }
     }
 
