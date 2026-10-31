@@ -10,13 +10,13 @@ own stream slots for music and FMV.
 | Op | Code | Arguments | Effect |
 |---|---|---|---|
 | **PING** | 1 | payload | T1's round trip. The only op that doesn't run in a release. |
-| **LOAD** | 2 | path, file offset, PSRAM destination, length | OPEN + READ + CLOSE in one release, through the stock `file_handle`. It will back `hx_load_sfx`. |
+| **LOAD** | 2 | path, file offset, PSRAM destination, length | OPEN + READ + CLOSE in one release, through the stock `file_handle`. It backs `hx_asset_load`. |
 | **RELEASE** | 3 | — | An empty release: the ARM answers BUSY with DONE. Bring-up only. |
 | **OPEN** | 4 | slot (0/1), path, mode | `f_open` into that slot. Reopening an open slot closes it first. Reports the file size. |
 | **READ** | 5 | slot, file offset (32-bit), PSRAM destination (24-bit), length (24-bit) | SD → PSRAM with the stock SD-to-PSRAM DMA (`ff_sd_offload`, the path `load_rom` uses). The first `f_read` covers only the rest of the start sector, so an unaligned offset costs one partial sector and everything after it moves as whole sectors. |
 | **WRITE** | 6 | slot, file offset, PSRAM source, length | PSRAM → SD. The ARM reads PSRAM 512 bytes at a time over its FPGA link (`sram_readblock`, the path stock firmware saves cart SRAM with), then `f_write`s them. |
 | **CLOSE** | 7 | slot | `f_close`, which flushes. Closing a closed slot is OK. |
-| SPLIT_READ | — | slot, file offset, two PSRAM destinations, block size, length per destination | Block-interleaved stereo to two destinations, for `hx_load_2ch`. **Deferred to T9**, where its first user is. |
+| SPLIT_READ | — | slot, file offset, two PSRAM destinations, block size, length per destination | Block-interleaved stereo to two destinations. |
 
 Results: a status byte, the bytes transferred, and the file size after any op on an open slot.
 

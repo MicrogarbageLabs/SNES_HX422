@@ -3,6 +3,7 @@
 
     .\devkit\new-project.ps1 mygame                  # from templates\game
     .\devkit\new-project.ps1 mygame -From minimal
+    .\devkit\new-project.ps1 mygame -From sprites
     .\devkit\new-project.ps1 mygame -Title "MY GAME"
 
   Copies devkit\templates\<From> to devkit\projects\<name> and puts the

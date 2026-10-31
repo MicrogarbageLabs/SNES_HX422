@@ -1,10 +1,10 @@
 /* ============================================================
  *  minimal -- the smallest HX-422 game: text on the screen, the pad, a
  *  frame loop. Start here when you want nothing in the way. The text
- *  font is space, 0-9, A-Z, > (an arrow), - . : /
+ *  font is printable ASCII.
  *
- *    .\devkit\new-project.ps1 mygame -From minimal
- *    .\devkit\build.ps1 projects\mygame
+ *    hx-new mygame -From minimal
+ *    hx-build mygame
  *
  *  What the runtime (hxrt) has done before main: the 65816 set up, RAM
  *  cleared, the HX-422 checked for (hx_sig_ok, hx_core_rev) and its

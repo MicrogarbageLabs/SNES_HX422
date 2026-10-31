@@ -61,6 +61,12 @@ u16  hx_wav_info(const char *path, hx_wav *w);          /* blocks */
 u16  hx_asset_load(const char *path, u32 psram, u32 len);   /* the file's start; blocks */
 u16  hx_asset_load_at(const char *path, u32 file_off, u32 psram, u32 len);   /* from any offset (a pack file); blocks */
 
+/* ---- a whole graphics file straight into the PPU, 64 KB at most: read
+ *      through the fast PSRAM arena's free space. Screen off (or the DMA
+ *      misses): loading a scene, not during play. 0, or HX_ST_* ---- */
+u16  hx_load_vram(const char *path, u16 vaddr);         /* to VRAM word address vaddr */
+u16  hx_load_cgram(const char *path, u16 index);        /* to the palette at colour index */
+
 /* ---- PSRAM placement: where to put what the game loads ----
  *  Addresses here are PSRAM byte addresses, what hx_asset_load,
  *  hx_sfx_load_kept and hx_data_copy take. Two stacks:

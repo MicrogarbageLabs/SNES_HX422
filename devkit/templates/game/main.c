@@ -2,8 +2,8 @@
  *  game -- the shape of an HX-422 game: boot, a title, play, pause, and
  *  the frame loop, with sound the way a game uses it.
  *
- *    .\devkit\new-project.ps1 mygame -From game
- *    .\devkit\build.ps1 projects\mygame
+ *    hx-new mygame -From game
+ *    hx-build mygame
  *
  *    boot        hx_boot, once; the sounds, loaded once into
  *                handles (a handle is a record in the FPGA: playing one is

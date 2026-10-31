@@ -47,6 +47,7 @@ unzips it into a clean environment and builds from it to check it stands on its 
 | Template | What it is |
 |---|---|
 | `minimal` | Text, the pad and a frame loop. Nothing else in the way. |
+| `sprites` | Pictures from PNG files: a scrolling background and two sprites. Start here for anything with graphics. |
 | `game` | A game's shape: boot, title, play, pause and the frame loop, with sound handles, a sound steered every frame with the player (`HX_STEER`), one-shots panned to where the player is, and optional looping music. |
 
 ## A project folder
@@ -57,10 +58,38 @@ unzips it into a clean environment and builds from it to check it stands on its 
 | `hdr.asm` | The ROM header and vectors. Change `NAME`, leave the rest: map `$31`, carttype `$E3` and the runtime's vectors are what make it an HX-422 game. `build.ps1` checks them. |
 | `*.c`, `*.asm` | Any more source files. All of them are built. |
 | `assets/` | Copied next to the ROM. Everything the game loads by name. |
+| `gfx/bg/*.png` | Backgrounds, converted at each build. |
+| `gfx/sprites/*.png` | Sprite sheets, converted at each build. |
 
 The output is `out/sd/sd2snes/` (the core) and `out/sd/<name>/`, which holds the ROM, its `.sym`
 (for a debugger) and the assets. A game's file calls can only see its own folder (the path
 sandbox: `".."`, `":"` and `"\"` are refused), so each game gets a folder of its own.
+
+## Graphics
+
+Put PNGs in the project and the build converts them with `gfx4snes`. The results land next to the
+ROM, and the game loads them by name.
+
+| Folder | The PNG | The build makes |
+|---|---|---|
+| `gfx/bg/` | Indexed, 16 colours, 256×256 | `name.pic` (tiles), `name.pal`, `name.map` |
+| `gfx/sprites/` | Indexed, 16 colours, 128 wide, cut into 16×16 blocks. Colour 0 is see-through. | `name.pic`, `name.pal` |
+
+```c
+/* with the screen off */
+hx_load_vram("bg.pic", BG_CHR);             /* VRAM word address */
+hx_load_vram("bg.map", BG_MAP);
+hx_load_cgram("bg.pal", 0);                 /* colour index */
+hx_load_vram("sprites.pic", OBJ_CHR);
+hx_load_cgram("sprites.pal", 128);          /* sprite colours start at 128 */
+```
+
+- **The screen must be off:** VRAM ignores DMA while the PPU draws. Load a scene, then turn the
+  screen on. Each call returns 0, or a status for `hx_fail`.
+- **Sprites:** the handler uploads `hx_oam` every frame. With `hx_oam` you place them yourself, as
+  the template does. For many, use the actor engine ([docs/actor-engine.md](docs/actor-engine.md)).
+- **Already in memory:** `hx_vram` and `hx_cgram` take any ROM, PSRAM or WRAM address, so a `const`
+  table works too. In vblank they're good for about 6 KB.
 
 ## What a game links
 

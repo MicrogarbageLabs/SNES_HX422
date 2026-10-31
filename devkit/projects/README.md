@@ -1,6 +1,6 @@
-# devkit/projects: your games
+# projects: your games
 
-`new-project.ps1 <name>` copies a template here. Git ignores this folder,
-so a game can have its own repository. Clone it here, or anywhere whose
-path from the devkit has no space, and build it with
-`build.ps1 <path>`.
+`hx-new <name>` copies a template here, and `hx-build <name>` builds it. A
+game can keep its own repository here too. A project can live elsewhere on
+the same drive, as long as the path from the devkit to it has no space in
+it: `hx-build ..\games\mygame`.

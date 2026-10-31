@@ -33,40 +33,32 @@ Verified 2026-09-14 by compiling small test files with the installed 4.5 toolcha
 
 ## Calling convention
 
-Every asm routine in the API has two entry points:
+The runtime's assembly routines follow the compiler's convention, so C calls them directly.
 
-- **`hx_name_f`, the fast entry, for asm callers.**
-  - 16-bit A/X/Y on entry.
-  - Arguments in A, X, Y, then `tcc__r1`, `tcc__r2`, and so on.
-  - Preserves D and DB.
-  - Returns its status in both A and `tcc__r0` (0 = OK), so the same routine serves either caller.
-- **`hx_name`, the C entry.** A shim that loads the stack arguments into registers and `jml`s to
-  the fast entry. The fast entry's `rtl` then returns straight to the C caller, so the shim adds
-  no stack frame.
+- **Arguments are on the stack,** right to left, and the caller pops them. After the routine's `php`
+  the first is at `5,s`.
+- **A result comes back in `tcc__r0`** (32 bits: `tcc__r0` and `tcc__r0h`).
+- **`HX_FAST` functions** take up to four small parameters in `tcc__a0`–`tcc__a3` instead.
 
 ```asm
-; u16 hx_sfx_play(hx_addr sample, u16 vol, s16 pan)
-; on entry: 4,s sample low word · 6,s sample bank · 8,s vol · 10,s pan
-hx_sfx_play:
-    lda 10,s
-    sta.b tcc__r1       ; 4th argument goes through DP scratch
-    lda 8,s
-    tay
-    lda 6,s
-    tax
-    lda 4,s
-    jml hx_sfx_play_f   ; its rtl returns to the C caller
+; u16 hx_release_hold(u16 ms)
+hx_release_hold:
+        php
+        rep #$30
+        lda 5,s                 ; ms
+        ...
+        sta.b tcc__r0           ; the result
+        plp
+        rtl
 ```
 
 Rules that follow from the compiler:
 
-- **Scalars are `u16` or `s16`.** No `u8` parameters.
-- **Addresses are `hx_addr` (a `u32`), not pointers,** because pointer maths can't cross a bank.
-  - `HX_ADDR(bank, off)` builds one.
-  - `HX_PTR(a)` turns one into a C pointer for access inside that bank. Casting a constant works;
-    casting a variable still has to be checked at T1.
+- **Scalars are `u16` or `s16`.** Avoid `u8` parameters.
+- **A PSRAM address is a `u32`, not a pointer,** because pointer maths can't cross a bank.
+  `hx_psram_ptr` turns one into a C pointer for access inside that bank.
 - **Asm that touches the cart windows at `$00:2A00–$3FFF` uses long addressing,** or sets DB and
-  restores it. With DB = `$7E`, `sta $2B00` silently writes WRAM.
+  restores it. DB points at cart RAM, so `sta $2B00` writes there, not to the window.
 
 ### What a call costs
 
@@ -79,13 +71,11 @@ Cycles for a 4-argument routine, counted from the generated code:
 | asm to asm through the fast entry | about 34 |
 | C to asm with no arguments | 14 |
 
-A C call costs about 50 cycles more than the asm version: about 0.1% of a frame per call. The
-bigger cost is `816-tcc`'s code in general (one byte read through a pointer took about 30
-instructions). So:
+A C call costs about 50 cycles more than the asm version: about 0.1% of a frame per call. So:
 
-- **One call per job, not per item.** The game fills tables in memory and one call hands them
-  over, as the collider's actor table, `hx_sort` and `hx_mix_update` do.
-- **Loops go in asm as whole routines.**
+- **One call per job, not per item.** The game fills tables in memory and one store hands them over,
+  as the actor engine's table does.
+- **Hot loops can go in asm** as whole routines. The 816-tcc fork makes this rarer: see its Readme.
 
 ## Runtime: what comes from PVSnesLib and what's ours
 
@@ -128,24 +118,23 @@ instructions.
 ## Frame loop
 
 ```c
-while (1) {
-    game_update();      /* logic; queue copies, uploads, and the collider and sorter jobs */
-    hx_frame();         /* commits the queued work, if any; blocks until DONE */
-    hx_wait_vblank();   /* waits for the next vblank */
+for (;;) {
+    hx_wait_vblank();           /* last frame's OAM goes up; the pads are read */
+    /* still vblank: PPU registers, small uploads */
+    hx_frame_begin();           /* queued data copies, and last frame's collision results */
+    /* the game: read the pads, move things */
+    hx_frame_end();             /* the actor engine sorts, draws OAM and collides */
 }
 ```
 
-- **`hx_frame()` commits the frame's command buffer.**
-  - If the game queued anything (copies, PPU uploads, the collider or sorter job), it enters the
-    release: the CPU parks in the WRAM stub. It returns when the sentinel says DONE.
-  - If nothing is queued, it returns at once.
-  - It never waits for vblank.
 - **`hx_wait_vblank()`** marks the game as waiting and spins until the handler has run. A vblank
-  that arrives before the game gets here is a lag frame. It spins rather than `wai`: an NMI landing
-  between the flag check and a `wai` would sleep through a whole extra frame.
-- **Audio never needs pumping.** The mixer plays from BRAM queues that the FPGA's queue filler
-  tops up from PSRAM on its own, both inside and outside releases. One-shot starts, volume and pan
-  are register writes that take effect immediately, and stream commands go straight to the ARM.
+  that arrives before the game gets here is a lag frame (`hx_lag_frames`). It spins rather than
+  `wai`: an NMI landing between the flag check and a `wai` would sleep through a whole extra frame.
+- **`hx_frame_begin()` and `hx_frame_end()` are for games using the actor engine or the data
+  region** (`hx_frame.h`). A game with neither needs only `hx_wait_vblank()`, as the templates
+  `minimal` and `sprites` show.
+- **Audio never needs pumping.** The mixer runs on its own, in and out of releases. Starting a sound
+  and changing its volume or pan are register writes that take effect immediately.
 
 ## Vblank handler
 
@@ -158,10 +147,9 @@ while (1) {
 
 Each vblank the handler:
 
-1. **If STAGED is set:** uploads the staged BRAM data to VRAM and CGRAM, plus the sorter's OAM
-   image if the frame ran `hx_sort`. Then it clears STAGED.
+1. **If a block is staged** (the shadow text uses this): uploads it to VRAM.
 2. **If the game is waiting in `hx_wait_vblank()`:**
-   - uploads the WRAM OAM buffer `hx_oam`, unless the sorter's image already went up;
+   - uploads the OAM buffer: `hx_oam`, or the actor engine's image after `hx_ae_oam(1)`;
    - reads the pads;
    - counts the frame.
 
@@ -171,34 +159,28 @@ Each vblank the handler:
    direct page to its own register page, so the interrupted C code's `tcc__r*` registers survive.
    PVSnesLib's handler did the same.
 
-**It never reads PSRAM,** because it may run during a release: its code is in BRAM and its
-variables are in WRAM. OAM therefore goes up at most once per frame.
+**During a release it reads no PSRAM:** its code is in BRAM and its variables are in WRAM. OAM goes
+up at most once per frame.
 
 Rules:
 
 - **Keep HDMA tables and DMA sources in WRAM or the BRAM scratch,** not ROM, whenever a release
   might be running. A release takes PSRAM away from the SNES, and that includes HDMA reading its
   tables during active display.
-- **The handler's uploads use general-purpose DMA channels** fixed at T5, which HDMA must not use.
+- **The handler uses DMA channels 0 and 7,** and `hx_vram` and `hx_cgram` use channel 1. HDMA must
+  not use those.
 - **The game's callback is ROM code,** so it doesn't run during a release.
 
-## Code during a release
+## During a release
 
-A release parks the 65816 in WRAM rather than stopping it, so WRAM-resident code keeps running: an
-FMV overlay, a loading animation, or anything else that doesn't touch PSRAM.
+A file load or a `hx_frame_begin` with work to do is a release: the 65816 parks in a small WRAM stub
+while the ARM and the FPGA have PSRAM.
 
-- **The routine has to be WRAM-resident,** assembled for its WRAM address and copied there before
-  the release. Compiled C lives in ROM, so it can't run.
-- **The release stub calls it once per frame.** (The FMV player was going to take one; it went the
-  other way: `hx_fmv_start` needs no release, so the game's own code runs under a clip.)
-- **It can reach** WRAM (including `hx_oam` and the pad and mouse variables the handler fills), the
-  FPGA registers (mixer voices, math unit, tick counter) and BRAM (the scratch, the job list).
-- **It can't reach** PSRAM, anything in ROM, or the file API.
-- **Release-safe subset:** `hx_init()` copies a few routines into WRAM so the overlay can call them
-  instead of poking registers: `hx_w_sfx_play`, `hx_w_voice_mix`, `hx_w_ticks` and `hx_w_copy`.
-- **Sound works normally.** Triggers and panning are register writes, and the queue filler reads
-  PSRAM as an engine, which is what the release hands it. Samples must be loaded before the release
-  starts.
+- **No game code runs.** ROM and cart RAM are gone, so compiled C can't, and that includes a vblank
+  callback.
+- **Vblank keeps going.** The handler runs from BRAM, so pads are read and the frame count moves.
+- **Sound carries on.** Voices keep playing and the ARM keeps the stream rings full.
+- **HDMA tables must be in WRAM** (`HX_WRAM`) or BRAM.
 
 ## The T1 blocks, as built
 
@@ -234,9 +216,9 @@ Both live in the snescmd BRAM, which the ARM reaches through the stock path. The
   that crystal at boot and waits for it.
 - **Power-off:** the time survives only if the board has a backup battery. The valid flag says
   whether the clock has been set since it was last lost.
-- **Reading:** `hx_time_get()` reads the time. The ARM bumps a sequence byte before and after each
-  update, so a read that catches an update midway is simply retried.
-- **Setting:** `hx_time_set()` posts a set command.
+- **Reading:** `hx_time_poll()` copies the time into `hx_time_year`, `hx_time_hour` and the rest.
+  `hx_time_valid` is 0 if the clock has never been set. The ARM bumps a sequence byte before and
+  after each update, so a read that catches an update midway is simply retried.
 
 **Tick counter, the stopwatch (T4).** A free-running 64-bit counter in the FPGA, counting
 microseconds.
@@ -294,215 +276,36 @@ the same moment. Engines mostly run while the CPU is parked, so in practice that
 
 ## Sound
 
-### Voices
+The mixer has **16 voices, every voice mono,** with its own volume and pan. A stereo stream is two
+voices panned hard left and right.
 
-The mixer has **16 voices, and every voice is mono** with its own volume and pan. A stereo stream
-is just two voices panned hard left and right, so every voice is handled the same way.
+- **Sound effects** (`hx_sfx.h`): `hx_sfx_load` reads a WAV into the bank on the cart's second bus,
+  and `hx_sfx_set` puts it in a handle. A handle is a record in the FPGA, so playing one is a single
+  store, `HX_SFX_PLAY(h)`. `HX_STEER` changes a playing sound's volume, pan and pitch every frame.
+- **Music and voice lines** (`hx_stream.h`): `hx_music_load` reads the file's head and
+  `hx_music_play` starts it on that frame, while the ARM keeps a ring full behind it.
+- **Effects** (`hx_fx.h`): echo and reverb.
+- **Formats:** 16-bit or 8-bit PCM, or IMA ADPCM WAVs, at any rate.
+- **Hardware detail:** [mixer.md](mixer.md).
 
-- **The mixer's config window is FPGA fabric, not PSRAM,** so these writes work outside releases
-  and take effect at the next output sample. The game can change any voice's volume and pan every
-  frame if it wants.
-- **One-shots:** `hx_sfx_play()` picks a free one-shot voice and returns its number. When none is
-  free it returns `HX_NO_VOICE`, and the 65816 decides what to evict with `hx_voice_evict()`.
-- **Volume and pan:** volume runs 0–255 and pan −128 (left) to +127 (right). The asm turns pan into
-  the mixer's left and right gains; the pan law (linear or constant-power) is chosen at T8.
+## The headers
 
-### Segment chains
+The headers are the API: every call is there, with its comment. `hx_audio.h` includes all of the
+library's.
 
-Each voice plays a chain of up to four entries, one after another, with no software help. The
-queue filler moves to the next entry the moment the current one ends. An entry is one of:
-
-- **a PSRAM span**, played once, or repeated if it's the last entry;
-- **the slot's ring for a given number of samples**, or forever. The ring's read position carries
-  over from one ring entry to the next.
-
-| Use | Chain |
+| Header | What's in it |
 |---|---|
-| One-shot | sample (once) |
-| One-shot with a sustain loop | attack → loop (repeats) |
-| Stream | primed head → ring (to the end of the stream, or forever if it loops) |
-| Intro + loop | intro head → ring (the rest of the intro) → loop head → ring (forever) |
+| `hx422.h` | Start-up checks, the frame wait and pads, ticks and the clock, PPU uploads (`hx_vram`, `hx_cgram`), the multiplier, the actor engine, the mode 7 unit, text, `hx_fail` |
+| `hx_cmd.h` | Status codes, files into PSRAM (`hx_asset_load`), graphics files into the PPU (`hx_load_vram`, `hx_load_cgram`), PSRAM placement (`hx_psram_alloc`) |
+| `hx_sfx.h` | Sound effects: handles, loops, pitch, envelopes, `HX_STEER` |
+| `hx_stream.h` | Music and voice lines |
+| `hx_fx.h` | Echo and reverb |
+| `hx_bank.h` | The SFX bank's memory |
+| `hx_frame.h` | The frame calls, the data region, collision |
+| `hx_fmv.h`, `hx_fmv2.h` | FMV |
 
-- **The intro can be any length.** Both the intro and the loop just need primed heads. An intro
-  shorter than its head simply has an empty ring entry.
-- **The mixer makes the handoff, and it never waits on SD.** At the seam the filler plays the loop
-  head from PSRAM. Behind it, the ARM writes the rest of the intro into the ring and then the loop
-  from just past its head, so the ring picks up exactly where the loop head ends.
-
-Every handoff is sample-exact. The chains live in the queue filler's block RAM (T8; about one M9K,
-estimate).
-
-### Loading: the 65816 owns all audio memory
-
-Nothing is allocated on the game's behalf. Every load takes a destination address, and the game
-decides what's resident and where it goes.
-
-- **`hx_load_sfx(path, dst, &len)`** loads a sound effect (a small header plus mono 16-bit PCM) to
-  `dst` in one release.
-- **`hx_load_stream(&s, path, head, head_len)`** reads a mono stream's header into a descriptor, and
-  its first `head_len` bytes into PSRAM at `head`. That's the primed head.
-- **`hx_load_2ch(&s, path, head, head_len)`** does the same for a stereo stream. The two heads sit
-  back to back at `head`: left, then right, `head_len` bytes each.
-- **`hx_stream_link(&intro, &loop)`**: when the intro ends, the mixer carries on seamlessly into the
-  loop, which then repeats. Both are loaded with primed heads and must have the same rate and
-  channel count. The intro can be any length.
-- **`hx_stream_ring(slot, ring, len)`** says where a slot's refills go. A stereo stream splits it
-  into two rings of `len / 2`.
-- **`hx_music(slot, &s, flags)`** starts playback at once from the head. A stereo stream starts both
-  voices in one write, so they stay sample-aligned. The ARM opens the file and fills the ring while
-  the head plays.
-
-**Head size:** the head only has to cover the ARM opening the file and delivering its first chunk.
-0.25 s is a safe default: 22 KB per channel at 44.1 kHz, or 11 KB at 22.05 kHz.
-
-**Asset files** are written by the asset tool: a header (rate, channels, length, loop start, block
-size), then 16-bit PCM.
-- Stereo streams are block-interleaved (a block of left, then a block of right), so every refill
-  splits cleanly into the two mono rings.
-- An intro and its loop are separate files.
-
-## Header draft
-
-```c
-typedef u32 hx_addr;                        /* 24-bit address */
-#define HX_ADDR(bank, off) (((hx_addr)(bank) << 16) | (u16)(off))
-
-/* System */
-void hx_init(void);                         /* run by our crt0 before main; stops with a message if the HX-422 core isn't loaded */
-void hx_frame(void);                        /* commits the frame's command buffer, if any; blocks until DONE */
-void hx_wait_vblank(void);                  /* waits for the next vblank */
-void hx_nmi_set(void (*fn)(void));          /* the game's own vblank callback (outside releases) */
-extern u16 hx_frames, hx_lag_frames;        /* counted by the vblank handler */
-extern u16 hx_pad_held[4], hx_pad_new[4];   /* read by the vblank handler */
-extern u8  hx_oam[544];                     /* OAM buffer, uploaded each frame unless hx_sort ran */
-extern s16 hx_mouse_dx[2], hx_mouse_dy[2];  /* mouse, read by the vblank handler, per port */
-extern u16 hx_mouse_buttons[2], hx_mouse_present[2];
-
-/* Release-safe subset: copied into WRAM by hx_init, for an overlay to call during a release */
-u16  hx_w_sfx_play(hx_addr sample, u16 vol, s16 pan);
-void hx_w_voice_mix(u16 voice, u16 vol, s16 pan);
-u32  hx_w_ticks(void);
-void hx_w_copy(hx_addr dst, hx_addr src, u16 len);
-
-/* BRAM scratch (T5): 2 KB the 65816 and every engine can use, releases included */
-#define HX_SCRATCH       HX_ADDR(0x00, 0x3400)
-#define HX_SCRATCH_SIZE  2048
-
-/* Time */
-typedef struct { u16 year, month, day, weekday, hour, minute, second; } hx_time;
-u16  hx_time_get(hx_time *t);               /* the ARM-published RTC time; returns 0 if it isn't valid */
-void hx_time_set(const hx_time *t);         /* posted to the ARM */
-u32  hx_ticks(void);                        /* microseconds: the low 32 bits of the FPGA counter */
-void hx_ticks64(u32 *hi, u32 *lo);          /* all 64 bits */
-extern u32 hx_vblank_ticks;                 /* the count at the latest vblank */
-
-/* Files: 2 slots, blocking, one release per call */
-u16  hx_open(u16 slot, const char *path, u16 mode);
-u16  hx_read(u16 slot, u32 offset, hx_addr dst, u32 len);
-u16  hx_write(u16 slot, u32 offset, hx_addr src, u32 len);
-u16  hx_close(u16 slot);
-u32  hx_size(u16 slot);
-
-/* Copy engine and staged PPU uploads: queued, committed by the next hx_frame().
-   Sources and destinations can be PSRAM or the BRAM scratch. */
-void hx_copy(hx_addr dst, hx_addr src, u16 len);
-void hx_fill(hx_addr dst, u16 value, u16 len);
-void hx_vram(u16 vaddr, hx_addr src, u16 len);
-void hx_cgram(u16 index, hx_addr src, u16 len);
-
-/* Sound: 16 mono voices. The 65816 owns all audio memory. */
-typedef struct { u16 vol; s16 pan; } hx_mix;
-
-typedef struct hx_stream_s {
-    const char *path;                /* reopened by the ARM when the stream plays */
-    u32  data_off;                   /* file offset of the audio data */
-    u32  length;                     /* samples per channel */
-    u32  loop_start;                 /* sample the loop returns to, or HX_NO_LOOP */
-    hx_addr head;                    /* primed head; for 2 channels, left then right */
-    u32  head_len;                   /* head bytes per channel */
-    u16  rate;                       /* 44100 or 22050 */
-    u16  channels;                   /* 1 or 2 */
-    const struct hx_stream_s *next;  /* linked loop, or 0 */
-} hx_stream;
-
-u16  hx_load_sfx(const char *path, hx_addr dst, u32 *len);
-u16  hx_load_stream(hx_stream *s, const char *path, hx_addr head, u32 head_len);
-u16  hx_load_2ch(hx_stream *s, const char *path, hx_addr head, u32 head_len);
-void hx_stream_link(hx_stream *intro, const hx_stream *loop);
-
-u16  hx_sfx_play(hx_addr sample, u16 vol, s16 pan);         /* free one-shot voice, or HX_NO_VOICE */
-void hx_voice_evict(u16 voice);                             /* stop it now and free it */
-void hx_voice_mix(u16 voice, u16 vol, s16 pan);             /* one voice, any time */
-void hx_mix_update(const hx_mix *mix, u16 first, u16 count);/* a run of voices in one call */
-
-void hx_stream_ring(u16 slot, hx_addr ring, u32 len);       /* where the slot's refills go */
-u16  hx_music(u16 slot, const hx_stream *s, u16 flags);     /* starts at once from the head */
-void hx_music_stop(u16 slot);
-
-/* Collider: actor table in PSRAM; contacts available the next frame */
-void hx_collide(hx_addr table, u16 count);
-const hx_contact *hx_contacts(u16 *count);  /* record layout fixed at T11 */
-
-/* Actor sorter (T14): depth-sorted OAM with per-line flicker; queued, run by hx_frame() */
-void hx_sort(hx_addr table, u16 count);
-
-/* Math unit (T13): FPGA registers, usable any time. Macros, so there's no call overhead. */
-#define HX_SIN(a)       (HX_MATH_ANGLE = (a), HX_MATH_SIN)       /* angle: 65536 = one turn; Q1.14 */
-#define HX_COS(a)       (HX_MATH_ANGLE = (a), HX_MATH_COS)
-#define HX_ATAN2(y, x)  (HX_MATH_X = (x), HX_MATH_Y = (y), HX_MATH_ATAN)   /* writing Y starts it */
-#define HX_MAG(x, y)    (HX_MATH_X = (x), HX_MATH_Y = (y), HX_MATH_MAG)
-/* rotate, multiply and divide follow the same pattern; the register map is fixed at T13 */
-
-/* Image scaler (T15, optional): scale and rotate a chunky image into SNES tiles; queued, run by hx_frame() */
-typedef struct {
-    hx_addr src;              /* chunky source, one byte per pixel */
-    u16 src_w, src_h;         /* source size in pixels */
-    u16 src_shift;            /* log2 of the source stride in pixels */
-    s16 pivot_x, pivot_y;     /* rotation centre in the source */
-    hx_addr dst;              /* SNES tiles out (PSRAM or the BRAM scratch), tile rows back to back */
-    u16 dst_tw, dst_th;       /* destination box in tiles; pixels outside the source come out transparent */
-    u16 bpp;                  /* 4 or 8 */
-    u16 angle;                /* 65536 = one turn */
-    s16 scale_x, scale_y;     /* 8.8 fixed point: 256 = 1.0; negative flips */
-} hx_blit;
-void hx_scale_rotate(const hx_blit *b);
-
-/* FMV (built: hxaudio/hx_fmv.h, docs/fmv-2layer.md). One .hxv in either mode, 200 (sprites
-   free) or 192hq (a gray layer and subtitles), chosen by the file.
-   hx_fmv_play blocks to the end (START quits); hx_fmv_start plays it UNDER the game, which
-   keeps its loop (hx_wait_vblank, pads, and in the 200 mode hx_oam) and owns every button. */
-u16  hx_fmv_play(const char *path, u16 sub, u16 audio);
-u16  hx_fmv_start(const char *path, u16 sub, u16 audio);
-u16  hx_fmv_running(void);
-void hx_fmv_stop(void);
-void hx_fmv_set_audio(u16 track);          /* another soundtrack, from the same moment */
-void hx_fmv_set_sub(u16 track);            /* 192hq: another subtitle track, or HX_FMV2_SUBS_OFF */
-```
-
-`hx_sfx_play`'s `sample` points at a loaded sound effect: the asset tool's small header (length,
-loop point, rate) followed by mono sample data. That keeps the call to three arguments.
-
-## What each task adds
-
-| Task | API |
-|---|---|
-| T1 | The game-side skeleton on PVSnesLib's compiler (our crt0, `hdr.asm` and link rules), the `hx_init()` signature check, the command block with a ping for the test ROM, and the published clock: `hx_time_get`, `hx_time_set` |
-| T2 | `hx_frame()`: the WRAM stub and the sentinel |
-| T3 | `hx_open`, `hx_read`, `hx_write`, `hx_close`, `hx_size` ([file-api.md](file-api.md)) |
-| T4 | The vblank handler in the BRAM ISR block (`hx_wait_vblank`, the frame and lag counters, the pads, the mouse, the `hx_oam` upload, `hx_nmi_set`), and the tick counter (`hx_ticks`, `hx_ticks64`, `hx_vblank_ticks`) |
-| T5 | `hx_copy`, `hx_fill`, `hx_vram`, `hx_cgram`, the handler's staged uploads, and the 2 KB BRAM scratch (`HX_SCRATCH`) |
-| T8 | `hx_load_sfx`, `hx_sfx_play`, `hx_voice_evict`, `hx_voice_mix`, `hx_mix_update`, and segment chains |
-| T9 | `hx_load_stream`, `hx_load_2ch`, `hx_stream_link`, `hx_stream_ring`, `hx_music`, `hx_music_stop` |
-| T10 | FMV, as built: `hx_fmv_play`, and under a game `hx_fmv_start` / `running` / `stop` / `set_audio` / `set_sub` ([fmv-2layer.md](fmv-2layer.md)); the release-safe subset (`hx_w_*`) |
-| T11 | `hx_collide`, `hx_contacts` |
-| T12 | The metatile fetcher; its shape is settled then |
-| T13 | The math macros: `HX_SIN`, `HX_COS`, `HX_ATAN2`, `HX_MAG`, plus rotate, multiply and divide ([math-unit.md](math-unit.md)) |
-| T14 | The actor engine: the table as `extern hx_actor hx_act[128]`, `HX_AE_CMD = HX_AE_GO`, `hx_ae_init`, `hx_ae_oam` ([actor-engine.md](actor-engine.md), "The C API") |
-
-| T15 | `hx_scale_rotate` ([scaler.md](scaler.md)); optional, built last if the budget allows |
-
-The T1–T3 test ROMs are C programs built this way. Before T4 they poll the vblank flag
-(`$4212`) instead of taking NMI. Each part of the API is proven on the cart when it's written.
+File handles are in [file-api.md](file-api.md), the actor engine in
+[actor-engine.md](actor-engine.md), the mode 7 unit in [mode7-unit.md](mode7-unit.md).
 
 ## Decisions
 
@@ -514,21 +317,10 @@ item.
 - **Time comes from two sources, with no FPGA RTC logic.** The ARM publishes the wall clock once a
   second. A 64-bit microsecond counter in the FPGA serves as the stopwatch.
 - **A 2 KB BRAM scratch** at `$3400–$3BFF` is shared by the 65816 and every engine.
-- **`hx_frame()` is the name.** It commits the frame's command buffer when anything is queued and
-  returns at once when nothing is. Waiting for vblank is a separate call. Audio is never pumped.
 - **File calls block, one release per call.** Loads happen at scene changes, and PSRAM is big
   enough to hold whole areas, so there's no need for asynchronous loads. The screen stays alive
   during a long load because the vblank handler runs from BRAM.
 - **The 65816 owns all audio memory.** Sound effects, primed heads and rings all go where the game
   says.
-- **Streams start from primed heads.** An intro and its loop link for an automatic handoff that the
-  mixer makes seamless. The intro can be any length; it just needs to be primed.
-- **One-shots: `hx_sfx_play` allocates, and the 65816 evicts** when it needs a voice back. Every
-  voice's volume and pan can change every frame.
-- **No compiler fork.** Making `816-tcc` honour `regparm` would save about 50 cycles a call and
-  isn't worth maintaining.
-
-## Open
-
-Nothing at the API level. Register addresses, record layouts and the pan law are fixed by the
-tasks that build them.
+- **Streams start from primed heads.** The head is in memory, so a stream starts on the frame it's
+  asked for.

@@ -14,6 +14,9 @@
     hdr.asm       the ROM header and vectors (copy a template's)
     *.c           more C files, if any (built against the SDK's asmhdr)
     *.asm         more assembly, if any
+    gfx\bg\*.png        backgrounds: 16-colour indexed, made into .pic .pal .map
+    gfx\sprites\*.png   sprite sheets: 128 wide, 16-colour indexed, 16x16
+                        blocks, made into .pic .pal; next to the ROM, as assets
     assets\       copied next to the ROM on the card: everything the game
                   loads by name (hx_sfx_load("jump.wav"), hx_music_load ...)
 
@@ -243,7 +246,7 @@ try {
 
     # ---- assembly: the runtime, then the project's own ----
     $afiles = @()
-    foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "mover", "sfxhw", "apu", "fmv", "fmv2", "actor")) {
+    foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "mover", "sfxhw", "apu", "gfx", "fmv", "fmv2", "actor")) {
         $afiles += @{ s = "$rt\$a.asm"; name = "rt_$a" }
     }
     foreach ($f in Get-ChildItem (Join-Path $projFull "*.asm") | Where-Object { $_.Name -ne "hdr.asm" } | Sort-Object Name) {
@@ -304,6 +307,24 @@ try {
     # how full it is, from the linker's report
     $free = Select-String -Path (Join-Path $devkit "$obj\link.log") -Pattern '^ROM: (\d+) bytes .*free of total (\d+)' | Select-Object -Last 1
     if ($free) { Step ("ROM: {0:N0} bytes free of {1:N0}" -f [int] $free.Matches[0].Groups[1].Value, [int] $free.Matches[0].Groups[2].Value) }
+
+    # ---- the art: PNGs into what the PPU takes, next to the ROM ----
+    $gfx4 = Join-Path $pv "devkitsnes\tools\gfx4snes.exe"
+    $art = @(@{ dir = "bg"; opt = @("-s", "8", "-o", "16", "-u", "16", "-p", "-m") },
+             @{ dir = "sprites"; opt = @("-s", "16", "-o", "16", "-u", "16", "-p") })
+    foreach ($a in $art) {
+        foreach ($f in @(Get-ChildItem (Join-Path $projFull "gfx\$($a.dir)\*.png") -ErrorAction SilentlyContinue)) {
+            if ($f.BaseName -notmatch '^[A-Za-z0-9_-]{1,24}$') { throw "$($f.Name): letters, digits, _ and - only (the game loads it by name)" }
+            New-Item -ItemType Directory -Force "$obj\gfx" | Out-Null
+            Copy-Item $f.FullName "$obj\gfx\$($f.Name)" -Force
+            Step "converting $($a.dir)\$($f.Name)"
+            Invoke-Quiet $gfx4 ($a.opt + @("-t", "png", "-i", "$obj\gfx\$($f.Name)")) "gfx4snes ($($f.Name)): it must be an indexed PNG of 16 colours" "$obj\gfx\$($f.BaseName).log"
+            foreach ($e in ".pic", ".pal", ".map") {
+                $o = "$obj\gfx\$($f.BaseName)$e"
+                if (Test-Path $o) { Copy-Item $o $sd -Force }
+            }
+        }
+    }
 
     # ---- the assets ----
     $assets = Join-Path $projFull "assets"

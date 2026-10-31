@@ -53,13 +53,25 @@ if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 if (Test-Path $zip) { Remove-Item $zip -Force }
 New-Item -ItemType Directory -Force $stage | Out-Null
 
-# the kit itself
+# the kit itself. The tools and core READMEs below are for the repo's empty
+# folders: in the kit those are full, so it gets its own words
 foreach ($f in "build.ps1", "new-project.ps1", "shell.ps1", "HX422 Shell.bat", "README.md") {
     Copy-Item -LiteralPath (Join-Path $devkit $f) (Join-Path $stage $f)
 }
 Copy-Item (Join-Path $devkit "templates") (Join-Path $stage "templates") -Recurse
 Copy-To (Join-Path $devkit "projects\README.md") (Join-Path $stage "projects\README.md")
-Copy-To (Join-Path $devkit "tools\README.md") (Join-Path $stage "tools\README.md")
+New-Item -ItemType Directory -Force (Join-Path $stage "tools") | Out-Null
+[IO.File]::WriteAllLines((Join-Path $stage "tools\README.md"), [string[]]@(
+    '# tools',
+    '',
+    '| Folder | What''s in it |',
+    '|---|---|',
+    '| `816-tcc` | The compiler and optimizer. `816-tcc\Readme.md` is their manual. |',
+    '| `pvsneslib` | The assembler and linker, and the asset tools (`gfx4snes`, `snesbrr`, `smconv`). |',
+    '',
+    'The shell puts them on its path. FMV also needs ffmpeg (put `ffmpeg.exe` in `tools\ffmpeg` and the',
+    'shell finds it), MSYS2 gcc, and the HX-421 encoder for the 240x200 mode. None of those is in the kit.'
+), (New-Object Text.UTF8Encoding $false))
 
 # the runtime and libraries
 Copy-To (Join-Path $repo "snes\hxrt") (Join-Path $stage "sdk\hxrt")
@@ -71,7 +83,14 @@ Remove-Item (Join-Path $stage "sdk\hxrt\build_id.h") -Force
 foreach ($f in "fpga_hx422.bi3", "firmware.img", "firmware.stm") {
     Copy-To (Join-Path $repo "build\sd\sd2snes\$f") (Join-Path $stage "core\$f")
 }
-Copy-To (Join-Path $devkit "core\README.md") (Join-Path $stage "core\README.md")
+[IO.File]::WriteAllLines((Join-Path $stage "core\README.md"), [string[]]@(
+    '# core',
+    '',
+    'The HX-422''s FPGA core and the FXPak Pro firmware. Every build copies them to `out\sd\sd2snes`. The',
+    'firmware loads the core for any ROM whose header says map `$31`, carttype `$E3`.',
+    '',
+    'A game checks for the core at start-up: `hx_sig_ok` and `hx_core_rev`.'
+), (New-Object Text.UTF8Encoding $false))
 
 # the compiler
 $t = Join-Path $stage "tools\816-tcc"
@@ -90,8 +109,9 @@ Copy-To (Join-Path $Pvsneslib "pvsneslib\lib\HiROM_FastROM") (Join-Path $p "pvsn
 Copy-To (Join-Path $Pvsneslib "pvsneslib\pvsneslib_version.txt") (Join-Path $p "pvsneslib\pvsneslib_version.txt")
 
 # the docs
-foreach ($f in "api.md", "file-api.md", "actor-engine.md", "mixer.md", "mode7-unit.md", "math-unit.md",
-               "sram-collision-sfx.md", "fmv-2layer.md", "lean-audio-architecture.md") {
+# (not the design histories: lean-audio-architecture.md and
+# sram-collision-sfx.md describe plans since changed)
+foreach ($f in "api.md", "file-api.md", "actor-engine.md", "mixer.md", "mode7-unit.md", "math-unit.md", "fmv-2layer.md") {
     Copy-To (Join-Path $repo "docs\$f") (Join-Path $stage "docs\$f")
 }
 
@@ -130,6 +150,41 @@ $pvVer = (Get-Content (Join-Path $Pvsneslib "pvsneslib\pvsneslib_version.txt") -
     "pvsneslib $pvVer"
 ), [Text.Encoding]::ASCII)
 
+# What only makes sense in the repo: the README's section on working there,
+# and links to its bring-up notes (the words stay, the link goes)
+$rd = Join-Path $stage "README.md"
+$t = [IO.File]::ReadAllText($rd)
+$t = [regex]::Replace($t, '(?s)## Working from the repo.*?(?=## )', '')
+[IO.File]::WriteAllText($rd, $t, (New-Object Text.UTF8Encoding $false))
+foreach ($f in Get-ChildItem (Join-Path $stage "docs") -File) {
+    $t = [IO.File]::ReadAllText($f.FullName)
+    $t = [regex]::Replace($t, '\[([^\]]+)\]\((?:plan|bringup)\.md[^)]*\)', '$1')
+    [IO.File]::WriteAllText($f.FullName, $t, (New-Object Text.UTF8Encoding $false))
+}
+
+# Every call the docs name must exist: a doc that drifted from the code is
+# worse than none. The hardware notes also name Verilog modules, so there
+# only what's written as a call counts. And every link must lead somewhere.
+$known = New-Object 'System.Collections.Generic.HashSet[string]'
+foreach ($f in Get-ChildItem (Join-Path $stage "sdk") -Recurse -File -Include *.h, *.asm, *.c) {
+    foreach ($m in [regex]::Matches([IO.File]::ReadAllText($f.FullName), '\bhx_[a-z0-9_]+')) { [void] $known.Add($m.Value) }
+}
+$missing = @()
+foreach ($f in @(Get-Item (Join-Path $stage "README.md")) + @(Get-ChildItem (Join-Path $stage "docs") -File)) {
+    $text = [IO.File]::ReadAllText($f.FullName)
+    $strict = $f.Name -in "README.md", "api.md", "file-api.md"
+    foreach ($m in [regex]::Matches($text, '`[^`\n]*`')) {
+        foreach ($n in [regex]::Matches($m.Value, $(if ($strict) { '\bhx_[a-z0-9_]+' } else { '\bhx_[a-z0-9_]+(?=\()' }))) {
+            if (-not $known.Contains($n.Value) -and $n.Value -notmatch '_$') { $missing += "$($f.Name): $($n.Value)" }
+        }
+    }
+    foreach ($m in [regex]::Matches($text, '\]\(([^)#:]+\.md)\)')) {
+        if (-not (Test-Path (Join-Path $f.DirectoryName $m.Groups[1].Value))) { $missing += "$($f.Name): link to $($m.Groups[1].Value)" }
+    }
+}
+if ($missing.Count) { throw "the docs name what doesn't exist:`n  " + (($missing | Sort-Object -Unique) -join "`n  ") }
+Step "docs checked against the SDK"
+
 Step "zipping"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
@@ -157,11 +212,12 @@ foreach ($c in "816-tcc", "816-opt", "wla-65816", "wlalink", "gfx4snes", "snesbr
 }
 hx-build templates\minimal
 hx-build templates\game
+hx-build templates\sprites
 hx-new kittest -From minimal
 hx-build kittest
 Set-Location (Join-Path $kit "projects\kittest")
 hx-build
-foreach ($r in "minimal\minimal.sfc", "game\game.sfc", "kittest\kittest.sfc") {
+foreach ($r in "minimal\minimal.sfc", "game\game.sfc", "sprites\sprites.sfc", "sprites\bg.pic", "sprites\sprites.pal", "kittest\kittest.sfc") {
     if (-not (Test-Path (Join-Path $kit "out\sd\$r"))) { throw "no $r" }
 }
 foreach ($f in "fpga_hx422.bi3", "firmware.img", "firmware.stm") {
@@ -180,4 +236,4 @@ if (-not $okk) { Get-Content $log -Tail 25; throw "the zip didn't build on its o
 $tccs = Select-String -Path $log -Pattern "build: compiler (.*)" | ForEach-Object { $_.Matches[0].Groups[1].Value } | Select-Object -Unique
 Step "compiler used: $($tccs -join ', ')"
 Remove-Item $tmp -Recurse -Force
-Step "the zip builds on its own: both templates and a new project"
+Step "the zip builds on its own: all three templates and a new project"

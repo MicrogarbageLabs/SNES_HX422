@@ -293,6 +293,14 @@ extern u16 hx_time_year;
 extern u8  hx_time_month, hx_time_day, hx_time_wday;
 extern u8  hx_time_hour, hx_time_min, hx_time_sec;
 
+/* ---- the PPU's memories (hxrt/gfx.asm) ----
+ *  DMA now, on channel 1. Only while the PPU is idle: in forced blank, or in
+ *  vblank for as much as it holds (about 6 KB). src is any ROM, PSRAM or WRAM
+ *  address: (u32) of a pointer, or hx_psram_ptr's. A file: hx_load_vram.
+ */
+void hx_vram(u16 vaddr, u32 src, u16 len);        /* to VRAM word address vaddr */
+void hx_cgram(u16 index, u32 src, u16 len);       /* to the palette at colour index */
+
 /* ---- text (hxrt/text.asm) ----
  *  BG1 in mode 0: a 32x28 grid of 8x8 characters, printable ASCII ($20-$7E;
  *  anything else prints as a space). x is the column 0-31, y the row 0-27.

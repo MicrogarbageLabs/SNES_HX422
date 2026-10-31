@@ -112,6 +112,32 @@ u16 hx_asset_load_at(const char *path, u32 file_off, u32 psram, u32 len) {
     return hx_load(path, psram, len);
 }
 
+/* ---- a graphics file into the PPU: its size, then PSRAM's free space as
+ *      the stepping stone, given straight back ---- */
+
+static u16 hx_load_ppu(const char *path, u16 to, u16 cgram) {
+    u32 len, p, mark;
+    u16 st;
+    st = hx_open(0, path, HX_READ);
+    if (st) return st;
+    len = hx_size();
+    hx_close(0);
+    if (len == 0 || len > 0x10000UL) return HX_ST_RANGE;
+    mark = hx_psram_mark(HX_PSRAM_FAST);
+    p = hx_psram_alloc(HX_PSRAM_FAST, len);
+    if (!p) return HX_ST_RANGE;
+    st = hx_asset_load(path, p, len);
+    if (!st) {
+        if (cgram) hx_cgram(to, (u32) hx_psram_ptr(p), (u16) len);
+        else hx_vram(to, (u32) hx_psram_ptr(p), (u16) len);
+    }
+    hx_psram_release(HX_PSRAM_FAST, mark);
+    return st;
+}
+
+u16 hx_load_vram(const char *path, u16 vaddr) { return hx_load_ppu(path, vaddr, 0); }
+u16 hx_load_cgram(const char *path, u16 index) { return hx_load_ppu(path, index, 1); }
+
 /* ---- PSRAM placement: two stacks, as used bytes from each base (0 =
  *      empty, so a cleared .bss needs no init) ---- */
 

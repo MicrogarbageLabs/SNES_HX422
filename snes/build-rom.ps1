@@ -177,7 +177,7 @@ try {
     }
 
     # ---- runtime assembly ----
-    foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "mover", "sfxhw", "apu", "fmv", "fmv2", "actor")) {
+    foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "mover", "sfxhw", "apu", "gfx", "fmv", "fmv2", "actor")) {
         $o = "$obj\$a.obj"
         Step "assembling $a.asm"
         Invoke-Tool $wla (@("-d", "-s", "-x") + $wladefs + @("-I", $rt, "-o", $o, "$rt\$a.asm")) "wla-65816"
