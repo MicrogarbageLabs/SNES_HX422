@@ -19,6 +19,7 @@
                         blocks, made into .pic .pal; next to the ROM, as assets
     gfx\actors\*.png    the same for the actor engine, plus .frm: a frame and
                         collision mask for each block
+    gfx\maps\<area>\    an area's map, made into <area>.hxm (docs\map-format.md)
     assets\       copied next to the ROM on the card: everything the game
                   loads by name (hx_sfx_load("jump.wav"), hx_music_load ...)
 
@@ -355,6 +356,11 @@ try {
             }
             if ($a.dir -eq "actors") { Write-Frames $f.FullName (Join-Path $devkit "$sd\$($f.BaseName).frm") }
         }
+    }
+    foreach ($d in @(Get-ChildItem (Join-Path $projFull "gfx\maps") -Directory -ErrorAction SilentlyContinue)) {
+        if ($d.Name -notmatch '^[A-Za-z0-9_-]{1,24}$') { throw "$($d.Name): letters, digits, _ and - only (the game loads it by name)" }
+        Step "map $($d.Name)"
+        & (Join-Path $devkit "hx-map.ps1") $d.FullName -Out (Join-Path $devkit "$sd\$($d.Name).hxm")
     }
 
     # ---- the assets ----

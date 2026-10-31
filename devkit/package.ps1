@@ -65,7 +65,7 @@ New-Item -ItemType Directory -Force $stage | Out-Null
 
 # the kit itself. The tools and core READMEs below are for the repo's empty
 # folders: in the kit those are full, so it gets its own words
-foreach ($f in "build.ps1", "new-project.ps1", "shell.ps1", "make-reference.ps1", "HX422 Shell.bat", "README.md") {
+foreach ($f in "build.ps1", "new-project.ps1", "shell.ps1", "make-reference.ps1", "hx-map.ps1", "hxmap.cs", "HX422 Shell.bat", "README.md") {
     Copy-Item -LiteralPath (Join-Path $devkit $f) (Join-Path $stage $f)
 }
 Copy-Item (Join-Path $devkit "templates") (Join-Path $stage "templates") -Recurse
@@ -159,7 +159,7 @@ Copy-To (Join-Path $Pvsneslib "pvsneslib\pvsneslib_version.txt") (Join-Path $p "
 # (not the design histories: lean-audio-architecture.md and
 # sram-collision-sfx.md describe plans since changed. Not mode7-unit.md: the
 # kit's core is built without that unit)
-foreach ($f in "api.md", "file-api.md", "actor-engine.md", "mixer.md", "math-unit.md", "fmv-2layer.md") {
+foreach ($f in "api.md", "file-api.md", "actor-engine.md", "mixer.md", "math-unit.md", "fmv-2layer.md", "map-format.md") {
     Copy-To (Join-Path $repo "docs\$f") (Join-Path $stage "docs\$f")
 }
 & (Join-Path $devkit "make-reference.ps1") -Sdk (Join-Path $stage "sdk") -Out (Join-Path $stage "docs\reference.md")

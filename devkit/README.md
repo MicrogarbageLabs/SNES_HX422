@@ -75,6 +75,7 @@ unzips it into a clean environment and builds from it to check it stands on its 
 | `gfx/bg/*.png` | Backgrounds, converted at each build. |
 | `gfx/sprites/*.png` | Sprite sheets, converted at each build. |
 | `gfx/actors/*.png` | Sprite sheets for the actor engine, with frames and collision masks. |
+| `gfx/maps/<area>/` | An area's map: its layers, animated tiles and tile attributes. |
 
 The output is `out/sd/sd2snes/` (the core) and `out/sd/<name>/`, which holds the ROM, its `.sym`
 (for a debugger) and the assets. A game's file calls can only see its own folder (the path
@@ -90,6 +91,7 @@ ROM, and the game loads them by name.
 | `gfx/bg/` | Indexed, 16 colours, 256×256 | `name.pic` (tiles), `name.pal`, `name.map` |
 | `gfx/sprites/` | Indexed, 16 colours, 128 wide, cut into 16×16 blocks. Colour 0 is see-through. | `name.pic`, `name.pal` |
 | `gfx/actors/` | The same as sprites. | `name.pic`, `name.pal`, and `name.frm`: 40 bytes for each block, its frame and collision mask, loaded with `hx_data_load`. |
+| `gfx/maps/<area>/` | `bg1.png`, `bg2.png`, 16×16 tiles, up to 8 palettes. [docs/map-format.md](docs/map-format.md) has the rules. | `<area>.hxm`: tiles with duplicates and flips culled, both layers, animated tiles and attributes. |
 
 ```c
 /* with the screen off */

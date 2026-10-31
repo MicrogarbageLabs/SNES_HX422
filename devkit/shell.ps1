@@ -9,6 +9,7 @@
     hx-encode <video>  a video into an .hxv (needs ffmpeg)
     hx-loudness <dir>  bring a game's WAVs to one loudness (needs ffmpeg)
     hx-loop <wav>      set or show a song's loop
+    hx-map <folder>    an area's PNGs into a .hxm
     hx-help            this list
 
   The tools it finds are named when it opens. Any option build.ps1 and
@@ -100,6 +101,11 @@ function global:hx-loop {
     catch { Write-Host "hx-loop: $($_.Exception.Message)" -ForegroundColor Red }
 }
 
+function global:hx-map {
+    try { & (Join-Path $env:HX422_DEVKIT "hx-map.ps1") @args }
+    catch { Write-Host "$($_.Exception.Message)" -ForegroundColor Red }
+}
+
 function global:hx-help {
     Write-Host ""
     Write-Host "  hx-new <name>      start a game in projects\<name>" -ForegroundColor Cyan
@@ -107,6 +113,7 @@ function global:hx-help {
     Write-Host "  hx-encode <video>  a video into an .hxv (needs ffmpeg)" -ForegroundColor Cyan
     Write-Host "  hx-loudness <dir>  bring a game's WAVs to one loudness (needs ffmpeg)" -ForegroundColor Cyan
     Write-Host "  hx-loop <wav>      set or show a song's loop" -ForegroundColor Cyan
+    Write-Host "  hx-map <folder>    an area's PNGs into a .hxm" -ForegroundColor Cyan
     Write-Host "  hx-help            this list" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "  The result is in out\sd: copy what's in it to the SD card's root."

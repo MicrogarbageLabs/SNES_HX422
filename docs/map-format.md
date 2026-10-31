@@ -1,0 +1,89 @@
+# Maps: the art, and the .hxm file
+
+An area of an overhead game is one folder of PNGs, and `hx-map` turns it into one `.hxm` file. Both
+layers share a set of 16×16 tiles. Duplicates, flipped copies and palette swaps are culled, so a map
+can be drawn freely and only its different tiles cost VRAM.
+
+`hx-build` makes `<area>.hxm` next to the ROM from each folder in `gfx\maps`. To run it by hand:
+`hx-map gfx\maps\town`.
+
+## The folder
+
+| File | What it is |
+|---|---|
+| `bg1.png` | The layer drawn over the characters: treetops, roofs. Colour 0 of any palette shows what's behind. |
+| `bg2.png` | The layer drawn under them: the ground. |
+| `map.txt` | Optional: animation and attributes. |
+| Other PNGs | Whatever `map.txt` names. |
+
+Either layer can be left out, and if both are there they must be the same size.
+
+- **The PNGs are indexed,** and every PNG of an area shares one palette: up to 8 palettes of 16, so
+  colours 0–127.
+- **Each 16×16 block uses one palette.** Colours 0, 16, 32 and so on are see-through in every palette.
+- **A map is 32 to 1024 cells each way,** so its size in pixels is a multiple of 16.
+- **An area has 231 different tiles and 24 animated ones.** Tile 0 is the empty tile.
+
+## map.txt
+
+```
+# comments run to the end of the line
+anim water.png fps=6                        # 16x16 frames, left to right, then down
+anim torch.png holds=8,12,6,10              # how many vblanks each frame shows
+anim falls.png size=32x16 fps=10            # frames of several tiles, which change together
+attr 1 solid.png                            # these tiles get bit 1 of their attribute
+attr 2 water_edge.png
+```
+
+**Animation.** Put a block on the map that matches an animation's first frame, flipped or not, and
+that cell animates. Each animation keeps its own frame count and rate: the tool works out their
+common cycle. A flipped cell plays flipped. An animation can't change palette between frames.
+
+Each animated tile's frames only cost PSRAM when they make a new combination with the others, and the
+tool prints the total. Cycles that share no factor multiply: lengths of 3, 4, 5 and 7 frames at one
+rate make 420 combinations. If an area's block comes out large, trimming one animation by a frame
+usually fixes it.
+
+**Attributes.** Each tile has one attribute byte, for the game to use as it likes: walkable, water,
+damage. A sheet holds examples of the tiles that have those bits, and a flipped or recoloured copy
+counts as the same tile. A sheet's blocks that aren't on the map are ignored, and the tool says how
+many there were.
+
+## The file
+
+Little-endian. **Load it at a 64 KB boundary:** block frames are placed so that no frame crosses a
+bank at that address, because a DMA can't.
+
+| Offset | Size | What it is |
+|---|---|---|
+| 0 | 4 | `HXM1` |
+| 4 | 2 | width, in cells |
+| 6 | 2 | height |
+| 8 | 2 | layers: bit 0 `bg1`, bit 1 `bg2` |
+| 10 | 2 | tiles used, counting tile 0 |
+| 12 | 2 | block frames stored |
+| 14 | 2 | timeline entries |
+| 16 | 4 | offset of the palette: 256 bytes, BGR555, for CGRAM from colour 0 |
+| 20 | 4 | offset of the attributes: 256 bytes, by tile number (animated tiles from 232) |
+| 24 | 4 | offset of the tiles, for VRAM at the tileset's start |
+| 28 | 4 | length of the tiles |
+| 32 | 4 | offset of the first block frame |
+| 36 | 2 | bytes in a block frame: 1,024 for each row of 8 animated tiles |
+| 38 | 2 | animated tiles |
+| 40 | 4 | offset of `bg1`: width × height 16-bit cells, row by row |
+| 44 | 4 | offset of `bg2` |
+| 48 | 4 | file size |
+| 52 | 4 | offset of the timeline |
+
+**Cells** are the PPU's own tilemap entries: bits 0–9 the character, 10–12 the palette, 13 priority
+(1 on `bg1`, 0 on `bg2`), 14 horizontal flip, 15 vertical flip. A cell of 0 is empty.
+
+**Tile `t`** is at character `(t & 7) * 2 + (t >> 3) * 32`, because a 16×16 tile on the PPU is
+characters `n`, `n+1`, `n+16` and `n+17`. So 8 tiles fill a 1,024-byte row of the tile data, with
+their top halves in its first 512 bytes.
+
+**Animated tiles** are tiles 232–255. A block frame is their rows of tile data, so one DMA sends it to
+the start of tile 232.
+
+**The timeline** loops. Each entry is 6 bytes: a block frame's file offset (4), then how many vblanks
+it shows (2). Only a change costs a DMA, and frames that recur are stored once.
