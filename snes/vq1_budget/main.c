@@ -6,7 +6,9 @@
  *  the screen, reads VRAM back and compares every byte.
  *
  *    the row's list      K = KB of animated block, S = strips, C = 16x24
- *                        characters at 3 DMAs each, T = lone 16x16 tiles
+ *                        characters at 3 DMAs each, T = lone 16x16 tiles.
+ *                        8S is 4S as map.asm can send it: each strip split
+ *                        in two where it wraps the tilemap
  *    END                 the latest scanline it finished on; 262+ is past
  *                        the end of vblank
  *    LEFT                lines of vblank to spare, about 164 B each
@@ -56,10 +58,11 @@ static const testcase cases[] = {
     { "6C        ",    0, 0, 6,  0 },
     { "12T       ",    0, 0, 0, 12 },
     { "3K 4S 6C  ", 3072, 4, 6,  0 },
+    { "3K 8S 6C  ", 3072, 8, 6,  0 },
     { "4K 4S 3C  ", 4096, 4, 3,  0 },
     { "5K 4S     ", 5120, 4, 0,  0 }
 };
-#define CASES 13
+#define CASES 14
 
 u8 src_a[SRC_SIZE], src_b[SRC_SIZE];
 
@@ -79,13 +82,14 @@ static void entry(u16 vram, u16 len, u16 vmain)
 
 static void make_list(const testcase *c)
 {
-    u16 i, r;
+    u16 i, r, n;
     e_n = 0;
     used = 0;
     if (c->block) entry(V_BLOCK, c->block, HX_VQ_WORDS);
+    n = c->strips > 4 ? 32 : 64;
     for (i = 0; i < c->strips; i++) {
-        if (i & 1) entry(V_COLS + (i >> 1), 64, HX_VQ_COLUMN);
-        else entry(V_ROWS + (i << 5), 64, HX_VQ_WORDS);
+        if (i & 1) entry(V_COLS + (i >> 1), n, HX_VQ_COLUMN);
+        else entry(V_ROWS + (i << 5), n, HX_VQ_WORDS);
     }
     for (i = 0; i < c->chars; i++)
         for (r = 0; r < 3; r++)

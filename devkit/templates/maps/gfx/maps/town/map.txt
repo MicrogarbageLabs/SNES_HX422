@@ -1,0 +1,5 @@
+# animated tiles: put the first frame on the map and it plays
+anim water.png fps=6
+anim torch.png holds=8,12,6
+# attribute bit 1 is what the template's hero can't walk through
+attr 1 solid.png

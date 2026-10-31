@@ -25,7 +25,8 @@ $headers = @(
     @{ f = "hxaudio\hx_stream.h"; t = "Music and voice lines" },
     @{ f = "hxaudio\hx_fx.h";  t = "Echo and reverb" },
     @{ f = "hxaudio\hx_frame.h"; t = "The frame, the data region and collision" },
-    @{ f = "hxaudio\hx_fmv.h"; t = "Video" }
+    @{ f = "hxaudio\hx_fmv.h"; t = "Video" },
+    @{ f = "hxaudio\hx_map.h"; t = "Overhead maps" }
 )
 
 $o = New-Object System.Collections.Generic.List[string]

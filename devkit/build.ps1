@@ -20,6 +20,7 @@
     gfx\actors\*.png    the same for the actor engine, plus .frm: a frame and
                         collision mask for each block
     gfx\maps\<area>\    an area's map, made into <area>.hxm (docs\map-format.md)
+    gfx\chars\*.png     16x24 character frames, made into .chr .pal
     assets\       copied next to the ROM on the card: everything the game
                   loads by name (hx_sfx_load("jump.wav"), hx_music_load ...)
 
@@ -260,7 +261,7 @@ try {
     foreach ($f in Get-ChildItem (Join-Path $projFull "*.c") | Where-Object { $_.Name -ne "main.c" } | Sort-Object Name) {
         $cfiles += @{ c = "$src\$($f.Name)"; name = "p_" + $f.BaseName; hdr = "$lib\asmhdr" }
     }
-    foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_frame", "hx_fmv", "hx_fmv2", "hx_fx")) {
+    foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_frame", "hx_fmv", "hx_fmv2", "hx_fx", "hx_map")) {
         $cfiles += @{ c = "$lib\$l.c"; name = $l; hdr = "$lib\asmhdr" }
     }
     foreach ($f in $cfiles) {
@@ -276,7 +277,7 @@ try {
 
     # ---- assembly: the runtime, then the project's own ----
     $afiles = @()
-    foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "mover", "sfxhw", "apu", "gfx", "fmv", "fmv2", "actor")) {
+    foreach ($a in @("crt0", "hxrt", "text", "release", "isr", "mover", "sfxhw", "apu", "gfx", "map", "fmv", "fmv2", "actor")) {
         $afiles += @{ s = "$rt\$a.asm"; name = "rt_$a" }
     }
     foreach ($f in Get-ChildItem (Join-Path $projFull "*.asm") | Where-Object { $_.Name -ne "hdr.asm" } | Sort-Object Name) {
@@ -361,6 +362,11 @@ try {
         if ($d.Name -notmatch '^[A-Za-z0-9_-]{1,24}$') { throw "$($d.Name): letters, digits, _ and - only (the game loads it by name)" }
         Step "map $($d.Name)"
         & (Join-Path $devkit "hx-map.ps1") $d.FullName -Out (Join-Path $devkit "$sd\$($d.Name).hxm")
+    }
+
+    foreach ($f in @(Get-ChildItem (Join-Path $projFull "gfx\chars\*.png") -ErrorAction SilentlyContinue)) {
+        if ($f.BaseName -notmatch '^[A-Za-z0-9_-]{1,24}$') { throw "$($f.Name): letters, digits, _ and - only (the game loads it by name)" }
+        & (Join-Path $devkit "hx-map.ps1") $f.FullName -Chars -Out (Join-Path $devkit "$sd\$($f.BaseName).chr")
     }
 
     # ---- the assets ----

@@ -61,6 +61,7 @@ unzips it into a clean environment and builds from it to check it stands on its 
 | `sprites` | Pictures from PNG files: a scrolling background and two sprites. Start here for anything with graphics. |
 | `actors` | Forty sprites sorted, drawn and pixel-collided by the FPGA. Start here for a crowd. |
 | `saves` | A save game: the card unlocked just long enough to write it. |
+| `maps` | An overhead town: two scrolling layers, animated tiles, and a streamed 16x24 hero walking with collision. Start here for an RPG. |
 | `fmv` | Plays a video from the card, with the screen set up again afterwards. |
 | `game` | A game's shape: boot, title, play, pause and the frame loop, with sound handles, a sound steered every frame with the player (`HX_STEER`), one-shots panned to where the player is, and optional looping music. |
 
@@ -76,6 +77,7 @@ unzips it into a clean environment and builds from it to check it stands on its 
 | `gfx/sprites/*.png` | Sprite sheets, converted at each build. |
 | `gfx/actors/*.png` | Sprite sheets for the actor engine, with frames and collision masks. |
 | `gfx/maps/<area>/` | An area's map: its layers, animated tiles and tile attributes. |
+| `gfx/chars/*.png` | Streamed characters: 16×24 frames. |
 
 The output is `out/sd/sd2snes/` (the core) and `out/sd/<name>/`, which holds the ROM, its `.sym`
 (for a debugger) and the assets. A game's file calls can only see its own folder (the path
@@ -92,6 +94,7 @@ ROM, and the game loads them by name.
 | `gfx/sprites/` | Indexed, 16 colours, 128 wide, cut into 16×16 blocks. Colour 0 is see-through. | `name.pic`, `name.pal` |
 | `gfx/actors/` | The same as sprites. | `name.pic`, `name.pal`, and `name.frm`: 40 bytes for each block, its frame and collision mask, loaded with `hx_data_load`. |
 | `gfx/maps/<area>/` | `bg1.png`, `bg2.png`, 16×16 tiles, up to 8 palettes. [docs/map-format.md](docs/map-format.md) has the rules. | `<area>.hxm`: tiles with duplicates and flips culled, both layers, animated tiles and attributes. |
+| `gfx/chars/` | Indexed, 16 colours, 16×24 frames. Colour 0 is see-through. | `name.chr`: 192 bytes a frame, for `hx_map_char`, and `name.pal`. |
 
 ```c
 /* with the screen off */
@@ -108,6 +111,35 @@ hx_load_cgram("sprites.pal", 128);          /* sprite colours start at 128 */
   the template does. For many, use the actor engine ([docs/actor-engine.md](docs/actor-engine.md)).
 - **Already in memory:** `hx_vram` and `hx_cgram` take any ROM, PSRAM or WRAM address, so a `const`
   table works too. In vblank they're good for about 6 KB.
+
+## Maps
+
+An overhead area is a folder of PNGs that `hx-build` turns into one `.hxm`. The `maps` template is
+the place to start, and [docs/map-format.md](docs/map-format.md) has the art's rules.
+
+```c
+/* at a loading screen, in forced blank */
+st = hx_map_load("town.hxm", 0xD0);             /* a bank: it loads at a 64 KB boundary */
+hx_map_goto(x, y, x, y);
+
+/* each frame, after the game's logic */
+if (!hx_map_frame(x, y, x, y)) {                /* each layer's camera, in pixels */
+    hx_map_char(0, frame_address);              /* only when that character's frame changes */
+    hx_map_end();
+}
+hx_wait_vblank();
+```
+
+- **One vblank carries** the animated block, a row and column on both layers, and six characters.
+  That's been measured to fit on the cart, with 24 animated tiles.
+- **An area has** 231 tiles, 24 animated tiles and six streamed characters. Each character is two
+  16×16 sprites, tiles `n * 2` and `n * 2 + 32`, and the sprite sizes are 8×8 and 16×16.
+- **A camera moves up to 16 pixels a frame.** Further is `hx_map_goto`, in forced blank.
+- **The frame's work is about 2,000 CPU cycles at worst,** all inline.
+- **Print text before `hx_map_end`.** A text upload holds characters back a frame, and the block too
+  if strips are going.
+- **`hx_map_attr(x, y)`** gives both layers' tile attributes at a cell, for collision.
+- **`hx_map_set`** changes a cell between `hx_map_frame` and `hx_map_end`, and shows it.
 
 ## Saves
 

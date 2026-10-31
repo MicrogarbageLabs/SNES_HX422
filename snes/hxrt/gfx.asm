@@ -19,7 +19,7 @@
 .ELSE
 .RAMSECTION ".hx_vq_code" BANK $7F SLOT 3
 .ENDIF
-hx_vq_code        dsb 567
+hx_vq_code        dsb VQ_CODE
 .ENDS
 
 .BASE $C0
@@ -103,21 +103,11 @@ hx_cgram:
 ;  DMA of length 0 would be 64 KB.
 ;
 ;    large    2 slots  256 bytes and up, so it sets the length's high byte
-;    column   2 slots  $2115 = $81, for a column of a tilemap
+;    column   4 slots  $2115 = $81, for a column of a tilemap
 ;    small   24 slots  everything else
 ;
 ;  They run in that order, and within a chain the last one added goes first.
 ; ---------------------------------------------------------------
-.DEFINE VQ_L_SIZE  24
-.DEFINE VQ_L_TAIL  2*VQ_L_SIZE
-.DEFINE VQ_C_BASE  VQ_L_TAIL+3
-.DEFINE VQ_C_SIZE  25
-.DEFINE VQ_C_TAIL  VQ_C_BASE+2*VQ_C_SIZE
-.DEFINE VQ_S_BASE  VQ_C_TAIL+9
-.DEFINE VQ_S_SIZE  19
-.DEFINE VQ_S_TAIL  VQ_S_BASE+24*VQ_S_SIZE
-.DEFINE VQ_CODE    VQ_S_TAIL+1
-
 ; ldx #src : stx $02 : ldx #bank|len<<8 : stx $04 ...
 .MACRO VQ_HEAD
         .db $A2, 0, 0, $86, $02, $A2, 0, 0, $86, $04
@@ -135,7 +125,7 @@ hx_vq_tmpl:
 .ENDR
         .db $DC                          ; jml [hx_vq_e_col]
         .dw hx_vq_e_col
-.REPT 2
+.REPT 4
         .db $A2, $81, 0, $8E, $15, $21   ; ldx #$81 : stx $2115
         VQ_HEAD
         VQ_TAIL

@@ -1,0 +1,101 @@
+/* ============================================================
+ *  hx_map.c -- loading an area. The frame's work is in hxrt/map.asm.
+ *
+ *  Public domain (CC0). No warranty.
+ * ============================================================ */
+
+#include "hx422.h"
+#include "hx_cmd.h"
+#include "hx_map.h"
+
+#define REG(a)        (*(volatile u8 *)(a))
+#define REG_OBSEL     REG(0x002101)
+#define REG_BGMODE    REG(0x002105)
+#define REG_BG1SC     REG(0x002107)
+#define REG_BG2SC     REG(0x002108)
+#define REG_BG12NBA   REG(0x00210B)
+#define REG_BG34NBA   REG(0x00210C)
+#define REG_VMAIN     REG(0x002115)
+#define REG_VMADDL    REG(0x002116)
+#define REG_VMADDH    REG(0x002117)
+#define REG_VMDATAL   REG(0x002118)
+#define REG_VMDATAH   REG(0x002119)
+#define REG_TM        REG(0x00212C)
+
+#define V_CHR    0x2000
+#define V_BLOCK  0x5A00
+#define V_OBJ    0x6000
+
+static u32 far_addr(u16 bank, u32 off) {
+    u32 a;
+    a = bank;
+    a <<= 16;
+    a += off;
+    return a;
+}
+
+static u16 rd16(const u8 *p, u16 at) {
+    return (u16) (p[at] | ((u16) p[at + 1] << 8));
+}
+
+static u32 rd32(const u8 *p, u16 at) {
+    u32 v;
+    v = rd16(p, (u16) (at + 2));
+    v <<= 16;
+    v += rd16(p, at);
+    return v;
+}
+
+u16 hx_map_load(const char *path, u16 bank) {
+    u32 psram;
+    const u8 *h;
+    u16 st, i;
+
+    psram = (u16) (bank - 0xC0);
+    psram <<= 16;
+    st = hx_asset_load(path, psram, 72UL);
+    if (st) return st;
+    h = hx_psram_ptr(psram);
+    st = hx_asset_load(path, psram, rd32(h, 48));
+    if (st) return st;
+    if (hx_map_setup(bank)) return HX_ST_FORMAT;
+    hx_vq_begin();                  /* puts the chains in RAM: hx_map_frame doesn't look */
+
+    hx_vram(V_CHR, far_addr(bank, rd32(h, 24)), (u16) rd32(h, 28));
+    hx_cgram(0, far_addr(bank, rd32(h, 16)), 256);
+    if (rd16(h, 12)) hx_vram(V_BLOCK, far_addr(bank, rd32(h, 32)), rd16(h, 36));
+
+    REG_BGMODE = 0x39;              /* mode 1, BG3 in front, BG1 and BG2 16x16 */
+    REG_BG1SC = 0x04;               /* $0400, 32x32 */
+    REG_BG2SC = 0x08;               /* $0800 */
+    REG_BG12NBA = 0x22;             /* both $2000 */
+    REG_BG34NBA = 0x01;             /* the text's font, at $1000 */
+    REG_OBSEL = 0x03;               /* 8x8 and 16x16, at $6000 */
+    REG_TM = 0x13;                  /* BG1, BG2, sprites: HX_MAP_TEXT_ON adds the text */
+
+    /* characters only stream three rows of their four */
+    REG_VMAIN = 0x80;
+    REG_VMADDL = (u8) (V_OBJ + 0x300);
+    REG_VMADDH = (u8) ((V_OBJ + 0x300) >> 8);
+    for (i = 0; i < 256; i++) {     /* a row of 16 characters: 256 words */
+        REG_VMDATAL = 0;
+        REG_VMDATAH = 0;
+    }
+    return HX_OK;
+}
+
+static u16 window(u16 cam, u16 margin, u16 max) {
+    cam >>= 4;
+    if (cam < margin) return 0;
+    cam -= margin;
+    if (cam > max) return max;
+    return cam;
+}
+
+void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2) {
+    u16 mw, mh;
+    mw = (u16) (hx_map_size(0) - 32);
+    mh = (u16) (hx_map_size(1) - 32);
+    hx_map_seed(0, window(x1, 8, mw), window(y1, 7, mh));
+    hx_map_seed(1, window(x2, 8, mw), window(y2, 7, mh));
+}

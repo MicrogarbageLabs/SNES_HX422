@@ -295,6 +295,7 @@ The headers are the API: every call is there, with its comment, and
 | Header | What's in it |
 |---|---|
 | `hx422.h` | Start-up checks, the frame wait and pads, ticks and the clock, PPU uploads (`hx_vram`, `hx_cgram`), the multiplier, the actor engine, text, `hx_fail` |
+| `hx_map.h` | An overhead map: two scrolling layers, animated tiles, streamed characters ([map-format.md](map-format.md)) |
 | `hx_cmd.h` | Status codes, files into PSRAM (`hx_asset_load`), graphics files into the PPU (`hx_load_vram`, `hx_load_cgram`), PSRAM placement (`hx_psram_alloc`) |
 | `hx_sfx.h` | Sound effects: handles, loops, pitch, envelopes, `HX_STEER` |
 | `hx_stream.h` | Music and voice lines |

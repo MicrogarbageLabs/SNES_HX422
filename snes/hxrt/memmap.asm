@@ -47,3 +47,14 @@
 .ROMBANKS HX_ROM_BANKS
 
 .DEFINE ORG_0 $8000             ; where code sections start inside a bank
+
+; The video queue's chains (gfx.asm), which map.asm patches directly.
+.DEFINE VQ_L_SIZE  24
+.DEFINE VQ_L_TAIL  2*VQ_L_SIZE
+.DEFINE VQ_C_BASE  VQ_L_TAIL+3
+.DEFINE VQ_C_SIZE  25
+.DEFINE VQ_C_TAIL  VQ_C_BASE+4*VQ_C_SIZE
+.DEFINE VQ_S_BASE  VQ_C_TAIL+9
+.DEFINE VQ_S_SIZE  19
+.DEFINE VQ_S_TAIL  VQ_S_BASE+24*VQ_S_SIZE
+.DEFINE VQ_CODE    VQ_S_TAIL+1

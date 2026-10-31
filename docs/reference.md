@@ -206,3 +206,21 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `extern u16 hx_fmv_shown;` | frames flipped |
 | `extern u16 hx_fmv_skipped;` | frames skipped to keep up with the sound |
 | `extern u16 hx_fmv_quit;` | 1 = START ended it |
+
+## Overhead maps
+
+`hx_map.h`
+
+| Call | |
+|---|---|
+| `u16  hx_map_load(const char *path, u16 bank);` | forced blank; HX_OK or a status; the PPU set up for it |
+| `void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2);` | forced blank: fills the tilemaps around the cameras |
+| `u16  hx_map_frame(u16 x1, u16 y1, u16 x2, u16 y2);` | 0, or 1: last frame's list is still waiting, so skip this one |
+| `void hx_map_char(u16 n, u32 src);` | character 0-5's new 192-byte frame |
+| `void hx_map_set(u16 layer, u16 x, u16 y, u16 cell);` | changes a cell, between frame and end |
+| `void hx_map_end(void);` | last: the list goes at the next waited vblank |
+| `u16  hx_map_cell(u16 layer, u16 x, u16 y);` | a cell, 0 past the edge |
+| `u16  hx_map_attr(u16 x, u16 y);` | both layers' tile attributes, or'd |
+| `u16  hx_map_size(u16 which);` | 0 width, 1 height, in cells |
+| `u16  hx_map_setup(u16 bank);` | inside hx_map_load |
+| `void hx_map_seed(u16 layer, u16 l, u16 t);` | inside hx_map_goto |

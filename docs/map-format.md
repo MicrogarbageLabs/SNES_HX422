@@ -70,10 +70,20 @@ bank at that address, because a DMA can't.
 | 32 | 4 | offset of the first block frame |
 | 36 | 2 | bytes in a block frame: 1,024 for each row of 8 animated tiles |
 | 38 | 2 | animated tiles |
-| 40 | 4 | offset of `bg1`: width × height 16-bit cells, row by row |
-| 44 | 4 | offset of `bg2` |
+| 40 | 4 | offset of `bg1`, by rows |
+| 44 | 4 | offset of `bg2`, by rows |
 | 48 | 4 | file size |
 | 52 | 4 | offset of the timeline |
+| 56 | 4 | offset of `bg1`, by columns |
+| 60 | 4 | offset of `bg2`, by columns |
+| 64 | 2 | bytes from one row to the next |
+| 66 | 2 | bytes from one column to the next |
+| 68 | 4 | unused |
+
+Each layer is there twice, by rows and by columns, so scrolling can DMA a strip straight from the file
+with nothing copied. A row's cells are `width` 16-bit cells at `y * row stride`, and a column's are
+`height` cells at `x * column stride`. Strides are powers of two and each section starts on a bank, so
+no row or column crosses a bank. A layer that isn't there has an offset of 0.
 
 **Cells** are the PPU's own tilemap entries: bits 0–9 the character, 10–12 the palette, 13 priority
 (1 on `bg1`, 0 on `bg2`), 14 horizontal flip, 15 vertical flip. A cell of 0 is empty.

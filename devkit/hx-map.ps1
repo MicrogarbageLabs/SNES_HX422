@@ -19,17 +19,29 @@
 #>
 param(
     [Parameter(Mandatory = $true, Position = 0)] [string] $Folder,
-    [string] $Out
+    [string] $Out,
+    # a character sheet instead of an area: -Chars hero.png -Out hero.chr, and
+    # the .pal beside it
+    [switch] $Chars
 )
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-if (-not (Test-Path $Folder)) { throw "no such folder: $Folder" }
+if (-not (Test-Path $Folder)) { throw "no such file or folder: $Folder" }
 $Folder = (Resolve-Path $Folder).Path
-if (-not $Out) { $Out = Join-Path (Get-Location) ((Split-Path -Leaf $Folder) + ".hxm") }
+if (-not $Out) { $Out = Join-Path (Get-Location) ([IO.Path]::GetFileNameWithoutExtension($Folder) + $(if ($Chars) { ".chr" } else { ".hxm" })) }
 $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 
 if (-not ("HxMap" -as [type])) {
     Add-Type -Path (Join-Path $here "hxmap.cs") -ReferencedAssemblies "System.Drawing"
+}
+if ($Chars) {
+    try { Write-Host ("hx-map: " + [HxChars]::Build($Folder, $Out, [IO.Path]::ChangeExtension($Out, ".pal"))) }
+    catch {
+        $e = $_.Exception
+        while ($e.InnerException) { $e = $e.InnerException }
+        throw "hx-map: $($e.Message)"
+    }
+    return
 }
 $m = New-Object HxMap
 try { $m.Build($Folder, $Out) }

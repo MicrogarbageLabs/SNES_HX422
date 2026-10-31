@@ -267,6 +267,7 @@ hx-build templates\sprites
 hx-build templates\saves
 hx-build templates\actors
 hx-build templates\fmv
+hx-build templates\maps
 $w = New-Object IO.MemoryStream
 $bw = New-Object IO.BinaryWriter $w
 $bw.Write([Text.Encoding]::ASCII.GetBytes("RIFF")); $bw.Write([uint32] 40044); $bw.Write([Text.Encoding]::ASCII.GetBytes("WAVEfmt "))
@@ -280,7 +281,7 @@ hx-build kittest
 Set-Location (Join-Path $kit "projects\kittest")
 hx-build
 foreach ($r in "minimal\minimal.sfc", "game\game.sfc", "sprites\sprites.sfc", "sprites\bg.pic", "sprites\sprites.pal", "saves\saves.sfc",
-             "actors\actors.sfc", "actors\actors.frm", "fmv\fmv.sfc", "kittest\kittest.sfc") {
+             "actors\actors.sfc", "actors\actors.frm", "fmv\fmv.sfc", "maps\maps.sfc", "maps\town.hxm", "maps\hero.chr", "maps\hero.pal", "kittest\kittest.sfc") {
     if (-not (Test-Path (Join-Path $kit "out\sd\$r"))) { throw "no $r" }
 }
 foreach ($f in "fpga_hx422.bi3", "firmware.img", "firmware.stm") {

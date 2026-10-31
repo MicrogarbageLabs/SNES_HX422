@@ -122,6 +122,50 @@ public class HxAnim {
     public int Cycle { get { int s = 0; foreach (int h in Holds) s += h; return s; } }
 }
 
+// A character sheet: 16x24 frames, left to right then down, 192 bytes each in
+// the three rows of two 8x8s that hx_map_char sends. Colour 0 is see-through.
+public class HxChars {
+    public static string Build(string png, string outChr, string outPal) {
+        HxImage m = HxImage.Load(png);
+        if (m.W % 16 != 0 || m.H % 24 != 0) throw new HxMapException(m.Name + ": " + m.W + "x" + m.H + " isn't whole frames of 16x24");
+        int frames = (m.W / 16) * (m.H / 24);
+        if (frames > 341) throw new HxMapException(m.Name + ": more than the 341 frames that fit in a bank");
+        byte[] o = new byte[frames * 192];
+        for (int f = 0; f < frames; f++) {
+            int fx = (f % (m.W / 16)) * 16, fy = (f / (m.W / 16)) * 24;
+            for (int cy = 0; cy < 3; cy++)
+                for (int cx = 0; cx < 2; cx++) {
+                    int c = f * 192 + cy * 64 + cx * 32;
+                    for (int y = 0; y < 8; y++) {
+                        int p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+                        for (int x = 0; x < 8; x++) {
+                            int v = m.Px[(fy + cy * 8 + y) * m.W + fx + cx * 8 + x];
+                            if (v > 15) throw new HxMapException(m.Name + ": a character has 16 colours, and this uses colour " + v);
+                            p0 |= (v & 1) << (7 - x);
+                            p1 |= ((v >> 1) & 1) << (7 - x);
+                            p2 |= ((v >> 2) & 1) << (7 - x);
+                            p3 |= ((v >> 3) & 1) << (7 - x);
+                        }
+                        o[c + y * 2] = (byte) p0;
+                        o[c + y * 2 + 1] = (byte) p1;
+                        o[c + 16 + y * 2] = (byte) p2;
+                        o[c + 17 + y * 2] = (byte) p3;
+                    }
+                }
+        }
+        File.WriteAllBytes(outChr, o);
+        byte[] p = new byte[32];
+        for (int i = 0; i < 16 && i < m.Pal.Length; i++) {
+            Color c = m.Pal[i];
+            int v = (c.R >> 3) | ((c.G >> 3) << 5) | ((c.B >> 3) << 10);
+            p[i * 2] = (byte) v;
+            p[i * 2 + 1] = (byte) (v >> 8);
+        }
+        File.WriteAllBytes(outPal, p);
+        return m.Name + ": " + frames + " frames, " + o.Length + " bytes";
+    }
+}
+
 public class HxMap {
     public const int MaxTiles = 232;
     public const int MaxAnim = 24;
@@ -372,7 +416,7 @@ public class HxMap {
         if (blockFrames > 65535 || stepFrame.Count > 65535) throw new HxMapException("the animations need more than 65,535 block frames: shorten one");
 
         // the file
-        const int HEADER = 64;
+        const int HEADER = 72;
         int offPal = HEADER, offAttr = offPal + 256, offChr = offAttr + 256;
         int lastRow = (tiles.Count - 1) >> 3;
         int chrLen = (lastRow + 1) * BlockRowBytes;
@@ -386,8 +430,22 @@ public class HxMap {
         }
         long offSteps = pos;
         pos += stepFrame.Count * 6L;
-        long offBg1 = pos, offBg2 = offBg1 + (has1 ? width * height * 2L : 0);
-        long size = offBg2 + (has2 ? width * height * 2L : 0);
+        // Each layer twice, by rows and by columns, so a strip is one DMA straight
+        // from here with nothing copied. Strides are powers of two and sections
+        // start on a bank, so no row or column crosses one.
+        int rowStride = 64, colStride = 64;
+        while (rowStride < width * 2) rowStride *= 2;
+        while (colStride < height * 2) colStride *= 2;
+        long rowBytes = height * (long) rowStride, colBytes = width * (long) colStride;
+        long[] offs = new long[4];
+        for (int i = 0; i < 4; i++) {
+            bool used = (i & 1) == 0 ? has1 : has2;
+            if (!used) continue;
+            pos = (pos + 0xFFFF) & ~0xFFFFL;
+            offs[i] = pos;
+            pos += i < 2 ? rowBytes : colBytes;
+        }
+        long size = pos;
         if (size > 0x400000) throw new HxMapException("the file would be " + size + " bytes: more than the 4 MB of cart memory");
         byte[] o = new byte[size];
 
@@ -405,10 +463,14 @@ public class HxMap {
         Put32(o, 32, offBlock);
         Put16(o, 36, blockLen);
         Put16(o, 38, animSlots.Count);
-        Put32(o, 40, offBg1);
-        Put32(o, 44, offBg2);
+        Put32(o, 40, offs[0]);
+        Put32(o, 44, offs[1]);
         Put32(o, 48, size);
         Put32(o, 52, offSteps);
+        Put32(o, 56, offs[2]);
+        Put32(o, 60, offs[3]);
+        Put16(o, 64, rowStride);
+        Put16(o, 66, colStride);
 
         for (int i = 0; i < 128; i++) {
             if (pal[i] == null) continue;
@@ -427,8 +489,15 @@ public class HxMap {
             Put16(o, (int) offSteps + i * 6 + 4, stepHold[i]);
         }
 
-        if (has1) for (int i = 0; i < c1.Length; i++) Put16(o, (int) offBg1 + i * 2, c1[i]);
-        if (has2) for (int i = 0; i < c2.Length; i++) Put16(o, (int) offBg2 + i * 2, c2[i]);
+        for (int layer = 0; layer < 2; layer++) {
+            int[] cells = layer == 0 ? c1 : c2;
+            if (cells == null) continue;
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++) {
+                    Put16(o, (int) (offs[layer] + y * (long) rowStride) + x * 2, cells[y * width + x]);
+                    Put16(o, (int) (offs[2 + layer] + x * (long) colStride) + y * 2, cells[y * width + x]);
+                }
+        }
         File.WriteAllBytes(outFile, o);
 
         Log.Add(width + "x" + height + " cells, " + (has1 && has2 ? "two layers" : "one layer"));
