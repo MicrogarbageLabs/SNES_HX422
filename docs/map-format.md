@@ -62,14 +62,14 @@ that cell animates. Each animation has its own timeline, with its own frame coun
 only its own frames, whatever the others do. A flipped cell plays flipped. An animation can't change
 palette between frames.
 
-Frames of several tiles change together, and tiles side by side go in one DMA. A lone tile takes two,
-because its top and bottom halves are apart in VRAM. In a vblank, animation gets about as much time as
-17 lone tiles or a 3 KB block. Past that, the rest show a frame late and catch nothing up, so a rate
-stays steady but its phase can slip against another's. That only happens when many change together.
+Animations take turns, four a cycle, and the tool spreads them by cost so no vblank has much more than
+another. So a hold is a multiple of 4 vblanks: the tool rounds to the nearest and says so, and a change
+comes at 15 fps at most. Frames of several tiles change together, and tiles side by side go in one DMA.
+A lone tile takes two, because its top and bottom halves are apart in VRAM.
 
-`hx_vblank_extend(4, 15)` blanks 4 lines at the top and bottom of the picture for more vblank: 21 lone
-tiles, beside the whole palette if `hx_pal_bytes` is 512. Then `hx_palette[]` is all of CGRAM, sent every
-frame, for the game to change as it likes. The zone template does this. Turn it on after loading.
+With `hx_pal_bytes` at 512, `hx_palette[]` is all of CGRAM, sent every frame, for the game to change as
+it likes. `hx_vblank_extend(4, 15)` blanks 4 lines at the top and bottom of the picture for about 1,300
+bytes more vblank, if a scene needs them. Turn it on after loading.
 
 **Palette animation.** It moves no tile data, so it's cheap, and it suits water.
 
@@ -189,7 +189,8 @@ bank at that address, because a DMA can't.
 | 90 | 2 | VRAM word of the animated block |
 | 92 | 2 | palette timelines, up to 3 |
 | 94 | 30 | each, 10 bytes: offset (4), entries (2), first colour (2), bytes in a state (2) |
-| 124 | 10 | unused |
+| 124 | 8 | animations on each of the four turns |
+| 132 | 2 | unused |
 
 Each layer is there twice, by rows and by columns, so scrolling can DMA a strip straight from the file
 with nothing copied. A row's cells are `width` 16-bit cells at `y * row stride`, and a column's are
@@ -216,12 +217,12 @@ their top halves in its first 512 bytes.
 
 **Animated tiles** are tiles 232–255, loaded as one block at the start of tile 232.
 
-**Animations** are 16-byte records at the offset at 52, with their spans and timelines all in that bank:
-cost in vblank (2), DMAs (2), timeline start and end (2 each), spans (2), the large DMAs × 24 (2), the
-first frame's hold (2), and the timeline's second entry (2). Those addresses are the low 16 bits of the file
-offset.
+**Animations** are 48 records of 16 bytes at the offset at 52, 12 for each turn, with their spans and
+timelines all in that bank: cost in vblank (2), DMAs (2), timeline start and end (2 each), spans (2), the
+large DMAs × 24 (2), the first frame's hold (2), and the timeline's second entry (2). Those addresses are
+the low 16 bits of the file offset.
 
 **A span** is one DMA of a frame: VRAM word (2), offset into the frame (2), bytes (2).
 
-**A timeline** loops. Each entry is 6 bytes: a frame's file offset (4), then how many vblanks it shows
-(2). Only a change costs a DMA, and frames that recur are stored once. No frame crosses a bank.
+**A timeline** loops. Each entry is 6 bytes: a frame's file offset (4), then how many of the animation's
+turns it shows, each 4 vblanks (2). Only a change costs a DMA, and frames that recur are stored once. No frame crosses a bank.

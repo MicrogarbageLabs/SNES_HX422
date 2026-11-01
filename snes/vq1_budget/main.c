@@ -13,8 +13,9 @@
  *                        zone's liquid palettes: the true worst case. 17T is
  *                        as many lone tiles as map.asm sends in a vblank,
  *                        two DMAs each, and 24T is past that, to see how far.
- *                        E4 blanks 4 lines top and bottom, E2 two, and P sends
- *                        the whole 512-byte palette as well
+ *                        E4 blanks 4 lines top and bottom, and P sends the
+ *                        whole 512-byte palette as well. 6T 8C P is a turn of
+ *                        tiles and a group of characters, and 9C the hero too
  *    END                 the latest scanline it finished on; 262+ is past
  *                        the end of vblank
  *    LEFT                lines of vblank to spare, about 164 B each
@@ -69,8 +70,8 @@ static const testcase cases[] = {
     { "E4 21T  P ",    0, 13, 6, 21, 4, 1 },
     { "E4 24T    ",    0, 13, 6, 24, 4, 0 },
     { "E4 24T  P ",    0, 13, 6, 24, 4, 1 },
-    { "E2 17T  P ",    0, 13, 6, 17, 2, 1 },
-    { "E2 24T    ",    0, 13, 6, 24, 2, 0 }
+    { "6T 8C P   ",    0, 12, 8,  6, 0, 1 },
+    { "6T 9C P   ",    0, 12, 9,  6, 0, 1 }
 };
 #define CASES 18
 
@@ -107,7 +108,7 @@ static void make_list(const testcase *c)
     }
     for (i = 0; i < c->chars; i++)
         for (r = 0; r < 3; r++)
-            entry(V_CHARS + (i << 5) + (r << 8), 64, HX_VQ_WORDS);
+            entry(V_CHARS + ((i & 7) << 5) + ((i >> 3) << 10) + (r << 8), 64, HX_VQ_WORDS);
     for (i = 0; i < c->lone; i++)
         for (r = 0; r < 2; r++)
             entry(V_LONE + ((i & 7) << 5) + ((i >> 3) << 9) + (r << 8), 64, HX_VQ_WORDS);

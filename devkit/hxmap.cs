@@ -223,12 +223,13 @@ public class HxAnim {
     public int Cycle { get { int s = 0; foreach (int h in Holds) s += h; return s; } }
 }
 
-// An animation as the game plays it: its own timeline, and the DMAs of a frame
+// An animation as the game plays it: its own timeline, and the DMAs of a frame,
+// on one of four turns. Holds count turns of its own, each 4 vblanks
 public class HxAnimBake {
     public List<int[]> Spans = new List<int[]>();       // offset in the block, offset in a frame, bytes
     public List<byte[]> Frames = new List<byte[]>();    // each different frame once
     public List<int> Frame = new List<int>(), Hold = new List<int>();
-    public int Bytes, LargeBytes;
+    public int Bytes, LargeBytes, Bank, Index;
     public long[] FrameAt;
     public int Cost { get { return Bytes + HxMap.DmaCost * Spans.Count; } }
 }
@@ -408,6 +409,7 @@ public class HxMap {
     public const int FirstAnim = 232;
     public const int BlockRowBytes = 1024;
     public const int DmaCost = 26;         // what setting up a DMA takes from vblank, in bytes
+    public const int BankBudget = 3098;    // what a turn's animations may cost: the 3 KB block and a DMA
 
     public List<string> Log = new List<string>();
     string dir;
@@ -961,6 +963,7 @@ public class HxMap {
         for (int s = 0; s < animSlots.Count; s++)
             animSlots[s][0].Write(firstBlock, (s >> 3) * BlockRowBytes + (s & 7) * 64);
         List<HxAnimBake> bakes = new List<HxAnimBake>();
+        int holdsRounded = 0;
         foreach (HxAnim a in anims) {
             if (a.Placed.Count == 0) continue;
             List<int[]> raw = new List<int[]>();
@@ -1006,6 +1009,28 @@ public class HxMap {
             }
             foreach (int h in b.Hold) if (h > 65535) throw new HxMapException(a.Name + " holds one frame for more than 65,535 vblanks");
             if (b.Frame.Count > 1) bakes.Add(b);        // a frame that never changes is just a tile
+            for (int i = 0; i < b.Hold.Count; i++) {
+                int h = Math.Max(1, (b.Hold[i] + 2) / 4);
+                if (h * 4 != b.Hold[i]) holdsRounded++;
+                b.Hold[i] = h;
+            }
+        }
+        // Each animation takes a turn of the four, the heaviest first, so no
+        // vblank has much more than another
+        bakes.Sort((x, y) => y.Cost - x.Cost);
+        int[] bankCost = new int[4], bankCount = new int[4], bankLarge = new int[4];
+        foreach (HxAnimBake b in bakes) {
+            int best = -1;
+            for (int t = 0; t < 4; t++)
+                if (bankCount[t] < 12 && (best < 0 || bankCost[t] < bankCost[best])) best = t;
+            b.Bank = best;
+            b.Index = bankCount[best]++;
+            bankCost[best] += b.Cost;
+            bankLarge[best] += b.LargeBytes;
+        }
+        for (int t = 0; t < 4; t++) {
+            if (bankCost[t] > BankBudget) throw new HxMapException("animations on one vblank cost " + bankCost[t] + ", past " + BankBudget + ": shrink the largest");
+            if (bankLarge[t] > 6 * 24) throw new HxMapException("animations on one vblank take more than 6 large DMAs");
         }
 
         // the file
@@ -1049,7 +1074,7 @@ public class HxMap {
         if (bakes.Count > 0) {
             pos = (pos + 0xFFFF) & ~0xFFFFL;
             offAnims = pos;
-            pos += bakes.Count * 16L;
+            pos += 48 * 16L;                   // 12 records a turn, whether used or not
             foreach (HxAnimBake b in bakes) pos += b.Spans.Count * 6L + b.Frame.Count * 6L;
             if (pos - offAnims > 0x10000) throw new HxMapException("the animations' timelines need more than a bank: shorten one");
             foreach (HxAnimBake b in bakes) {
@@ -1114,6 +1139,7 @@ public class HxMap {
         Put16(o, 10, tiles.Count);
         Put16(o, 12, bakes.Count);
         Put16(o, 14, animSteps);
+        for (int t = 0; t < 4; t++) Put16(o, 124 + t * 2, bankCount[t]);
         Put32(o, 16, offPal);
         Put32(o, 20, offAttr);
         Put32(o, 24, offChr);
@@ -1171,10 +1197,10 @@ public class HxMap {
             Write2(tiles3[t], o, offChr + BlockRowBytes + ((t >> 3) * 512) + (t & 7) * 32);
 
         if (animSlots.Count > 0) Array.Copy(firstBlock, 0, o, offBlock, blockLen);
-        long tail = offAnims + bakes.Count * 16L;
+        long tail = offAnims + 48 * 16L;
         for (int a = 0; a < bakes.Count; a++) {
             HxAnimBake b = bakes[a];
-            int rec = (int) offAnims + a * 16;
+            int rec = (int) offAnims + (b.Bank * 12 + b.Index) * 16;
             long spansAt = tail, stepsAt = tail + b.Spans.Count * 6L;
             tail = stepsAt + b.Frame.Count * 6L;
             Put16(o, rec, b.Cost);
@@ -1217,7 +1243,8 @@ public class HxMap {
         Log.Add((tiles.Count - 1) + " of " + ((zone ? MaxZoneTiles : MaxTiles) - 1) + " static tiles, from " + (cellsSeen - cellsEmpty) + " filled cells; " + flipsSaved + " cells used a flip");
         if (c3 != null) Log.Add(tiles3.Count + " BG3 tiles, taking " + bg3Rows + " rows of BG2's own");
         if (animSlots.Count > 0)
-            Log.Add(animSlots.Count + " of " + MaxAnim + " animated tiles in " + bakes.Count + " animations: " + (frameBytes / 1024) + " KB of frames, " + animSteps + " timeline entries");
+            Log.Add(animSlots.Count + " of " + MaxAnim + " animated tiles in " + bakes.Count + " animations: " + (frameBytes / 1024) + " KB of frames, " + animSteps + " timeline entries; a turn costs at most " + Math.Max(Math.Max(bankCost[0], bankCost[1]), Math.Max(bankCost[2], bankCost[3])));
+        if (holdsRounded > 0) Log.Add("note: " + holdsRounded + " holds aren't multiples of 4 vblanks, so they were rounded to the nearest");
         foreach (HxPalGroup g in palList)
             Log.Add("palette: colours from " + g.First + ", " + g.States.Count + " states, " + g.Frame.Count + " changes in a " + g.Total + "-vblank cycle");
         Log.Add((pagesH.Count - 1) + " kinds of cell to collide with");

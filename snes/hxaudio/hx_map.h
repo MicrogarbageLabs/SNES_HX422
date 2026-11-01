@@ -20,15 +20,18 @@
  *    }
  *    hx_wait_vblank();
  *
- *  What that sends in one vblank, at most: the block, a row and a column on
- *  both layers, six characters. It's been measured to fit with 24 animated
- *  tiles, so print text before hx_map_end: a text upload holds characters
- *  back a frame, and the block too if strips are going.
+ *  Tiles and characters take turns, four a cycle, so one vblank sends a row
+ *  and a column of each layer, a quarter of the animated tiles, and one group
+ *  of 8 characters, whose frames all land together: a group moves in unison.
+ *  hx_map_phases says how many groups: 4 (32 characters at 15 fps), the
+ *  default, 2 (16 at 30), or 1 (8 at 60). A frame takes the group's next turn.
+ *  Print text before hx_map_end: a text upload holds it all back a vblank.
  *
  *  A camera moves at most 16 pixels a frame. Further is a hx_map_goto, in
  *  forced blank. Characters are 16x24: sprite tiles n * 2 and n * 2 + 32
- *  (bank 0 of sprites, at VRAM $6000), two 16x16 sprites. Their frames can't
- *  cross a bank.
+ *  (bank 0 of sprites, at VRAM $6000), two 16x16 sprites, and groups past the
+ *  first go 64 tiles on: each a block of 4 rows. Past 8 characters, so, put
+ *  objects in sprite bank 1. Their frames can't cross a bank.
  *
  *  As actors, a character is two adjacent slots with the same flicker group:
  *  the upper with z = 8, the lower with z = -8, so they sort on the same feet
@@ -61,7 +64,9 @@ u16  hx_map_load(const char *path, u16 bank);   /* forced blank; HX_OK or a stat
 void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2);   /* forced blank: fills the tilemaps around the cameras */
 
 u16  hx_map_frame(u16 x1, u16 y1, u16 x2, u16 y2);  /* 0, or 1: last frame's list is still waiting, so skip this one */
-void hx_map_char(u16 n, u32 src);               /* character 0-5's new 192-byte frame */
+void hx_map_char(u16 n, u32 src);               /* character 0-31's new 192-byte frame, on its group's turn */
+void hx_map_char_now(u16 n, u32 src);           /* at the next vblank, for the player: one a frame */
+void hx_map_phases(u16 n);                      /* 1, 2 or 4 groups of 8 characters take turns */
 void hx_map_set(u16 layer, u16 x, u16 y, u16 cell);  /* changes a cell, between frame and end */
 u16  hx_map_shape_at(u16 x, u16 y);             /* a cell's collision type, 0 = nothing solid */
 void hx_map_shape(u16 x, u16 y, u16 t);         /* gives a cell that type: hx_map_set leaves collision alone */

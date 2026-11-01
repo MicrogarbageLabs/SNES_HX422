@@ -74,7 +74,6 @@ hx_pal_n          dsw 1                  ; how many, * 2
 hx_palette        dsw 256                ; bit 4 of hx_vq_go sends hx_pal_bytes of it
 hx_pal_bytes      dsw 1                  ; 24, a zone's liquids, or 512, all of it
 hx_ext_top        dsw 1                  ; the handler's first line
-hx_ha_budget      dsw 1                  ; what animation may take of a vblank
 hx_ext_ch         dsb 1                  ; $420C for hx_vblank_extend: 0, or its channel
 hx_ext_tab        dsb 9                  ; its $2100 table
 hx_box_en         dsb 1                  ; $420C for the dialogue box: 0, or its channels
@@ -436,8 +435,6 @@ hx_isr_install:
         sta.l hx_ext_top
         lda #24
         sta.l hx_pal_bytes
-        lda #HA_BUDGET
-        sta.l hx_ha_budget
         sep #$20
 .accu 8
 
@@ -655,8 +652,6 @@ hx_vblank_extend:
 .accu 16
         lda #225
         sta.l hx_ext_top
-        lda #HA_BUDGET
-        sta.l hx_ha_budget
         lda #($3000 + hx_isr_irq - hx_isr_src)
         sta.l HX_VEC_ADDR+$0E
         sep #$20
@@ -706,16 +701,6 @@ hx_ext_on_:
         sta.l HX_VEC_ADDR+$0E
         sep #$20
 .accu 8
-        lda 5,s
-        cmp #4
-        bcc +
-        rep #$20
-.accu 16
-        lda #HA_BUDGET_E
-        sta.l hx_ha_budget
-        sep #$20
-.accu 8
-+
         lda #$02
         sta.l hx_ext_ch
         ora.l hx_box_en

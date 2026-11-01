@@ -219,7 +219,9 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `u16  hx_map_load(const char *path, u16 bank);` | forced blank; HX_OK or a status; the PPU set up for it |
 | `void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2);` | forced blank: fills the tilemaps around the cameras |
 | `u16  hx_map_frame(u16 x1, u16 y1, u16 x2, u16 y2);` | 0, or 1: last frame's list is still waiting, so skip this one |
-| `void hx_map_char(u16 n, u32 src);` | character 0-5's new 192-byte frame |
+| `void hx_map_char(u16 n, u32 src);` | character 0-31's new 192-byte frame, on its group's turn |
+| `void hx_map_char_now(u16 n, u32 src);` | at the next vblank, for the player: one a frame |
+| `void hx_map_phases(u16 n);` | 1, 2 or 4 groups of 8 characters take turns |
 | `void hx_map_set(u16 layer, u16 x, u16 y, u16 cell);` | changes a cell, between frame and end |
 | `u16  hx_map_shape_at(u16 x, u16 y);` | a cell's collision type, 0 = nothing solid |
 | `void hx_map_shape(u16 x, u16 y, u16 t);` | gives a cell that type: hx_map_set leaves collision alone |

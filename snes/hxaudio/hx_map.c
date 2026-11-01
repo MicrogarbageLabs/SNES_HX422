@@ -57,7 +57,7 @@ static u16 bodies_bank;                 /* a new area starts with clear regions 
 u16 hx_map_load(const char *path, u16 bank) {
     u32 psram;
     const u8 *h;
-    u16 st, i, zone;
+    u16 st, i, g, zone;
 
     psram = (u16) (bank - 0xC0);
     psram <<= 16;
@@ -94,13 +94,16 @@ u16 hx_map_load(const char *path, u16 bank) {
         REG_TM = 0x13;              /* BG1, BG2, sprites: HX_MAP_TEXT_ON adds the text */
     }
 
-    /* characters only stream three rows of their four */
+    /* characters only stream three rows of their four, in each of four groups */
     REG_VMAIN = 0x80;
-    REG_VMADDL = (u8) (V_OBJ + 0x300);
-    REG_VMADDH = (u8) ((V_OBJ + 0x300) >> 8);
-    for (i = 0; i < 256; i++) {     /* a row of 16 characters: 256 words */
-        REG_VMDATAL = 0;
-        REG_VMDATAH = 0;
+    for (g = 0; g < 4; g++) {
+        i = (u16) (V_OBJ + 0x300 + g * 0x400);
+        REG_VMADDL = (u8) i;
+        REG_VMADDH = (u8) (i >> 8);
+        for (i = 0; i < 256; i++) { /* a row of 16 characters: 256 words */
+            REG_VMDATAL = 0;
+            REG_VMDATAH = 0;
+        }
     }
     return HX_OK;
 }

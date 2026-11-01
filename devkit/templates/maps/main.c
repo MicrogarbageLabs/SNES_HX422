@@ -241,7 +241,7 @@ int main(void) {
                 oldframe = frame;
                 src = (u32) HERO_BANK << 16;
                 src += (u16) (frame * FRAME_SIZE);
-                hx_map_char(0, src);
+                hx_map_char_now(0, src);
             }
             if (npc_frame != npc_old) {
                 npc_old = npc_frame;

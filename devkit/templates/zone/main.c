@@ -332,7 +332,7 @@ int main(void) {
     hx_map_char(1, (u32) HERO_BANK << 16);
     hx_map_end();
     hx_wait_vblank();
-    hx_vblank_extend(4, 0x0F);          /* after loading: it pays for the palette */
+    REG_INIDISP = 0x0F;
     box_y = 224;
 
     for (;;) {
@@ -355,7 +355,7 @@ int main(void) {
                 oldframe = frame;
                 src = (u32) HERO_BANK << 16;
                 src += (u16) (frame * FRAME_SIZE);
-                hx_map_char(0, src);
+                hx_map_char_now(0, src);
             }
             if (npc_frame != npc_old) {
                 npc_old = npc_frame;

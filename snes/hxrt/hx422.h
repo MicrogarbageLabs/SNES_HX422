@@ -100,8 +100,7 @@ void hx_nmi_set(void (*fn)(void));    /* the game's vblank callback, outside rel
 extern u16 hx_frames, hx_lag_frames;  /* waited frames, and vblanks the game missed */
 /* blanks lines at the top and bottom for more vblank, and starts the handler
  * at the first of them: 0 goes back to normal. brightness is $2100's, which
- * this owns meanwhile. 4 lets animation send 21 lone tiles beside the whole
- * palette. It takes DMA channel 1, so turn it on after loading, and off before
+ * this owns meanwhile. It takes DMA channel 1, so turn it on after loading, and off before
  * hx_vram, hx_cgram, anything that loads to them, or FMV. */
 void hx_vblank_extend(u16 lines, u16 brightness);
 extern u16 hx_pad_held[4], hx_pad_new[4];    /* HX_PAD_*: held now, and pressed since the last frame */

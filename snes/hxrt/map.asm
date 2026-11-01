@@ -67,13 +67,12 @@ hm_tsrc     dw                           ; the DMA being written: source
 hm_tbl      dw                           ;   bank | length << 8
 hm_tvram    dw                           ;   VRAM
 hm_tmp      dw
-hm_aentry   dw                           ; where the animations' chain is entered
+hm_aentry   dsb 8                        ; where each turn's chain is entered
+hm_turn     dw                           ; this frame's turn, 0-3
+hm_ticked   dw                           ; its animations ran
 hm_tmp2     dw
 hm_tp       dsb 4                        ; the file's header; the spare byte takes a word's write
 hm_cp       dsb 4                        ; a cell's address
-hm_chr_on   dw                           ; bit n: character n has a new frame
-hm_chr_src  dsb 12
-hm_chr_bk   dsb 12
 hm_attr     dsb 4                        ; tile records, in the file
 hm_cell     dw
 .ENDE
@@ -122,17 +121,16 @@ hr_start    dsb 64
 hr_left     dsb 32
 .ENDE
 
-; The animations, the page after that. Each has a countdown, and everything
-; else about it is in the file
+; The animations, the page after that: 12 on each of the four turns. Each has
+; a countdown, and everything else about it is in the file
 .ENUM 0
-ha_left     dsb 48                       ; vblanks until it changes
-ha_p        dsb 48                       ; its next timeline entry, in the records' bank
+ha_left     dsb 96                       ; turns of its own until it changes
+ha_p        dsb 96                       ; its next timeline entry, in the records' bank
 ha_tp       dsb 4
 ha_rp       dsb 4                        ; its record
 ha_spn      dsb 4                        ; its DMAs
 ha_recs     dw                           ; where the records start
 ha_n        dw                           ; this animation, * 2
-ha_budget   dw                           ; what's left of this vblank for animation
 ha_src      dw                           ; its frame
 ha_bk       dw
 ha_cnt      dw                           ; DMAs still to write
@@ -142,9 +140,21 @@ ha_tmp      dw
 ha_tmp2     dw
 .ENDE
 
-; hx_ha_budget is what animation may take of a vblank, and the tool gives each
-; animation's cost. Past it an animation shows a frame late, which can't be
-; seen; alone it always goes.
+; Characters, the page after that: 32, in four groups of 8. A group's whole
+; frame goes on one vblank, so the group moves in unison, and 1, 2 or 4 phases
+; say how often its turn comes
+.ENUM 0
+hc_src      dsb 64
+hc_bk       dsb 64
+hc_on       dsb 8                        ; by group, bit n: its character n has a frame
+hc_cur      dw                           ; the group going now
+hc_now      dw                           ; a character that can't wait, + 1
+hc_phase    dw                           ; phases - 1
+hc_s        dw
+hc_b        dw
+hc_v        dw
+hc_tmp      dw
+.ENDE
 
 .DEFINE HP_P     0                       ; its next entry
 .DEFINE HP_START 4                       ; its first
@@ -163,7 +173,7 @@ ha_tmp2     dw
 
 .BASE $00
 .RAMSECTION ".hx_map_vars" BANK 0 SLOT 1 ALIGN 256
-hx_map_dp         dsb 1024               ; four pages: the map's, movement's, routes', animations'
+hx_map_dp         dsb 1280               ; five pages: the map's, movement's, routes', animations', characters'
 hx_map_attrs      dsb 320                ; by slot: animated tiles from 232
 .ENDS
 
@@ -411,13 +421,46 @@ _hml_end\@:
 .accu 16
 .ENDM
 
-; ---- an animation's turn: exactly 10 bytes, so the chain can be entered partway ----
+; ---- an animation's countdown: exactly 10 bytes, so a chain can be entered
+; partway. \1 the turn, \2 its place on it ----
 .MACRO HA_TICK
-        dec.b ha_left+\1*2
+        dec.b ha_left+(\1*12+\2)*2
         bne _hat\@
-        ldx #\1*2
+        ldx #(\1*12+\2)*2
         jsr hm_anim_step
 _hat\@:
+.ENDM
+
+.MACRO HA_CHAIN
+        HA_TICK \1, 11
+        HA_TICK \1, 10
+        HA_TICK \1, 9
+        HA_TICK \1, 8
+        HA_TICK \1, 7
+        HA_TICK \1, 6
+        HA_TICK \1, 5
+        HA_TICK \1, 4
+        HA_TICK \1, 3
+        HA_TICK \1, 2
+        HA_TICK \1, 1
+        HA_TICK \1, 0
+.ENDM
+
+; ---- the chain's entry for turn \1: the record count is at 124 in the file ----
+.MACRO HA_ENTRY
+        ldy #124+\1*2
+        lda [hm_tp],y
+        sta.b hm_tmp
+        asl a
+        asl a
+        clc
+        adc.b hm_tmp
+        asl a                            ; each has 10 bytes of chain
+        sta.b hm_tmp
+        lda #\2
+        sec
+        sbc.b hm_tmp
+        sta.b hm_aentry+\1*2
 .ENDM
 
 ; ---- a palette timeline, \1 bytes into hm_pal ----
@@ -603,45 +646,31 @@ hx_map_frame:
         HM_SCROLL 5, 14, 1
 +
 
-        ; ---- the animations ----
-        ; A text upload takes vblank too: it and strips and animation is too
-        ; much, and strips can't wait. All of them hold a vblank, together.
-        lda.b hm_strips
-        beq +
+        ; ---- the animations of this turn ----
+        ; A text upload takes vblank too, so everything holds a vblank, together
+        stz.b hm_ticked
         lda.l hx_stage_ready
         and #$00FF
         beq +
         brl hx_map_noblock
-+       lda #hx_map_dp+768
++       inc.b hm_ticked
+        lda.b hm_turn
+        asl a
+        tax
+        lda.b hm_aentry,x
+        sta.b hm_tmp
+        lda #hx_map_dp+768
         tcd
-        lda.l hx_ha_budget
-        sta.b ha_budget
-        jmp (hx_map_dp+hm_aentry)        ; none: straight to the end
-        HA_TICK 23
-        HA_TICK 22
-        HA_TICK 21
-        HA_TICK 20
-        HA_TICK 19
-        HA_TICK 18
-        HA_TICK 17
-        HA_TICK 16
-        HA_TICK 15
-        HA_TICK 14
-        HA_TICK 13
-        HA_TICK 12
-        HA_TICK 11
-        HA_TICK 10
-        HA_TICK 9
-        HA_TICK 8
-        HA_TICK 7
-        HA_TICK 6
-        HA_TICK 5
-        HA_TICK 4
-        HA_TICK 3
-        HA_TICK 2
-        HA_TICK 1
-        HA_TICK 0
-hm_anim_end:
+        jmp (hx_map_dp+hm_tmp)           ; none: straight to the end
+        HA_CHAIN 0
+hm_ae0: brl hm_anim_done
+        HA_CHAIN 1
+hm_ae1: brl hm_anim_done
+        HA_CHAIN 2
+hm_ae2: brl hm_anim_done
+        HA_CHAIN 3
+hm_ae3:
+hm_anim_done:
         lda #hx_map_dp
         tcd
 hx_map_noblock:
@@ -659,7 +688,7 @@ hx_map_noblock:
 
 ; ---- animation X/2's frame changes ----
 ; Direct page is the animations', the data bank the chains'. Writes each DMA of
-; the frame into a chain; if there's no room this vblank it tries the next.
+; the frame into a chain. hx-map has seen that a turn's fit.
 hm_anim_step:
         stx.b ha_n
         txa
@@ -669,35 +698,6 @@ hm_anim_step:
         clc
         adc.b ha_recs
         sta.b ha_rp
-        ldy #10                          ; its large DMAs, leaving two for others
-        lda.l hx_vq_o
-        sec
-        sbc [ha_rp],y
-        bcc ha_later
-        cmp #2*VQ_L_SIZE
-        bcc ha_later
-        lda [ha_rp]                      ; its cost
-        cmp.b ha_budget
-        bcc ha_fits
-        beq ha_fits
-        lda.b ha_budget                  ; alone in the vblank, it goes
-        cmp.l hx_ha_budget
-        bne ha_later
-        lda [ha_rp]
-        bra ha_fits
-ha_later:
-        ldx.b ha_n
-        lda #1
-        sta.b ha_left,x
-        rts
-ha_fits:
-        sta.b ha_tmp
-        lda.b ha_budget
-        sec
-        sbc.b ha_tmp
-        bcs +
-        lda #0
-+       sta.b ha_budget
         ldx.b ha_n
         lda.b ha_p,x
         sta.b ha_tp
@@ -801,46 +801,177 @@ hx_map_char:
         asl a
         tax
         lda 7,s
-        sta.l hx_map_dp+hm_chr_src,x
+        sta.l hx_map_dp+1024+hc_src,x
         lda 9,s
         and #$00FF
-        sta.l hx_map_dp+hm_chr_bk,x
-        lda.l hx_map_dp+hm_chr_on
-        ora.l hx_map_bits,x
-        sta.l hx_map_dp+hm_chr_on
+        sta.l hx_map_dp+1024+hc_bk,x
+        lda 5,s
+        and #7
+        asl a
+        tax
+        lda.l hx_map_bits,x
+        tay
+        lda 5,s
+        lsr a
+        lsr a
+        and #$0006
+        tax
+        tya
+        ora.l hx_map_dp+1024+hc_on,x
+        sta.l hx_map_dp+1024+hc_on,x
         plp
         rtl
 
-; ---- character \1: three rows, in three small slots, at once ----
+; ---------------------------------------------------------------
+;  void hx_map_char_now(u16 n, u32 src)   the next vblank, whatever the turn
+;
+;  One a frame: another this frame just waits for its group.
+;    after php: 5,s n   7,s src low   9,s src high
+; ---------------------------------------------------------------
+hx_map_char_now:
+        php
+        rep #$30
+        lda.l hx_map_dp+1024+hc_now
+        beq +
+        plp
+        brl hx_map_char
++       lda 5,s
+        asl a
+        tax
+        lda 7,s
+        sta.l hx_map_dp+1024+hc_src,x
+        lda 9,s
+        and #$00FF
+        sta.l hx_map_dp+1024+hc_bk,x
+        lda 5,s
+        inc a
+        sta.l hx_map_dp+1024+hc_now
+        lda 5,s                          ; it won't go twice
+        and #7
+        asl a
+        tax
+        lda.l hx_map_bits,x
+        eor #$FFFF
+        tay
+        lda 5,s
+        lsr a
+        lsr a
+        and #$0006
+        tax
+        tya
+        and.l hx_map_dp+1024+hc_on,x
+        sta.l hx_map_dp+1024+hc_on,x
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void hx_map_phases(u16 n)    1, 2 or 4: how many groups of characters take
+;                               turns, so 8, 16 or 32, at 60, 30 or 15 fps
+; ---------------------------------------------------------------
+hx_map_phases:
+        php
+        rep #$30
+        lda 5,s
+        dec a
+        sta.l hx_map_dp+1024+hc_phase
+        plp
+        rtl
+
+; ---- group \1's character \2: three rows, in three small slots, at once ----
 .MACRO HM_CHAR
-        lda.b hm_chr_on
-        and #(1 << \1)
+        lda.b hc_cur
+        and #(1 << \2)
         beq _hmc_no\@
         lda.l hx_vq_o+4
         sec
         sbc #3*VQ_S_SIZE
         sta.l hx_vq_o+4
         tax
-        lda.b hm_chr_src+2*\1
+        lda.b hc_src+2*(\1*8+\2)
         sta.w hx_vq_code+1,x
         clc
         adc #64
         sta.w hx_vq_code+VQ_S_SIZE+1,x
         adc #64
         sta.w hx_vq_code+2*VQ_S_SIZE+1,x
-        lda.b hm_chr_bk+2*\1
+        lda.b hc_bk+2*(\1*8+\2)
         ora #$4000                       ; 64 bytes
         sta.w hx_vq_code+6,x
         sta.w hx_vq_code+VQ_S_SIZE+6,x
         sta.w hx_vq_code+2*VQ_S_SIZE+6,x
-        lda #(HM_VOBJ + \1 * $20)
+        lda #(HM_VOBJ + \1 * $400 + \2 * $20)
         sta.w hx_vq_code+11,x
-        lda #(HM_VOBJ + \1 * $20 + $100)
+        lda #(HM_VOBJ + \1 * $400 + \2 * $20 + $100)
         sta.w hx_vq_code+VQ_S_SIZE+11,x
-        lda #(HM_VOBJ + \1 * $20 + $200)
+        lda #(HM_VOBJ + \1 * $400 + \2 * $20 + $200)
         sta.w hx_vq_code+2*VQ_S_SIZE+11,x
 _hmc_no\@:
 .ENDM
+
+.MACRO HM_GROUP
+        HM_CHAR \1, 0
+        HM_CHAR \1, 1
+        HM_CHAR \1, 2
+        HM_CHAR \1, 3
+        HM_CHAR \1, 4
+        HM_CHAR \1, 5
+        HM_CHAR \1, 6
+        HM_CHAR \1, 7
+.ENDM
+
+; ---- the character that can't wait ----
+hm_char_now:
+        lda.b hc_now
+        dec a
+        stz.b hc_now
+        sta.b hc_tmp
+        and #7
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        sta.b hc_v
+        lda.b hc_tmp
+        and #$0018                       ; its group, * $400
+        xba
+        lsr a
+        ora.b hc_v
+        clc
+        adc #HM_VOBJ
+        sta.b hc_v
+        lda.b hc_tmp
+        asl a
+        tax
+        lda.b hc_src,x
+        sta.b hc_s
+        lda.b hc_bk,x
+        ora #$4000                       ; 64 bytes
+        sta.b hc_b
+        lda.l hx_vq_o+4
+        sec
+        sbc #3*VQ_S_SIZE
+        sta.l hx_vq_o+4
+        tax
+        lda.b hc_s
+        sta.w hx_vq_code+1,x
+        clc
+        adc #64
+        sta.w hx_vq_code+VQ_S_SIZE+1,x
+        adc #64
+        sta.w hx_vq_code+2*VQ_S_SIZE+1,x
+        lda.b hc_b
+        sta.w hx_vq_code+6,x
+        sta.w hx_vq_code+VQ_S_SIZE+6,x
+        sta.w hx_vq_code+2*VQ_S_SIZE+6,x
+        lda.b hc_v
+        sta.w hx_vq_code+11,x
+        clc
+        adc #$100
+        sta.w hx_vq_code+VQ_S_SIZE+11,x
+        adc #$100
+        sta.w hx_vq_code+2*VQ_S_SIZE+11,x
+        rts
 
 ; ---------------------------------------------------------------
 ;  void hx_map_end(void)   last in the frame: the list goes at the next
@@ -860,21 +991,57 @@ hx_map_end:
         plb
         rep #$20
 .accu 16
-        lda.b hm_chr_on
-        beq +
         lda.l hx_stage_ready
         and #$00FF
-        beq hx_map_chars
-+       brl hx_map_nochars
-hx_map_chars:
-        HM_CHAR 0
-        HM_CHAR 1
-        HM_CHAR 2
-        HM_CHAR 3
-        HM_CHAR 4
-        HM_CHAR 5
-        stz.b hm_chr_on
+        beq +
+        brl hx_map_nochars
++       lda #hx_map_dp+1024
+        tcd
+        lda.b hc_now
+        beq +
+        jsr hm_char_now
++       lda.l hx_map_dp+hm_turn
+        and.b hc_phase
+        asl a
+        tax
+        lda.b hc_on,x
+        bne +
+        brl hx_map_nogroup
++       sta.b hc_cur
+        stz.b hc_on,x
+        cpx #0
+        beq hx_map_group0
+        cpx #2
+        beq hx_map_group1a
+        cpx #4
+        beq hx_map_group2a
+        brl hx_map_group3
+hx_map_group1a:
+        brl hx_map_group1
+hx_map_group2a:
+        brl hx_map_group2
+hx_map_group0:
+        HM_GROUP 0
+        brl hx_map_nogroup
+hx_map_group1:
+        HM_GROUP 1
+        brl hx_map_nogroup
+hx_map_group2:
+        HM_GROUP 2
+        brl hx_map_nogroup
+hx_map_group3:
+        HM_GROUP 3
+hx_map_nogroup:
+        lda #hx_map_dp
+        tcd
 hx_map_nochars:
+        lda.b hm_ticked                  ; the next turn, unless this one held
+        beq +
+        lda.b hm_turn
+        inc a
+        and #3
+        sta.b hm_turn
++
         ; enter each chain at its last slot used
         lda.l hx_vq_o
         clc
@@ -1597,20 +1764,24 @@ hx_map_setup:
         HM_PAL_SETUP 36, 114
 
         ; the animations: the first frames are already in VRAM
-        stz.b hm_chr_on
+        ldx #0                           ; no character has a frame
+        lda #0
+-       sta.l hx_map_dp+1024+hc_on,x
+        inx
+        inx
+        cpx #10
+        bne -
+        lda #3
+        sta.l hx_map_dp+1024+hc_phase    ; four groups, unless told
+        stz.b hm_turn
+        stz.b hm_ticked
+        HA_ENTRY 0, hm_ae0
+        HA_ENTRY 1, hm_ae1
+        HA_ENTRY 2, hm_ae2
+        HA_ENTRY 3, hm_ae3
         ldy #12
         lda [hm_tp],y
         sta.b hm_tmp
-        asl a
-        asl a
-        clc
-        adc.b hm_tmp
-        asl a                            ; each has 10 bytes of chain
-        sta.b hm_tmp2
-        lda #hm_anim_end
-        sec
-        sbc.b hm_tmp2
-        sta.b hm_aentry
         lda.b hm_tmp
         beq hx_map_setup_ok
         ldy #54
@@ -1626,7 +1797,7 @@ hx_map_setup:
         sta.b hm_cp
         sta.l hx_map_dp+768+ha_recs
         ldx #0
--       ldy #12
+-       ldy #12                          ; all 48: an unused one never ticks
         lda [hm_cp],y
         sta.l hx_map_dp+768+ha_left,x
         ldy #14
@@ -1638,7 +1809,7 @@ hx_map_setup:
         sta.b hm_cp
         inx
         inx
-        dec.b hm_tmp
+        cpx #96
         bne -
 hx_map_setup_ok:
         lda #0
@@ -1777,7 +1948,7 @@ hx_map_size:
         rtl
 
 hx_map_bits:
-        .dw 1, 2, 4, 8, 16, 32
+        .dw 1, 2, 4, 8, 16, 32, 64, 128
 hx_map_notbit:                           ; a body's * 2 reads its bit off
         .dw $FFFE, $FFFD, $FFFB, $FFF7, $FFEF, $FFDF, $FFBF, $FF7F
         .dw $FEFF, $FDFF, $FBFF, $F7FF, $EFFF, $DFFF, $BFFF, $7FFF

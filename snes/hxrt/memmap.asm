@@ -49,12 +49,6 @@
 .DEFINE ORG_0 $8000             ; where code sections start inside a bank
 
 ; The video queue's chains (gfx.asm), which map.asm patches directly.
-; What animation may take of a vblank, in bytes, at 26 a DMA for setting it up:
-; the 3 KB block and a DMA, or with hx_vblank_extend(4) 21 lone tiles, which the
-; cart has run with the whole palette beside them
-.DEFINE HA_BUDGET   3098
-.DEFINE HA_BUDGET_E 3780
-
 .DEFINE VQ_L_SIZE  24
 .DEFINE VQ_L_TAIL  8*VQ_L_SIZE
 .DEFINE VQ_C_BASE  VQ_L_TAIL+3
