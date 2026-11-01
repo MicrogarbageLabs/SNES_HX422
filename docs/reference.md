@@ -221,11 +221,16 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `u16  hx_map_shape_at(u16 x, u16 y);` | a cell's collision type, 0 = nothing solid |
 | `void hx_map_shape(u16 x, u16 y, u16 t);` | gives a cell that type: hx_map_set leaves collision alone |
 | `void hx_map_end(void);` | last: the list goes at the next waited vblank |
+| `u16  hx_map_bodies_load(const char *path, u16 bank);` | bodies.tab, in forced blank, before any radius. It uses this bank and the next |
+| `void hx_map_radius(u16 n, u16 r);` | its radius against other bodies; 0, the default: none |
+| `void hx_map_body_tables(u16 bank);` | inside hx_map_bodies_load |
 | `void hx_map_body(u16 n, u16 x, u16 y);` | puts it there, in whole pixels |
 | `void hx_map_move(u16 n, s16 vx, s16 vy);` | moves it, sliding around the map's shapes |
 | `u16  hx_map_x(u16 n);` | where it is, in whole pixels |
 | `u16  hx_map_y(u16 n);` |  |
 | `void hx_map_place(u16 n, u16 slot);` | writes it to actors slot and slot + 1: a character |
+| `void hx_map_route(u16 n, const hx_route *r);` | body n follows r, from its start |
+| `u16  hx_map_route_step(u16 n);` | a frame of it: 0 if it waited, or the step's tag + 1 |
 | `u16  hx_map_cell(u16 layer, u16 x, u16 y);` | a cell, 0 past the edge |
 | `u16  hx_map_attr(u16 x, u16 y);` | both layers' tile attributes, or'd |
 | `u16  hx_map_size(u16 which);` | 0 width, 1 height, in cells |

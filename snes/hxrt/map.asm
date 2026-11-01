@@ -65,25 +65,51 @@ hm_chr_on   dw                           ; bit n: character n has a new frame
 hm_chr_src  dsb 12
 hm_chr_bk   dsb 12
 hm_attr     dsb 4                        ; tile records, in the file
-hm_tb       dsb 4                        ; a deflection table: page, then y << 4 | x
-hm_tsel     dw                           ; the bank of the table this axis uses
-hm_th       dw                           ; the horizontal table's bank
-hm_tv       dw                           ; and the vertical's
-hm_cbank    dw                           ; the collision map's
-hm_pxw      dw                           ; the map's size in pixels
-hm_pxh      dw
-hm_qx       dw                           ; a pixel to look at
-hm_qy       dw
 hm_cell     dw
-hm_hit      dw                           ; solid pixels found
-hm_sum      dw                           ; what the table says to add, summed
-hm_n        dw                           ; a body, * 2
-hm_nx       dw                           ; where it's trying to go
-hm_ny       dw
-hm_bx       dsb 16                       ; bodies, in 13.3
-hm_by       dsb 16
-hm_lx       dsb 16                       ; each body's slide under way, by axis: 0 = none
-hm_ly       dsb 16
+.ENDE
+
+; Movement has this page's successor to itself
+.ENUM 0
+hb_tb       dsb 4                        ; a deflection table: page, then y << 4 | x
+hb_cp       dsb 4                        ; the collision map, at a cell
+hb_bt       dsb 4                        ; the body tables' distances, indexed by Y
+hb_bd       dsb 4                        ; and the deflection this axis uses
+hb_tsel     dw                           ; the bank of the table this axis uses
+hb_th       dw                           ; the horizontal table's bank
+hb_tv       dw                           ; and the vertical's
+hb_cbank    dw                           ; the collision map's
+hb_pxw      dw                           ; the map's size in pixels
+hb_pxh      dw
+hb_qx       dw                           ; a pixel to look at
+hb_qy       dw
+hb_hit      dw                           ; solid things found
+hb_sum      dw                           ; what the table says to add, summed
+hb_n        dw                           ; a body, * 2
+hb_nx       dw                           ; where it's trying to go
+hb_ny       dw
+hb_cx       dw                           ; where it is
+hb_cy       dw
+hb_r        dw                           ; its radius
+hb_tmp      dw
+hb_i        dw
+hb_entry    dw                           ; where hm_free enters the bodies
+hb_rp       dsb 4                        ; a route's step
+hb_bx       dsb 32                       ; bodies, in 13.3
+hb_by       dsb 32
+hb_lx       dsb 32                       ; each body's slide under way, by axis: 0 = none
+hb_ly       dsb 32
+hb_br       dsb 32                       ; radius in pixels: 0 = collides with no body
+hb_reg      dsb 32                       ; its region, as an offset: $FFFF = none
+hb_mask     dw                           ; the bodies near this move
+hb_mp       dsb 4                        ; the regions' masks: y >> 6 << 8 | x >> 6 << 1
+.ENDE
+
+; Routes, the page after that: a step and the route's start for each body, and
+; the frames left of its step
+.ENUM 0
+hr_ptr      dsb 64
+hr_start    dsb 64
+hr_left     dsb 32
 .ENDE
 
 .DEFINE HM_ON  0
@@ -95,7 +121,7 @@ hm_ly       dsb 16
 
 .BASE $00
 .RAMSECTION ".hx_map_vars" BANK 0 SLOT 1 ALIGN 256
-hx_map_dp         dsb 256
+hx_map_dp         dsb 768                ; three pages: the map's, movement's, routes'
 hx_map_attrs      dsb 256                ; by tile: animated tiles from 232
 .ENDS
 
@@ -649,34 +675,52 @@ hx_map_setup:
         sta.b hm_ly2+HM_VM
 
         ; the collision map and tables: on banks, so the third byte is all of it
-        stz.b hm_tb
         ldy #68+2
         lda [hm_tp],y
         clc
         adc.b hm_fbank
-        sta.b hm_th
+        sta.l hx_map_dp+256+hb_th
         ldy #72+2
         lda [hm_tp],y
         clc
         adc.b hm_fbank
-        sta.b hm_tv
+        sta.l hx_map_dp+256+hb_tv
         ldy #76+2
         lda [hm_tp],y
         clc
         adc.b hm_fbank
-        sta.b hm_cbank
+        sta.l hx_map_dp+256+hb_cbank
         lda.b hm_w
         asl a
         asl a
         asl a
         asl a
-        sta.b hm_pxw
+        sta.l hx_map_dp+256+hb_pxw
         lda.b hm_h
         asl a
         asl a
         asl a
         asl a
-        sta.b hm_pxh
+        sta.l hx_map_dp+256+hb_pxh
+        lda #hm_body_end
+        sta.l hx_map_dp+256+hb_entry
+        lda #0
+        ldx #62
+-       sta.l hx_map_dp+512+hr_start,x
+        dex
+        dex
+        bpl -
+        ldx #30
+-       sta.l hx_map_dp+512+hr_left,x    ; and none has a route
+        sta.l hx_map_dp+256+hb_br,x      ; no body collides until it has a radius
+        lda #$FFFF
+        sta.l hx_map_dp+256+hb_reg,x
+        lda #0
+        sta.l hx_map_dp+256+hb_lx,x
+        sta.l hx_map_dp+256+hb_ly,x
+        dex
+        dex
+        bpl -
 
         ; the tile records' attributes
         ldy #20
@@ -873,6 +917,11 @@ hx_map_size:
 
 hx_map_bits:
         .dw 1, 2, 4, 8, 16, 32
+hx_map_notbit:                           ; a body's * 2 reads its bit off
+        .dw $FFFE, $FFFD, $FFFB, $FFF7, $FFEF, $FFDF, $FFBF, $FF7F
+        .dw $FEFF, $FDFF, $FBFF, $F7FF, $EFFF, $DFFF, $BFFF, $7FFF
+hx_map_around:                           ; a region and the 8 around it, as offsets
+        .dw -258, -256, -254, -2, 0, 2, 254, 256, 258
 
 ; ---------------------------------------------------------------
 ;  Movement. No maths: the tool baked it. The collision map says what kind of
@@ -888,18 +937,18 @@ hx_map_bits:
 .ENDR
 .ENDM
 
-; Is pixel hm_qx, hm_qy solid? hm_hit counts it, and hm_sum adds up the table
-; at hm_tb's deflection. Past the map's edge is solid: a position below 0
+; Is pixel hb_qx, hb_qy solid? hb_hit counts it, and hb_sum adds up the table
+; at hb_tb's deflection. Past the map's edge is solid: a position below 0
 ; wraps far past it.
 hm_probe:
-        lda.b hm_qx
-        cmp.b hm_pxw
+        lda.b hb_qx
+        cmp.b hb_pxw
         bcs hm_probe_off
-        lda.b hm_qy
-        cmp.b hm_pxh
+        lda.b hb_qy
+        cmp.b hb_pxh
         bcc +
 hm_probe_off:
-        inc.b hm_hit
+        inc.b hb_hit
         rts
 +       and #$FFF0                       ; a row is 1,024: y * 1024 + x * 2
         asl a
@@ -908,73 +957,264 @@ hm_probe_off:
         asl a
         asl a
         asl a
-        sta.b hm_cp
-        lda.b hm_qx
+        sta.b hb_cp
+        lda.b hb_qx
         lsr a
         lsr a
         lsr a
         and #$01FE
-        ora.b hm_cp
-        sta.b hm_cp
-        lda.b hm_qy
+        ora.b hb_cp
+        sta.b hb_cp
+        lda.b hb_qy
         xba
         lsr a
         lsr a
         and #$003F
         clc
-        adc.b hm_cbank
-        sta.b hm_cp+2
-        lda [hm_cp]
+        adc.b hb_cbank
+        sta.b hb_cp+2
+        lda [hb_cp]
         bne +
         rts                              ; nothing solid in the cell
-+       sta.b hm_tmp                     ; a type's low byte is its page, the high its bank
++       sta.b hb_tmp                     ; a type's low byte is its page, the high its bank
         and #$FF00
         xba
         clc
-        adc.b hm_tsel
-        sta.b hm_tb+2
-        lda.b hm_tmp
+        adc.b hb_tsel
+        sta.b hb_tb+2
+        lda.b hb_tmp
         xba
         and #$FF00
-        sta.b hm_tb
-        lda.b hm_qy
+        sta.b hb_tb
+        lda.b hb_qy
         and #15
         asl a
         asl a
         asl a
         asl a
-        ora.b hm_tb
-        sta.b hm_tb
-        lda.b hm_qx
+        ora.b hb_tb
+        sta.b hb_tb
+        lda.b hb_qx
         and #15
-        ora.b hm_tb
-        sta.b hm_tb
-        lda [hm_tb]
+        ora.b hb_tb
+        sta.b hb_tb
+        lda [hb_tb]
         and #$00FF
         bne +
         rts                              ; free
-+       inc.b hm_hit
++       inc.b hb_hit
         cmp #$0080
         beq +
         eor #$0080                       ; the byte's sign, into the word
         sec
         sbc #$0080
         clc
-        adc.b hm_sum
-        sta.b hm_sum
+        adc.b hb_sum
+        sta.b hb_sum
 +       rts
 
-; hm_hit = is the point at hm_nx, hm_ny solid. Z: it's free
+; ---- body \1 (* 2) against the point at hb_nx, hb_ny ----
+; Only the bodies near this move get this far, and the range checks stop most
+; of those. A body already overlapping can always move further away, so two
+; can never lock together.
+.MACRO HM_BODY
+        lda.b hb_mask
+        bit #(1 << (\1 / 2))
+        beq _hmb_far\@
+        lda.b hb_nx
+        sec
+        sbc.b hb_bx+\1
+        clc
+        adc #512
+        cmp #1024
+        bcs _hmb_far\@
+        sta.b hb_i
+        lda.b hb_ny
+        sec
+        sbc.b hb_by+\1
+        clc
+        adc #512
+        cmp #1024
+        bcc _hmb_near\@
+_hmb_far\@:
+        brl _hmb_no\@
+_hmb_near\@:
+        asl a
+        asl a
+        asl a
+        asl a
+        and #$3F80
+        sta.b hb_tmp
+        lda.b hb_i
+        lsr a
+        lsr a
+        lsr a
+        ora.b hb_tmp
+        tay
+        lda [hb_bt],y
+        and #$00FF
+        sta.b hb_tmp
+        lda.b hb_br+\1
+        clc
+        adc.b hb_r
+        cmp.b hb_tmp
+        bcc _hmb_no\@                    ; radii < distance: clear
+        beq _hmb_no\@
+        sty.b hb_i
+        ; touching. Where it is now: is this move going away?
+        lda.b hb_cx
+        sec
+        sbc.b hb_bx+\1
+        clc
+        adc #512
+        cmp #1024
+        bcs _hmb_hit\@
+        lsr a
+        lsr a
+        lsr a
+        tax
+        lda.b hb_cy
+        sec
+        sbc.b hb_by+\1
+        clc
+        adc #512
+        cmp #1024
+        bcs _hmb_hit\@
+        asl a
+        asl a
+        asl a
+        asl a
+        and #$3F80
+        phx
+        ora 1,s
+        plx
+        tay
+        lda [hb_bt],y
+        and #$00FF
+        cmp.b hb_tmp
+        beq _hmb_no\@                    ; no closer than now: let it go
+        bcc _hmb_no\@
+_hmb_hit\@:
+        inc.b hb_hit
+        ldy.b hb_i
+        lda [hb_bd],y
+        and #$00FF
+        eor #$0080
+        sec
+        sbc #$0080
+        clc
+        adc.b hb_sum
+        sta.b hb_sum
+_hmb_no\@:
+.ENDM
+
+; hb_hit = is the point at hb_nx, hb_ny solid, on the map or against a body.
+; Z: it's free
 hm_free:
-        stz.b hm_hit
-        lda.b hm_nx
+        stz.b hb_hit
+        lda.b hb_nx
         HM_WHOLE
-        sta.b hm_qx
-        lda.b hm_ny
+        sta.b hb_qx
+        lda.b hb_ny
         HM_WHOLE
-        sta.b hm_qy
+        sta.b hb_qy
         jsr hm_probe
-        lda.b hm_hit
+        lda.b hb_hit
+        beq +
+        rts                              ; the map says no: no need to ask
++       lda.b hb_mask
+        bne +
+        rts                              ; A = 0: nobody near, and far apart is the usual
++       jmp (hx_map_dp+256+hb_entry)     ; in partway: only the bodies in use
+hm_body15:
+        HM_BODY 30
+        HM_BODY 28
+        HM_BODY 26
+        HM_BODY 24
+        HM_BODY 22
+        HM_BODY 20
+        HM_BODY 18
+        HM_BODY 16
+        HM_BODY 14
+        HM_BODY 12
+        HM_BODY 10
+        HM_BODY 8
+        HM_BODY 6
+        HM_BODY 4
+        HM_BODY 2
+hm_body0:
+        HM_BODY 0
+hm_body_end:
+        lda.b hb_hit
+        rts
+
+; ---- who's near: every body's bit is in the masks of its region and the 8
+; around it, and a region is 64 pixels, as far as two bodies can reach. So
+; one word says who a move need think about.
+.MACRO HM_NEAR
+        lda.b hb_by,x
+        and #$FE00
+        lsr a
+        sta.b hb_tmp
+        lda.b hb_bx,x
+        xba
+        and #$00FE
+        ora.b hb_tmp
+        tay
+        lda [hb_mp],y
+        and.l hx_map_notbit,x
+        sta.b hb_mask
+.ENDM
+
+; After a move: has body hb_n crossed into another region? Takes X, Y.
+hm_regions:
+        ldx.b hb_n
+        lda.b hb_by,x
+        and #$FE00
+        lsr a
+        sta.b hb_tmp
+        lda.b hb_bx,x
+        xba
+        and #$00FE
+        ora.b hb_tmp
+        cmp.b hb_reg,x
+        bne +
+        rts
++       sta.b hb_cy                      ; the new one
+        lda.b hb_reg,x
+        sta.b hb_cx                      ; the old
+        lda.b hb_cy
+        sta.b hb_reg,x
+        lda.l hx_map_notbit,x
+        sta.b hb_i
+        ldx #16
+        lda.b hb_cx
+        bmi hm_reg_add                   ; it wasn't in any
+-       lda.l hx_map_around,x
+        clc
+        adc.b hb_cx
+        tay
+        lda [hb_mp],y
+        and.b hb_i
+        sta [hb_mp],y
+        dex
+        dex
+        bpl -
+hm_reg_add:
+        lda.b hb_i
+        eor #$FFFF
+        sta.b hb_i
+        ldx #16
+-       lda.l hx_map_around,x
+        clc
+        adc.b hb_cy
+        tay
+        lda [hb_mp],y
+        ora.b hb_i
+        sta [hb_mp],y
+        dex
+        dex
+        bpl -
         rts
 
 ; ---- an axis is blocked: move on the other by what the table said ----
@@ -987,8 +1227,8 @@ hm_free:
 ; keeps its direction until the body is free: it commits, or in a pocket it just
 ; stops. And it never goes against what's being held.
 .MACRO HM_SLIDE
-        ldx.b hm_n
-        lda.b hm_sum
+        ldx.b hb_n
+        lda.b hb_sum
         bne +
         stz.b \6,x                       ; a flat wall ends a slide
         brl \5
@@ -996,36 +1236,36 @@ hm_free:
         beq _hms_new\@
         eor.b \6,x
         bpl _hms_new\@
-        lda.b hm_sum                     ; against the slide under way: turn it round
+        lda.b hb_sum                     ; against the slide under way: turn it round
         eor #$FFFF
         inc a
-        sta.b hm_sum
+        sta.b hb_sum
 _hms_new\@:
-        lda.b hm_sum
+        lda.b hb_sum
         sta.b \6,x
         lda \7,s
         beq +
-        eor.b hm_sum
+        eor.b hb_sum
         bpl +
         brl \5
-+       lda.b hm_sum
++       lda.b hb_sum
         clc
         adc.b \2,x
         sta.b \1
         jsr hm_free
         beq _hms_ok\@
-        ldx.b hm_n
+        ldx.b hb_n
         lda.b \4,x                       ; along the surface alone
         sta.b \3
         jsr hm_free
         beq _hms_ok\@
         brl \5
 _hms_ok\@:
-        ldx.b hm_n
-        lda.b hm_nx
-        sta.b hm_bx,x
-        lda.b hm_ny
-        sta.b hm_by,x
+        ldx.b hb_n
+        lda.b hb_nx
+        sta.b hb_bx,x
+        lda.b hb_ny
+        sta.b hb_by,x
 .ENDM
 
 ; ---------------------------------------------------------------
@@ -1038,72 +1278,92 @@ hx_map_move:
         php
         phd
         rep #$30
-        lda #hx_map_dp
+        lda #hx_map_dp+256
         tcd
         lda 7,s
         asl a
-        sta.b hm_n
+        sta.b hb_n
         tax
+        lda.b hb_br,x
+        sta.b hb_r
+        HM_NEAR
+        ldx.b hb_n
 
         ; ---- x: the vertical table says where it slides ----
         lda 9,s
         bne +
         brl hm_move_y
 +       clc
-        adc.b hm_bx,x
-        sta.b hm_nx
+        adc.b hb_bx,x
+        sta.b hb_nx
         lda 9,s                          ; carry still says if it wrapped
         bmi +
         bcc ++
         brl hm_move_y
 +       bcs ++
         brl hm_move_y
-++      lda.b hm_by,x
-        sta.b hm_ny
-        stz.b hm_sum
-        lda.b hm_tv
-        sta.b hm_tsel
+++      lda.b hb_by,x
+        sta.b hb_ny
+        stz.b hb_sum
+        lda.b hb_bx,x
+        sta.b hb_cx
+        lda.b hb_by,x
+        sta.b hb_cy
+        lda #$8000                       ; the bodies' vertical table
+        sta.b hb_bd
+        lda.b hb_tv
+        sta.b hb_tsel
         jsr hm_free
         bne hm_x_blocked
-        ldx.b hm_n
-        lda.b hm_nx
-        sta.b hm_bx,x
-        stz.b hm_ly,x                    ; free: no slide under way
+        ldx.b hb_n
+        lda.b hb_nx
+        sta.b hb_bx,x
+        stz.b hb_ly,x                    ; free: no slide under way
         brl hm_move_y
 hm_x_blocked:
-        HM_SLIDE hm_ny, hm_by, hm_nx, hm_bx, hm_move_y, hm_ly, 11
+        HM_SLIDE hb_ny, hb_by, hb_nx, hb_bx, hm_move_y, hb_ly, 11
 
         ; ---- y, from wherever x got to: the horizontal table ----
 hm_move_y:
-        ldx.b hm_n
+        ldx.b hb_n
         lda 11,s
         bne +
         brl hm_move_out
 +       clc
-        adc.b hm_by,x
-        sta.b hm_ny
+        adc.b hb_by,x
+        sta.b hb_ny
         lda 11,s
         bmi +
         bcc ++
         brl hm_move_out
 +       bcs ++
         brl hm_move_out
-++      lda.b hm_bx,x
-        sta.b hm_nx
-        stz.b hm_sum
-        lda.b hm_th
-        sta.b hm_tsel
+++      lda.b hb_bx,x
+        sta.b hb_nx
+        stz.b hb_sum
+        lda.b hb_bx,x
+        sta.b hb_cx
+        lda.b hb_by,x
+        sta.b hb_cy
+        lda #$4000                       ; the bodies' horizontal table
+        sta.b hb_bd
+        lda.b hb_th
+        sta.b hb_tsel
         jsr hm_free
         bne hm_y_blocked
-        ldx.b hm_n
-        lda.b hm_ny
-        sta.b hm_by,x
-        stz.b hm_lx,x
+        ldx.b hb_n
+        lda.b hb_ny
+        sta.b hb_by,x
+        stz.b hb_lx,x
         brl hm_move_out
 hm_y_blocked:
-        HM_SLIDE hm_nx, hm_bx, hm_ny, hm_by, hm_move_out, hm_lx, 9
+        HM_SLIDE hb_nx, hb_bx, hb_ny, hb_by, hm_move_out, hb_lx, 9
 hm_move_out:
-        pld
+        ldx.b hb_n
+        lda.b hb_br,x
+        beq +
+        jsr hm_regions
++       pld
         plp
         rtl
 
@@ -1120,28 +1380,28 @@ hm_move_out:
         lsr a
         lsr a
         clc
-        adc.b hm_cbank
-        sta.b hm_cp+2
+        adc.b hb_cbank
+        sta.b hb_cp+2
         lda \2,s
         xba
         asl a
         asl a
         and #$FC00
-        sta.b hm_cp
+        sta.b hb_cp
         lda \1,s
         asl a
-        ora.b hm_cp
-        sta.b hm_cp
+        ora.b hb_cp
+        sta.b hb_cp
 .ENDM
 
 hx_map_shape_at:
         php
         phd
         rep #$30
-        lda #hx_map_dp
+        lda #hx_map_dp+256
         tcd
         HM_COLLIDE_ADDR 7, 9
-        lda [hm_cp]
+        lda [hb_cp]
         pld
         sta.b tcc__r0
         plp
@@ -1152,11 +1412,11 @@ hx_map_shape:
         php
         phd
         rep #$30
-        lda #hx_map_dp
+        lda #hx_map_dp+256
         tcd
         HM_COLLIDE_ADDR 7, 9
         lda 11,s
-        sta [hm_cp]
+        sta [hb_cp]
         pld
         plp
         rtl
@@ -1178,12 +1438,233 @@ hx_map_body:
 .REPT HM_FRAC
         asl a
 .ENDR
-        sta.l hx_map_dp+hm_bx,x
+        sta.l hx_map_dp+256+hb_bx,x
         lda 9,s
 .REPT HM_FRAC
         asl a
 .ENDR
-        sta.l hx_map_dp+hm_by,x
+        sta.l hx_map_dp+256+hb_by,x
+        lda.l hx_map_dp+256+hb_br,x      ; a jump can be to another region
+        beq +
+        phd
+        lda #hx_map_dp+256
+        tcd
+        stx.b hb_n
+        jsr hm_regions
+        pld
++       plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void hx_map_route(u16 n, const hx_route *r)   body n follows these steps
+;    after php: 5,s n   7,s r low   9,s r bank
+;
+;  u16 hx_map_route_step(u16 n)
+;
+;  A frame of its route. It doesn't slide: if the map or a body is in the way
+;  it stays put and keeps its place, and carries on when the way is clear.
+;  Returns 0 if it waited, or its step's tag + 1.
+;    after php, phd: 7,s n
+; ---------------------------------------------------------------
+hx_map_route:
+        php
+        rep #$30
+        lda 5,s
+        asl a
+        tax
+        lda #0
+        sta.l hx_map_dp+512+hr_left,x
+        txa
+        asl a
+        tax
+        lda 7,s
+        sta.l hx_map_dp+512+hr_start,x
+        sta.l hx_map_dp+512+hr_ptr,x
+        lda 9,s
+        and #$00FF
+        sta.l hx_map_dp+512+hr_start+2,x
+        sta.l hx_map_dp+512+hr_ptr+2,x
+        plp
+        rtl
+
+hx_map_route_step:
+        php
+        phd
+        rep #$30
+        lda #hx_map_dp+256
+        tcd
+        lda 7,s
+        asl a
+        sta.b hb_n
+        tax
+        lda.b hb_br,x
+        sta.b hb_r
+        lda.b hb_bx,x
+        sta.b hb_cx
+        lda.b hb_by,x
+        sta.b hb_cy
+        lda.b hb_tv
+        sta.b hb_tsel
+        lda #$8000
+        sta.b hb_bd
+        HM_NEAR
+        ldx.b hb_n
+        txa
+        asl a
+        tax                              ; X: the route, by 4
+        lda.l hx_map_dp+512+hr_ptr,x
+        sta.b hb_rp
+        lda.l hx_map_dp+512+hr_ptr+2,x
+        sta.b hb_rp+2
+        ora.b hb_rp                      ; a route in bank 0 is fine: all of it is 0
+        bne +
+        brl hm_route_out                 ; A = 0: no route
++       ldx.b hb_n
+        lda.l hx_map_dp+512+hr_left,x
+        bne hm_route_go
+        ldy #4                           ; a new step, or the end
+        lda [hb_rp],y
+        bne +
+        lda.b hb_n
+        asl a
+        tax
+        lda.l hx_map_dp+512+hr_start,x
+        sta.b hb_rp
+        sta.l hx_map_dp+512+hr_ptr,x
+        ldy #4
+        lda [hb_rp],y
++       ldx.b hb_n
+        sta.l hx_map_dp+512+hr_left,x
+hm_route_go:
+        lda [hb_rp]
+        clc
+        adc.b hb_cx
+        sta.b hb_nx
+        ldy #2
+        lda [hb_rp],y
+        clc
+        adc.b hb_cy
+        sta.b hb_ny
+        stz.b hb_sum
+        jsr hm_free
+        beq +
+        lda #0
+        brl hm_route_out
++       ldx.b hb_n
+        lda.b hb_nx
+        sta.b hb_bx,x
+        lda.b hb_ny
+        sta.b hb_by,x
+        lda.l hx_map_dp+512+hr_left,x
+        dec a
+        sta.l hx_map_dp+512+hr_left,x
+        bne +
+        txa                              ; that step's done: on to the next
+        asl a
+        tax
+        lda.b hb_rp
+        clc
+        adc #8
+        sta.l hx_map_dp+512+hr_ptr,x
++       ldy #6
+        lda [hb_rp],y
+        inc a
+        sta.b hb_rp                      ; what it returns, past the region's update
+        ldx.b hb_n
+        lda.b hb_br,x
+        beq +
+        jsr hm_regions
++       lda.b hb_rp
+hm_route_out:
+        pld
+        sta.b tcc__r0
+        plp
+        rtl
+
+;    after php: 5,s n   7,s r
+hx_map_radius:
+        php
+        rep #$30
+        lda 5,s
+        asl a
+        tax
+        lda 7,s
+        sta.l hx_map_dp+256+hb_br,x
+        phd
+        lda #hx_map_dp+256
+        tcd
+        txa
+        sta.b hb_n
+        lda 7+2,s
+        beq hm_rad_leave
+        jsr hm_regions
+        bra hm_rad_done
+hm_rad_leave:
+        lda.b hb_reg,x                   ; out of the regions
+        bmi hm_rad_done
+        sta.b hb_cx
+        lda #$FFFF
+        sta.b hb_reg,x
+        lda.l hx_map_notbit,x
+        sta.b hb_i
+        ldx #16
+-       lda.l hx_map_around,x
+        clc
+        adc.b hb_cx
+        tay
+        lda [hb_mp],y
+        and.b hb_i
+        sta [hb_mp],y
+        dex
+        dex
+        bpl -
+hm_rad_done:
+        pld
+        ; the highest body with a radius sets how far in the checks are entered
+        ldx #30
+-       lda.l hx_map_dp+256+hb_br,x
+        bne +
+        dex
+        dex
+        bpl -
++       inx
+        inx
+        txa
+        lsr a
+        sta.l $003C30                    ; bodies in use, times a check's size
+        lda #hm_body_end-hm_body0
+        sta.l $003C32
+        lda #hm_body_end
+        sec
+        sbc.l $003C34
+        sta.l hx_map_dp+256+hb_entry
+        plp
+        rtl
+
+;  void hx_map_body_tables(u16 bank)
+;
+;  bodies.tab is at bank:0000, and the bank after it is the regions' masks,
+;  which this clears. In forced blank, and after hx_map_setup.
+hx_map_body_tables:
+        php
+        phd
+        rep #$30
+        lda #hx_map_dp+256
+        tcd
+        lda 7,s
+        sta.b hb_bt+2
+        sta.b hb_bd+2
+        inc a
+        sta.b hb_mp+2
+        stz.b hb_bt
+        stz.b hb_mp
+        ldy #0
+        tya
+-       sta [hb_mp],y
+        iny
+        iny
+        bne -
+        pld
         plp
         rtl
 
@@ -1193,7 +1674,7 @@ hx_map_x:
         lda 5,s
         asl a
         tax
-        lda.l hx_map_dp+hm_bx,x
+        lda.l hx_map_dp+256+hb_bx,x
         HM_WHOLE
         sta.b tcc__r0
         plp
@@ -1205,7 +1686,7 @@ hx_map_y:
         lda 5,s
         asl a
         tax
-        lda.l hx_map_dp+hm_by,x
+        lda.l hx_map_dp+256+hb_by,x
         HM_WHOLE
         sta.b tcc__r0
         plp
@@ -1224,14 +1705,14 @@ hx_map_place:
         lda 5,s
         asl a
         tax
-        lda.l hx_map_dp+hm_bx,x
+        lda.l hx_map_dp+256+hb_bx,x
         HM_WHOLE
         phx
         tyx
         sta.l $003400,x
         sta.l $003410,x
         plx
-        lda.l hx_map_dp+hm_by,x
+        lda.l hx_map_dp+256+hb_by,x
         HM_WHOLE
         tyx
         sta.l $003402,x
@@ -1239,7 +1720,7 @@ hx_map_place:
         plp
         rtl
 
-; ---- hm_cp = the cell at x, y of the layer at X, by rows ----
+; ---- hb_cp = the cell at x, y of the layer at X, by rows ----
 ; \1 and \2: x and y on the stack
 .MACRO HM_CELL_ADDR
         lda \2,s

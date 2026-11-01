@@ -46,6 +46,8 @@ static u32 rd32(const u8 *p, u16 at) {
     return v;
 }
 
+static u16 bodies_bank;                 /* a new area starts with clear regions */
+
 u16 hx_map_load(const char *path, u16 bank) {
     u32 psram;
     const u8 *h;
@@ -60,6 +62,7 @@ u16 hx_map_load(const char *path, u16 bank) {
     if (st) return st;
     if (hx_map_setup(bank)) return HX_ST_FORMAT;
     hx_vq_begin();                  /* puts the chains in RAM: hx_map_frame doesn't look */
+    if (bodies_bank) hx_map_body_tables(bodies_bank);
 
     hx_vram(V_CHR, far_addr(bank, rd32(h, 24)), (u16) rd32(h, 28));
     hx_cgram(0, far_addr(bank, rd32(h, 16)), 256);
@@ -81,6 +84,18 @@ u16 hx_map_load(const char *path, u16 bank) {
         REG_VMDATAL = 0;
         REG_VMDATAH = 0;
     }
+    return HX_OK;
+}
+
+u16 hx_map_bodies_load(const char *path, u16 bank) {
+    u32 psram;
+    u16 st;
+    psram = (u16) (bank - 0xC0);
+    psram <<= 16;
+    st = hx_asset_load(path, psram, 0xC000UL);
+    if (st) return st;
+    bodies_bank = bank;
+    hx_map_body_tables(bank);
     return HX_OK;
 }
 

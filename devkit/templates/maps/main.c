@@ -16,7 +16,9 @@
  *  steers him around it: walk into a boulder off centre, along the pond's
  *  corners or into the yard's. Trees keep their canopy over him on bg1.
  *  The lamp post is two actors, so the depth sort draws him behind it from
- *  the north and in front of it from the south. Someone wanders nearby.
+ *  the north and in front of it from the south. Someone walks a route nearby:
+ *  stand in their way and they wait, then carry on when the way is clear.
+ *  He slides around them as he does a stump, the same frame they touch.
  *
  *  B held runs through everything. A swaps the tile under him for the one
  *  at the map's corner, to show a map can change.
@@ -33,6 +35,7 @@
 
 #define MAP_BANK   0xD0                 /* a .hxm loads at a 64 KB boundary */
 #define HERO_BANK  0xF0                 /* the characters' frames */
+#define BODY_BANK  0xEE                 /* bodies.tab, on a bank, and the bank after it */
 #define HERO_PSRAM ((u32) (HERO_BANK - 0xC0) << 16)
 #define FRAMES     12
 #define FRAME_SIZE 192
@@ -56,8 +59,16 @@
 
 u16 camx, camy, mapw, maph, px, py;     /* in pixels */
 u16 facing, step, tick, moved, frame, oldframe;
-u16 npc_frame, npc_old, npc_time;
-s16 npc_v;
+u16 npc_frame, npc_old, npc_step, npc_tick;
+
+/* the NPC's walk: tags are the facing, as the hero's */
+static const hx_route npc_route[] = {
+    { HX_PX(1), 0, 80, 2 },
+    { 0, HX_PX(-1), 60, 1 },
+    { HX_PX(-1), 0, 80, 3 },
+    { 0, HX_PX(1), 60, 0 },
+    { 0, 0, 0, 0 }
+};
 u16 held, nw, cx, cy, c;
 u32 frames_at;
 
@@ -94,11 +105,13 @@ static void walk(void) {
     py = hx_map_y(BODY_HERO);
 }
 
-/* back and forth along a line */
+/* along its route: it waits if someone's in the way, and carries on */
 static void wander(void) {
-    if (++npc_time >= 120) { npc_time = 0; npc_v = (s16) -npc_v; }
-    hx_map_move(BODY_NPC, npc_v, 0);
-    npc_frame = (u16) ((npc_v > 0 ? 6 : 9) + ((npc_time >> 3) & 1));
+    u16 t;
+    t = hx_map_route_step(BODY_NPC);
+    if (!t) return;                     /* waiting: it keeps the frame it's on */
+    if (++npc_tick >= WALK_RATE) { npc_tick = 0; npc_step ^= 1; }
+    npc_frame = (u16) ((t - 1) * 3 + npc_step);
 }
 
 /* from his whole-pixel position, so the hero and map round together */
@@ -153,6 +166,8 @@ static void load(void) {
     if (st) { REG_INIDISP = 0x0F; hx_fail("HERO.CHR", st); }
     st = hx_load_cgram("hero.pal", 128);
     if (st) { REG_INIDISP = 0x0F; hx_fail("HERO.PAL", st); }
+    st = hx_map_bodies_load("bodies.tab", BODY_BANK);
+    if (st) { REG_INIDISP = 0x0F; hx_fail("BODIES.TAB", st); }
     st = hx_load_vram("objects.pic", OBJ_CHR);
     if (st) { REG_INIDISP = 0x0F; hx_fail("OBJECTS.PIC", st); }
     st = hx_load_cgram("objects.pal", 144);
@@ -180,9 +195,11 @@ int main(void) {
     maph = (u16) (hx_map_size(1) << 4);
     hx_map_body(BODY_HERO, 976, 800);
     hx_map_body(BODY_NPC, 1072, 620);
+    hx_map_radius(BODY_HERO, 6);        /* the footprint's half width */
+    hx_map_radius(BODY_NPC, 6);
     px = 976;
     py = 800;
-    npc_v = HX_PX(1);
+    hx_map_route(BODY_NPC, npc_route);
     camera();
 
     hx_ae_init(OBSEL_VAL, HX_AE_OPT_NO_COLLIDE);

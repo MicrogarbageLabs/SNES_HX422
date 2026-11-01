@@ -362,6 +362,7 @@ try {
         if ($d.Name -notmatch '^[A-Za-z0-9_-]{1,24}$') { throw "$($d.Name): letters, digits, _ and - only (the game loads it by name)" }
         Step "map $($d.Name)"
         & (Join-Path $devkit "hx-map.ps1") $d.FullName -Out (Join-Path $devkit "$sd\$($d.Name).hxm")
+        & (Join-Path $devkit "hx-map.ps1") -Bodies -Out (Join-Path $devkit "$sd\bodies.tab")
     }
 
     foreach ($f in @(Get-ChildItem (Join-Path $projFull "gfx\chars\*.png") -ErrorAction SilentlyContinue)) {

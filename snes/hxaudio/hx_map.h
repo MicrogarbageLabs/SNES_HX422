@@ -62,16 +62,36 @@ u16  hx_map_shape_at(u16 x, u16 y);             /* a cell's collision type, 0 = 
 void hx_map_shape(u16 x, u16 y, u16 t);         /* gives a cell that type: hx_map_set leaves collision alone */
 void hx_map_end(void);                          /* last: the list goes at the next waited vblank */
 
-/* Bodies: up to 8 positions, 13.3 fixed point, each one point at its feet:
+/* Bodies: up to 16 positions, 13.3 fixed point, each one point at its feet:
  * hx-map grows the map's shapes by the footprint, so all bodies share it.
+ * Against each other they're circles: give one a radius and hx_map_move slides
+ * it around the others the same frame, with no square roots: the tables
+ * in bodies.tab have them. Two radii can add up to 63. A body only stops for
+ * what it moves into: a standing one stays where it is. Bodies far apart cost
+ * nothing: the map is cut into 64-pixel regions, and each knows who's near.
  * HX_PX(2) is 2 pixels a frame. */
 #define HX_PX(n)     ((s16) ((n) * 8))
-#define HX_MAP_BODIES 8
+#define HX_MAP_BODIES 16
+u16  hx_map_bodies_load(const char *path, u16 bank);   /* bodies.tab, in forced blank, before any radius. It uses this bank and the next */
+void hx_map_radius(u16 n, u16 r);               /* its radius against other bodies; 0, the default: none */
+void hx_map_body_tables(u16 bank);              /* inside hx_map_bodies_load */
 void hx_map_body(u16 n, u16 x, u16 y);          /* puts it there, in whole pixels */
 void hx_map_move(u16 n, s16 vx, s16 vy);        /* moves it, sliding around the map's shapes */
 u16  hx_map_x(u16 n);                           /* where it is, in whole pixels */
 u16  hx_map_y(u16 n);
 void hx_map_place(u16 n, u16 slot);             /* writes it to actors slot and slot + 1: a character */
+
+/* Routes: an NPC follows steps, and loops. It never slides: if something's in the
+ * way it waits, keeping its place, and carries on when the way is clear, and
+ * the player still slides around it. frames 0 ends the list. A route is any
+ * const table, and mustn't cross a bank. */
+typedef struct {
+    s16 vx, vy;         /* a frame's move, in 13.3: HX_PX(1) */
+    u16 frames;         /* how many frames */
+    u16 tag;            /* the game's own: which way it faces, say */
+} hx_route;
+void hx_map_route(u16 n, const hx_route *r);    /* body n follows r, from its start */
+u16  hx_map_route_step(u16 n);                  /* a frame of it: 0 if it waited, or the step's tag + 1 */
 
 u16  hx_map_cell(u16 layer, u16 x, u16 y);      /* a cell, 0 past the edge */
 u16  hx_map_attr(u16 x, u16 y);                 /* both layers' tile attributes, or'd */

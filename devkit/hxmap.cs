@@ -266,6 +266,40 @@ public class HxChars {
     }
 }
 
+// Bodies against bodies. Three 16 KB tables by (dy + 64) * 128 + dx + 64, for dx
+// and dy from -64 to 63 pixels, from the other body to this one: the distance,
+// sqrt(dx^2 + dy^2), then what to add to x when a vertical move is blocked,
+// and to y when a horizontal one is, in 13.3. The same slide as the map's.
+public class HxBodies {
+    const int Speed = 16, Least = 4;
+
+    static int Side(double n) {
+        int k = (int) Math.Round(n * 7);
+        if (k == 0) return 0;
+        int v = Math.Max(Least, Speed * Math.Abs(k) / 8);
+        return k > 0 ? v : -v;
+    }
+
+    public static void Build(string outFile) {
+        byte[] o = new byte[3 * 0x4000];
+        for (int dy = -64; dy < 64; dy++)
+            for (int dx = -64; dx < 64; dx++) {
+                int i = (dy + 64) * 128 + dx + 64;
+                double d = Math.Sqrt(dx * dx + dy * dy);
+                o[i] = (byte) Math.Min(255, (int) Math.Round(d));
+                if (d == 0) continue;
+                // Dead centre has no side to slide to, and two characters on
+                // one row is common, so they pick: each keeps to its own right
+                int h = Side(dx / d), w = Side(dy / d);
+                if (dx == 0) h = dy > 0 ? -Speed / 2 : Speed / 2;
+                if (dy == 0) w = dx > 0 ? Speed / 2 : -Speed / 2;
+                o[0x4000 + i] = (byte) h;
+                o[0x8000 + i] = (byte) w;
+            }
+        File.WriteAllBytes(outFile, o);
+    }
+}
+
 public class HxMap {
     public const int MaxTiles = 232;
     public const int MaxAnim = 24;

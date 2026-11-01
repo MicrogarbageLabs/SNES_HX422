@@ -80,6 +80,17 @@ a trunk, keep it one tile tall on `bg2` and mask all of that tile's trunk: from 
 stop before his body reaches it. For something tall to walk behind, use an actor standing at its base
 and let the actor engine's depth sort do it.
 
+**Bodies against bodies.** Give a body a radius with `hx_map_radius` and `hx_map_move` treats the others
+as circles, in the same frame, with the same slide as the map. A character's footprint of 12x12 is a
+radius of 6. `bodies.tab` has the distances and deflections, ready made, so there's no square root at
+run time. A body stops for what it moves into, so a standing one stays put, and two that overlap
+can always move apart. Bodies far apart cost nothing: the map is cut into 64-pixel regions, and a move
+reads one word to see who's near. Two radii can add up to 63.
+
+**Routes.** An NPC follows a table of steps with `hx_map_route` and `hx_map_route_step`. It doesn't
+slide: if something's in the way it waits and keeps its place, then carries on when the way is clear,
+while the player can still slide around it. Two NPCs meeting head on both wait, so keep routes apart.
+
 ## The file
 
 Little-endian. **Load it at a 64 KB boundary:** block frames are placed so that no frame crosses a

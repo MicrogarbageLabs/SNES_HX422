@@ -22,14 +22,23 @@
   Public domain (CC0). No warranty.
 #>
 param(
-    [Parameter(Mandatory = $true, Position = 0)] [string] $Folder,
+    [Parameter(Position = 0)] [string] $Folder,
     [string] $Out,
+    # bodies.tab instead: the tables for bodies against bodies, the same for any game
+    [switch] $Bodies,
     # a character sheet instead of an area: -Chars hero.png -Out hero.chr, and
     # the .pal beside it
     [switch] $Chars
 )
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+if ($Bodies) {
+    if (-not ("HxMap" -as [type])) { Add-Type -Path (Join-Path $here "hxmap.cs") -ReferencedAssemblies "System.Drawing" }
+    if (-not $Out) { $Out = Join-Path (Get-Location) "bodies.tab" }
+    [HxBodies]::Build($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out))
+    return
+}
+if (-not $Folder) { throw "hx-map <folder>" }
 if (-not (Test-Path $Folder)) { throw "no such file or folder: $Folder" }
 $Folder = (Resolve-Path $Folder).Path
 if (-not $Out) { $Out = Join-Path (Get-Location) ([IO.Path]::GetFileNameWithoutExtension($Folder) + $(if ($Chars) { ".chr" } else { ".hxm" })) }
