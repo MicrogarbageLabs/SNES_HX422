@@ -106,6 +106,15 @@ reads one word to see who's near. Two radii can add up to 63.
 slide: if something's in the way it waits and keeps its place, then carries on when the way is clear,
 while the player can still slide around it. Two NPCs meeting head on both wait, so keep routes apart.
 
+## The dialogue box
+
+In a zone, `hx_box_init` sets up a box: 8 rows of BG3, the full width of the screen, border and all, with
+room for 6 lines of 30 characters. BG3 can't be water and text on one line, so nothing shows beside
+it. Keep text a column in, as a CRT can crop the screen's edges. `hx_box_show(y, lines)` puts it on any line, and changing `lines` opens it like
+a blind, so sliding is just calling it each frame. It's drawn over everything, with a colour gradient
+behind the text. It takes HDMA channels 2-6 while it shows, and a change to its text costs 512 bytes
+of vblank. Tile 15 of the BG3 tiles is its border, so a map's own tiles skip it.
+
 ## The file
 
 Little-endian. **Load it at a 64 KB boundary:** block frames are placed so that no frame crosses a

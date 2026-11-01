@@ -48,6 +48,16 @@ hm_ly2      dsb 12
 hm_ly3      dsb 12                       ; BG3, in a zone with a bg3.png
 hm_vblock   dw                           ; VRAM word of the animated block
 hm_aofs     dw                           ; BG1's tile number to its attribute: 64 in a zone
+hm_bx_y     dw                           ; the box: its top line, 0-223
+hm_bx_lines dw                           ; lines showing: 0 = hidden
+hm_bx_show  dw                           ; 1 = tables wanted, 2 = turn it off
+hm_bx_dirty dw                           ; its map changed
+hm_bx_buf   dw                           ; the buffer being built, 0 or 1
+hm_bx_t     dw                           ; its first table
+hm_bx_y1    dw                           ; lines above it, as HDMA can count them
+hm_bx_y2    dw
+hm_bo       dsb 4                        ; a channel's values, outside the box
+hm_bb       dsb 4                        ;   and inside it
 hm_col      dw                           ; this layer's new column, + 1
 hm_row      dw                           ; and row
 hm_strips   dw                           ; nonzero: strips in this frame's list
@@ -125,6 +135,12 @@ hr_left     dsb 32
 .RAMSECTION ".hx_map_vars" BANK 0 SLOT 1 ALIGN 256
 hx_map_dp         dsb 768                ; three pages: the map's, movement's, routes'
 hx_map_attrs      dsb 320                ; by slot: animated tiles from 232
+.ENDS
+
+.RAMSECTION ".hx_box_ram" BANK $7F SLOT 3
+hx_box_map        dsb 512                ; the box's tilemap, 8 rows
+hx_box_tab        dsb 2*4*40             ; TM/TS, BG3SC, BGMODE, BG3 scroll: two buffers
+hx_box_grad       dsb 2*272              ; head, 64 lines of fill colour, end: two buffers
 .ENDS
 
 .BASE $C0
@@ -592,15 +608,506 @@ hx_map_nochars:
         clc
         adc #hx_vq_code
         sta.l hx_vq_e_small
+        lda.b hm_bx_dirty                ; the box's text, 512 bytes
+        beq hx_map_nobox
+        stz.b hm_bx_dirty
+        lda.l hx_vq_o
+        sec
+        sbc #VQ_L_SIZE
+        sta.l hx_vq_o
+        tax
+        clc
+        adc #hx_vq_code
+        sta.l hx_vq_e_large
+        lda #hx_box_map
+        sta.w hx_vq_code+1,x
+        lda #:hx_box_map                 ; 512: its low byte is 0
+        sta.w hx_vq_code+6,x
+        lda #2
+        sta.w hx_vq_code+11,x
+        lda #$0C00
+        sta.w hx_vq_code+16,x
+hx_map_nobox:
+        lda #$0003                       ; the list and the scroll
+        ldx.b hm_bx_show
+        beq hx_map_go
+        jsr hx_box_build
+        lda #$0007                       ; and the box's tables
+hx_map_go:
         sep #$20
 .accu 8
-        lda #$03                         ; the list and the scroll
         sta.l hx_vq_go
         rep #$20
 .accu 16
         pld
         plb
         plp
+        rtl
+
+; ---- a channel's table: above it, in it, and one line after ----
+.MACRO HB_VALS
+        lda.b \1
+        sta.l hx_box_tab,x
+        inx
+.IF \2 > 1
+        lda.b \1+1
+        sta.l hx_box_tab,x
+        inx
+.ENDIF
+.IF \2 > 2
+        lda.b \1+2
+        sta.l hx_box_tab,x
+        inx
+        lda.b \1+3
+        sta.l hx_box_tab,x
+        inx
+.ENDIF
+.ENDM
+
+.MACRO HB_TABLE
+        lda.b hm_bx_t
+        clc
+        adc #\1*40
+        tax
+        adc #hx_box_tab
+        sta.l hx_box_a1+\1*2
+        sep #$20
+.accu 8
+        lda.b hm_bx_y1
+        beq _hbt_a\@
+        sta.l hx_box_tab,x
+        inx
+        HB_VALS hm_bo, \2
+        lda.b hm_bx_y2
+        beq _hbt_a\@
+        sta.l hx_box_tab,x
+        inx
+        HB_VALS hm_bo, \2
+_hbt_a\@:
+        lda.b hm_bx_lines
+        sta.l hx_box_tab,x
+        inx
+        HB_VALS hm_bb, \2
+        lda #1
+        sta.l hx_box_tab,x
+        inx
+        HB_VALS hm_bo, \2
+        lda #0
+        sta.l hx_box_tab,x
+        rep #$20
+.accu 16
+.ENDM
+
+; Builds the buffer the PPU isn't reading. The handler swaps it in, with the
+; scroll, so a sliding box can't tear. Direct page is the map's.
+hx_box_build:
+        lda.b hm_bx_show
+        cmp #2
+        bne +
+        stz.b hm_bx_show                 ; hidden: only the handler's $420C is left
+        sep #$20
+.accu 8
+        lda #0
+        sta.l hx_box_en
+        rep #$20
+.accu 16
+        rts
++       lda.b hm_bx_buf
+        eor #1
+        sta.b hm_bx_buf
+        beq +
+        lda #160
++       sta.b hm_bx_t
+        lda.b hm_bx_y                    ; HDMA counts 127 at a time
+        stz.b hm_bx_y2
+        cmp #128
+        bcc +
+        sec
+        sbc #127
+        sta.b hm_bx_y2
+        lda #127
++       sta.b hm_bx_y1
+
+        ; TM and TS: on its lines BG3 joins the main screen, and water's off
+        lda #$0413
+        sta.b hm_bo
+        lda #$0017
+        sta.b hm_bb
+        HB_TABLE 0, 2
+        ; BG3SC: the box's map, in the font's slot
+        stz.b hm_bo
+        lda #$000C
+        sta.b hm_bb
+        HB_TABLE 1, 1
+        ; BGMODE: 8x8 tiles on BG3 for the font
+        lda #$0079
+        sta.b hm_bo
+        lda #$0039
+        sta.b hm_bb
+        HB_TABLE 2, 1
+        ; BG3's scroll: the camera outside, and row 0 on its top line inside
+        sep #$20
+.accu 8
+        lda.l hx_vq_sc_l+4
+        sta.b hm_bo
+        lda.l hx_vq_sc_h+4
+        sta.b hm_bo+1
+        lda.l hx_vq_sc_l+5
+        sta.b hm_bo+2
+        lda.l hx_vq_sc_h+5
+        sta.b hm_bo+3
+        rep #$20
+.accu 16
+        stz.b hm_bb
+        lda.b hm_bx_y
+        eor #$FFFF                       ; -y - 1
+        and #$03FF
+        sep #$20
+.accu 8
+        sta.b hm_bb+2
+        xba
+        sta.b hm_bb+3
+        rep #$20
+.accu 16
+        HB_TABLE 3, 4
+
+        ; the gradient only needs its start: it always runs 64 lines, and that
+        ; colour only shows inside the box
+        lda.b hm_bx_buf
+        beq +
+        lda #272
++       tax
+        lda.b hm_bx_y2
+        beq +
+        sep #$20
+.accu 8
+        lda #127
+        sta.l hx_box_grad,x
+        lda.b hm_bx_y2
+        sta.l hx_box_grad+5,x
+        rep #$20
+.accu 16
+        txa
+        bra ++
++       lda.b hm_bx_y1
+        bne +
+        txa
+        clc
+        adc #10
+        bra ++
++       sep #$20
+.accu 8
+        sta.l hx_box_grad+5,x
+        rep #$20
+.accu 16
+        txa
+        clc
+        adc #5
+++      clc
+        adc #hx_box_grad
+        sta.l hx_box_a1+8
+        sep #$20
+.accu 8
+        lda #$7C                         ; channels 2-6
+        sta.l hx_box_en
+        rep #$20
+.accu 16
+        rts
+
+; ---------------------------------------------------------------
+;  void hx_box_show(u16 y, u16 lines)
+;
+;  The box's top line, and how many of its 64 show: 0 hides it. Any frame, any
+;  line, so sliding and opening are just calling this.
+;    after php: 5,s y   7,s lines
+; ---------------------------------------------------------------
+hx_box_show:
+        php
+        rep #$30
+        lda 5,s
+        sta.l hx_map_dp+hm_bx_y
+        lda 7,s
+        sta.l hx_map_dp+hm_bx_lines
+        beq +
+        lda #1
+        bra ++
++       lda #2
+++      sta.l hx_map_dp+hm_bx_show
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void hx_box_print(u16 x, u16 row, const char *s)
+;
+;  Into the box's map: row 0-5 inside its border, x 0-29.
+;    after php, phd: 7,s x   9,s row   11,s s low   13,s s bank
+; ---------------------------------------------------------------
+hx_box_print:
+        php
+        phd
+        rep #$30
+        lda #hx_map_dp
+        tcd
+        lda 11,s
+        sta.b hm_cp
+        lda 13,s
+        sta.b hm_cp+2
+        lda 9,s
+        inc a
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        clc
+        adc 7,s
+        inc a                            ; past the border
+        asl a
+        tax
+        ldy #0
+-       lda [hm_cp],y
+        and #$00FF
+        beq +
+        clc
+        adc #416-32                      ; the font's first character
+        ora #$2C00                       ; palette 3, in front
+        sta.l hx_box_map,x
+        inx
+        inx
+        iny
+        bra -
++       lda #1
+        sta.b hm_bx_dirty
+        pld
+        plp
+        rtl
+
+; ---- the frame, edge to edge: nothing beside it on BG3's lines would have water.
+; Rows 0 and 7 are border, 1-6 text, columns 0 and 31 border ----
+; void hx_box_clear(void)
+hx_box_clear:
+        php
+        rep #$30
+        ldx #0
+-       lda #576                         ; what isn't box: BG3's empty tile
+        sta.l hx_box_map,x
+        inx
+        inx
+        cpx #512
+        bne -
+        ldy #6
+        ldx #32*2+1*2
+--      phy
+        ldy #30
+-       lda #$2C00+416                   ; the font's space: solid fill
+        sta.l hx_box_map,x
+        inx
+        inx
+        dey
+        bne -
+        inx
+        inx
+        inx
+        inx
+        ply
+        dey
+        bne --
+        ; corner char 622, top 623, side 638; flips make the rest
+        lda #$2C00+622
+        sta.l hx_box_map
+        ora #$4000
+        sta.l hx_box_map+31*2
+        ora #$8000
+        sta.l hx_box_map+7*64+31*2
+        and #$BFFF
+        sta.l hx_box_map+7*64
+        ldx #30*2-2
+-       lda #$2C00+623
+        sta.l hx_box_map+1*2,x
+        ora #$8000
+        sta.l hx_box_map+7*64+1*2,x
+        dex
+        dex
+        bpl -
+        ldx #5*64
+-       lda #$2C00+638
+        sta.l hx_box_map+64,x
+        ora #$4000
+        sta.l hx_box_map+64+31*2,x
+        txa
+        sec
+        sbc #64
+        tax
+        bpl -
+        lda #1
+        sta.l hx_map_dp+hm_bx_dirty
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void hx_box_font(void)    forced blank: the font, opaque, and the border
+;
+;  Each 1-bit row becomes fill, text and a shadow down and right of it.
+; ---------------------------------------------------------------
+hx_box_font:
+        php
+        phd
+        sep #$20
+.accu 8
+        rep #$10
+        lda #$80
+        sta.l $002115
+        rep #$20
+.accu 16
+        lda #$0D00
+        sta.l $002116
+        lda #hx_map_dp
+        tcd
+        sep #$20
+.accu 8
+        ldx #0
+hx_box_row:
+        lda.l hx_text_font,x
+        sta.b hm_tmp                     ; the text
+        lda #0
+        pha
+        rep #$20
+.accu 16
+        txa
+        and #$0007
+        sep #$20
+.accu 8
+        beq +
+        lda.l hx_text_font-1,x           ; the row above
+        sta 1,s
++       pla
+        sta.b hm_tmp2
+        lsr a
+        ora.b hm_tmp2
+        sta.b hm_tmp2
+        lda.b hm_tmp
+        lsr a
+        ora.b hm_tmp2
+        sta.b hm_tmp2                    ; shadow: right, down, and both
+        lda.b hm_tmp
+        eor #$FF
+        and.b hm_tmp2
+        sta.b hm_tmp2                    ; not over the text
+        ora.b hm_tmp
+        eor #$FF                         ; fill
+        ora.b hm_tmp                     ; plane 0: fill and text
+        sta.l $002118
+        lda.b hm_tmp2
+        ora.b hm_tmp                     ; plane 1: shadow and text
+        sta.l $002119
+        inx
+        cpx #760
+        bne hx_box_row
+
+        ; the border, in the last tile of BG3's first row
+        rep #$20
+.accu 16
+        lda #$1370                       ; character 622
+        sta.l $002116
+        ldx #0
+-       lda.l hx_box_art,x
+        sta.l $002118
+        inx
+        inx
+        cpx #32
+        bne -
+        lda #$13F0                       ; character 638
+        sta.l $002116
+-       lda.l hx_box_art,x
+        sta.l $002118
+        inx
+        inx
+        cpx #48
+        bne -
+        pld
+        plp
+        rtl
+
+hx_box_art:
+        .db $3F, $3F, $7F, $40, $FF, $80, $FF, $80, $FF, $80, $FF, $80, $FF, $80, $FF, $80
+        .db $FF, $FF, $FF, $00, $FF, $00, $FF, $00, $FF, $00, $FF, $00, $FF, $00, $FF, $00
+        .db $FF, $80, $FF, $80, $FF, $80, $FF, $80, $FF, $80, $FF, $80, $FF, $80, $FF, $80
+
+; ---------------------------------------------------------------
+;  void hx_box_setup(void)   its HDMA channels and the gradient's frame
+; ---------------------------------------------------------------
+hx_box_setup:
+        php
+        rep #$30
+        lda #$2C01                       ; TM and TS
+        sta.l $004320
+        lda #$0900                       ; BG3SC
+        sta.l $004330
+        lda #$0500                       ; BGMODE
+        sta.l $004340
+        lda #$1103                       ; BG3's scrolls
+        sta.l $004350
+        lda #$2103                       ; CGRAM
+        sta.l $004360
+        sep #$20
+.accu 8
+        lda #:hx_box_tab
+        sta.l $004324
+        sta.l $004334
+        sta.l $004344
+        sta.l $004354
+        sta.l $004364
+        lda #0
+        sta.l hx_box_en
+        rep #$20
+.accu 16
+        lda #0
+        sta.l hx_map_dp+hm_bx_show
+        sta.l hx_map_dp+hm_bx_buf
+        sta.l hx_map_dp+hm_bx_dirty
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void hx_box_line(u16 line, u16 colour)    the fill colour at one line, 0-63
+;    after php: 5,s line   7,s colour
+; ---------------------------------------------------------------
+hx_box_line:
+        php
+        rep #$30
+        lda 5,s
+        asl a
+        asl a
+        tax
+        lda #$0D0D                       ; CGRAM address 13, written twice
+        sta.l hx_box_grad+11,x
+        sta.l hx_box_grad+272+11,x
+        lda 7,s
+        sta.l hx_box_grad+11+2,x
+        sta.l hx_box_grad+272+11+2,x
+        sep #$20
+.accu 8
+        lda #0
+        sta.l hx_box_grad+267            ; the end
+        sta.l hx_box_grad+272+267
+        lda #$C0                         ; 64 lines, a write each
+        sta.l hx_box_grad+10
+        sta.l hx_box_grad+272+10
+        rep #$20
+.accu 16
+        lda 5,s
+        bne +
+        lda #$0D0D                       ; the heads hold the first colour
+        sta.l hx_box_grad+1
+        sta.l hx_box_grad+6
+        sta.l hx_box_grad+272+1
+        sta.l hx_box_grad+272+6
+        lda 7,s
+        sta.l hx_box_grad+3
+        sta.l hx_box_grad+8
+        sta.l hx_box_grad+272+3
+        sta.l hx_box_grad+272+8
++       plp
         rtl
 
 ; ---- everything below is for a load, or for the odd call: not hurried ----

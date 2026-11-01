@@ -587,6 +587,8 @@ public class HxMap {
                     HxUse u;
                     if (!known3.TryGetValue(t.Key, out u)) {
                         if (tiles3.Count == 56 * 2) throw new HxMapException(m.Name + ": too many different tiles for BG2 to give up");
+                        // tile 15 is the dialogue box's border
+                        if (tiles3.Count == 15) { HxTile hole = new HxTile(); hole.Pal = -1; tiles3.Add(hole); }
                         u = new HxUse(tiles3.Count, false, false);
                         tiles3.Add(t);
                         string k;
@@ -794,7 +796,7 @@ public class HxMap {
             if (!zone) throw new HxMapException("bg3.png needs layout zone in map.txt");
             c3 = MakeBg3(HxImage.Load(Path.Combine(dir, "bg3.png")), width, height);
         }
-        int bg3Rows = (tiles3.Count + 15) / 16;
+        int bg3Rows = zone ? Math.Max(1, (tiles3.Count + 15) / 16) : 0;     // the box's border needs the first
         Place(c1, c2, bg3Rows);
 
         // The block: walk the common cycle, keep each different combination of

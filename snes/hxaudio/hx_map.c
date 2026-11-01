@@ -21,6 +21,8 @@
 #define REG_VMADDH    REG(0x002117)
 #define REG_VMDATAL   REG(0x002118)
 #define REG_VMDATAH   REG(0x002119)
+#define REG_CGADD     REG(0x002121)
+#define REG_CGDATA    REG(0x002122)
 #define REG_TM        REG(0x00212C)
 #define REG_TS        REG(0x00212D)
 #define REG_CGWSEL    REG(0x002130)
@@ -113,6 +115,24 @@ u16 hx_map_bodies_load(const char *path, u16 bank) {
     bodies_bank = bank;
     hx_map_body_tables(bank);
     return HX_OK;
+}
+
+void hx_box_init(u16 top, u16 bottom, u16 text, u16 shadow) {
+    u16 i, r, g, b;
+    hx_box_font();
+    hx_box_setup();
+    for (i = 0; i < 64; i++) {
+        r = (u16) (((top & 31) * (63 - i) + (bottom & 31) * i) / 63);
+        g = (u16) ((((top >> 5) & 31) * (63 - i) + ((bottom >> 5) & 31) * i) / 63);
+        b = (u16) ((((top >> 10) & 31) * (63 - i) + ((bottom >> 10) & 31) * i) / 63);
+        hx_box_line(i, (u16) (r | (g << 5) | (b << 10)));
+    }
+    REG_CGADD = 14;                 /* BG3's palette 3: fill, shadow, text */
+    REG_CGDATA = (u8) shadow;
+    REG_CGDATA = (u8) (shadow >> 8);
+    REG_CGDATA = (u8) text;
+    REG_CGDATA = (u8) (text >> 8);
+    hx_box_clear();
 }
 
 static u16 window(u16 cam, u16 margin, u16 max) {

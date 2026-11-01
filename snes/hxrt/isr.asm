@@ -66,6 +66,8 @@ hx_oam_bank       dsb 1                  ;   actor engine's window ($32:6000)
 hx_ae_latch       dsb 1                  ; 1 = write LATCH OAM before the DMA
 hx_vq_go          dsb 1                  ; bit 0 run the queue, bit 1 write the scroll too
 hx_vq_opts        dsb 1                  ; what hx_vq_arm will add to bit 0
+hx_box_en         dsb 1                  ; $420C for the dialogue box: 0, or its channels
+hx_box_a1         dsw 5                  ; its 5 HDMA tables: bit 2 of hx_vq_go swaps them in
 hx_vq_ready       dsb 1                  ; 1 = the chains are in RAM
 hx_vq_o           dsw 3                  ; first used slot of each chain, from hx_vq_code
 hx_vq_e_large     dsb 3                  ; where each chain is entered: read with jml [...],
@@ -209,7 +211,7 @@ hx_isr_vq_run:
 hx_isr_vq_end:
         lda.l hx_vq_go
         and #$02
-        beq hx_isr_vq_line
+        beq hx_isr_vq_box
         ldx #0
 -       lda.l hx_vq_sc_l,x
         sta.l $00210D,x
@@ -218,6 +220,26 @@ hx_isr_vq_end:
         inx
         cpx #6
         bne -
+hx_isr_vq_box:
+        lda.l hx_vq_go                   ; the box's tables, all together
+        and #$04
+        beq hx_isr_vq_line
+        rep #$20
+.accu 16
+        lda.l hx_box_a1
+        sta.l $004322
+        lda.l hx_box_a1+2
+        sta.l $004332
+        lda.l hx_box_a1+4
+        sta.l $004342
+        lda.l hx_box_a1+6
+        sta.l $004352
+        lda.l hx_box_a1+8
+        sta.l $004362
+        sep #$20
+.accu 8
+        lda.l hx_box_en
+        sta.l $00420C
 hx_isr_vq_line:
         lda.l $002137                    ; latch the counters ($4201 = $FF)
         lda.l $00213F                    ; and start $213D at its low byte
@@ -423,6 +445,7 @@ hx_isr_install:
         sta.l hx_ae_latch
         sta.l hx_vq_go
         sta.l hx_vq_ready
+        sta.l hx_box_en
         sta.l hx_fmvbg_on                ; no FMV under a game yet (fmv.asm): a
         sta.l hx_fmvbg_on+1              ; stray $5555 refused every hx_fmv_start
         lda #:hx_oam

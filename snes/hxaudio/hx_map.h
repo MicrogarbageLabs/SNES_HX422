@@ -99,6 +99,19 @@ typedef struct {
 void hx_map_route(u16 n, const hx_route *r);    /* body n follows r, from its start */
 u16  hx_map_route_step(u16 n);                  /* a frame of it: 0 if it waited, or the step's tag + 1 */
 
+/* The dialogue box, in a zone: 8 rows of BG3 from a small map, over everything,
+ * with a border, the opaque font and a colour gradient behind it. It sits on any
+ * line and slides, with hx_box_show each frame, between hx_map_frame and
+ * hx_map_end. HDMA does it on channels 2-6, so those are the box's while it
+ * shows. Colours are BGR555, and it uses BG3's palette 3. */
+void hx_box_init(u16 top, u16 bottom, u16 text, u16 shadow);    /* forced blank, after hx_map_load */
+void hx_box_clear(void);                        /* the empty box */
+void hx_box_print(u16 x, u16 row, const char *s);     /* x 0-29, row 0-5 */
+void hx_box_show(u16 y, u16 lines);             /* its top line, and how many of its 64 show: 0 hides it */
+void hx_box_font(void);                         /* inside hx_box_init */
+void hx_box_setup(void);
+void hx_box_line(u16 line, u16 colour);
+
 u16  hx_map_cell(u16 layer, u16 x, u16 y);      /* a cell, 0 past the edge */
 u16  hx_map_attr(u16 x, u16 y);                 /* both layers' tile attributes, or'd */
 u16  hx_map_size(u16 which);                    /* 0 width, 1 height, in cells */

@@ -14,7 +14,8 @@
  *
  *  The d-pad walks, and the pond at the middle of the map is water he wades
  *  through, 8 lines deep near the edge and 16 further in: the tiles he's on
- *  say which, and his sprites change to suit. B held runs through everything.
+ *  say which, and his sprites change to suit. X slides a dialogue box up and
+ *  down. B held runs through everything.
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -37,6 +38,7 @@
 #define OBSEL_VAL  0x03                 /* 8x8 and 16x16, at $6000: hx_map_load's */
 #define OBJ_CHR    0x6400               /* resident sprites, past the streamed rows */
 #define OBJ_TILE   64
+#define BOX_REST   156                  /* its top line, open */
 #define FRM_BYTES  40
 #define FRM_BLOCKS 2
 
@@ -68,7 +70,7 @@ static const hx_route npc_route[] = {
 };
 u16 held, nw, cx, cy, c;
 u32 frames_at, pieces_at;
-u16 wade;
+u16 wade, box_open, box_y;
 
 static void walk(void) {
     s16 vx, vy;
@@ -134,6 +136,15 @@ static void character(u16 slot, u16 tile, u16 group) {
     }
     hx_act[slot].z = 8;
     hx_act[slot + 1].z = -8;
+}
+
+/* X slides the box up from the bottom of the screen, and back */
+static void dialogue(void) {
+    if (nw & HX_PAD_X) box_open ^= 1;
+    if (box_open && box_y > BOX_REST) box_y = (u16) (box_y - 4);
+    else if (!box_open && box_y < 224) box_y = (u16) (box_y + 4);
+    else return;
+    hx_box_show(box_y, (u16) (224 - box_y > 64 ? 64 : 224 - box_y));
 }
 
 /* The hero is a 16x16 and two 8x8s, from the three rows of his streamed frame.
@@ -271,6 +282,10 @@ int main(void) {
     if (!(HX_AE_STATUS & HX_AE_OAM_READY)) { REG_INIDISP = 0x0F; hx_fail("ENGINE NEVER READY", HX_AE_STATUS); }
     hx_ae_oam(1);
 
+    hx_box_init(0x7C00, 0x1000, 0x7FFF, 0x0421);    /* blue to dark, white text, grey shadow */
+    hx_box_print(1, 0, "THE WATER'S ONLY DEEP");
+    hx_box_print(1, 1, "IN THE MIDDLE.");
+    hx_box_print(1, 3, "X OPENS AND CLOSES THIS.");
     hx_map_goto(camx, camy, camx, camy);
     hx_map_frame(camx, camy, camx, camy);
     hx_map_char(0, (u32) HERO_BANK << 16);
@@ -278,6 +293,7 @@ int main(void) {
     hx_map_end();
     hx_wait_vblank();
     REG_INIDISP = 0x0F;
+    box_y = 224;
 
     for (;;) {
         hx_wait_vblank();               /* the list and the OAM went up together */
@@ -314,6 +330,7 @@ int main(void) {
                 hx_map_set(HX_MAP_LAYER2, cx, cy, c);
                 hx_map_shape(cx, cy, 0);    /* and nothing solid there now */
             }
+            dialogue();
             hx_map_end();
         }
         hx_frame_end();                 /* the engine draws for the next vblank */
