@@ -1,0 +1,8 @@
+# a town or dungeon: 64 + 192 + 64 tiles, and bg3.png
+layout zone
+footprint 12 12 2
+anim torch.png holds=8,12,6
+shape solid.png
+# the transition tiles: what he stands on says how far in he is
+attr 2 shallow.png
+attr 4 deep.png

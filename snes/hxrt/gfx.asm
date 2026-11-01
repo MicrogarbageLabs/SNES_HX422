@@ -103,7 +103,8 @@ hx_cgram:
 ;  DMA of length 0 would be 64 KB.
 ;
 ;    large    2 slots  256 bytes and up, so it sets the length's high byte
-;    column   4 slots  $2115 = $81, for a column of a tilemap
+;    column   6 slots  $2115 = $81, for a column of a tilemap: three layers,
+;                      each up to two where it wraps
 ;    small   24 slots  everything else
 ;
 ;  They run in that order, and within a chain the last one added goes first.
@@ -125,7 +126,7 @@ hx_vq_tmpl:
 .ENDR
         .db $DC                          ; jml [hx_vq_e_col]
         .dw hx_vq_e_col
-.REPT 4
+.REPT 6
         .db $A2, $81, 0, $8E, $15, $21   ; ldx #$81 : stx $2115
         VQ_HEAD
         VQ_TAIL
@@ -317,6 +318,13 @@ hx_vq_scroll:
         sta.l hx_vq_sc_l+3
         lda 12,s
         sta.l hx_vq_sc_h+3
+        lda #0                           ; BG3 stays still: 0, and -1 for the top line
+        sta.l hx_vq_sc_l+4
+        sta.l hx_vq_sc_h+4
+        lda #$FF
+        sta.l hx_vq_sc_l+5
+        lda #$03
+        sta.l hx_vq_sc_h+5
         lda #$02
         sta.l hx_vq_opts
         plp

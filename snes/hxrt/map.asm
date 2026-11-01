@@ -32,7 +32,6 @@
 .DEFINE HM_VMAP1   $0400                 ; BG1's tilemap, VRAM words
 .DEFINE HM_VMAP2   $0800                 ; BG2's
 .DEFINE HM_VCHR    $2000                 ; the tiles
-.DEFINE HM_VBLOCK  $5A00                 ; tile 232, the animated block
 .DEFINE HM_VOBJ    $6000                 ; sprites
 
 .ENUM 0
@@ -46,6 +45,9 @@ hm_fbank    dw                           ; where the file is
 ; a layer: on, window left, top, tilemap, bank of the rows, of the columns
 hm_ly1      dsb 12
 hm_ly2      dsb 12
+hm_ly3      dsb 12                       ; BG3, in a zone with a bg3.png
+hm_vblock   dw                           ; VRAM word of the animated block
+hm_aofs     dw                           ; BG1's tile number to its attribute: 64 in a zone
 hm_col      dw                           ; this layer's new column, + 1
 hm_row      dw                           ; and row
 hm_strips   dw                           ; nonzero: strips in this frame's list
@@ -122,7 +124,7 @@ hr_left     dsb 32
 .BASE $00
 .RAMSECTION ".hx_map_vars" BANK 0 SLOT 1 ALIGN 256
 hx_map_dp         dsb 768                ; three pages: the map's, movement's, routes'
-hx_map_attrs      dsb 256                ; by tile: animated tiles from 232
+hx_map_attrs      dsb 320                ; by slot: animated tiles from 232
 .ENDS
 
 .BASE $C0
@@ -405,11 +407,17 @@ hx_map_frame:
 
         HM_LAYER hm_ly1, 8, 10
         HM_LAYER hm_ly2, 12, 14
+        HM_LAYER hm_ly3, 12, 14          ; BG3 lies on the ground: BG2's camera
 
         HM_SCROLL 0, 8, 0
         HM_SCROLL 1, 10, 1
         HM_SCROLL 2, 12, 0
         HM_SCROLL 3, 14, 1
+        lda.b hm_ly3+HM_ON
+        beq +
+        HM_SCROLL 4, 12, 0
+        HM_SCROLL 5, 14, 1
++
 
         ; ---- the animated block ----
         lda.b hm_left
@@ -451,7 +459,7 @@ hx_map_block:
         xba
         and #$00FF
         sta.w hx_vq_code+11,x
-        lda #HM_VBLOCK
+        lda.b hm_vblock
         sta.w hx_vq_code+16,x
         ; the next entry, wrapping
         lda.b hm_tdone
@@ -669,7 +677,30 @@ hx_map_setup:
         clc
         adc.b hm_fbank
         sta.b hm_ly2+HM_CB
-        lda #HM_VMAP1
+        ldy #80+2                        ; BG3, by rows and columns
+        lda [hm_tp],y
+        sta.b hm_tmp
+        clc
+        adc.b hm_fbank
+        sta.b hm_ly3+HM_RB
+        lda.b hm_tmp
+        sta.b hm_ly3+HM_ON
+        ldy #84+2
+        lda [hm_tp],y
+        clc
+        adc.b hm_fbank
+        sta.b hm_ly3+HM_CB
+        stz.b hm_ly3+HM_VM               ; its tilemap is at $0000
+        ldy #90
+        lda [hm_tp],y
+        sta.b hm_vblock
+        stz.b hm_aofs
+        ldy #88
+        lda [hm_tp],y
+        beq +
+        lda #64
+        sta.b hm_aofs
++       lda #HM_VMAP1
         sta.b hm_ly1+HM_VM
         lda #HM_VMAP2
         sta.b hm_ly2+HM_VM
@@ -739,7 +770,7 @@ hx_map_setup:
         iny
         iny
         inx
-        cpx #256
+        cpx #320
         bne -
         rep #$20
 .accu 16
@@ -803,10 +834,14 @@ hx_map_seed:
         rep #$30
         lda #hx_map_dp
         tcd
-        lda 7,s
-        beq +
-        lda #12
-+       tax                              ; X: the layer, from hm_ly1
+        lda 7,s                          ; X: the layer, by 12, from hm_ly1
+        asl a
+        asl a
+        sta.b hm_tmp
+        asl a
+        clc
+        adc.b hm_tmp
+        tax
         lda 9,s
         sta.b hm_ly1+HM_L,x
         lda 11,s
@@ -1693,6 +1728,35 @@ hx_map_y:
         rtl
 
 ;    after php: 5,s n   7,s slot
+hx_map_place3:                           ; three pieces: a 16x16 and two 8x8s
+        php
+        rep #$30
+        lda 7,s
+        asl a
+        asl a
+        asl a
+        asl a
+        tay
+        lda 5,s
+        asl a
+        tax
+        lda.l hx_map_dp+256+hb_bx,x
+        HM_WHOLE
+        phx
+        tyx
+        sta.l $003400,x
+        sta.l $003410,x
+        sta.l $003420,x
+        plx
+        lda.l hx_map_dp+256+hb_by,x
+        HM_WHOLE
+        tyx
+        sta.l $003402,x
+        sta.l $003412,x
+        sta.l $003422,x
+        plp
+        rtl
+
 hx_map_place:
         php
         rep #$30
@@ -1774,6 +1838,7 @@ hx_map_cell_out:
 ; ---- the attribute of the cell in A, or'd into hm_tmp ----
 .MACRO HM_ATTR_OR
         pha
+        ldy #\1
         and #$03E0
         lsr a
         lsr a
@@ -1782,10 +1847,13 @@ hx_map_cell_out:
         and #$000E
         lsr a
         ora.b hm_tmp2
-        tay
+        cpy #0
+        beq +
+        clc
+        adc.b hm_aofs
++       tax
         sep #$20
 .accu 8
-        tyx
         lda.l hx_map_attrs,x
         ora.b hm_tmp
         sta.b hm_tmp
@@ -1819,14 +1887,14 @@ hx_map_attr_in:
         HM_CELL_ADDR 7, 9
         lda [hm_cp]
         beq +
-        HM_ATTR_OR
+        HM_ATTR_OR 1
 +       ldx #12
         lda.b hm_ly2+HM_ON
         beq hx_map_attr_out
         HM_CELL_ADDR 7, 9
         lda [hm_cp]
         beq hx_map_attr_out
-        HM_ATTR_OR
+        HM_ATTR_OR 0
 hx_map_attr_out:
         lda.b hm_tmp
         and #$00FF

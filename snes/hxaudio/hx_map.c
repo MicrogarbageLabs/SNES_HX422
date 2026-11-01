@@ -15,15 +15,19 @@
 #define REG_BG2SC     REG(0x002108)
 #define REG_BG12NBA   REG(0x00210B)
 #define REG_BG34NBA   REG(0x00210C)
+#define REG_BG3SC     REG(0x002109)
 #define REG_VMAIN     REG(0x002115)
 #define REG_VMADDL    REG(0x002116)
 #define REG_VMADDH    REG(0x002117)
 #define REG_VMDATAL   REG(0x002118)
 #define REG_VMDATAH   REG(0x002119)
 #define REG_TM        REG(0x00212C)
+#define REG_TS        REG(0x00212D)
+#define REG_CGWSEL    REG(0x002130)
+#define REG_CGADSUB   REG(0x002131)
 
 #define V_CHR    0x2000
-#define V_BLOCK  0x5A00
+#define V_ZONE   0x1000
 #define V_OBJ    0x6000
 
 static u32 far_addr(u16 bank, u32 off) {
@@ -51,11 +55,11 @@ static u16 bodies_bank;                 /* a new area starts with clear regions 
 u16 hx_map_load(const char *path, u16 bank) {
     u32 psram;
     const u8 *h;
-    u16 st, i;
+    u16 st, i, zone;
 
     psram = (u16) (bank - 0xC0);
     psram <<= 16;
-    st = hx_asset_load(path, psram, 72UL);
+    st = hx_asset_load(path, psram, 96UL);
     if (st) return st;
     h = hx_psram_ptr(psram);
     st = hx_asset_load(path, psram, rd32(h, 48));
@@ -64,17 +68,29 @@ u16 hx_map_load(const char *path, u16 bank) {
     hx_vq_begin();                  /* puts the chains in RAM: hx_map_frame doesn't look */
     if (bodies_bank) hx_map_body_tables(bodies_bank);
 
-    hx_vram(V_CHR, far_addr(bank, rd32(h, 24)), (u16) rd32(h, 28));
+    zone = rd16(h, 88);
+    hx_vram(zone ? V_ZONE : V_CHR, far_addr(bank, rd32(h, 24)), (u16) rd32(h, 28));
     hx_cgram(0, far_addr(bank, rd32(h, 16)), 256);
-    if (rd16(h, 12)) hx_vram(V_BLOCK, far_addr(bank, rd32(h, 32)), rd16(h, 36));
+    if (rd16(h, 12)) hx_vram(rd16(h, 90), far_addr(bank, rd32(h, 32)), rd16(h, 36));
 
-    REG_BGMODE = 0x39;              /* mode 1, BG3 in front, BG1 and BG2 16x16 */
     REG_BG1SC = 0x04;               /* $0400, 32x32 */
     REG_BG2SC = 0x08;               /* $0800 */
-    REG_BG12NBA = 0x22;             /* both $2000 */
-    REG_BG34NBA = 0x01;             /* the text's font, at $1000 */
     REG_OBSEL = 0x03;               /* 8x8 and 16x16, at $6000 */
-    REG_TM = 0x13;                  /* BG1, BG2, sprites: HX_MAP_TEXT_ON adds the text */
+    if (zone) {
+        REG_BGMODE = 0x79;          /* mode 1, BG3 in front, all three 16x16 */
+        REG_BG12NBA = 0x12;         /* BG1 $2000, BG2 $1000: 192 tiles shared */
+        REG_BG3SC = 0x00;           /* its tilemap at $0000, with its tiles from $0000 too */
+        REG_BG34NBA = 0x00;
+        REG_TM = 0x13;              /* BG1, BG2, sprites */
+        REG_TS = 0x04;              /* BG3 alone on the sub-screen, to tint what's on the main */
+        REG_CGWSEL = 0x02;          /* colour math with the sub-screen */
+        REG_CGADSUB = 0x52;         /* half add, on BG2 and sprites: only palettes 4-7 of those */
+    } else {
+        REG_BGMODE = 0x39;          /* mode 1, BG3 in front, BG1 and BG2 16x16 */
+        REG_BG12NBA = 0x22;         /* both $2000 */
+        REG_BG34NBA = 0x01;         /* the text's font, at $1000 */
+        REG_TM = 0x13;              /* BG1, BG2, sprites: HX_MAP_TEXT_ON adds the text */
+    }
 
     /* characters only stream three rows of their four */
     REG_VMAIN = 0x80;
@@ -113,4 +129,5 @@ void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2) {
     mh = (u16) (hx_map_size(1) - 32);
     hx_map_seed(0, window(x1, 8, mw), window(y1, 7, mh));
     hx_map_seed(1, window(x2, 8, mw), window(y2, 7, mh));
+    hx_map_seed(2, window(x2, 8, mw), window(y2, 7, mh));
 }

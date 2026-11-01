@@ -319,7 +319,7 @@ void hx_cgram(u16 index, u32 src, u16 len);       /* to the palette at colour in
  *  keep it inside vblank: hx_vq_end_line is the scanline it finished on, and
  *  225-261 is vblank. Not under an FMV.
  *
- *  Up to 2 DMAs of 256 bytes or more go first, then 4 columns, then 24
+ *  Up to 2 DMAs of 256 bytes or more go first, then 6 columns, then 24
  *  others, and the order inside each group isn't the order they were added.
  *
  *    if (!hx_vq_begin()) {
@@ -329,7 +329,7 @@ void hx_cgram(u16 index, u32 src, u16 len);       /* to the palette at colour in
  *    }
  *    hx_wait_vblank();
  */
-#define HX_VQ_MAX    30
+#define HX_VQ_MAX    32
 #define HX_VQ_WORDS  0x80    /* vmain: step a word */
 #define HX_VQ_COLUMN 0x81    /* vmain: step 32 words, for a tilemap column; under 256 bytes */
 u16  hx_vq_begin(void);                              /* 0, or 1: the last list is still waiting */

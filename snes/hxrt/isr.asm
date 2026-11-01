@@ -72,8 +72,8 @@ hx_vq_e_large     dsb 3                  ; where each chain is entered: read wit
 hx_vq_e_col       dsb 3                  ;   so these stay in bank 0
 hx_vq_e_small     dsb 3
 hx_vq_line        dsw 1                  ; the scanline when the last queue finished
-hx_vq_sc_l        dsb 4                  ; BG1H, BG1V, BG2H, BG2V: low bytes
-hx_vq_sc_h        dsb 4                  ;   and high: $210D-$2110 take them in turn
+hx_vq_sc_l        dsb 6                  ; BG1H, BG1V, BG2H, BG2V, BG3H, BG3V: low bytes
+hx_vq_sc_h        dsb 6                  ;   and high: $210D-$2112 take them in turn
 hx_nmi_dp         dsb 64                 ; the callback's direct page (crt0's register page, all 64 bytes: tcc__r*, tcc__a*, tcc__l*)
 .ENDS
 
@@ -216,7 +216,7 @@ hx_isr_vq_end:
         lda.l hx_vq_sc_h,x
         sta.l $00210D,x
         inx
-        cpx #4
+        cpx #6
         bne -
 hx_isr_vq_line:
         lda.l $002137                    ; latch the counters ($4201 = $FF)

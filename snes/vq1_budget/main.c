@@ -8,7 +8,8 @@
  *    the row's list      K = KB of animated block, S = strips, C = 16x24
  *                        characters at 3 DMAs each, T = lone 16x16 tiles.
  *                        8S is 4S as map.asm can send it: each strip split
- *                        in two where it wraps the tilemap
+ *                        in two where it wraps the tilemap. 12S is that on
+ *                        three layers
  *    END                 the latest scanline it finished on; 262+ is past
  *                        the end of vblank
  *    LEFT                lines of vblank to spare, about 164 B each
@@ -59,10 +60,11 @@ static const testcase cases[] = {
     { "12T       ",    0, 0, 0, 12 },
     { "3K 4S 6C  ", 3072, 4, 6,  0 },
     { "3K 8S 6C  ", 3072, 8, 6,  0 },
+    { "3K 12S 6C ", 3072, 12, 6, 0 },
     { "4K 4S 3C  ", 4096, 4, 3,  0 },
     { "5K 4S     ", 5120, 4, 0,  0 }
 };
-#define CASES 14
+#define CASES 15
 
 u8 src_a[SRC_SIZE], src_b[SRC_SIZE];
 
@@ -190,7 +192,7 @@ int main(void)
         print3(18, y, worst < 262 ? (u16) (262 - worst) : 0);
         hx_text_print(23, y, bad ? "LOST" : "OK");
     }
-    hx_text_print(1, 20, "DONE");
+    hx_text_print(1, 21, "DONE");
     hx_wait_vblank();
     REG_INIDISP = 0x0F;
     for (;;) hx_wait_vblank();

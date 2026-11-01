@@ -16,6 +16,7 @@
     shape tree.png mask=tree_mask.png    # or on another sheet's
     footprint 12 8                       # the oval around a body's feet: this is the default
     footprint 12 12 4                    # taller, and lifted 4 pixels above the feet
+    layout zone                          # for a town or dungeon: more tiles, and bg3.png
 
   hx-build makes a .hxm from each folder in gfx\maps.
 

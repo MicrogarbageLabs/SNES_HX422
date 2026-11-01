@@ -61,6 +61,7 @@ unzips it into a clean environment and builds from it to check it stands on its 
 | `sprites` | Pictures from PNG files: a scrolling background and two sprites. Start here for anything with graphics. |
 | `actors` | Forty sprites sorted, drawn and pixel-collided by the FPGA. Start here for a crowd. |
 | `saves` | A save game: the card unlocked just long enough to write it. |
+| `zone` | A town or dungeon: more tiles in the zone layout, and water on BG3 to wade through. Everything else as `maps`. |
 | `maps` | An overhead town: two scrolling layers, animated tiles, and a streamed 16x24 hero walking with collision. Start here for an RPG. |
 | `fmv` | Plays a video from the card, with the screen set up again afterwards. |
 | `game` | A game's shape: boot, title, play, pause and the frame loop, with sound handles, a sound steered every frame with the player (`HX_STEER`), one-shots panned to where the player is, and optional looping music. |

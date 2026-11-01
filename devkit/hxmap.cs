@@ -262,6 +262,12 @@ public class HxChars {
             p[i * 2 + 1] = (byte) (v >> 8);
         }
         File.WriteAllBytes(outPal, p);
+        // the actor engine's frames for a character's pieces, no masks: a 16x16
+        // on its feet, then two 8x8s side by side
+        File.WriteAllBytes(Path.ChangeExtension(outChr, ".frm"), new byte[] {
+            16, 16, 0, 0xF8, 0xF0, 0xF8, 0xF0, 0,
+            8, 8, 0, 0xF8, 0xF8, 0xF8, 0xF8, 0,
+            8, 8, 0, 0, 0xF8, 0, 0xF8, 0 });
         return m.Name + ": " + frames + " frames, " + o.Length + " bytes";
     }
 }
@@ -302,6 +308,8 @@ public class HxBodies {
 
 public class HxMap {
     public const int MaxTiles = 232;
+    public const int MaxZoneTiles = 295;   // 63 + 167 + 64, and the empty tile
+    const int AnimId = 2000;               // a tile's number here, before it's placed
     public const int MaxAnim = 24;
     public const int FirstAnim = 232;
     public const int BlockRowBytes = 1024;
@@ -315,8 +323,12 @@ public class HxMap {
     Dictionary<string, HxUse> known = new Dictionary<string, HxUse>();
     List<HxAnim> anims = new List<HxAnim>();
     List<HxTile[]> animSlots = new List<HxTile[]>();
-    int[] attr = new int[256];
-    bool[][] maskOf = new bool[256][];
+    bool zone;                             // the 64 + 192 + 64 layout, not one shared 256
+    int[] attr = new int[AnimId + 32];
+    bool[][] maskOf = new bool[AnimId + 32][];
+    int[] gOf = new int[AnimId + 32];      // where each tile goes: see Place
+    List<HxTile> tiles3 = new List<HxTile>();
+    Dictionary<string, HxUse> known3 = new Dictionary<string, HxUse>();
     int footW = 12, footH = 8, footUp = 0;
     List<byte[]> pagesH = new List<byte[]>(), pagesV = new List<byte[]>();
     byte[] collide;
@@ -409,7 +421,7 @@ public class HxMap {
                 }
                 if (animSlots.Count == MaxAnim)
                     throw new HxMapException("more than " + MaxAnim + " animated tiles: " + a.Name + " is past the limit");
-                Remember(slot[0], FirstAnim + animSlots.Count);
+                Remember(slot[0], AnimId + animSlots.Count);
                 animSlots.Add(slot);
             }
     }
@@ -426,14 +438,14 @@ public class HxMap {
                 string k = t.Key;
                 HxUse u;
                 if (!known.TryGetValue(k, out u)) {
-                    if (tiles.Count == MaxTiles)
-                        throw new HxMapException(m.Name + ": more than " + MaxTiles + " different tiles, at cell (" + x + "," + y + "): the area needs fewer, or splitting");
+                    int most = zone ? MaxZoneTiles : MaxTiles;
+                    if (tiles.Count == most)
+                        throw new HxMapException(m.Name + ": more than " + most + " different tiles, at cell (" + x + "," + y + "): the area needs fewer, or splitting");
                     u = new HxUse(tiles.Count, false, false);
                     tiles.Add(t);
                     Remember(t, u.Tile);
                 } else if (u.H || u.V) flipsSaved++;
-                int ch = ((u.Tile & 7) << 1) | ((u.Tile >> 3) << 5);
-                cells[y * w + x] = ch | (t.Pal << 10) | (priority << 13) | (u.H ? 0x4000 : 0) | (u.V ? 0x8000 : 0);
+                cells[y * w + x] = Pack(u.Tile, t.Pal, priority, u.H, u.V);
             }
         return cells;
     }
@@ -503,9 +515,109 @@ public class HxMap {
         Log.Add("shapes: " + hit + " tiles from " + m.Name + (miss > 0 ? ", " + miss + " in it aren't on the map" : ""));
     }
 
-    static int TileOf(int cell) {
-        int ch = cell & 1023;
-        return ((ch >> 1) & 7) | ((ch >> 5) << 3);
+    // A cell before the tiles have places: tile, palette, priority, flips
+    static int Pack(int tile, int pal, int pri, bool h, bool v) {
+        return tile | (pal << 12) | (pri << 15) | (h ? 1 << 16 : 0) | (v ? 1 << 17 : 0);
+    }
+    static int TileOf(int packed) { return packed & 4095; }
+    static bool FlipH(int packed) { return (packed & (1 << 16)) != 0; }
+    static bool FlipV(int packed) { return (packed & (1 << 17)) != 0; }
+
+    // Slot g: the tile's place in the tile memory, in 16x16 tiles. In the world
+    // layout it's the tile number for both layers. In a zone, BG2's window starts
+    // at slot 0 and BG1's at slot 64, so: 0-63 BG2 only, 64-255 shared, 256-319
+    // BG1 only. Slot 0 is BG2's empty tile, slot 64 BG1's, and animated tiles are
+    // slots 232-255 either way, where both layers can use them.
+    void Place(int[] c1, int[] c2, int bg3Rows) {
+        for (int s = 0; s < 32; s++) gOf[AnimId + s] = 232 + s;
+        if (!zone) { for (int t = 0; t < tiles.Count; t++) gOf[t] = t; return; }
+        bool[] in1 = new bool[tiles.Count], in2 = new bool[tiles.Count];
+        if (c1 != null) foreach (int v in c1) if (v != 0 && TileOf(v) < tiles.Count) in1[TileOf(v)] = true;
+        if (c2 != null) foreach (int v in c2) if (v != 0 && TileOf(v) < tiles.Count) in2[TileOf(v)] = true;
+        Queue<int> own2 = new Queue<int>(), own1 = new Queue<int>(), shared = new Queue<int>();
+        for (int g = 1; g < 64; g++) if ((g >> 3) < 1 || (g >> 3) > bg3Rows) own2.Enqueue(g);
+        for (int g = 65; g < 232; g++) shared.Enqueue(g);
+        for (int g = 256; g < 320; g++) own1.Enqueue(g);
+        int nOwn1 = 0, nOwn2 = 0, nShared = 0;
+        for (int t = 1; t < tiles.Count; t++) {
+            Queue<int> q = in1[t] && in2[t] ? shared : in1[t] ? own1 : own2;
+            if (q != shared && q.Count == 0) q = shared;
+            if (q.Count == 0) throw new HxMapException("the zone's tiles don't fit: " + (tiles.Count - 1) + " different tiles, and too many of them on both layers");
+            gOf[t] = q.Dequeue();
+            if (q == own1) nOwn1++; else if (q == own2) nOwn2++; else nShared++;
+        }
+        Log.Add(nShared + " of 167 shared tiles, " + nOwn1 + " of 64 BG1, " + nOwn2 + " of " + (63 - bg3Rows * 8) + " BG2");
+    }
+
+    // what the PPU reads: this layer's number for the tile. BG1's window is 64 on
+    int Hw(int packed, bool bg1) {
+        if (packed == 0) return 0;
+        int g = gOf[TileOf(packed)], n = zone && bg1 ? g - 64 : g;
+        int ch = ((n & 7) << 1) | ((n >> 3) << 5);
+        return ch | (((packed >> 12) & 7) << 10) | (((packed >> 15) & 1) << 13) | (FlipH(packed) ? 0x4000 : 0) | (FlipV(packed) ? 0x8000 : 0);
+    }
+
+    // bg3.png: 16x16 tiles of 4 colours, colours 0-15 in palettes of 4, a third
+    // scrolling layer. Its tiles take rows from the head of BG2's own, past row
+    // 0, where BG2's empty tile is: 16 tiles a row. The first is empty.
+    public const int Bg3Char = 576;        // VRAM word $1200, in 2-bpp characters
+    int[] MakeBg3(HxImage m, int width, int height) {
+        if (m.W != width * 16 || m.H != height * 16) throw new HxMapException(m.Name + " isn't the size of the other layers");
+        tiles3.Add(new HxTile());
+        tiles3[0].Pal = -1;
+        int[] cells = new int[width * height];
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++) {
+                HxTile t = new HxTile();
+                t.Pal = -1;
+                for (int v = 0; v < 16; v++)
+                    for (int u = 0; u < 16; u++) {
+                        int i = m.Px[(y * 16 + v) * m.W + x * 16 + u];
+                        if (i >= 16) throw new HxMapException(m.Name + ": colour " + i + ": BG3 has 16, 4 palettes of 4");
+                        t.Nib[v * 16 + u] = (byte) (i & 3);
+                        if ((i & 3) == 0) continue;
+                        if (t.Pal >= 0 && t.Pal != i >> 2) throw new HxMapException(m.Name + ": the 16x16 at cell (" + x + "," + y + ") uses two palettes");
+                        t.Pal = i >> 2;
+                        if (pal[i] == null) pal[i] = m.Pal[i];
+                    }
+                bool h = false, w = false;
+                int tile = 0, pl = 0;
+                if (!t.Empty) {
+                    pl = t.Pal;
+                    HxUse u;
+                    if (!known3.TryGetValue(t.Key, out u)) {
+                        if (tiles3.Count == 56 * 2) throw new HxMapException(m.Name + ": too many different tiles for BG2 to give up");
+                        u = new HxUse(tiles3.Count, false, false);
+                        tiles3.Add(t);
+                        string k;
+                        k = t.Key; if (!known3.ContainsKey(k)) known3[k] = u;
+                        k = t.Flip(true, false).Key; if (!known3.ContainsKey(k)) known3[k] = new HxUse(u.Tile, true, false);
+                        k = t.Flip(false, true).Key; if (!known3.ContainsKey(k)) known3[k] = new HxUse(u.Tile, false, true);
+                        k = t.Flip(true, true).Key; if (!known3.ContainsKey(k)) known3[k] = new HxUse(u.Tile, true, true);
+                    }
+                    tile = u.Tile; h = u.H; w = u.V;
+                }
+                int ch = Bg3Char + (((tile & 7) << 1) | ((tile >> 3) << 5));
+                cells[y * width + x] = ch | (pl << 10) | (1 << 13) | (h ? 0x4000 : 0) | (w ? 0x8000 : 0);
+            }
+        return cells;
+    }
+
+    // a 2-bpp 16x16 tile: four 16-byte characters, the lower two 256 bytes on
+    static void Write2(HxTile t, byte[] o, int off) {
+        for (int q = 0; q < 4; q++) {
+            int c = off + (q & 1) * 16 + (q >> 1) * 256;
+            for (int y = 0; y < 8; y++) {
+                int p0 = 0, p1 = 0;
+                for (int x = 0; x < 8; x++) {
+                    int v = t.Nib[(y + (q >> 1) * 8) * 16 + x + (q & 1) * 8];
+                    p0 |= (v & 1) << (7 - x);
+                    p1 |= ((v >> 1) & 1) << (7 - x);
+                }
+                o[c + y * 2] = (byte) p0;
+                o[c + y * 2 + 1] = (byte) p1;
+            }
+        }
     }
 
     // every cell's solid pixels, from both layers, then a type for each
@@ -521,7 +633,7 @@ public class HxMap {
                 if (layer == null || layer[i] == 0) continue;
                 bool[] t = maskOf[TileOf(layer[i])];
                 if (t == null) continue;
-                bool[] f = HxShape.Flip(t, (layer[i] & 0x4000) != 0, (layer[i] & 0x8000) != 0);
+                bool[] f = HxShape.Flip(t, FlipH(layer[i]), FlipV(layer[i]));
                 if (m == null) m = f;
                 else { bool[] o2 = new bool[256]; for (int k = 0; k < 256; k++) o2[k] = m[k] | f[k]; m = o2; }
             }
@@ -641,6 +753,11 @@ public class HxMap {
                 if (c >= 0) l = l.Substring(0, c);
                 string[] w = l.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
                 if (w.Length == 0) continue;
+                if (w[0] == "layout") {
+                    if (w.Length != 2 || (w[1] != "zone" && w[1] != "world")) throw new HxMapException("map.txt line " + n + ": layout zone, or layout world");
+                    zone = w[1] == "zone";
+                    continue;
+                }
                 if (w[0] == "footprint") {
                     if (w.Length < 3 || w.Length > 4 || !int.TryParse(w[1], out footW) || !int.TryParse(w[2], out footH) || footW < 1 || footH < 1 || footW > 16
                         || (w.Length == 4 && !int.TryParse(w[3], out footUp)) || footUp < 0 || footH + footUp > 16)
@@ -671,6 +788,14 @@ public class HxMap {
             if (lines[i][0] == "attr") ReadAttr(lines[i], numbers[i]);
             else if (lines[i][0] == "shape") ReadShape(lines[i], numbers[i]);
         BakeCollision(c1, c2, width, height);
+
+        int[] c3 = null;
+        if (File.Exists(Path.Combine(dir, "bg3.png"))) {
+            if (!zone) throw new HxMapException("bg3.png needs layout zone in map.txt");
+            c3 = MakeBg3(HxImage.Load(Path.Combine(dir, "bg3.png")), width, height);
+        }
+        int bg3Rows = (tiles3.Count + 15) / 16;
+        Place(c1, c2, bg3Rows);
 
         // The block: walk the common cycle, keep each different combination of
         // frames once, and a timeline of which one shows and for how long. Only
@@ -724,10 +849,11 @@ public class HxMap {
         if (blockFrames > 65535 || stepFrame.Count > 65535) throw new HxMapException("the animations need more than 65,535 block frames: shorten one");
 
         // the file
-        const int HEADER = 80;
-        int offPal = HEADER, offAttr = offPal + 256, offChr = offAttr + 1024;
-        int lastRow = (tiles.Count - 1) >> 3;
-        int chrLen = (lastRow + 1) * BlockRowBytes;
+        const int HEADER = 96;
+        int offPal = HEADER, offAttr = offPal + 256, offChr = offAttr + 1280;
+        int lastRow = 0;
+        for (int t = 0; t < tiles.Count; t++) lastRow = Math.Max(lastRow, gOf[t] >> 3);
+        int chrLen = zone ? 40 * BlockRowBytes : (lastRow + 1) * BlockRowBytes;
         long offBlock = offChr + chrLen;
         long pos = offBlock;
         long[] frameAt = new long[blockFrames];
@@ -745,13 +871,13 @@ public class HxMap {
         while (rowStride < width * 2) rowStride *= 2;
         while (colStride < height * 2) colStride *= 2;
         long rowBytes = height * (long) rowStride, colBytes = width * (long) colStride;
-        long[] offs = new long[4];
-        for (int i = 0; i < 4; i++) {
-            bool used = (i & 1) == 0 ? has1 : has2;
+        long[] offs = new long[6];             // rows 1, 2; columns 1, 2; rows 3, columns 3
+        for (int i = 0; i < 6; i++) {
+            bool used = i < 4 ? ((i & 1) == 0 ? has1 : has2) : c3 != null;
             if (!used) continue;
             pos = (pos + 0xFFFF) & ~0xFFFFL;
             offs[i] = pos;
-            pos += i < 2 ? rowBytes : colBytes;
+            pos += i == 0 || i == 1 || i == 4 ? rowBytes : colBytes;
         }
         // the collision map, a word a cell at 1,024 a row, then each table from a
         // bank: page n is cell type n, and page 0 is never read
@@ -793,22 +919,27 @@ public class HxMap {
         Put32(o, 68, offH);
         Put32(o, 72, offV);
         Put32(o, 76, offCollide);
+        Put32(o, 80, offs[4]);
+        Put32(o, 84, offs[5]);
+        Put16(o, 88, zone ? 1 : 0);
+        Put16(o, 90, zone ? 0x4A00 : 0x5A00);
 
         for (int i = 0; i < 128; i++) {
             if (pal[i] == null) continue;
             Color c = pal[i].Value;
             Put16(o, offPal + i * 2, (c.R >> 3) | ((c.G >> 3) << 5) | ((c.B >> 3) << 10));
         }
-        for (int i = 0; i < 256; i++) {
-            o[offAttr + i * 4] = (byte) attr[i];
-        }
+        for (int t = 0; t < tiles.Count; t++) o[offAttr + gOf[t] * 4] = (byte) attr[t];
+        for (int t = 0; t < 24; t++) o[offAttr + (232 + t) * 4] = (byte) attr[AnimId + t];
         Array.Copy(collide, 0, o, offCollide, collide.Length);
         for (int i = 0; i < pagesH.Count; i++) {
             Array.Copy(pagesH[i], 0, o, offH + i * 256L, 256);
             Array.Copy(pagesV[i], 0, o, offV + i * 256L, 256);
         }
         for (int t = 1; t < tiles.Count; t++)
-            tiles[t].Write(o, offChr + (t >> 3) * BlockRowBytes + (t & 7) * 64);
+            tiles[t].Write(o, offChr + (gOf[t] >> 3) * BlockRowBytes + (gOf[t] & 7) * 64);
+        for (int t = 1; t < tiles3.Count; t++)
+            Write2(tiles3[t], o, offChr + BlockRowBytes + ((t >> 3) * 512) + (t & 7) * 32);
 
         for (int f = 0; f < blockFrames; f++)
             for (int s = 0; s < animSlots.Count; s++)
@@ -818,19 +949,22 @@ public class HxMap {
             Put16(o, (int) offSteps + i * 6 + 4, stepHold[i]);
         }
 
-        for (int layer = 0; layer < 2; layer++) {
-            int[] cells = layer == 0 ? c1 : c2;
+        for (int layer = 0; layer < 3; layer++) {
+            int[] cells = layer == 0 ? c1 : layer == 1 ? c2 : c3;
             if (cells == null) continue;
+            long rowsAt = layer == 2 ? offs[4] : offs[layer], colsAt = layer == 2 ? offs[5] : offs[2 + layer];
             for (int y = 0; y < height; y++)
                 for (int x = 0; x < width; x++) {
-                    Put16(o, (int) (offs[layer] + y * (long) rowStride) + x * 2, cells[y * width + x]);
-                    Put16(o, (int) (offs[2 + layer] + x * (long) colStride) + y * 2, cells[y * width + x]);
+                    int v = layer == 2 ? cells[y * width + x] : Hw(cells[y * width + x], layer == 0);
+                    Put16(o, (int) (rowsAt + y * (long) rowStride) + x * 2, v);
+                    Put16(o, (int) (colsAt + x * (long) colStride) + y * 2, v);
                 }
         }
         File.WriteAllBytes(outFile, o);
 
         Log.Add(width + "x" + height + " cells, " + (has1 && has2 ? "two layers" : "one layer"));
-        Log.Add((tiles.Count - 1) + " of " + (MaxTiles - 1) + " static tiles, from " + (cellsSeen - cellsEmpty) + " filled cells; " + flipsSaved + " cells used a flip");
+        Log.Add((tiles.Count - 1) + " of " + ((zone ? MaxZoneTiles : MaxTiles) - 1) + " static tiles, from " + (cellsSeen - cellsEmpty) + " filled cells; " + flipsSaved + " cells used a flip");
+        if (c3 != null) Log.Add(tiles3.Count + " BG3 tiles, taking " + bg3Rows + " rows of BG2's own");
         if (animSlots.Count > 0)
             Log.Add(animSlots.Count + " of " + MaxAnim + " animated tiles: " + blockFrames + " block frames of " + blockLen + " B (" + (blockFrames * (long) blockLen / 1024) + " KB), " + stepFrame.Count + " changes in a " + total + "-vblank cycle");
         Log.Add((pagesH.Count - 1) + " kinds of cell to collide with");

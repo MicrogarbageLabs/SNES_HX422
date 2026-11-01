@@ -36,6 +36,11 @@
  *  priority, 2: bg1 then draws over it and bg2 under it. To walk behind
  *  something tall, make it an actor standing at its base.
  *
+ *  In a zone, a character that wades is three: a 16x16 and two 8x8s. Sprites on
+ *  palettes 4-7 are tinted by the water and 0-3 aren't, so which pieces use
+ *  which says how deep it is. The zone template shows it: the 16x16 and the
+ *  two 8x8s swap between tiles 0 + 32,33 and 16 + 0,1, for 8 or 16 lines.
+ *
  *  Text can go over the map on BG3: HX_MAP_TEXT_ON turns it on. It uses
  *  colours 1-3 of palette 0, so leave those free in the art, or set them
  *  after the load.
@@ -80,6 +85,7 @@ void hx_map_move(u16 n, s16 vx, s16 vy);        /* moves it, sliding around the 
 u16  hx_map_x(u16 n);                           /* where it is, in whole pixels */
 u16  hx_map_y(u16 n);
 void hx_map_place(u16 n, u16 slot);             /* writes it to actors slot and slot + 1: a character */
+void hx_map_place3(u16 n, u16 slot);            /* and to slot + 2: a character that wades */
 
 /* Routes: an NPC follows steps, and loops. It never slides: if something's in the
  * way it waits, keeping its place, and carries on when the way is clear, and

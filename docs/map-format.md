@@ -23,6 +23,21 @@ Either layer can be left out, and if both are there they must be the same size.
 - **Each 16×16 block uses one palette.** Colours 0, 16, 32 and so on are see-through in every palette.
 - **A map is 32 to 512 cells each way,** so its size in pixels is a multiple of 16.
 - **An area has 231 different tiles and 24 animated ones.** Tile 0 is the empty tile.
+- **`layout zone` in `map.txt`** is for towns and dungeons: 294 different tiles, sorted by the tool
+  into 64 for BG1 alone, 63 for BG2 alone and 167 for both, with the 24 animated tiles usable by
+  both. It also gives a third layer.
+
+## A zone's third layer
+
+`bg3.png` is a layer of 16x16 tiles in 4 colours, for water. It's on the sub-screen, so it tints
+`bg2.png` and leaves `bg1.png` alone, and only sprites on palettes 4-7 are tinted: that's how a
+character wades. It uses colours 0-15 as 4 palettes of 4, which are the same CGRAM as palette 0, so
+leave that palette free in `bg1.png` and `bg2.png`. Colours 0, 4, 8 and 12 are see-through. It
+scrolls with `bg2.png`, and it costs one row of BG2's own tiles, 8 tiles, for each 16 of its own.
+
+To wade, mark the tiles under the water with `attr`, and have the game read `hx_map_attr` at a
+character's feet. The `zone` template uses bit 2 for shallow, tinting 8 lines of him, and bit 4 for
+deep, tinting 16.
 
 ## map.txt
 
@@ -106,7 +121,7 @@ bank at that address, because a DMA can't.
 | 12 | 2 | block frames stored |
 | 14 | 2 | timeline entries |
 | 16 | 4 | offset of the palette: 256 bytes, BGR555, for CGRAM from colour 0 |
-| 20 | 4 | offset of the tile records: 256 of 4 bytes, by tile number (animated tiles from 232) |
+| 20 | 4 | offset of the tile records: 320 of 4 bytes, by slot (animated tiles from 232) |
 | 24 | 4 | offset of the tiles, for VRAM at the tileset's start |
 | 28 | 4 | length of the tiles |
 | 32 | 4 | offset of the first block frame |
@@ -123,13 +138,19 @@ bank at that address, because a DMA can't.
 | 68 | 4 | offset of the horizontal deflection table |
 | 72 | 4 | offset of the vertical deflection table |
 | 76 | 4 | offset of the collision map |
+| 80 | 4 | offset of `bg3`, by rows, or 0 |
+| 84 | 4 | offset of `bg3`, by columns |
+| 88 | 2 | 1 for `layout zone` |
+| 90 | 2 | VRAM word of the animated block |
+| 92 | 4 | unused |
 
 Each layer is there twice, by rows and by columns, so scrolling can DMA a strip straight from the file
 with nothing copied. A row's cells are `width` 16-bit cells at `y * row stride`, and a column's are
 `height` cells at `x * column stride`. Strides are powers of two and each section starts on a bank, so
 no row or column crosses a bank. A layer that isn't there has an offset of 0.
 
-**A tile record** is the attribute, and three spare bytes.
+**A tile record** is the attribute, and three spare bytes. A tile's slot is its tile number, but in
+a zone a BG1 tile's slot is its number plus 64.
 
 **The collision map** starts on a bank, a 16-bit word for each cell at 1,024 bytes a row, so a cell
 is at `y * 1024 + x * 2`. 0 means nothing solid, and anything else is a cell type.

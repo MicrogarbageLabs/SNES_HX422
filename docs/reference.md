@@ -229,6 +229,7 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `u16  hx_map_x(u16 n);` | where it is, in whole pixels |
 | `u16  hx_map_y(u16 n);` |  |
 | `void hx_map_place(u16 n, u16 slot);` | writes it to actors slot and slot + 1: a character |
+| `void hx_map_place3(u16 n, u16 slot);` | and to slot + 2: a character that wades |
 | `void hx_map_route(u16 n, const hx_route *r);` | body n follows r, from its start |
 | `u16  hx_map_route_step(u16 n);` | a frame of it: 0 if it waited, or the step's tag + 1 |
 | `u16  hx_map_cell(u16 layer, u16 x, u16 y);` | a cell, 0 past the edge |
