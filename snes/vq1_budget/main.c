@@ -10,7 +10,11 @@
  *                        8S is 4S as map.asm can send it: each strip split
  *                        in two where it wraps the tilemap. 12S is that on
  *                        three layers, and 13S adds a DMA the size of a
- *                        zone's liquid palettes: the true worst case
+ *                        zone's liquid palettes: the true worst case. 17T is
+ *                        as many lone tiles as map.asm sends in a vblank,
+ *                        two DMAs each, and 24T is past that, to see how far.
+ *                        E4 blanks 4 lines top and bottom, E2 two, and P sends
+ *                        the whole 512-byte palette as well
  *    END                 the latest scanline it finished on; 262+ is past
  *                        the end of vblank
  *    LEFT                lines of vblank to spare, about 164 B each
@@ -45,34 +49,40 @@
 
 typedef struct {
     const char *name;
-    u16 block, strips, chars, lone;
+    u16 block, strips, chars, lone, ext, pal;
 } testcase;
 
 static const testcase cases[] = {
-    { "EMPTY     ",    0, 0, 0,  0 },
-    { "1K        ", 1024, 0, 0,  0 },
-    { "3K        ", 3072, 0, 0,  0 },
-    { "4K        ", 4096, 0, 0,  0 },
-    { "5K        ", 5120, 0, 0,  0 },
-    { "5.5K      ", 5632, 0, 0,  0 },
-    { "6K        ", 6144, 0, 0,  0 },
-    { "4S        ",    0, 4, 0,  0 },
-    { "6C        ",    0, 0, 6,  0 },
-    { "12T       ",    0, 0, 0, 12 },
-    { "3K 4S 6C  ", 3072, 4, 6,  0 },
-    { "3K 8S 6C  ", 3072, 8, 6,  0 },
-    { "3K 12S 6C ", 3072, 12, 6, 0 },
-    { "3K 13S 6C ", 3072, 13, 6, 0 },
-    { "4K 4S 3C  ", 4096, 4, 3,  0 },
-    { "5K 4S     ", 5120, 4, 0,  0 }
+    { "EMPTY     ",    0, 0, 0,  0, 0, 0 },
+    { "3K        ", 3072, 0, 0,  0, 0, 0 },
+    { "5.5K      ", 5632, 0, 0,  0, 0, 0 },
+    { "6K        ", 6144, 0, 0,  0, 0, 0 },
+    { "4S        ",    0, 4, 0,  0, 0, 0 },
+    { "6C        ",    0, 0, 6,  0, 0, 0 },
+    { "12T       ",    0, 0, 0, 12, 0, 0 },
+    { "3K 13S 6C ", 3072, 13, 6, 0, 0, 0 },
+    { "17T 13S 6C",    0, 13, 6, 17, 0, 0 },
+    { "24T 13S 6C",    0, 13, 6, 24, 0, 0 },
+    { "E4 6K     ", 6144, 0, 0,  0, 4, 0 },
+    { "E4 7K     ", 7168, 0, 0,  0, 4, 0 },
+    { "E4 17T  P ",    0, 13, 6, 17, 4, 1 },
+    { "E4 21T  P ",    0, 13, 6, 21, 4, 1 },
+    { "E4 24T    ",    0, 13, 6, 24, 4, 0 },
+    { "E4 24T  P ",    0, 13, 6, 24, 4, 1 },
+    { "E2 17T  P ",    0, 13, 6, 17, 2, 1 },
+    { "E2 24T    ",    0, 13, 6, 24, 2, 0 }
 };
-#define CASES 16
+#define CASES 18
 
 u8 src_a[SRC_SIZE], src_b[SRC_SIZE];
 
 /* one row's list, kept to check it afterwards */
 u16 e_vram[HX_VQ_MAX], e_off[HX_VQ_MAX], e_len[HX_VQ_MAX], e_vmain[HX_VQ_MAX];
 u16 e_n, used;
+
+extern u8 hx_vq_opts;
+
+u16 full;
 
 static void entry(u16 vram, u16 len, u16 vmain)
 {
@@ -111,10 +121,11 @@ static void queue(u16 flip)
     if (flip) base += (u16) src_b;
     else base += (u16) src_a;
     while (hx_vq_begin()) hx_wait_vblank();
+    if (hx_pal_bytes > 24) hx_vq_opts |= 0x10;
     for (i = 0; i < e_n; i++) {
         a = base;
         a += e_off[i];
-        hx_vq_add(e_vram[i], a, e_len[i], e_vmain[i]);
+        if (hx_vq_add(e_vram[i], a, e_len[i], e_vmain[i])) full = 1;
     }
     hx_vq_scroll(0, 0x3FF, 0, 0x3FF);
     hx_vq_arm();
@@ -168,6 +179,8 @@ int main(void)
         src_a[i] = (u8) (i ^ (i >> 8));
         src_b[i] = (u8) ~src_a[i];
     }
+    hx_palette[0] = 0;
+    for (i = 1; i < 256; i++) hx_palette[i] = 0x7FFF;
     hx_text_screen_on();
     hx_wait_vblank();
     REG_INIDISP = 0x80;         /* direct text: only in forced blank */
@@ -178,8 +191,11 @@ int main(void)
         hx_wait_vblank();
         REG_INIDISP = 0x0F;
         make_list(&cases[c]);
+        hx_pal_bytes = cases[c].pal ? 512 : 24;
+        if (cases[c].ext) hx_vblank_extend(cases[c].ext, 0x0F);
         worst = 0;
         flip = 0;
+        full = 0;
         for (f = 0; f < 64; f++) {
             flip = (u16) (f & 1);
             queue(flip);
@@ -188,13 +204,16 @@ int main(void)
             if (line < 100) line += 262;        /* wrapped: past vblank */
             if (f >= 4 && line > worst) worst = line;
         }
-        REG_INIDISP = 0x80;
+        if (cases[c].ext) hx_vblank_extend(0, 0x80);
+        else REG_INIDISP = 0x80;
+        hx_pal_bytes = 24;
         bad = lost(flip);
         print3(13, y, worst);
-        print3(18, y, worst < 262 ? (u16) (262 - worst) : 0);
-        hx_text_print(23, y, bad ? "LOST" : "OK");
+        i = (u16) (262 + cases[c].ext);     /* the picture comes back at line N */
+        print3(18, y, worst < i ? (u16) (i - worst) : 0);
+        hx_text_print(23, y, full ? "FULL" : bad ? "LOST" : "OK");
     }
-    hx_text_print(1, 22, "DONE");
+    hx_text_print(1, 24, "DONE");
     hx_wait_vblank();
     REG_INIDISP = 0x0F;
     for (;;) hx_wait_vblank();

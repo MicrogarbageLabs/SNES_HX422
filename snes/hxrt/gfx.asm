@@ -84,6 +84,33 @@ hx_cgram:
         sta.l $004311                    ; $2122
         lda #$02
         sta.l $00420B
+        ; the shadow takes them too, if it's what's sent
+        rep #$20
+.accu 16
+        lda.l hx_pal_bytes
+        cmp #25
+        bcc hx_cgram_out
+        lda 5,s
+        asl a
+        clc
+        adc #hx_palette
+        sta.l $002181                    ; WRAM, by $2180
+        lda 7,s
+        sta.l $004312
+        lda 11,s
+        sta.l $004315
+        sep #$20
+.accu 8
+        lda #0
+        sta.l $002183
+        sta.l $004310
+        lda 9,s
+        sta.l $004314
+        lda #$80
+        sta.l $004311
+        lda #$02
+        sta.l $00420B
+hx_cgram_out:
         plp
         rtl
 
@@ -102,10 +129,10 @@ hx_cgram:
 ;  put back to stop it, and the slots above the entry point never run: a
 ;  DMA of length 0 would be 64 KB.
 ;
-;    large    2 slots  256 bytes and up, so it sets the length's high byte
+;    large    8 slots  256 bytes and up, so it sets the length's high byte
 ;    column   6 slots  $2115 = $81, for a column of a tilemap: three layers,
 ;                      each up to two where it wraps
-;    small   26 slots  everything else
+;    small   80 slots  everything else
 ;
 ;  They run in that order, and within a chain the last one added goes first.
 ; ---------------------------------------------------------------
@@ -119,7 +146,7 @@ hx_cgram:
 .ENDM
 
 hx_vq_tmpl:
-.REPT 2
+.REPT 8
         VQ_HEAD
         .db $A2, 0, 0, $86, $06          ; ldx #len>>8 : stx $06
         VQ_TAIL
@@ -134,7 +161,7 @@ hx_vq_tmpl:
         .db $A2, $80, 0, $8E, $15, $21   ; ldx #$80 : stx $2115
         .db $DC                          ; jml [hx_vq_e_small]
         .dw hx_vq_e_small
-.REPT 26
+.REPT 80
         VQ_HEAD
         VQ_TAIL
 .ENDR

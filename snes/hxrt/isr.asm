@@ -17,8 +17,8 @@
 ;    - if the game is waiting in hx_wait_vblank: DMAs the OAM image to OAM
 ;      on channel 7 (hx_oam, or the actor engine's after a LATCH OAM once
 ;      hx_ae_oam(1) has switched it), runs the video queue if one is armed
-;      (hx_vq_*, gfx.asm), reads the four pads and both mice, counts a frame
-;      and releases the wait. Otherwise it counts a lag frame;
+;      (hx_vq_*, gfx.asm), counts a frame and releases the wait, which then
+;      reads the four pads and both mice. Otherwise it counts a lag frame;
 ;    - outside a release, calls the game's callback (hx_nmi_set), on its
 ;      own direct page so the interrupted C code's tcc__r* survive.
 ;
@@ -71,7 +71,12 @@ hx_pal_bank       dsw 3
 hx_pal_len        dsw 3
 hx_pal_idx        dsw 3                  ; each one's first colour
 hx_pal_n          dsw 1                  ; how many, * 2
-hx_liquid         dsw 12                 ; BG3's colours 0-11: bit 4 of hx_vq_go sends them
+hx_palette        dsw 256                ; bit 4 of hx_vq_go sends hx_pal_bytes of it
+hx_pal_bytes      dsw 1                  ; 24, a zone's liquids, or 512, all of it
+hx_ext_top        dsw 1                  ; the handler's first line
+hx_ha_budget      dsw 1                  ; what animation may take of a vblank
+hx_ext_ch         dsb 1                  ; $420C for hx_vblank_extend: 0, or its channel
+hx_ext_tab        dsb 9                  ; its $2100 table
 hx_box_en         dsb 1                  ; $420C for the dialogue box: 0, or its channels
 hx_box_a1         dsw 5                  ; its 5 HDMA tables: bit 2 of hx_vq_go swaps them in
 hx_vq_ready       dsb 1                  ; 1 = the chains are in RAM
@@ -103,6 +108,7 @@ hx_isr_src:
         sep #$20
 .accu 8
         lda.l $004210                    ; acknowledge the NMI
+        lda.l $004211                    ; or the IRQ: see hx_vblank_extend
 
         rep #$20
 .accu 16
@@ -193,6 +199,26 @@ hx_isr_frame:
         beq hx_isr_vq_run
 +       brl hx_isr_novq
 hx_isr_vq_run:
+        lda.l hx_vq_go                   ; the palette first: the list can overrun
+        and #$10
+        beq hx_isr_vq_noliq
+        lda #$00
+        sta.l $004300
+        sta.l $002121
+        sta.l $004304
+        lda #$22
+        sta.l $004301
+        rep #$20
+.accu 16
+        lda #hx_palette
+        sta.l $004302
+        lda.l hx_pal_bytes
+        sta.l $004305
+        sep #$20
+.accu 8
+        lda #$01
+        sta.l $00420B
+hx_isr_vq_noliq:
         lda #$01
         sta.l $004300                    ; A -> B, two registers
         lda #$18
@@ -245,6 +271,7 @@ hx_isr_vq_box:
         sep #$20
 .accu 8
         lda.l hx_box_en
+        ora.l hx_ext_ch
         sta.l $00420C
 hx_isr_vq_line:
         lda.l hx_vq_go                   ; palette changes: channel 0 is free again
@@ -275,26 +302,6 @@ hx_isr_vq_line:
         cmp.l hx_pal_n
         bne -
 hx_isr_vq_nopal:
-        lda.l hx_vq_go                   ; the liquids: WRAM, so even in a release
-        and #$10
-        beq hx_isr_vq_noliq
-        lda #$00
-        sta.l $004300
-        sta.l $002121
-        sta.l $004304
-        lda #$22
-        sta.l $004301
-        rep #$20
-.accu 16
-        lda #hx_liquid
-        sta.l $004302
-        lda #24
-        sta.l $004305
-        sep #$20
-.accu 8
-        lda #$01
-        sta.l $00420B
-hx_isr_vq_noliq:
         lda.l $002137                    ; latch the counters ($4201 = $FF)
         lda.l $00213F                    ; and start $213D at its low byte
         lda.l $00213D
@@ -306,92 +313,8 @@ hx_isr_vq_noliq:
         sta.l hx_vq_go
 hx_isr_novq:
 
-        ; ---- pads: wait for auto-joypad to finish ----
--       lda.l $004212
-        lsr a
-        bcs -
         rep #$20
 .accu 16
-        ldx #0
--       lda.l hx_pad_held,x              ; new = held now and not before
-        eor #$FFFF
-        and.l $004218,x
-        sta.l hx_pad_new,x
-        lda.l $004218,x
-        sta.l hx_pad_held,x
-        inx
-        inx
-        cpx #8
-        bne -
-
-        ; ---- mice, port 1 then port 2 ----
-        ; Auto-joypad has read a mouse's first 16 bits (buttons and the
-        ; signature, low nibble %0001). The next 16 come off $4016/$4017
-        ; bit 0, most significant first: the Y byte, then X, each sign
-        ; and magnitude (bit 7 set = up/left).
-        ldx #0                           ; word index: 0 = port 1, 2 = port 2
-hx_isr_mouse:
-        lda.l $004218,x                  ; port 1 = $4218, port 2 = $421A
-        sta.l hx_isr_tmp
-        and #$000F
-        cmp #$0001
-        beq hx_isr_is_mouse
-        lda #0                           ; a pad, or nothing
-        sta.l hx_mouse_present,x
-        sta.l hx_mouse_dx,x
-        sta.l hx_mouse_dy,x
-        brl hx_isr_mouse_next
-
-hx_isr_is_mouse:
-        lda.l hx_isr_tmp
-        sta.l hx_mouse_buttons,x
-        lda #1
-        sta.l hx_mouse_present,x
-        phx
-        txa
-        lsr a
-        tax                              ; X = port: $4016 + port
-        lda #0
-        sta.l hx_isr_tmp
-        ldy #16
-hx_isr_bits:
-        sep #$20
-.accu 8
-        lda.l $004016,x
-        lsr a                            ; data bit -> carry
-        rep #$20
-.accu 16
-        lda.l hx_isr_tmp
-        rol a
-        sta.l hx_isr_tmp
-        dey
-        bne hx_isr_bits
-        plx                              ; word index again
-
-        and #$00FF                       ; X byte: sign and magnitude -> s16
-        bit #$0080
-        beq +
-        and #$007F
-        eor #$FFFF
-        inc a
-+       sta.l hx_mouse_dx,x
-        lda.l hx_isr_tmp                 ; Y byte
-        xba
-        and #$00FF
-        bit #$0080
-        beq +
-        and #$007F
-        eor #$FFFF
-        inc a
-+       sta.l hx_mouse_dy,x
-
-hx_isr_mouse_next:
-        inx
-        inx
-        cpx #4
-        beq +
-        brl hx_isr_mouse
-+
         lda.l hx_frames
         inc a
         sta.l hx_frames
@@ -500,6 +423,7 @@ hx_isr_install:
         sta.l hx_vq_go
         sta.l hx_vq_ready
         sta.l hx_box_en
+        sta.l hx_ext_ch
         sta.l hx_fmvbg_on                ; no FMV under a game yet (fmv.asm): a
         sta.l hx_fmvbg_on+1              ; stray $5555 refused every hx_fmv_start
         lda #:hx_oam
@@ -508,6 +432,12 @@ hx_isr_install:
 .accu 16
         lda #hx_oam
         sta.l hx_oam_src
+        lda #225
+        sta.l hx_ext_top
+        lda #24
+        sta.l hx_pal_bytes
+        lda #HA_BUDGET
+        sta.l hx_ha_budget
         sep #$20
 .accu 8
 
@@ -575,7 +505,10 @@ hx_wait_vblank:
         sta.l hx_waiting
 -       lda.l hx_waiting
         bne -
-        plp
+        lda.l hx_fmvbg_on
+        bne +
+        jsr hx_pads_read
++       plp
         rtl
 ++
 -       lda.l $004212                    ; wait out this vblank, then the next
@@ -583,6 +516,216 @@ hx_wait_vblank:
 -       lda.l $004212
         bpl -
         plp
+        rtl
+
+; ---- the four pads and both mice, after the handler released the wait ----
+; On the game's time, so a handler that starts early can't read them before
+; they're there. FMV's handlers read them for themselves.
+.accu 8
+hx_pads_read:
+        ; Auto-joypad starts on line 225 and takes 3 lines, wherever the handler
+        ; started, so wait for it by the line counter: past 228, or wrapped
+        ; because the list ran past vblank.
+-       lda.l $002137                    ; latch the counters ($4201 = $FF)
+        lda.l $00213F                    ; and start $213D at its low byte
+        lda.l $00213D
+        xba
+        lda.l $00213D
+        and #$01
+        xba
+        rep #$20
+.accu 16
+        cmp #229
+        bcs +
+        cmp.l hx_ext_top
+        sep #$20
+.accu 8
+        bcs -
+        rep #$20
+.accu 16
++
+        ldx #0
+-       lda.l hx_pad_held,x              ; new = held now and not before
+        eor #$FFFF
+        and.l $004218,x
+        sta.l hx_pad_new,x
+        lda.l $004218,x
+        sta.l hx_pad_held,x
+        inx
+        inx
+        cpx #8
+        bne -
+
+        ; ---- mice, port 1 then port 2 ----
+        ; Auto-joypad has read a mouse's first 16 bits (buttons and the
+        ; signature, low nibble %0001). The next 16 come off $4016/$4017
+        ; bit 0, most significant first: the Y byte, then X, each sign
+        ; and magnitude (bit 7 set = up/left).
+        ldx #0                           ; word index: 0 = port 1, 2 = port 2
+hx_isr_mouse:
+        lda.l $004218,x                  ; port 1 = $4218, port 2 = $421A
+        sta.l hx_isr_tmp
+        and #$000F
+        cmp #$0001
+        beq hx_isr_is_mouse
+        lda #0                           ; a pad, or nothing
+        sta.l hx_mouse_present,x
+        sta.l hx_mouse_dx,x
+        sta.l hx_mouse_dy,x
+        brl hx_isr_mouse_next
+
+hx_isr_is_mouse:
+        lda.l hx_isr_tmp
+        sta.l hx_mouse_buttons,x
+        lda #1
+        sta.l hx_mouse_present,x
+        phx
+        txa
+        lsr a
+        tax                              ; X = port: $4016 + port
+        lda #0
+        sta.l hx_isr_tmp
+        ldy #16
+hx_isr_bits:
+        sep #$20
+.accu 8
+        lda.l $004016,x
+        lsr a                            ; data bit -> carry
+        rep #$20
+.accu 16
+        lda.l hx_isr_tmp
+        rol a
+        sta.l hx_isr_tmp
+        dey
+        bne hx_isr_bits
+        plx                              ; word index again
+
+        and #$00FF                       ; X byte: sign and magnitude -> s16
+        bit #$0080
+        beq +
+        and #$007F
+        eor #$FFFF
+        inc a
++       sta.l hx_mouse_dx,x
+        lda.l hx_isr_tmp                 ; Y byte
+        xba
+        and #$00FF
+        bit #$0080
+        beq +
+        and #$007F
+        eor #$FFFF
+        inc a
++       sta.l hx_mouse_dy,x
+
+hx_isr_mouse_next:
+        inx
+        inx
+        cpx #4
+        beq +
+        brl hx_isr_mouse
++       rts
+
+; ---------------------------------------------------------------
+;  void hx_vblank_extend(u16 lines, u16 brightness)
+;
+;  lines > 0 blanks that many lines at the top and at the bottom of the
+;  picture, on HDMA channel 1, and starts the handler at the first blank line
+;  by V-IRQ. lines = 0 goes back to NMI and writes brightness to $2100.
+;    after php: 5,s lines   7,s brightness
+; ---------------------------------------------------------------
+hx_vblank_extend:
+        php
+        sep #$20
+.accu 8
+        rep #$10
+.index 16
+        lda #0
+        sta.l $004200
+        sta.l hx_nmitimen
+        lda 5,s
+        bne hx_ext_on_
+        ; ---- off ----
+        lda #0
+        sta.l hx_ext_ch
+        lda.l hx_box_en
+        sta.l $00420C
+        lda 7,s
+        sta.l $002100
+        rep #$20
+.accu 16
+        lda #225
+        sta.l hx_ext_top
+        lda #HA_BUDGET
+        sta.l hx_ha_budget
+        lda #($3000 + hx_isr_irq - hx_isr_src)
+        sta.l HX_VEC_ADDR+$0E
+        sep #$20
+.accu 8
+        lda.l $004210
+        lda #$81
+        sta.l hx_nmitimen
+        sta.l $004200
+        plp
+        rtl
+hx_ext_on_:
+        sta.l hx_ext_tab                 ; N lines blank, from line 1
+        lda 7,s
+        sta.l hx_ext_tab+3
+        sta.l hx_ext_tab+5
+        ora #$80
+        sta.l hx_ext_tab+1
+        sta.l hx_ext_tab+7
+        lda #127
+        sta.l hx_ext_tab+2
+        lda #1
+        sta.l hx_ext_tab+6
+        lda #0
+        sta.l hx_ext_tab+8
+        lda 5,s
+        asl a
+        eor #$FF
+        sec
+        adc #97
+        sta.l hx_ext_tab+4               ; 97 - 2N, to the last shown line
+        lda #225
+        sec
+        sbc 5,s
+        sta.l $004209                    ; the first blank line
+        sta.l hx_ext_top
+        lda #0
+        sta.l hx_ext_top+1
+        sta.l $00420A
+        sta.l $004310                    ; one register, a line's worth at a time
+        sta.l $004311                    ; $2100
+        sta.l $004314
+        rep #$20
+.accu 16
+        lda #hx_ext_tab
+        sta.l $004312
+        lda #$3000                       ; IRQ is the vblank handler now
+        sta.l HX_VEC_ADDR+$0E
+        sep #$20
+.accu 8
+        lda 5,s
+        cmp #4
+        bcc +
+        rep #$20
+.accu 16
+        lda #HA_BUDGET_E
+        sta.l hx_ha_budget
+        sep #$20
+.accu 8
++
+        lda #$02
+        sta.l hx_ext_ch
+        ora.l hx_box_en
+        sta.l $00420C
+        lda.l $004211
+        lda #$21                         ; V-IRQ and auto-joypad
+        sta.l hx_nmitimen
+        sta.l $004200
+        plp
+        cli
         rtl
 
 ; ---------------------------------------------------------------

@@ -23,11 +23,13 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `void hx_wait_vblank(void);` | waits until the next vblank has been handled |
 | `void hx_nmi_set(void (*fn)(void));` | the game's vblank callback, outside releases; 0 = none |
 | `extern u16 hx_frames, hx_lag_frames;` | waited frames, and vblanks the game missed |
+| `void hx_vblank_extend(u16 lines, u16 brightness);` |  |
 | `extern u16 hx_pad_held[4], hx_pad_new[4];` | HX_PAD_*: held now, and pressed since the last frame |
 | `extern s16 hx_mouse_dx[2], hx_mouse_dy[2];` |  |
 | `extern u16 hx_mouse_buttons[2], hx_mouse_present[2];` | HX_MOUSE_* |
 | `extern u8  hx_oam[544];` | uploaded at every waited vblank |
-| `extern u16 hx_liquid[12];` | BG3's palettes 0-2 in a zone, BGR555: uploaded each frame |
+| `extern u16 hx_palette[256];` | CGRAM's shadow, BGR555: see hx_pal_bytes |
+| `extern u16 hx_pal_bytes;` |  |
 | `u32  hx_ticks(void);` | microseconds: the counter's low 32 bits |
 | `void hx_ticks64(u32 *hi, u32 *lo);` |  |
 | `extern u32 hx_vblank_ticks;` | the count at the latest vblank |

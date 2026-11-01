@@ -46,7 +46,6 @@ hm_fbank    dw                           ; where the file is
 hm_ly1      dsb 12
 hm_ly2      dsb 12
 hm_ly3      dsb 12                       ; BG3, in a zone with a bg3.png
-hm_vblock   dw                           ; VRAM word of the animated block
 hm_aofs     dw                           ; BG1's tile number to its attribute: 64 in a zone
 hm_pal      dsb 3*18                     ; three palette timelines: see HP_*
 hm_pgo      dw                           ; changes in this frame's list, * 2
@@ -68,14 +67,10 @@ hm_tsrc     dw                           ; the DMA being written: source
 hm_tbl      dw                           ;   bank | length << 8
 hm_tvram    dw                           ;   VRAM
 hm_tmp      dw
-hm_left     dw                           ; vblanks until the block changes; 0 = no block
+hm_aentry   dw                           ; where the animations' chain is entered
 hm_tmp2     dw
-hm_tp       dsb 4                        ; the next timeline entry; the spare byte
-hm_tstart   dsb 4                        ;   takes a word's write. The timeline
+hm_tp       dsb 4                        ; the file's header; the spare byte takes a word's write
 hm_cp       dsb 4                        ; a cell's address
-hm_tend     dw                           ; bytes of timeline
-hm_tdone    dw                           ; bytes of it read
-hm_blen     dw                           ; bytes in a block frame
 hm_chr_on   dw                           ; bit n: character n has a new frame
 hm_chr_src  dsb 12
 hm_chr_bk   dsb 12
@@ -127,6 +122,30 @@ hr_start    dsb 64
 hr_left     dsb 32
 .ENDE
 
+; The animations, the page after that. Each has a countdown, and everything
+; else about it is in the file
+.ENUM 0
+ha_left     dsb 48                       ; vblanks until it changes
+ha_p        dsb 48                       ; its next timeline entry, in the records' bank
+ha_tp       dsb 4
+ha_rp       dsb 4                        ; its record
+ha_spn      dsb 4                        ; its DMAs
+ha_recs     dw                           ; where the records start
+ha_n        dw                           ; this animation, * 2
+ha_budget   dw                           ; what's left of this vblank for animation
+ha_src      dw                           ; its frame
+ha_bk       dw
+ha_cnt      dw                           ; DMAs still to write
+ha_v        dw
+ha_s        dw
+ha_tmp      dw
+ha_tmp2     dw
+.ENDE
+
+; hx_ha_budget is what animation may take of a vblank, and the tool gives each
+; animation's cost. Past it an animation shows a frame late, which can't be
+; seen; alone it always goes.
+
 .DEFINE HP_P     0                       ; its next entry
 .DEFINE HP_START 4                       ; its first
 .DEFINE HP_END   8                       ; bytes of timeline
@@ -144,7 +163,7 @@ hr_left     dsb 32
 
 .BASE $00
 .RAMSECTION ".hx_map_vars" BANK 0 SLOT 1 ALIGN 256
-hx_map_dp         dsb 768                ; three pages: the map's, movement's, routes'
+hx_map_dp         dsb 1024               ; four pages: the map's, movement's, routes', animations'
 hx_map_attrs      dsb 320                ; by slot: animated tiles from 232
 .ENDS
 
@@ -392,6 +411,15 @@ _hml_end\@:
 .accu 16
 .ENDM
 
+; ---- an animation's turn: exactly 10 bytes, so the chain can be entered partway ----
+.MACRO HA_TICK
+        dec.b ha_left+\1*2
+        bne _hat\@
+        ldx #\1*2
+        jsr hm_anim_step
+_hat\@:
+.ENDM
+
 ; ---- a palette timeline, \1 bytes into hm_pal ----
 .MACRO HM_PAL
         lda.b hm_pal+\1+HP_LEFT
@@ -425,9 +453,10 @@ _hml_end\@:
         lda.b hm_pal+\1+HP_FIRST
         asl a
         tax
+_hmp_copy\@:
         ldy #0
 -       lda [hm_cp],y
-        sta.l hx_liquid,x
+        sta.l hx_palette,x
         inx
         inx
         iny
@@ -436,8 +465,15 @@ _hml_end\@:
         bne -
         bra _hmp_next\@
 _hmp_up\@:
-        ; other colours: their own upload
-        ldx.b hm_pgo
+        ; other colours: their own upload, unless the whole palette goes up
+        lda.l hx_pal_bytes
+        cmp #25
+        bcc +
+        lda.b hm_pal+\1+HP_FIRST
+        asl a
+        tax
+        bra _hmp_copy\@
++       ldx.b hm_pgo
         lda.b hm_cp
         sta.l hx_pal_src,x
         lda.b hm_cp+2
@@ -516,7 +552,7 @@ _hmps_out\@:
 ; ---------------------------------------------------------------
 ;  u16 hx_map_frame(u16 x1, u16 y1, u16 x2, u16 y2)
 ;
-;  Builds this frame's list: strips, the block if it changes, the scroll.
+;  Builds this frame's list: strips, animations that change, the scroll.
 ;  Each layer has its own camera, in map pixels. Then any hx_map_char and
 ;  hx_map_set, then hx_map_end. Returns 1 if last frame's list is still
 ;  waiting for a release, and does nothing: call it again next frame.
@@ -567,71 +603,50 @@ hx_map_frame:
         HM_SCROLL 5, 14, 1
 +
 
-        ; ---- the animated block ----
-        lda.b hm_left
-        beq hx_map_noblock
-        dec a
-        sta.b hm_left
-        bne hx_map_noblock
-        ; A text upload takes vblank too: it and strips and the block is too
-        ; much, and strips can't wait. One vblank late doesn't show.
+        ; ---- the animations ----
+        ; A text upload takes vblank too: it and strips and animation is too
+        ; much, and strips can't wait. All of them hold a vblank, together.
         lda.b hm_strips
-        beq hx_map_block
+        beq +
         lda.l hx_stage_ready
         and #$00FF
-        beq hx_map_block
-        lda #1
-        sta.b hm_left
-        bra hx_map_noblock
-hx_map_block:
-        lda [hm_tp]
-        sta.b hm_tsrc
-        ldy #2
-        lda [hm_tp],y
-        clc
-        adc.b hm_fbank
-        sta.b hm_tbl                     ; a frame is whole KB: length's low byte is 0
-        ldy #4
-        lda [hm_tp],y
-        sta.b hm_left
-        lda.l hx_vq_o
-        sec
-        sbc #VQ_L_SIZE
-        sta.l hx_vq_o
-        tax
-        lda.b hm_tsrc
-        sta.w hx_vq_code+1,x
-        lda.b hm_tbl
-        sta.w hx_vq_code+6,x
-        lda.b hm_blen
-        xba
-        and #$00FF
-        sta.w hx_vq_code+11,x
-        lda.b hm_vblock
-        sta.w hx_vq_code+16,x
-        ; the next entry, wrapping
-        lda.b hm_tdone
-        clc
-        adc #6
-        cmp.b hm_tend
-        bcc +
-        lda.b hm_tstart
-        sta.b hm_tp
-        lda.b hm_tstart+2
-        sta.b hm_tp+2
-        lda #0
-        sta.b hm_tdone
-        bra hx_map_noblock
-+       sta.b hm_tdone
-        lda.b hm_tp
-        clc
-        adc #6
-        sta.b hm_tp
-        bcc hx_map_noblock
-        inc.b hm_tp+2
+        beq +
+        brl hx_map_noblock
++       lda #hx_map_dp+768
+        tcd
+        lda.l hx_ha_budget
+        sta.b ha_budget
+        jmp (hx_map_dp+hm_aentry)        ; none: straight to the end
+        HA_TICK 23
+        HA_TICK 22
+        HA_TICK 21
+        HA_TICK 20
+        HA_TICK 19
+        HA_TICK 18
+        HA_TICK 17
+        HA_TICK 16
+        HA_TICK 15
+        HA_TICK 14
+        HA_TICK 13
+        HA_TICK 12
+        HA_TICK 11
+        HA_TICK 10
+        HA_TICK 9
+        HA_TICK 8
+        HA_TICK 7
+        HA_TICK 6
+        HA_TICK 5
+        HA_TICK 4
+        HA_TICK 3
+        HA_TICK 2
+        HA_TICK 1
+        HA_TICK 0
+hm_anim_end:
+        lda #hx_map_dp
+        tcd
 hx_map_noblock:
 
-        ; ---- the palettes: as the block, and small ----
+        ; ---- the palettes: as an animation, and small ----
         HM_PAL 0
         HM_PAL 18
         HM_PAL 36
@@ -641,6 +656,135 @@ hx_map_noblock:
         sta.b tcc__r0
         plp
         rtl
+
+; ---- animation X/2's frame changes ----
+; Direct page is the animations', the data bank the chains'. Writes each DMA of
+; the frame into a chain; if there's no room this vblank it tries the next.
+hm_anim_step:
+        stx.b ha_n
+        txa
+        asl a
+        asl a
+        asl a
+        clc
+        adc.b ha_recs
+        sta.b ha_rp
+        ldy #10                          ; its large DMAs, leaving two for others
+        lda.l hx_vq_o
+        sec
+        sbc [ha_rp],y
+        bcc ha_later
+        cmp #2*VQ_L_SIZE
+        bcc ha_later
+        lda [ha_rp]                      ; its cost
+        cmp.b ha_budget
+        bcc ha_fits
+        beq ha_fits
+        lda.b ha_budget                  ; alone in the vblank, it goes
+        cmp.l hx_ha_budget
+        bne ha_later
+        lda [ha_rp]
+        bra ha_fits
+ha_later:
+        ldx.b ha_n
+        lda #1
+        sta.b ha_left,x
+        rts
+ha_fits:
+        sta.b ha_tmp
+        lda.b ha_budget
+        sec
+        sbc.b ha_tmp
+        bcs +
+        lda #0
++       sta.b ha_budget
+        ldx.b ha_n
+        lda.b ha_p,x
+        sta.b ha_tp
+        lda [ha_tp]
+        sta.b ha_src
+        ldy #2
+        lda [ha_tp],y
+        clc
+        adc.l hx_map_dp+hm_fbank
+        sta.b ha_bk
+        ldy #4
+        lda [ha_tp],y
+        sta.b ha_left,x
+        lda.b ha_tp                      ; the next entry, wrapping
+        clc
+        adc #6
+        ldy #6
+        cmp [ha_rp],y
+        bcc +
+        ldy #4
+        lda [ha_rp],y
++       sta.b ha_p,x
+        ldy #8
+        lda [ha_rp],y
+        sta.b ha_spn
+        ldy #2
+        lda [ha_rp],y
+        sta.b ha_cnt
+        ldy #0
+ha_span:
+        lda [ha_spn],y
+        sta.b ha_v
+        iny
+        iny
+        lda [ha_spn],y
+        clc
+        adc.b ha_src
+        sta.b ha_s
+        iny
+        iny
+        lda [ha_spn],y
+        iny
+        iny
+        cmp #256
+        bcs ha_large
+        xba                              ; bank | length << 8
+        ora.b ha_bk
+        sta.b ha_tmp
+        lda.l hx_vq_o+4
+        sec
+        sbc #VQ_S_SIZE
+        sta.l hx_vq_o+4
+        tax
+        lda.b ha_s
+        sta.w hx_vq_code+1,x
+        lda.b ha_tmp
+        sta.w hx_vq_code+6,x
+        lda.b ha_v
+        sta.w hx_vq_code+11,x
+        dec.b ha_cnt
+        bne ha_span
+        rts
+ha_large:
+        xba
+        sta.b ha_tmp2                    ; length, its bytes swapped
+        and #$FF00
+        ora.b ha_bk
+        sta.b ha_tmp
+        lda.b ha_tmp2
+        and #$00FF
+        sta.b ha_tmp2
+        lda.l hx_vq_o
+        sec
+        sbc #VQ_L_SIZE
+        sta.l hx_vq_o
+        tax
+        lda.b ha_s
+        sta.w hx_vq_code+1,x
+        lda.b ha_tmp
+        sta.w hx_vq_code+6,x
+        lda.b ha_tmp2
+        sta.w hx_vq_code+11,x
+        lda.b ha_v
+        sta.w hx_vq_code+16,x
+        dec.b ha_cnt
+        bne ha_span
+        rts
 
 ; ---------------------------------------------------------------
 ;  void hx_map_char(u16 n, u32 src)
@@ -771,9 +915,14 @@ hx_map_nobox:
         lda #$0007                       ; and the box's tables
 hx_map_go:
         ldx.b hm_aofs                    ; a zone: the liquids, every frame
-        beq +
-        ora #$0010
-+       ldx.b hm_pgo
+        bne +
+        pha
+        lda.l hx_pal_bytes               ; or the whole palette, on any map
+        cmp #25
+        pla
+        bcc ++
++       ora #$0010
+++      ldx.b hm_pgo
         beq +
         stz.b hm_pgo
         pha
@@ -1300,9 +1449,6 @@ hx_map_setup:
         ldy #66
         lda [hm_tp],y
         sta.b hm_cstr
-        ldy #36
-        lda [hm_tp],y
-        sta.b hm_blen
 
         ; the layers: offsets are on banks, so the third byte is all of it
         ldy #40+2
@@ -1345,9 +1491,6 @@ hx_map_setup:
         adc.b hm_fbank
         sta.b hm_ly3+HM_CB
         stz.b hm_ly3+HM_VM               ; its tilemap is at $0000
-        ldy #90
-        lda [hm_tp],y
-        sta.b hm_vblock
         stz.b hm_aofs
         ldy #88
         lda [hm_tp],y
@@ -1438,7 +1581,7 @@ hx_map_setup:
         ldy #0
         tyx
 -       lda [hm_cp],y
-        sta.l hx_liquid,x
+        sta.l hx_palette,x
         iny
         iny
         inx
@@ -1453,45 +1596,50 @@ hx_map_setup:
         HM_PAL_SETUP 18, 104
         HM_PAL_SETUP 36, 114
 
-        ; the timeline: the first entry is already in VRAM
-        stz.b hm_left
-        stz.b hm_tdone
+        ; the animations: the first frames are already in VRAM
         stz.b hm_chr_on
-        ldy #14
+        ldy #12
         lda [hm_tp],y
-        beq hx_map_setup_ok              ; no animation
         sta.b hm_tmp
+        asl a
         asl a
         clc
         adc.b hm_tmp
-        asl a                            ; entries * 6
-        sta.b hm_tend
-        ldy #52
-        lda [hm_tp],y
-        sta.b hm_tstart
+        asl a                            ; each has 10 bytes of chain
+        sta.b hm_tmp2
+        lda #hm_anim_end
+        sec
+        sbc.b hm_tmp2
+        sta.b hm_aentry
+        lda.b hm_tmp
+        beq hx_map_setup_ok
         ldy #54
         lda [hm_tp],y
         clc
         adc.b hm_fbank
-        sta.b hm_tstart+2
-        lda.b hm_tstart
-        sta.b hm_tp
-        lda.b hm_tstart+2
-        sta.b hm_tp+2
-        ldy #4
+        sta.b hm_cp+2
+        sta.l hx_map_dp+768+ha_rp+2
+        sta.l hx_map_dp+768+ha_tp+2
+        sta.l hx_map_dp+768+ha_spn+2
+        ldy #52
         lda [hm_tp],y
-        sta.b hm_left                    ; how long the first shows
-        lda.b hm_tend
-        cmp #12
-        bcc hx_map_setup_ok              ; one entry: nothing ever changes, but
-        lda #6                           ; the DMA of it does no harm
-        sta.b hm_tdone
-        lda.b hm_tp
+        sta.b hm_cp
+        sta.l hx_map_dp+768+ha_recs
+        ldx #0
+-       ldy #12
+        lda [hm_cp],y
+        sta.l hx_map_dp+768+ha_left,x
+        ldy #14
+        lda [hm_cp],y
+        sta.l hx_map_dp+768+ha_p,x
+        lda.b hm_cp
         clc
-        adc #6
-        sta.b hm_tp
-        bcc hx_map_setup_ok
-        inc.b hm_tp+2
+        adc #16
+        sta.b hm_cp
+        inx
+        inx
+        dec.b hm_tmp
+        bne -
 hx_map_setup_ok:
         lda #0
 hx_map_setup_out:

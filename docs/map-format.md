@@ -58,13 +58,18 @@ shape shore.png mask=shore_mask.png         # or on the opaque pixels of a sheet
 ```
 
 **Animation.** Put a block on the map that matches an animation's first frame, flipped or not, and
-that cell animates. Each animation keeps its own frame count and rate: the tool works out their
-common cycle. A flipped cell plays flipped. An animation can't change palette between frames.
+that cell animates. Each animation has its own timeline, with its own frame count and rate, and costs
+only its own frames, whatever the others do. A flipped cell plays flipped. An animation can't change
+palette between frames.
 
-Each animated tile's frames only cost PSRAM when they make a new combination with the others, and the
-tool prints the total. Cycles that share no factor multiply: lengths of 3, 4, 5 and 7 frames at one
-rate make 420 combinations. If an area's block comes out large, trimming one animation by a frame
-usually fixes it.
+Frames of several tiles change together, and tiles side by side go in one DMA. A lone tile takes two,
+because its top and bottom halves are apart in VRAM. In a vblank, animation gets about as much time as
+17 lone tiles or a 3 KB block. Past that, the rest show a frame late and catch nothing up, so a rate
+stays steady but its phase can slip against another's. That only happens when many change together.
+
+`hx_vblank_extend(4, 15)` blanks 4 lines at the top and bottom of the picture for more vblank: 21 lone
+tiles, beside the whole palette if `hx_pal_bytes` is 512. Then `hx_palette[]` is all of CGRAM, sent every
+frame, for the game to change as it likes. The zone template does this. Turn it on after loading.
 
 **Palette animation.** It moves no tile data, so it's cheap, and it suits water.
 
@@ -148,7 +153,7 @@ of vblank. Tile 15 of the BG3 tiles is its border, so a map's own tiles skip it.
 
 ## The file
 
-Little-endian. **Load it at a 64 KB boundary:** block frames are placed so that no frame crosses a
+Little-endian. **Load it at a 64 KB boundary:** frames are placed so that no frame crosses a
 bank at that address, because a DMA can't.
 
 | Offset | Size | What it is |
@@ -158,14 +163,14 @@ bank at that address, because a DMA can't.
 | 6 | 2 | height |
 | 8 | 2 | layers: bit 0 `bg1`, bit 1 `bg2` |
 | 10 | 2 | tiles used, counting tile 0 |
-| 12 | 2 | block frames stored |
-| 14 | 2 | timeline entries |
+| 12 | 2 | animations that move |
+| 14 | 2 | their timeline entries |
 | 16 | 4 | offset of the palette: 256 bytes, BGR555, for CGRAM from colour 0 |
 | 20 | 4 | offset of the tile records: 320 of 4 bytes, by slot (animated tiles from 232) |
 | 24 | 4 | offset of the tiles, for VRAM at the tileset's start |
 | 28 | 4 | length of the tiles |
-| 32 | 4 | offset of the first block frame |
-| 36 | 2 | bytes in a block frame: 1,024 for each row of 8 animated tiles |
+| 32 | 4 | offset of the first frames, as a block for VRAM |
+| 36 | 2 | bytes in that block: 1,024 for each row of 8 animated tiles |
 | 38 | 2 | animated tiles |
 | 40 | 4 | offset of `bg1`, by rows |
 | 44 | 4 | offset of `bg2`, by rows |
@@ -209,8 +214,14 @@ vertical move, the vertical table for a blocked horizontal one.
 characters `n`, `n+1`, `n+16` and `n+17`. So 8 tiles fill a 1,024-byte row of the tile data, with
 their top halves in its first 512 bytes.
 
-**Animated tiles** are tiles 232–255. A block frame is their rows of tile data, so one DMA sends it to
-the start of tile 232.
+**Animated tiles** are tiles 232–255, loaded as one block at the start of tile 232.
 
-**The timeline** loops. Each entry is 6 bytes: a block frame's file offset (4), then how many vblanks
-it shows (2). Only a change costs a DMA, and frames that recur are stored once.
+**Animations** are 16-byte records at the offset at 52, with their spans and timelines all in that bank:
+cost in vblank (2), DMAs (2), timeline start and end (2 each), spans (2), the large DMAs × 24 (2), the
+first frame's hold (2), and the timeline's second entry (2). Those addresses are the low 16 bits of the file
+offset.
+
+**A span** is one DMA of a frame: VRAM word (2), offset into the frame (2), bytes (2).
+
+**A timeline** loops. Each entry is 6 bytes: a frame's file offset (4), then how many vblanks it shows
+(2). Only a change costs a DMA, and frames that recur are stored once. No frame crosses a bank.

@@ -73,7 +73,7 @@ u16 hx_map_load(const char *path, u16 bank) {
     zone = rd16(h, 88);
     hx_vram(zone ? V_ZONE : V_CHR, far_addr(bank, rd32(h, 24)), (u16) rd32(h, 28));
     hx_cgram(0, far_addr(bank, rd32(h, 16)), 256);
-    if (rd16(h, 12)) hx_vram(rd16(h, 90), far_addr(bank, rd32(h, 32)), rd16(h, 36));
+    if (rd16(h, 38)) hx_vram(rd16(h, 90), far_addr(bank, rd32(h, 32)), rd16(h, 36));
 
     REG_BG1SC = 0x04;               /* $0400, 32x32 */
     REG_BG2SC = 0x08;               /* $0800 */
@@ -132,6 +132,8 @@ void hx_box_init(u16 top, u16 bottom, u16 text, u16 shadow) {
     REG_CGDATA = (u8) (shadow >> 8);
     REG_CGDATA = (u8) text;
     REG_CGDATA = (u8) (text >> 8);
+    hx_palette[14] = shadow;
+    hx_palette[15] = text;
     hx_box_clear();
 }
 

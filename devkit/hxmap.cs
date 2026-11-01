@@ -219,7 +219,18 @@ public class HxAnim {
     public string Name;
     public int[] Holds;                    // vblanks each frame shows
     public List<HxTile[]> Slots = new List<HxTile[]>();     // for each tile: its frames
+    public List<int> Placed = new List<int>();              // the animated slots it took
     public int Cycle { get { int s = 0; foreach (int h in Holds) s += h; return s; } }
+}
+
+// An animation as the game plays it: its own timeline, and the DMAs of a frame
+public class HxAnimBake {
+    public List<int[]> Spans = new List<int[]>();       // offset in the block, offset in a frame, bytes
+    public List<byte[]> Frames = new List<byte[]>();    // each different frame once
+    public List<int> Frame = new List<int>(), Hold = new List<int>();
+    public int Bytes, LargeBytes;
+    public long[] FrameAt;
+    public int Cost { get { return Bytes + HxMap.DmaCost * Spans.Count; } }
 }
 
 // A character sheet: 16x24 frames, left to right then down, 192 bytes each in
@@ -396,6 +407,7 @@ public class HxMap {
     public const int MaxAnim = 24;
     public const int FirstAnim = 232;
     public const int BlockRowBytes = 1024;
+    public const int DmaCost = 26;         // what setting up a DMA takes from vblank, in bytes
 
     public List<string> Log = new List<string>();
     string dir;
@@ -497,6 +509,13 @@ public class HxMap {
     }
 
     void PlaceAnims() {
+        // largest first: a whole row of tiles is one DMA
+        for (int i = 1; i < anims.Count; i++) {
+            HxAnim m = anims[i];
+            int j = i;
+            for (; j > 0 && anims[j - 1].Slots.Count < m.Slots.Count; j--) anims[j] = anims[j - 1];
+            anims[j] = m;
+        }
         foreach (HxAnim a in anims)
             foreach (HxTile[] slot in a.Slots) {
                 if (slot[0].Empty) continue;   // shows nothing on the map at rest: no way to place it
@@ -508,6 +527,7 @@ public class HxMap {
                 if (animSlots.Count == MaxAnim)
                     throw new HxMapException("more than " + MaxAnim + " animated tiles: " + a.Name + " is past the limit");
                 Remember(slot[0], AnimId + animSlots.Count);
+                a.Placed.Add(animSlots.Count);
                 animSlots.Add(slot);
             }
     }
@@ -932,56 +952,61 @@ public class HxMap {
         int bg3Rows = zone ? Math.Max(1, (tiles3.Count + 15) / 16) : 0;     // the box's border needs the first
         Place(c1, c2, bg3Rows);
 
-        // The block: walk the common cycle, keep each different combination of
-        // frames once, and a timeline of which one shows and for how long. Only
-        // a change costs a DMA.
-        long total = 1;
-        int[] owner = new int[animSlots.Count];
-        for (int a = 0; a < anims.Count; a++) {
-            bool used = false;
-            for (int s = 0; s < animSlots.Count; s++)
-                if (anims[a].Slots.Contains(animSlots[s])) { owner[s] = a; used = true; }
-            if (!used) continue;
-            int cyc = anims[a].Cycle;
-            total = total / Gcd((int) (total % cyc), cyc) * cyc;
-            if (total > 2000000) throw new HxMapException(anims[a].Name + " stretches the animation cycle past 2,000,000 vblanks: shorten one");
-        }
-        List<int[]> stored = new List<int[]>();
-        Dictionary<string, int> storedAt = new Dictionary<string, int>();
-        List<int> stepFrame = new List<int>(), stepHold = new List<int>();
-        if (animSlots.Count > 0) {
-            string last = null;
-            for (long t = 0; t < total; t++) {
-                int[] now = new int[animSlots.Count];
-                StringBuilder k = new StringBuilder();
-                for (int s = 0; s < now.Length; s++) {
-                    HxAnim a = anims[owner[s]];
-                    int at = (int) (t % a.Cycle), fr = 0;
-                    while (at >= a.Holds[fr]) { at -= a.Holds[fr]; fr++; }
-                    now[s] = fr;
-                    k.Append(fr).Append(',');
-                }
-                string key = k.ToString();
-                if (key == last) {
-                    stepHold[stepHold.Count - 1]++;
-                    if (stepHold[stepHold.Count - 1] > 65535) throw new HxMapException("an animation holds one frame for more than 65,535 vblanks");
-                    continue;
-                }
-                last = key;
-                int index;
-                if (!storedAt.TryGetValue(key, out index)) {
-                    index = stored.Count;
-                    storedAt[key] = index;
-                    stored.Add(now);
-                }
-                stepFrame.Add(index);
-                stepHold.Add(1);
-            }
-        }
+        // Each animation plays on its own: a timeline, and its frames once each.
+        // A frame is the runs of the block its tiles fill, top half then bottom,
+        // joined where they touch, so the fewest DMAs send it.
         int rows = (animSlots.Count + 7) / 8;
         int blockLen = rows * BlockRowBytes;
-        int blockFrames = stored.Count;
-        if (blockFrames > 65535 || stepFrame.Count > 65535) throw new HxMapException("the animations need more than 65,535 block frames: shorten one");
+        byte[] firstBlock = new byte[blockLen];
+        for (int s = 0; s < animSlots.Count; s++)
+            animSlots[s][0].Write(firstBlock, (s >> 3) * BlockRowBytes + (s & 7) * 64);
+        List<HxAnimBake> bakes = new List<HxAnimBake>();
+        foreach (HxAnim a in anims) {
+            if (a.Placed.Count == 0) continue;
+            List<int[]> raw = new List<int[]>();
+            for (int i = 0; i < a.Placed.Count; ) {
+                int s0 = a.Placed[i], n = 1;
+                while (i + n < a.Placed.Count && a.Placed[i + n] == s0 + n && (s0 + n) >> 3 == s0 >> 3) n++;
+                int at0 = (s0 >> 3) * BlockRowBytes + (s0 & 7) * 64;
+                raw.Add(new int[] { at0, n * 64 });
+                raw.Add(new int[] { at0 + BlockRowBytes / 2, n * 64 });
+                i += n;
+            }
+            raw.Sort((x, y) => x[0] - y[0]);
+            HxAnimBake b = new HxAnimBake();
+            foreach (int[] r in raw) {
+                int[] prev = b.Spans.Count > 0 ? b.Spans[b.Spans.Count - 1] : null;
+                if (prev != null && prev[0] + prev[2] == r[0]) prev[2] += r[1];
+                else b.Spans.Add(new int[] { r[0], b.Bytes, r[1] });
+                b.Bytes += r[1];
+            }
+            int large = 0;
+            foreach (int[] r in b.Spans) if (r[2] >= 256) large++;
+            if (large > 6) throw new HxMapException(a.Name + " takes " + large + " large DMAs a frame: 6 at most");
+            b.LargeBytes = large * 24;
+            Dictionary<string, int> seen = new Dictionary<string, int>();
+            for (int f = 0; f < a.Holds.Length; f++) {
+                byte[] t = new byte[blockLen], fr = new byte[b.Bytes];
+                foreach (int s in a.Placed)
+                    animSlots[s][f].Write(t, (s >> 3) * BlockRowBytes + (s & 7) * 64);
+                foreach (int[] r in b.Spans) Array.Copy(t, r[0], fr, r[1], r[2]);
+                string key = Convert.ToBase64String(fr);
+                int index;
+                if (!seen.TryGetValue(key, out index)) {
+                    index = b.Frames.Count;
+                    seen[key] = index;
+                    b.Frames.Add(fr);
+                }
+                if (b.Frame.Count > 0 && b.Frame[b.Frame.Count - 1] == index) {
+                    b.Hold[b.Hold.Count - 1] += a.Holds[f];
+                    continue;
+                }
+                b.Frame.Add(index);
+                b.Hold.Add(a.Holds[f]);
+            }
+            foreach (int h in b.Hold) if (h > 65535) throw new HxMapException(a.Name + " holds one frame for more than 65,535 vblanks");
+            if (b.Frame.Count > 1) bakes.Add(b);        // a frame that never changes is just a tile
+        }
 
         // the file
         // Palette animation, baked as the block is: each different state of the
@@ -1016,15 +1041,28 @@ public class HxMap {
         for (int t = 0; t < tiles.Count; t++) lastRow = Math.Max(lastRow, gOf[t] >> 3);
         int chrLen = zone ? 40 * BlockRowBytes : (lastRow + 1) * BlockRowBytes;
         long offBlock = offChr + chrLen;
-        long pos = offBlock;
-        long[] frameAt = new long[blockFrames];
-        for (int f = 0; f < blockFrames; f++) {
-            if ((pos & 0xFFFF) + blockLen > 0x10000) pos = (pos + 0xFFFF) & ~0xFFFFL;     // a DMA can't cross a bank
-            frameAt[f] = pos;
-            pos += blockLen;
+        long pos = offBlock + (animSlots.Count > 0 ? blockLen : 0);
+        // the animations' records, spans and timelines, in one bank; then frames
+        long offAnims = 0;
+        int animSteps = 0;
+        long frameBytes = 0;
+        if (bakes.Count > 0) {
+            pos = (pos + 0xFFFF) & ~0xFFFFL;
+            offAnims = pos;
+            pos += bakes.Count * 16L;
+            foreach (HxAnimBake b in bakes) pos += b.Spans.Count * 6L + b.Frame.Count * 6L;
+            if (pos - offAnims > 0x10000) throw new HxMapException("the animations' timelines need more than a bank: shorten one");
+            foreach (HxAnimBake b in bakes) {
+                b.FrameAt = new long[b.Frames.Count];
+                for (int f = 0; f < b.Frames.Count; f++) {
+                    if ((pos & 0xFFFF) + b.Bytes > 0x10000) pos = (pos + 0xFFFF) & ~0xFFFFL;     // a DMA can't cross a bank
+                    b.FrameAt[f] = pos;
+                    pos += b.Bytes;
+                    frameBytes += b.Bytes;
+                }
+                animSteps += b.Frame.Count;
+            }
         }
-        long offSteps = pos;
-        pos += stepFrame.Count * 6L;
         // Each layer twice, by rows and by columns, so a strip is one DMA straight
         // from here with nothing copied. Strides are powers of two and sections
         // start on a bank, so no row or column crosses one.
@@ -1074,8 +1112,8 @@ public class HxMap {
         Put16(o, 6, height);
         Put16(o, 8, (has1 ? 1 : 0) | (has2 ? 2 : 0));
         Put16(o, 10, tiles.Count);
-        Put16(o, 12, blockFrames);
-        Put16(o, 14, stepFrame.Count);
+        Put16(o, 12, bakes.Count);
+        Put16(o, 14, animSteps);
         Put32(o, 16, offPal);
         Put32(o, 20, offAttr);
         Put32(o, 24, offChr);
@@ -1086,7 +1124,7 @@ public class HxMap {
         Put32(o, 40, offs[0]);
         Put32(o, 44, offs[1]);
         Put32(o, 48, size);
-        Put32(o, 52, offSteps);
+        Put32(o, 52, offAnims);
         Put32(o, 56, offs[2]);
         Put32(o, 60, offs[3]);
         Put16(o, 64, rowStride);
@@ -1132,12 +1170,34 @@ public class HxMap {
         for (int t = 1; t < tiles3.Count; t++)
             Write2(tiles3[t], o, offChr + BlockRowBytes + ((t >> 3) * 512) + (t & 7) * 32);
 
-        for (int f = 0; f < blockFrames; f++)
-            for (int s = 0; s < animSlots.Count; s++)
-                animSlots[s][stored[f][s]].Write(o, (int) frameAt[f] + (s >> 3) * BlockRowBytes + (s & 7) * 64);
-        for (int i = 0; i < stepFrame.Count; i++) {
-            Put32(o, (int) offSteps + i * 6, frameAt[stepFrame[i]]);
-            Put16(o, (int) offSteps + i * 6 + 4, stepHold[i]);
+        if (animSlots.Count > 0) Array.Copy(firstBlock, 0, o, offBlock, blockLen);
+        long tail = offAnims + bakes.Count * 16L;
+        for (int a = 0; a < bakes.Count; a++) {
+            HxAnimBake b = bakes[a];
+            int rec = (int) offAnims + a * 16;
+            long spansAt = tail, stepsAt = tail + b.Spans.Count * 6L;
+            tail = stepsAt + b.Frame.Count * 6L;
+            Put16(o, rec, b.Cost);
+            Put16(o, rec + 2, b.Spans.Count);
+            Put16(o, rec + 4, (int) (stepsAt & 0xFFFF));
+            Put16(o, rec + 6, (int) (tail & 0xFFFF));
+            Put16(o, rec + 8, (int) (spansAt & 0xFFFF));
+            Put16(o, rec + 10, b.LargeBytes);
+            Put16(o, rec + 12, b.Hold[0]);
+            Put16(o, rec + 14, (int) ((stepsAt + 6) & 0xFFFF));
+            for (int i = 0; i < b.Spans.Count; i++) {
+                int at = (int) spansAt + i * 6;
+                Put16(o, at, (zone ? 0x4A00 : 0x5A00) + b.Spans[i][0] / 2);
+                Put16(o, at + 2, b.Spans[i][1]);
+                Put16(o, at + 4, b.Spans[i][2]);
+            }
+            for (int i = 0; i < b.Frame.Count; i++) {
+                // entry n shows after the one before ends, for its own hold
+                Put32(o, (int) stepsAt + i * 6, b.FrameAt[b.Frame[i]]);
+                Put16(o, (int) stepsAt + i * 6 + 4, b.Hold[i]);
+            }
+            for (int f = 0; f < b.Frames.Count; f++)
+                Array.Copy(b.Frames[f], 0, o, b.FrameAt[f], b.Bytes);
         }
 
         for (int layer = 0; layer < 3; layer++) {
@@ -1157,7 +1217,7 @@ public class HxMap {
         Log.Add((tiles.Count - 1) + " of " + ((zone ? MaxZoneTiles : MaxTiles) - 1) + " static tiles, from " + (cellsSeen - cellsEmpty) + " filled cells; " + flipsSaved + " cells used a flip");
         if (c3 != null) Log.Add(tiles3.Count + " BG3 tiles, taking " + bg3Rows + " rows of BG2's own");
         if (animSlots.Count > 0)
-            Log.Add(animSlots.Count + " of " + MaxAnim + " animated tiles: " + blockFrames + " block frames of " + blockLen + " B (" + (blockFrames * (long) blockLen / 1024) + " KB), " + stepFrame.Count + " changes in a " + total + "-vblank cycle");
+            Log.Add(animSlots.Count + " of " + MaxAnim + " animated tiles in " + bakes.Count + " animations: " + (frameBytes / 1024) + " KB of frames, " + animSteps + " timeline entries");
         foreach (HxPalGroup g in palList)
             Log.Add("palette: colours from " + g.First + ", " + g.States.Count + " states, " + g.Frame.Count + " changes in a " + g.Total + "-vblank cycle");
         Log.Add((pagesH.Count - 1) + " kinds of cell to collide with");

@@ -15,7 +15,7 @@
  *  The d-pad walks, and the pond at the middle of the map is water he wades
  *  through, 8 lines deep near the edge and 16 further in: the tiles he's on
  *  say which, and his sprites change to suit. X slides a dialogue box up and
- *  down, Y turns the water red from code. B held runs through everything.
+ *  down, Y turns the water red from code, L tints the hero. B held runs through everything.
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -70,7 +70,8 @@ static const hx_route npc_route[] = {
 };
 u16 held, nw, cx, cy, c;
 u32 frames_at, pieces_at;
-u16 wade, box_open, box_y, red_water;
+u16 wade, box_open, box_y, red_water, tinting;
+u16 hero_base[16];
 
 static void walk(void) {
     s16 vx, vy;
@@ -159,6 +160,22 @@ static void blood(void) {
     }
 }
 
+/* L held: the hero's whole palette goes red, a step a frame, and back after.
+ * Any colour can do this any frame: all of hx_palette goes up each vblank */
+static void tint(void) {
+    u16 i, *c;
+    u16 l = (u16) (hx_pad_held[0] & HX_PAD_L);
+    if (l) tinting = 40;
+    if (!tinting) return;
+    if (!l) tinting--;
+    c = &hx_palette[129];
+    for (i = 1; i < 16; i++, c++) {
+        one_channel(c, l ? 31 : (u16) (hero_base[i] & 0x001F), 0x001F, 0x0001);
+        one_channel(c, l ? 0 : (u16) (hero_base[i] & 0x03E0), 0x03E0, 0x0020);
+        one_channel(c, l ? 0 : (u16) (hero_base[i] & 0x7C00), 0x7C00, 0x0400);
+    }
+}
+
 /* X slides the box up from the bottom of the screen, and back */
 static void dialogue(void) {
     if (nw & HX_PAD_X) box_open ^= 1;
@@ -243,6 +260,7 @@ static void cameras(void) {
 static void load(void) {
     u16 st;
     REG_INIDISP = 0x80;
+    hx_pal_bytes = 512;                 /* all of CGRAM, from hx_palette, every frame */
     st = hx_map_load("zone.hxm", MAP_BANK);
     if (st) { REG_INIDISP = 0x0F; hx_fail("ZONE.HXM", st); }
     st = hx_asset_load("hero.chr", HERO_PSRAM, (u32) FRAMES * FRAME_SIZE);
@@ -303,6 +321,7 @@ int main(void) {
     if (!(HX_AE_STATUS & HX_AE_OAM_READY)) { REG_INIDISP = 0x0F; hx_fail("ENGINE NEVER READY", HX_AE_STATUS); }
     hx_ae_oam(1);
 
+    for (n = 0; n < 16; n++) hero_base[n] = hx_palette[128 + n];
     hx_box_init(0x7C00, 0x1000, 0x7FFF, 0x0421);    /* blue to dark, white text, grey shadow */
     hx_box_print(1, 0, "THE WATER'S ONLY DEEP");
     hx_box_print(1, 1, "IN THE MIDDLE.");
@@ -313,7 +332,7 @@ int main(void) {
     hx_map_char(1, (u32) HERO_BANK << 16);
     hx_map_end();
     hx_wait_vblank();
-    REG_INIDISP = 0x0F;
+    hx_vblank_extend(4, 0x0F);          /* after loading: it pays for the palette */
     box_y = 224;
 
     for (;;) {
@@ -353,6 +372,7 @@ int main(void) {
             }
             dialogue();
             blood();
+            tint();
             hx_map_end();
         }
         hx_frame_end();                 /* the engine draws for the next vblank */
