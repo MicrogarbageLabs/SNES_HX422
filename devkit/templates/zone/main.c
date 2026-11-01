@@ -48,6 +48,9 @@
 #define SLOT_HERO  0                    /* the hero is three slots, to wade; others two */
 #define SLOT_NPC   3
 #define SLOT_LAMP  5
+#define SLOT_GUARD 32                   /* three more showing the NPC: see guards() */
+#define GUARDS     3
+#define CHAR_NPC   1
 
 #define ATTR_CHAR  0x20                 /* priority 2, sprite palette 0 */
 #define ATTR_LAMP  0x22                 /* priority 2, sprite palette 1 */
@@ -137,6 +140,22 @@ static void character(u16 slot, u16 tile, u16 group) {
     }
     hx_act[slot].z = 8;
     hx_act[slot + 1].z = -8;
+}
+
+/* Guards march behind the NPC: actors showing its character, so hx_map_char
+ * moves all four for one character's DMA. They only need placing */
+static void guards(void) {
+    u16 n, s, x, y;
+    x = hx_map_x(BODY_NPC);
+    y = hx_map_y(BODY_NPC);
+    for (n = 0; n < GUARDS; n++) {
+        s = (u16) (SLOT_GUARD + n * 2);
+        x = (u16) (x - 20);
+        hx_act[s].x = x;
+        hx_act[s + 1].x = x;
+        hx_act[s].y = y;
+        hx_act[s + 1].y = y;
+    }
 }
 
 /* Y: the game takes the water and turns it red, a little at a time, from code.
@@ -311,10 +330,13 @@ int main(void) {
 
     hx_ae_init(OBSEL_VAL, HX_AE_OPT_NO_COLLIDE);
     hero();
-    character(SLOT_NPC, 2, 2);
+    character(SLOT_NPC, HX_CHAR_TILE(CHAR_NPC), 2);
+    for (n = 0; n < GUARDS; n++)
+        character((u16) (SLOT_GUARD + n * 2), HX_CHAR_TILE(CHAR_NPC), (u16) (20 + n));
     lamp(300, 240);
     hx_map_place3(BODY_HERO, SLOT_HERO);
     hx_map_place(BODY_NPC, SLOT_NPC);
+    guards();
     cameras();
     hx_frame_end();
     for (n = 0; n < 30 && !(HX_AE_STATUS & HX_AE_OAM_READY); n++) hx_wait_vblank();
@@ -346,6 +368,7 @@ int main(void) {
 
         hx_map_place3(BODY_HERO, SLOT_HERO);
         hx_map_place(BODY_NPC, SLOT_NPC);
+        guards();
         cameras();
         wading();
 

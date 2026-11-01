@@ -33,6 +33,11 @@
  *  first go 64 tiles on: each a block of 4 rows. Past 8 characters, so, put
  *  objects in sprite bank 1. Their frames can't cross a bank.
  *
+ *  A character is a place in VRAM, not a person: any number of actors can show
+ *  character n by using its tiles, and hx_map_char then moves all of them for
+ *  the price of one. A crowd of guards is one frame, or two or three to vary
+ *  them, and flipping an actor's attr gives it the other facing for nothing.
+ *
  *  As actors, a character is two adjacent slots with the same flicker group:
  *  the upper with z = 8, the lower with z = -8, so they sort on the same feet
  *  (hx_map_place keeps them together). Give everything the same sprite
@@ -59,6 +64,7 @@
 #define HX_MAP_LAYER1 0         /* bg1.png, over the characters */
 #define HX_MAP_LAYER2 1         /* bg2.png, under them */
 #define HX_MAP_TEXT_ON()  (*(volatile u8 *)0x00212C = 0x17)
+#define HX_CHAR_TILE(n)   ((u16) (((n) & 7) * 2 + ((n) >> 3) * 64))     /* its upper piece: the lower is 32 on */
 
 u16  hx_map_load(const char *path, u16 bank);   /* forced blank; HX_OK or a status; the PPU set up for it */
 void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2);   /* forced blank: fills the tilemaps around the cameras */
