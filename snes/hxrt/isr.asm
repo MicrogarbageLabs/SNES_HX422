@@ -66,6 +66,12 @@ hx_oam_bank       dsb 1                  ;   actor engine's window ($32:6000)
 hx_ae_latch       dsb 1                  ; 1 = write LATCH OAM before the DMA
 hx_vq_go          dsb 1                  ; bit 0 run the queue, bit 1 write the scroll too
 hx_vq_opts        dsb 1                  ; what hx_vq_arm will add to bit 0
+hx_pal_src        dsw 3                  ; palette changes for bit 3 of hx_vq_go
+hx_pal_bank       dsw 3
+hx_pal_len        dsw 3
+hx_pal_idx        dsw 3                  ; each one's first colour
+hx_pal_n          dsw 1                  ; how many, * 2
+hx_liquid         dsw 12                 ; BG3's colours 0-11: bit 4 of hx_vq_go sends them
 hx_box_en         dsb 1                  ; $420C for the dialogue box: 0, or its channels
 hx_box_a1         dsw 5                  ; its 5 HDMA tables: bit 2 of hx_vq_go swaps them in
 hx_vq_ready       dsb 1                  ; 1 = the chains are in RAM
@@ -241,6 +247,54 @@ hx_isr_vq_box:
         lda.l hx_box_en
         sta.l $00420C
 hx_isr_vq_line:
+        lda.l hx_vq_go                   ; palette changes: channel 0 is free again
+        and #$08
+        beq hx_isr_vq_nopal
+        lda #$00
+        sta.l $004300                    ; A -> B, one register
+        lda #$22
+        sta.l $004301
+        ldx #0
+-       lda.l hx_pal_idx,x
+        sta.l $002121
+        lda.l hx_pal_bank,x
+        sta.l $004304
+        rep #$20
+.accu 16
+        lda.l hx_pal_src,x
+        sta.l $004302
+        lda.l hx_pal_len,x
+        sta.l $004305
+        sep #$20
+.accu 8
+        lda #$01
+        sta.l $00420B
+        inx
+        inx
+        txa
+        cmp.l hx_pal_n
+        bne -
+hx_isr_vq_nopal:
+        lda.l hx_vq_go                   ; the liquids: WRAM, so even in a release
+        and #$10
+        beq hx_isr_vq_noliq
+        lda #$00
+        sta.l $004300
+        sta.l $002121
+        sta.l $004304
+        lda #$22
+        sta.l $004301
+        rep #$20
+.accu 16
+        lda #hx_liquid
+        sta.l $004302
+        lda #24
+        sta.l $004305
+        sep #$20
+.accu 8
+        lda #$01
+        sta.l $00420B
+hx_isr_vq_noliq:
         lda.l $002137                    ; latch the counters ($4201 = $FF)
         lda.l $00213F                    ; and start $213D at its low byte
         lda.l $00213D

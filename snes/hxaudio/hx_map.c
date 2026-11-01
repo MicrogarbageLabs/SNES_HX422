@@ -61,7 +61,7 @@ u16 hx_map_load(const char *path, u16 bank) {
 
     psram = (u16) (bank - 0xC0);
     psram <<= 16;
-    st = hx_asset_load(path, psram, 96UL);
+    st = hx_asset_load(path, psram, 134UL);
     if (st) return st;
     h = hx_psram_ptr(psram);
     st = hx_asset_load(path, psram, rd32(h, 48));

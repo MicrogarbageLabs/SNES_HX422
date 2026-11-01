@@ -102,6 +102,7 @@ extern u16 hx_pad_held[4], hx_pad_new[4];    /* HX_PAD_*: held now, and pressed 
 extern s16 hx_mouse_dx[2], hx_mouse_dy[2];
 extern u16 hx_mouse_buttons[2], hx_mouse_present[2];   /* HX_MOUSE_* */
 extern u8  hx_oam[544];               /* uploaded at every waited vblank */
+extern u16 hx_liquid[12];             /* BG3's palettes 0-2 in a zone, BGR555: uploaded each frame */
 
 /* the pad's bits, in hx_pad_held and hx_pad_new (ports 1-4: [0]-[3]) */
 #define HX_PAD_B       0x8000
@@ -319,7 +320,7 @@ void hx_cgram(u16 index, u32 src, u16 len);       /* to the palette at colour in
  *  keep it inside vblank: hx_vq_end_line is the scanline it finished on, and
  *  225-261 is vblank. Not under an FMV.
  *
- *  Up to 2 DMAs of 256 bytes or more go first, then 6 columns, then 24
+ *  Up to 2 DMAs of 256 bytes or more go first, then 6 columns, then 26
  *  others, and the order inside each group isn't the order they were added.
  *
  *    if (!hx_vq_begin()) {
@@ -329,7 +330,7 @@ void hx_cgram(u16 index, u32 src, u16 len);       /* to the palette at colour in
  *    }
  *    hx_wait_vblank();
  */
-#define HX_VQ_MAX    32
+#define HX_VQ_MAX    34
 #define HX_VQ_WORDS  0x80    /* vmain: step a word */
 #define HX_VQ_COLUMN 0x81    /* vmain: step 32 words, for a tilemap column; under 256 bytes */
 u16  hx_vq_begin(void);                              /* 0, or 1: the last list is still waiting */

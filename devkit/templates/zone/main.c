@@ -15,7 +15,7 @@
  *  The d-pad walks, and the pond at the middle of the map is water he wades
  *  through, 8 lines deep near the edge and 16 further in: the tiles he's on
  *  say which, and his sprites change to suit. X slides a dialogue box up and
- *  down. B held runs through everything.
+ *  down, Y turns the water red from code. B held runs through everything.
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -70,7 +70,7 @@ static const hx_route npc_route[] = {
 };
 u16 held, nw, cx, cy, c;
 u32 frames_at, pieces_at;
-u16 wade, box_open, box_y;
+u16 wade, box_open, box_y, red_water;
 
 static void walk(void) {
     s16 vx, vy;
@@ -136,6 +136,27 @@ static void character(u16 slot, u16 tile, u16 group) {
     }
     hx_act[slot].z = 8;
     hx_act[slot + 1].z = -8;
+}
+
+/* Y: the game takes the water and turns it red, a little at a time, from code.
+ * Y again hands it back to its timeline */
+static void one_channel(u16 *c, u16 want, u16 mask, u16 unit) {
+    if ((*c & mask) < want) *c += unit;
+    else if ((*c & mask) > want) *c -= unit;
+}
+
+static void blood(void) {
+    u16 i;
+    if (nw & HX_PAD_Y) {
+        red_water ^= 1;
+        hx_map_liquid_hold(0, red_water);
+    }
+    if (!red_water || (hx_frames & 7)) return;
+    for (i = 1; i <= 3; i++) {
+        one_channel(&hx_liquid[i], 20, 0x001F, 0x0001);     /* red up */
+        one_channel(&hx_liquid[i], 0, 0x03E0, 0x0020);      /* green out */
+        one_channel(&hx_liquid[i], 0, 0x7C00, 0x0400);      /* blue out */
+    }
 }
 
 /* X slides the box up from the bottom of the screen, and back */
@@ -331,6 +352,7 @@ int main(void) {
                 hx_map_shape(cx, cy, 0);    /* and nothing solid there now */
             }
             dialogue();
+            blood();
             hx_map_end();
         }
         hx_frame_end();                 /* the engine draws for the next vblank */

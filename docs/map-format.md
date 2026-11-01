@@ -31,9 +31,14 @@ Either layer can be left out, and if both are there they must be the same size.
 
 `bg3.png` is a layer of 16x16 tiles in 4 colours, for water. It's on the sub-screen, so it tints
 `bg2.png` and leaves `bg1.png` alone, and only sprites on palettes 4-7 are tinted: that's how a
-character wades. It uses colours 0-15 as 4 palettes of 4, which are the same CGRAM as palette 0, so
-leave that palette free in `bg1.png` and `bg2.png`. Colours 0, 4, 8 and 12 are see-through. It
-scrolls with `bg2.png`, and it costs one row of BG2's own tiles, 8 tiles, for each 16 of its own.
+character wades. It uses colours 0-11 as 3 palettes of 4, which are in the same CGRAM as palette 0, so
+leave that palette free in `bg1.png` and `bg2.png`. Colours 0, 4 and 8 are see-through, and colours
+12-15 are the dialogue box's. It scrolls with `bg2.png`, and it costs one row of BG2's own tiles, 8
+tiles, for each 16 of its own.
+
+Each palette is a liquid: water, lava, acid, whatever the zone wants, each with 3 colours of its own
+and its own `cycle` and `sparkle`. Tiles are shared across palettes, so a second liquid costs no tiles
+if it has the same shapes.
 
 To wade, mark the tiles under the water with `attr`, and have the game read `hx_map_attr` at a
 character's feet. The `zone` template uses bit 2 for shallow, tinting 8 lines of him, and bit 4 for
@@ -60,6 +65,32 @@ Each animated tile's frames only cost PSRAM when they make a new combination wit
 tool prints the total. Cycles that share no factor multiply: lengths of 3, 4, 5 and 7 frames at one
 rate make 420 combinations. If an area's block comes out large, trimming one animation by a frame
 usually fixes it.
+
+**Palette animation.** It moves no tile data, so it's cheap, and it suits water.
+
+```
+cycle 1 2 hold=30                           # colours 1 and 2 swap, a step each 30 vblanks
+sparkle 3 A8C8F0 every=70 hold=3 fade=6     # colour 3 glints: up over 6 vblanks, 3 held, down over 6
+```
+
+For more than turning the same colours round, give a liquid a run of palette frames, which loops:
+
+```
+frame 5 hold=30 fade=45 C84010 F07818 C84010    # from colour 5, these three
+frame 5 hold=20 fade=60 782010 C84010 782010    # fades over 60 vblanks, holds for 20
+```
+
+Each frame has its own `hold`, and `fade` is how long it takes to come in from the one before, so a
+liquid can breathe slowly, or run a long stream of colour. `sparkle` works on top of it.
+
+In a zone, the three liquids' colours live in `hx_liquid[]`, a table that goes to CGRAM every frame,
+24 bytes. These lines write to it by themselves. A game can take a liquid over with
+`hx_map_liquid_hold(palette, 1)` and write its colours each frame, for a fade that depends on the
+story, and hand it back with `hx_map_liquid_hold(palette, 0)`.
+
+A colour that's used on only a few scattered pixels, and matches the water the rest of the time, makes
+those pixels twinkle. Each BG3 palette has its own timeline, so one liquid's rhythm doesn't multiply
+with another's. Like tiles, the states are baked, so only a change costs a DMA: 2 bytes a colour.
 
 **Attributes.** Each tile has one attribute byte, for the game to use as it likes: walkable, water,
 damage. A sheet holds examples of the tiles that have those bits, and a flipped or recoloured copy
@@ -151,7 +182,9 @@ bank at that address, because a DMA can't.
 | 84 | 4 | offset of `bg3`, by columns |
 | 88 | 2 | 1 for `layout zone` |
 | 90 | 2 | VRAM word of the animated block |
-| 92 | 4 | unused |
+| 92 | 2 | palette timelines, up to 3 |
+| 94 | 30 | each, 10 bytes: offset (4), entries (2), first colour (2), bytes in a state (2) |
+| 124 | 10 | unused |
 
 Each layer is there twice, by rows and by columns, so scrolling can DMA a strip straight from the file
 with nothing copied. A row's cells are `width` 16-bit cells at `y * row stride`, and a column's are

@@ -2,6 +2,19 @@
 layout zone
 footprint 12 12 2
 anim torch.png holds=8,12,6
+# BG3's liquids, each a palette. Water: its two blues swap slowly, and a few
+# pixels of colour 3 twinkle
+cycle 1 2 hold=40
+sparkle 3 A8C8F0 every=70 hold=3 fade=6
+# lava breathes: a run of palette frames, each with its own hold, and a slow
+# fade from the one before
+frame 5 hold=30 fade=45 C84010 F07818 C84010
+frame 5 hold=20 fade=60 782010 C84010 782010
+sparkle 7 F8D060 every=50 hold=3 fade=5
+# acid drifts from green to teal and back
+frame 9 hold=40 fade=90 40A030 78C840 40A030
+frame 9 hold=40 fade=90 30A070 60D0A0 30A070
+sparkle 11 A8E070 every=110 hold=3 fade=6
 shape solid.png
 # the transition tiles: what he stands on says how far in he is
 attr 2 shallow.png

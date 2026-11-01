@@ -99,6 +99,13 @@ typedef struct {
 void hx_map_route(u16 n, const hx_route *r);    /* body n follows r, from its start */
 u16  hx_map_route_step(u16 n);                  /* a frame of it: 0 if it waited, or the step's tag + 1 */
 
+/* Liquids, in a zone: BG3's palettes 0-2, 3 colours each, are in hx_liquid[]
+ * (hx_liquid[1-3], [5-7], [9-11]), and go to CGRAM every frame. map.txt's
+ * cycle, sparkle and frame lines write there on their own. To drive one from
+ * the game, hold it and write what you like, any frame; release it and its
+ * timeline carries on. */
+void hx_map_liquid_hold(u16 palette, u16 on);   /* 1: the game has it; 0: its timeline does */
+
 /* The dialogue box, in a zone: 8 rows of BG3 from a small map, over everything,
  * with a border, the opaque font and a colour gradient behind it. It sits on any
  * line and slides, with hx_box_show each frame, between hx_map_frame and

@@ -306,6 +306,89 @@ public class HxBodies {
     }
 }
 
+// A group of colours animated together: a BG3 palette, or whatever else there is
+public class HxPalGroup {
+    public List<int[]> Cycles = new List<int[]>(), Sparkles = new List<int[]>();
+    public Dictionary<int, List<int[]>> Seqs = new Dictionary<int, List<int[]>>();
+    public List<int[]> States = new List<int[]>();
+    public List<int> Frame = new List<int>(), Hold = new List<int>();
+    public int First = 128, Last = -1, Bytes;
+    public long Total = 1, OffStates, OffSteps;
+
+    static int Gcd(int a, int b) { while (b != 0) { int t = a % b; a = b; b = t; } return a; }
+
+    static int Mix(int a, int b, int num, int den) {
+        int o = 0;
+        for (int sh = 0; sh < 15; sh += 5) {
+            int x = (a >> sh) & 31, y = (b >> sh) & 31;
+            o |= ((x + (y - x) * num / den) & 31) << sh;
+        }
+        return o;
+    }
+
+    public void Bake(int[] baseCol) {
+        foreach (int[] q in Cycles) {
+            First = Math.Min(First, q[0]); Last = Math.Max(Last, q[1]);
+            int per = (q[1] - q[0] + 1) * q[2];
+            Total = Total / Gcd((int) (Total % per), per) * per;
+        }
+        foreach (int[] q in Sparkles) {
+            First = Math.Min(First, q[0]); Last = Math.Max(Last, q[0]);
+            Total = Total / Gcd((int) (Total % q[2]), q[2]) * q[2];
+        }
+        foreach (KeyValuePair<int, List<int[]>> q in Seqs) {
+            int per = 0;
+            foreach (int[] f in q.Value) per += f[0] + f[1];
+            int n = q.Value[0].Length - 2;
+            First = Math.Min(First, q.Key); Last = Math.Max(Last, q.Key + n - 1);
+            Total = Total / Gcd((int) (Total % per), per) * per;
+        }
+        if (Total > 2000000) throw new HxMapException("a palette cycle is past 2,000,000 vblanks: shorten one");
+        Bytes = (Last - First + 1) * 2;
+        Dictionary<string, int> at = new Dictionary<string, int>();
+        string last = null;
+        for (long t = 0; t < Total; t++) {
+            int[] now = new int[128];
+            Array.Copy(baseCol, now, 128);
+            foreach (KeyValuePair<int, List<int[]>> q in Seqs) {
+                List<int[]> fr = q.Value;
+                int per = 0;
+                foreach (int[] f in fr) per += f[0] + f[1];
+                int at2 = (int) (t % per), idx = 0;
+                while (at2 >= fr[idx][0] + fr[idx][1]) { at2 -= fr[idx][0] + fr[idx][1]; idx++; }
+                int[] cur = fr[idx], prev = fr[(idx + fr.Count - 1) % fr.Count];
+                for (int i = 0; i < cur.Length - 2; i++)
+                    now[q.Key + i] = at2 < cur[1] ? Mix(prev[2 + i], cur[2 + i], at2 + 1, cur[1] + 1) : cur[2 + i];
+            }
+            foreach (int[] q in Cycles) {
+                int n = q[1] - q[0] + 1, st = (int) ((t / q[2]) % n);
+                for (int i = 0; i < n; i++) now[q[0] + i] = baseCol[q[0] + (i + st) % n];
+            }
+            foreach (int[] q in Sparkles) {
+                int ph = (int) (t % q[2]), hold = q[3], fade = q[4];
+                // a rise, the hold, then a fall, from whatever the colour was
+                if (ph < fade) now[q[0]] = Mix(now[q[0]], q[1], ph + 1, fade + 1);
+                else if (ph < fade + hold) now[q[0]] = q[1];
+                else if (ph < fade + hold + fade) now[q[0]] = Mix(q[1], now[q[0]], ph - fade - hold + 1, fade + 1);
+            }
+            StringBuilder k = new StringBuilder();
+            for (int i = First; i <= Last; i++) k.Append(now[i]).Append(',');
+            string key = k.ToString();
+            if (key == last) { Hold[Hold.Count - 1]++; continue; }
+            last = key;
+            int index;
+            if (!at.TryGetValue(key, out index)) {
+                index = States.Count;
+                at[key] = index;
+                States.Add(now);
+            }
+            Frame.Add(index);
+            Hold.Add(1);
+        }
+        // the end can match the start: one timeline entry would do, but it's harmless
+    }
+}
+
 public class HxMap {
     public const int MaxTiles = 232;
     public const int MaxZoneTiles = 295;   // 63 + 167 + 64, and the empty tile
@@ -324,6 +407,9 @@ public class HxMap {
     List<HxAnim> anims = new List<HxAnim>();
     List<HxTile[]> animSlots = new List<HxTile[]>();
     bool zone;                             // the 64 + 192 + 64 layout, not one shared 256
+    List<int[]> cycles = new List<int[]>();     // first, last, hold
+    List<int[]> sparkles = new List<int[]>();   // colour, BGR555, every, hold, fade
+    Dictionary<int, List<int[]>> palSeqs = new Dictionary<int, List<int[]>>();  // by first colour: hold, fade, colours
     int[] attr = new int[AnimId + 32];
     bool[][] maskOf = new bool[AnimId + 32][];
     int[] gOf = new int[AnimId + 32];      // where each tile goes: see Place
@@ -573,7 +659,7 @@ public class HxMap {
                 for (int v = 0; v < 16; v++)
                     for (int u = 0; u < 16; u++) {
                         int i = m.Px[(y * 16 + v) * m.W + x * 16 + u];
-                        if (i >= 16) throw new HxMapException(m.Name + ": colour " + i + ": BG3 has 16, 4 palettes of 4");
+                        if (i >= 12) throw new HxMapException(m.Name + ": colour " + i + ": BG3 has 12 here, 3 palettes of 4, and the last is the dialogue box's");
                         t.Nib[v * 16 + u] = (byte) (i & 3);
                         if ((i & 3) == 0) continue;
                         if (t.Pal >= 0 && t.Pal != i >> 2) throw new HxMapException(m.Name + ": the 16x16 at cell (" + x + "," + y + ") uses two palettes");
@@ -760,13 +846,60 @@ public class HxMap {
                     zone = w[1] == "zone";
                     continue;
                 }
+                if (w[0] == "frame") {
+                    // frame 5 hold=30 fade=45 C84010 F07818 C84010: from colour 5, these
+                    // colours, reached over 45 vblanks from the frame before, then held for
+                    // 30. A run of them loops
+                    int firstCol, h = 0, f = 0, at = 2;
+                    if (w.Length < 4 || !int.TryParse(w[1], out firstCol) || firstCol < 1 || firstCol > 127) throw new HxMapException("map.txt line " + n + ": frame <first colour> hold=<vblanks> [fade=<vblanks>] <RRGGBB> ...");
+                    if (!w[at].StartsWith("hold=") || !int.TryParse(w[at].Substring(5), out h) || h < 0) throw new HxMapException("map.txt line " + n + ": frame needs hold=<vblanks>");
+                    at++;
+                    if (w[at].StartsWith("fade=")) {
+                        if (!int.TryParse(w[at].Substring(5), out f) || f < 0) throw new HxMapException("map.txt line " + n + ": fade=<vblanks>");
+                        at++;
+                    }
+                    if (h + f < 1 || at >= w.Length) throw new HxMapException("map.txt line " + n + ": a frame needs colours, and some time");
+                    int[] fr = new int[2 + w.Length - at];
+                    fr[0] = h;
+                    fr[1] = f;
+                    for (int i = at; i < w.Length; i++) {
+                        int rgb;
+                        if (!int.TryParse(w[i], System.Globalization.NumberStyles.HexNumber, null, out rgb)) throw new HxMapException("map.txt line " + n + ": " + w[i] + " isn't RRGGBB");
+                        fr[2 + i - at] = ((rgb >> 19) & 31) | (((rgb >> 11) & 31) << 5) | (((rgb >> 3) & 31) << 10);
+                    }
+                    if (!palSeqs.ContainsKey(firstCol)) palSeqs[firstCol] = new List<int[]>();
+                    if (palSeqs[firstCol].Count > 0 && palSeqs[firstCol][0].Length != fr.Length) throw new HxMapException("map.txt line " + n + ": every frame from a colour needs the same number of colours");
+                    palSeqs[firstCol].Add(fr);
+                    continue;
+                }
+                if (w[0] == "cycle") {
+                    // cycle 1 3 hold=20: colours 1-3 turn round, a step each 20 vblanks
+                    int a, b, h = 0;
+                    if (w.Length != 4 || !int.TryParse(w[1], out a) || !int.TryParse(w[2], out b) || !w[3].StartsWith("hold=") || !int.TryParse(w[3].Substring(5), out h)
+                        || a < 1 || b <= a || b > 127 || h < 1)
+                        throw new HxMapException("map.txt line " + n + ": cycle <first> <last> hold=<vblanks>");
+                    cycles.Add(new int[] { a, b, h });
+                    continue;
+                }
+                if (w[0] == "sparkle") {
+                    // sparkle 3 A8C8F0 every=70 hold=3 fade=6: colour 3 rises to this over 6
+                    // vblanks, holds for 3 and falls over 6, once in each 70
+                    int i, rgb, every = 0, h = 0, fade = 0;
+                    if (w.Length < 5 || w.Length > 6 || !int.TryParse(w[1], out i) || !int.TryParse(w[2], System.Globalization.NumberStyles.HexNumber, null, out rgb)
+                        || !w[3].StartsWith("every=") || !int.TryParse(w[3].Substring(6), out every) || !w[4].StartsWith("hold=") || !int.TryParse(w[4].Substring(5), out h)
+                        || (w.Length == 6 && (!w[5].StartsWith("fade=") || !int.TryParse(w[5].Substring(5), out fade)))
+                        || i < 1 || i > 127 || every < 2 || h < 1 || fade < 0 || h + fade * 2 >= every)
+                        throw new HxMapException("map.txt line " + n + ": sparkle <colour> <RRGGBB> every=<vblanks> hold=<vblanks> [fade=<vblanks>]");
+                    sparkles.Add(new int[] { i, ((rgb >> 19) & 31) | (((rgb >> 11) & 31) << 5) | (((rgb >> 3) & 31) << 10), every, h, fade });
+                    continue;
+                }
                 if (w[0] == "footprint") {
                     if (w.Length < 3 || w.Length > 4 || !int.TryParse(w[1], out footW) || !int.TryParse(w[2], out footH) || footW < 1 || footH < 1 || footW > 16
                         || (w.Length == 4 && !int.TryParse(w[3], out footUp)) || footUp < 0 || footH + footUp > 16)
                         throw new HxMapException("map.txt line " + n + ": footprint <width> <height> [<pixels above the feet>]: up to 16 wide, and height and offset up to 16 together");
                     continue;
                 }
-                if (w[0] != "anim" && w[0] != "attr" && w[0] != "shape") throw new HxMapException("map.txt line " + n + ": anim, attr, shape or footprint, not " + w[0]);
+                if (w[0] != "anim" && w[0] != "attr" && w[0] != "shape") throw new HxMapException("map.txt line " + n + ": anim, attr, shape, layout, cycle, sparkle, frame or footprint, not " + w[0]);
                 lines.Add(w);
                 numbers.Add(n);
             }
@@ -851,7 +984,33 @@ public class HxMap {
         if (blockFrames > 65535 || stepFrame.Count > 65535) throw new HxMapException("the animations need more than 65,535 block frames: shorten one");
 
         // the file
-        const int HEADER = 96;
+        // Palette animation, baked as the block is: each different state of the
+        // colours once, and a timeline. Only a change costs a DMA. Each BG3
+        // palette has a timeline of its own, so a liquid's rhythm doesn't
+        // multiply with another's. Other colours share a fourth, last.
+        Dictionary<int, HxPalGroup> groups = new Dictionary<int, HxPalGroup>();
+        int[] baseCol = new int[128];
+        for (int i = 0; i < 128; i++)
+            if (pal[i] != null) baseCol[i] = (pal[i].Value.R >> 3) | ((pal[i].Value.G >> 3) << 5) | ((pal[i].Value.B >> 3) << 10);
+        foreach (int[] q in cycles) {
+            int g = q[0] < 12 ? q[0] >> 2 : 9;
+            if (!groups.ContainsKey(g)) groups[g] = new HxPalGroup();
+            groups[g].Cycles.Add(q);
+        }
+        foreach (int[] q in sparkles) {
+            int g = q[0] < 12 ? q[0] >> 2 : 9;
+            if (!groups.ContainsKey(g)) groups[g] = new HxPalGroup();
+            groups[g].Sparkles.Add(q);
+        }
+        foreach (KeyValuePair<int, List<int[]>> q in palSeqs) {
+            int g = q.Key < 12 ? q.Key >> 2 : 9;
+            if (!groups.ContainsKey(g)) groups[g] = new HxPalGroup();
+            groups[g].Seqs[q.Key] = q.Value;
+        }
+        if (groups.Count > 3) throw new HxMapException("palette animation: 3 groups at most, each BG3 palette being one");
+        foreach (HxPalGroup g in groups.Values) g.Bake(baseCol);
+
+        const int HEADER = 134;
         int offPal = HEADER, offAttr = offPal + 256, offChr = offAttr + 1280;
         int lastRow = 0;
         for (int t = 0; t < tiles.Count; t++) lastRow = Math.Max(lastRow, gOf[t] >> 3);
@@ -880,6 +1039,20 @@ public class HxMap {
             pos = (pos + 0xFFFF) & ~0xFFFFL;
             offs[i] = pos;
             pos += i == 0 || i == 1 || i == 4 ? rowBytes : colBytes;
+        }
+        // palette states, then timelines, on a bank so none crosses one
+        long palAt = 0;
+        List<HxPalGroup> palList = new List<HxPalGroup>(groups.Values);
+        if (palList.Count > 0) {
+            pos = (pos + 0xFFFF) & ~0xFFFFL;
+            palAt = pos;
+            foreach (HxPalGroup g in palList) {
+                g.OffStates = pos;
+                pos += g.States.Count * (long) g.Bytes;
+                g.OffSteps = pos;
+                pos += g.Frame.Count * 6L;
+            }
+            if (pos - palAt > 0x10000) throw new HxMapException("the palette animation needs more than a bank: shorten one");
         }
         // the collision map, a word a cell at 1,024 a row, then each table from a
         // bank: page n is cell type n, and page 0 is never read
@@ -925,6 +1098,13 @@ public class HxMap {
         Put32(o, 84, offs[5]);
         Put16(o, 88, zone ? 1 : 0);
         Put16(o, 90, zone ? 0x4A00 : 0x5A00);
+        Put16(o, 92, palList.Count);
+        for (int i = 0; i < palList.Count; i++) {     // 10 bytes each, from 94
+            Put32(o, 94 + i * 10, palList[i].OffSteps);
+            Put16(o, 98 + i * 10, palList[i].Frame.Count);
+            Put16(o, 100 + i * 10, palList[i].First);
+            Put16(o, 102 + i * 10, palList[i].Bytes);
+        }
 
         for (int i = 0; i < 128; i++) {
             if (pal[i] == null) continue;
@@ -934,6 +1114,15 @@ public class HxMap {
         for (int t = 0; t < tiles.Count; t++) o[offAttr + gOf[t] * 4] = (byte) attr[t];
         for (int t = 0; t < 24; t++) o[offAttr + (232 + t) * 4] = (byte) attr[AnimId + t];
         Array.Copy(collide, 0, o, offCollide, collide.Length);
+        foreach (HxPalGroup g in palList) {
+            for (int f = 0; f < g.States.Count; f++)
+                for (int i = 0; i < g.Bytes / 2; i++)
+                    Put16(o, (int) (g.OffStates + f * (long) g.Bytes) + i * 2, g.States[f][g.First + i]);
+            for (int i = 0; i < g.Frame.Count; i++) {
+                Put32(o, (int) g.OffSteps + i * 6, g.OffStates + g.Frame[i] * (long) g.Bytes);
+                Put16(o, (int) g.OffSteps + i * 6 + 4, g.Hold[i]);
+            }
+        }
         for (int i = 0; i < pagesH.Count; i++) {
             Array.Copy(pagesH[i], 0, o, offH + i * 256L, 256);
             Array.Copy(pagesV[i], 0, o, offV + i * 256L, 256);
@@ -969,6 +1158,8 @@ public class HxMap {
         if (c3 != null) Log.Add(tiles3.Count + " BG3 tiles, taking " + bg3Rows + " rows of BG2's own");
         if (animSlots.Count > 0)
             Log.Add(animSlots.Count + " of " + MaxAnim + " animated tiles: " + blockFrames + " block frames of " + blockLen + " B (" + (blockFrames * (long) blockLen / 1024) + " KB), " + stepFrame.Count + " changes in a " + total + "-vblank cycle");
+        foreach (HxPalGroup g in palList)
+            Log.Add("palette: colours from " + g.First + ", " + g.States.Count + " states, " + g.Frame.Count + " changes in a " + g.Total + "-vblank cycle");
         Log.Add((pagesH.Count - 1) + " kinds of cell to collide with");
         Log.Add(size + " bytes");
     }

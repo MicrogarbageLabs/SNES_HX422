@@ -27,6 +27,7 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `extern s16 hx_mouse_dx[2], hx_mouse_dy[2];` |  |
 | `extern u16 hx_mouse_buttons[2], hx_mouse_present[2];` | HX_MOUSE_* |
 | `extern u8  hx_oam[544];` | uploaded at every waited vblank |
+| `extern u16 hx_liquid[12];` | BG3's palettes 0-2 in a zone, BGR555: uploaded each frame |
 | `u32  hx_ticks(void);` | microseconds: the counter's low 32 bits |
 | `void hx_ticks64(u32 *hi, u32 *lo);` |  |
 | `extern u32 hx_vblank_ticks;` | the count at the latest vblank |
@@ -232,6 +233,7 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `void hx_map_place3(u16 n, u16 slot);` | and to slot + 2: a character that wades |
 | `void hx_map_route(u16 n, const hx_route *r);` | body n follows r, from its start |
 | `u16  hx_map_route_step(u16 n);` | a frame of it: 0 if it waited, or the step's tag + 1 |
+| `void hx_map_liquid_hold(u16 palette, u16 on);` | 1: the game has it; 0: its timeline does |
 | `void hx_box_init(u16 top, u16 bottom, u16 text, u16 shadow);` | forced blank, after hx_map_load |
 | `void hx_box_clear(void);` | the empty box |
 | `void hx_box_print(u16 x, u16 row, const char *s);` | x 0-29, row 0-5 |

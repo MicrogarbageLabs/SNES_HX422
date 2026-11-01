@@ -48,6 +48,9 @@ hm_ly2      dsb 12
 hm_ly3      dsb 12                       ; BG3, in a zone with a bg3.png
 hm_vblock   dw                           ; VRAM word of the animated block
 hm_aofs     dw                           ; BG1's tile number to its attribute: 64 in a zone
+hm_pal      dsb 3*18                     ; three palette timelines: see HP_*
+hm_pgo      dw                           ; changes in this frame's list, * 2
+hm_lhold    dw                           ; bit n: the game has liquid n, not its timeline
 hm_bx_y     dw                           ; the box: its top line, 0-223
 hm_bx_lines dw                           ; lines showing: 0 = hidden
 hm_bx_show  dw                           ; 1 = tables wanted, 2 = turn it off
@@ -123,6 +126,14 @@ hr_ptr      dsb 64
 hr_start    dsb 64
 hr_left     dsb 32
 .ENDE
+
+.DEFINE HP_P     0                       ; its next entry
+.DEFINE HP_START 4                       ; its first
+.DEFINE HP_END   8                       ; bytes of timeline
+.DEFINE HP_DONE  10                      ; bytes of it read
+.DEFINE HP_LEFT  12                      ; vblanks until it changes; 0 = none
+.DEFINE HP_FIRST 14                      ; its first colour
+.DEFINE HP_LEN   16                      ; bytes in a state
 
 .DEFINE HM_ON  0
 .DEFINE HM_L   2
@@ -381,6 +392,127 @@ _hml_end\@:
 .accu 16
 .ENDM
 
+; ---- a palette timeline, \1 bytes into hm_pal ----
+.MACRO HM_PAL
+        lda.b hm_pal+\1+HP_LEFT
+        bne +
+        brl _hmp_out\@
++       dec a
+        sta.b hm_pal+\1+HP_LEFT
+        beq +
+        brl _hmp_out\@
++
+        lda [hm_pal+\1+HP_P]
+        sta.b hm_cp
+        ldy #2
+        lda [hm_pal+\1+HP_P],y
+        clc
+        adc.b hm_fbank
+        sta.b hm_cp+2
+        ldy #4
+        lda [hm_pal+\1+HP_P],y
+        sta.b hm_pal+\1+HP_LEFT
+        lda.b hm_pal+\1+HP_FIRST
+        cmp #12
+        bcs _hmp_up\@
+        ; a liquid: into the table, unless the game has it
+        lsr a
+        and #$0006
+        tax
+        lda.l hx_map_bits,x
+        and.b hm_lhold
+        bne _hmp_next\@
+        lda.b hm_pal+\1+HP_FIRST
+        asl a
+        tax
+        ldy #0
+-       lda [hm_cp],y
+        sta.l hx_liquid,x
+        inx
+        inx
+        iny
+        iny
+        cpy.b hm_pal+\1+HP_LEN
+        bne -
+        bra _hmp_next\@
+_hmp_up\@:
+        ; other colours: their own upload
+        ldx.b hm_pgo
+        lda.b hm_cp
+        sta.l hx_pal_src,x
+        lda.b hm_cp+2
+        sta.l hx_pal_bank,x
+        lda.b hm_pal+\1+HP_FIRST
+        sta.l hx_pal_idx,x
+        lda.b hm_pal+\1+HP_LEN
+        sta.l hx_pal_len,x
+        inx
+        inx
+        stx.b hm_pgo
+_hmp_next\@:
+        lda.b hm_pal+\1+HP_DONE
+        clc
+        adc #6
+        cmp.b hm_pal+\1+HP_END
+        bcc +
+        lda.b hm_pal+\1+HP_START
+        sta.b hm_pal+\1+HP_P
+        lda.b hm_pal+\1+HP_START+2
+        sta.b hm_pal+\1+HP_P+2
+        stz.b hm_pal+\1+HP_DONE
+        bra _hmp_out\@
++       sta.b hm_pal+\1+HP_DONE
+        lda.b hm_pal+\1+HP_P
+        clc
+        adc #6
+        sta.b hm_pal+\1+HP_P
+_hmp_out\@:
+.ENDM
+
+; ---- the same timeline from the file: \1 into hm_pal, \2 its header's offset ----
+.MACRO HM_PAL_SETUP
+        stz.b hm_pal+\1+HP_LEFT
+        stz.b hm_pal+\1+HP_DONE
+        ldy #\2+4
+        lda [hm_tp],y
+        beq _hmps_out\@
+        sta.b hm_tmp
+        asl a
+        clc
+        adc.b hm_tmp
+        asl a
+        sta.b hm_pal+\1+HP_END
+        ldy #\2+6
+        lda [hm_tp],y
+        sta.b hm_pal+\1+HP_FIRST
+        ldy #\2+8
+        lda [hm_tp],y
+        sta.b hm_pal+\1+HP_LEN
+        ldy #\2
+        lda [hm_tp],y
+        sta.b hm_pal+\1+HP_START
+        sta.b hm_pal+\1+HP_P
+        ldy #\2+2
+        lda [hm_tp],y
+        clc
+        adc.b hm_fbank
+        sta.b hm_pal+\1+HP_START+2
+        sta.b hm_pal+\1+HP_P+2
+        ldy #4
+        lda [hm_pal+\1+HP_P],y
+        sta.b hm_pal+\1+HP_LEFT
+        lda.b hm_pal+\1+HP_END
+        cmp #12
+        bcc _hmps_out\@
+        lda #6
+        sta.b hm_pal+\1+HP_DONE
+        lda.b hm_pal+\1+HP_P
+        clc
+        adc #6
+        sta.b hm_pal+\1+HP_P
+_hmps_out\@:
+.ENDM
+
 ; ---------------------------------------------------------------
 ;  u16 hx_map_frame(u16 x1, u16 y1, u16 x2, u16 y2)
 ;
@@ -499,6 +631,10 @@ hx_map_block:
         inc.b hm_tp+2
 hx_map_noblock:
 
+        ; ---- the palettes: as the block, and small ----
+        HM_PAL 0
+        HM_PAL 18
+        HM_PAL 36
         pld
         plb
         lda #0
@@ -634,7 +770,18 @@ hx_map_nobox:
         jsr hx_box_build
         lda #$0007                       ; and the box's tables
 hx_map_go:
-        sep #$20
+        ldx.b hm_aofs                    ; a zone: the liquids, every frame
+        beq +
+        ora #$0010
++       ldx.b hm_pgo
+        beq +
+        stz.b hm_pgo
+        pha
+        txa
+        sta.l hx_pal_n
+        pla
+        ora #$0008                       ; and the palettes
++       sep #$20
 .accu 8
         sta.l hx_vq_go
         rep #$20
@@ -1281,6 +1428,30 @@ hx_map_setup:
         bne -
         rep #$20
 .accu 16
+
+        ; the liquids' table starts as the palette, which is at +104+30 in the file
+        ldy #16
+        lda [hm_tp],y
+        sta.b hm_cp
+        lda.b hm_fbank
+        sta.b hm_cp+2
+        ldy #0
+        tyx
+-       lda [hm_cp],y
+        sta.l hx_liquid,x
+        iny
+        iny
+        inx
+        inx
+        cpy #24
+        bne -
+
+        ; the palettes' timelines: the first state is already in CGRAM
+        stz.b hm_pgo
+        stz.b hm_lhold
+        HM_PAL_SETUP 0, 94
+        HM_PAL_SETUP 18, 104
+        HM_PAL_SETUP 36, 114
 
         ; the timeline: the first entry is already in VRAM
         stz.b hm_left
@@ -1995,6 +2166,28 @@ hx_map_body:
         jsr hm_regions
         pld
 +       plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void hx_map_liquid_hold(u16 p, u16 on)     1: the game has liquid p's colours
+;    after php: 5,s p   7,s on
+; ---------------------------------------------------------------
+hx_map_liquid_hold:
+        php
+        rep #$30
+        lda 5,s
+        asl a
+        tax
+        lda 7,s
+        bne +
+        lda.l hx_map_bits,x
+        eor #$FFFF
+        and.l hx_map_dp+hm_lhold
+        bra ++
++       lda.l hx_map_bits,x
+        ora.l hx_map_dp+hm_lhold
+++      sta.l hx_map_dp+hm_lhold
+        plp
         rtl
 
 ; ---------------------------------------------------------------

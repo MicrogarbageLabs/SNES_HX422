@@ -105,7 +105,7 @@ hx_cgram:
 ;    large    2 slots  256 bytes and up, so it sets the length's high byte
 ;    column   6 slots  $2115 = $81, for a column of a tilemap: three layers,
 ;                      each up to two where it wraps
-;    small   24 slots  everything else
+;    small   26 slots  everything else
 ;
 ;  They run in that order, and within a chain the last one added goes first.
 ; ---------------------------------------------------------------
@@ -134,7 +134,7 @@ hx_vq_tmpl:
         .db $A2, $80, 0, $8E, $15, $21   ; ldx #$80 : stx $2115
         .db $DC                          ; jml [hx_vq_e_small]
         .dw hx_vq_e_small
-.REPT 24
+.REPT 26
         VQ_HEAD
         VQ_TAIL
 .ENDR
