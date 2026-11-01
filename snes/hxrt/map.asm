@@ -16,6 +16,14 @@
 ;  columns (docs/map-format.md), so a strip is a DMA straight from PSRAM. It
 ;  can wrap the tilemap, so it's one or two.
 ;
+;  Bodies are positions in 13.3 fixed point, so velocities and positions are
+;  one 16-bit add. A body is one point, its feet: hx-map grew everything solid
+;  by the footprint, an oval, so that point being clear means all of it is.
+;  hx_map_move
+;  takes each axis alone, so walls are slid along. When an axis is blocked, a
+;  table baked by the tool says what to add to the other: that's what steers a
+;  body around a curve or a clipped corner, and a flat wall adds nothing.
+;
 ;  Public domain (CC0). No warranty.
 ; ============================================================
 
@@ -56,7 +64,26 @@ hm_blen     dw                           ; bytes in a block frame
 hm_chr_on   dw                           ; bit n: character n has a new frame
 hm_chr_src  dsb 12
 hm_chr_bk   dsb 12
-hm_attr     dsb 4                        ; attributes, by tile, in the file
+hm_attr     dsb 4                        ; tile records, in the file
+hm_tb       dsb 4                        ; a deflection table: page, then y << 4 | x
+hm_tsel     dw                           ; the bank of the table this axis uses
+hm_th       dw                           ; the horizontal table's bank
+hm_tv       dw                           ; and the vertical's
+hm_cbank    dw                           ; the collision map's
+hm_pxw      dw                           ; the map's size in pixels
+hm_pxh      dw
+hm_qx       dw                           ; a pixel to look at
+hm_qy       dw
+hm_cell     dw
+hm_hit      dw                           ; solid pixels found
+hm_sum      dw                           ; what the table says to add, summed
+hm_n        dw                           ; a body, * 2
+hm_nx       dw                           ; where it's trying to go
+hm_ny       dw
+hm_bx       dsb 16                       ; bodies, in 13.3
+hm_by       dsb 16
+hm_lx       dsb 16                       ; each body's slide under way, by axis: 0 = none
+hm_ly       dsb 16
 .ENDE
 
 .DEFINE HM_ON  0
@@ -621,7 +648,37 @@ hx_map_setup:
         lda #HM_VMAP2
         sta.b hm_ly2+HM_VM
 
-        ; the attributes
+        ; the collision map and tables: on banks, so the third byte is all of it
+        stz.b hm_tb
+        ldy #68+2
+        lda [hm_tp],y
+        clc
+        adc.b hm_fbank
+        sta.b hm_th
+        ldy #72+2
+        lda [hm_tp],y
+        clc
+        adc.b hm_fbank
+        sta.b hm_tv
+        ldy #76+2
+        lda [hm_tp],y
+        clc
+        adc.b hm_fbank
+        sta.b hm_cbank
+        lda.b hm_w
+        asl a
+        asl a
+        asl a
+        asl a
+        sta.b hm_pxw
+        lda.b hm_h
+        asl a
+        asl a
+        asl a
+        asl a
+        sta.b hm_pxh
+
+        ; the tile records' attributes
         ldy #20
         lda [hm_tp],y
         sta.b hm_attr
@@ -633,6 +690,9 @@ hx_map_setup:
         tyx
 -       lda [hm_attr],y
         sta.l hx_map_attrs,x
+        iny
+        iny
+        iny
         iny
         inx
         cpx #256
@@ -813,6 +873,371 @@ hx_map_size:
 
 hx_map_bits:
         .dw 1, 2, 4, 8, 16, 32
+
+; ---------------------------------------------------------------
+;  Movement. No maths: the tool baked it. The collision map says what kind of
+;  cell a pixel is in, 0 for nothing solid, and a deflection table says what to
+;  add to the other axis if a move is blocked there.
+; ---------------------------------------------------------------
+.DEFINE HM_FRAC 3                        ; 13.3
+
+; ---- a position in A to whole pixels ----
+.MACRO HM_WHOLE
+.REPT HM_FRAC
+        lsr a
+.ENDR
+.ENDM
+
+; Is pixel hm_qx, hm_qy solid? hm_hit counts it, and hm_sum adds up the table
+; at hm_tb's deflection. Past the map's edge is solid: a position below 0
+; wraps far past it.
+hm_probe:
+        lda.b hm_qx
+        cmp.b hm_pxw
+        bcs hm_probe_off
+        lda.b hm_qy
+        cmp.b hm_pxh
+        bcc +
+hm_probe_off:
+        inc.b hm_hit
+        rts
++       and #$FFF0                       ; a row is 1,024: y * 1024 + x * 2
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        sta.b hm_cp
+        lda.b hm_qx
+        lsr a
+        lsr a
+        lsr a
+        and #$01FE
+        ora.b hm_cp
+        sta.b hm_cp
+        lda.b hm_qy
+        xba
+        lsr a
+        lsr a
+        and #$003F
+        clc
+        adc.b hm_cbank
+        sta.b hm_cp+2
+        lda [hm_cp]
+        bne +
+        rts                              ; nothing solid in the cell
++       sta.b hm_tmp                     ; a type's low byte is its page, the high its bank
+        and #$FF00
+        xba
+        clc
+        adc.b hm_tsel
+        sta.b hm_tb+2
+        lda.b hm_tmp
+        xba
+        and #$FF00
+        sta.b hm_tb
+        lda.b hm_qy
+        and #15
+        asl a
+        asl a
+        asl a
+        asl a
+        ora.b hm_tb
+        sta.b hm_tb
+        lda.b hm_qx
+        and #15
+        ora.b hm_tb
+        sta.b hm_tb
+        lda [hm_tb]
+        and #$00FF
+        bne +
+        rts                              ; free
++       inc.b hm_hit
+        cmp #$0080
+        beq +
+        eor #$0080                       ; the byte's sign, into the word
+        sec
+        sbc #$0080
+        clc
+        adc.b hm_sum
+        sta.b hm_sum
++       rts
+
+; hm_hit = is the point at hm_nx, hm_ny solid. Z: it's free
+hm_free:
+        stz.b hm_hit
+        lda.b hm_nx
+        HM_WHOLE
+        sta.b hm_qx
+        lda.b hm_ny
+        HM_WHOLE
+        sta.b hm_qy
+        jsr hm_probe
+        lda.b hm_hit
+        rts
+
+; ---- an axis is blocked: move on the other by what the table said ----
+; \1 where the other axis goes, \2 that axis's body table, \3 this axis's try,
+; \4 this axis's body table, \5 on to next, \6 the other axis's slide under way,
+; \7 the other axis's velocity on the stack.
+;
+; In a groove between two grown shapes, the two sides would steer it back and
+; forth every frame, and the camera would shake with it. So a slide once started
+; keeps its direction until the body is free: it commits, or in a pocket it just
+; stops. And it never goes against what's being held.
+.MACRO HM_SLIDE
+        ldx.b hm_n
+        lda.b hm_sum
+        bne +
+        stz.b \6,x                       ; a flat wall ends a slide
+        brl \5
++       ldy.b \6,x
+        beq _hms_new\@
+        eor.b \6,x
+        bpl _hms_new\@
+        lda.b hm_sum                     ; against the slide under way: turn it round
+        eor #$FFFF
+        inc a
+        sta.b hm_sum
+_hms_new\@:
+        lda.b hm_sum
+        sta.b \6,x
+        lda \7,s
+        beq +
+        eor.b hm_sum
+        bpl +
+        brl \5
++       lda.b hm_sum
+        clc
+        adc.b \2,x
+        sta.b \1
+        jsr hm_free
+        beq _hms_ok\@
+        ldx.b hm_n
+        lda.b \4,x                       ; along the surface alone
+        sta.b \3
+        jsr hm_free
+        beq _hms_ok\@
+        brl \5
+_hms_ok\@:
+        ldx.b hm_n
+        lda.b hm_nx
+        sta.b hm_bx,x
+        lda.b hm_ny
+        sta.b hm_by,x
+.ENDM
+
+; ---------------------------------------------------------------
+;  void hx_map_move(u16 n, s16 vx, s16 vy)
+;
+;  Moves body n by a velocity in 13.3, colliding with the map.
+;    after php, phd: 7,s n   9,s vx   11,s vy
+; ---------------------------------------------------------------
+hx_map_move:
+        php
+        phd
+        rep #$30
+        lda #hx_map_dp
+        tcd
+        lda 7,s
+        asl a
+        sta.b hm_n
+        tax
+
+        ; ---- x: the vertical table says where it slides ----
+        lda 9,s
+        bne +
+        brl hm_move_y
++       clc
+        adc.b hm_bx,x
+        sta.b hm_nx
+        lda 9,s                          ; carry still says if it wrapped
+        bmi +
+        bcc ++
+        brl hm_move_y
++       bcs ++
+        brl hm_move_y
+++      lda.b hm_by,x
+        sta.b hm_ny
+        stz.b hm_sum
+        lda.b hm_tv
+        sta.b hm_tsel
+        jsr hm_free
+        bne hm_x_blocked
+        ldx.b hm_n
+        lda.b hm_nx
+        sta.b hm_bx,x
+        stz.b hm_ly,x                    ; free: no slide under way
+        brl hm_move_y
+hm_x_blocked:
+        HM_SLIDE hm_ny, hm_by, hm_nx, hm_bx, hm_move_y, hm_ly, 11
+
+        ; ---- y, from wherever x got to: the horizontal table ----
+hm_move_y:
+        ldx.b hm_n
+        lda 11,s
+        bne +
+        brl hm_move_out
++       clc
+        adc.b hm_by,x
+        sta.b hm_ny
+        lda 11,s
+        bmi +
+        bcc ++
+        brl hm_move_out
++       bcs ++
+        brl hm_move_out
+++      lda.b hm_bx,x
+        sta.b hm_nx
+        stz.b hm_sum
+        lda.b hm_th
+        sta.b hm_tsel
+        jsr hm_free
+        bne hm_y_blocked
+        ldx.b hm_n
+        lda.b hm_ny
+        sta.b hm_by,x
+        stz.b hm_lx,x
+        brl hm_move_out
+hm_y_blocked:
+        HM_SLIDE hm_nx, hm_bx, hm_ny, hm_by, hm_move_out, hm_lx, 9
+hm_move_out:
+        pld
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  u16  hx_map_shape_at(u16 x, u16 y)        a cell's collision type
+;  void hx_map_shape(u16 x, u16 y, u16 t)    gives a cell that type
+; ---------------------------------------------------------------
+.MACRO HM_COLLIDE_ADDR
+        lda \2,s                         ; a row is 1,024 bytes
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        clc
+        adc.b hm_cbank
+        sta.b hm_cp+2
+        lda \2,s
+        xba
+        asl a
+        asl a
+        and #$FC00
+        sta.b hm_cp
+        lda \1,s
+        asl a
+        ora.b hm_cp
+        sta.b hm_cp
+.ENDM
+
+hx_map_shape_at:
+        php
+        phd
+        rep #$30
+        lda #hx_map_dp
+        tcd
+        HM_COLLIDE_ADDR 7, 9
+        lda [hm_cp]
+        pld
+        sta.b tcc__r0
+        plp
+        rtl
+
+;    after php, phd: 7,s x   9,s y   11,s t
+hx_map_shape:
+        php
+        phd
+        rep #$30
+        lda #hx_map_dp
+        tcd
+        HM_COLLIDE_ADDR 7, 9
+        lda 11,s
+        sta [hm_cp]
+        pld
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void hx_map_body(u16 n, u16 x, u16 y)    body n at these whole pixels
+;  u16  hx_map_x(u16 n), hx_map_y(u16 n)    where it is, in whole pixels
+;  void hx_map_place(u16 n, u16 slot)       writes it to actors slot, slot + 1
+;
+;  The actors get whole pixels: the fraction stops here.
+; ---------------------------------------------------------------
+hx_map_body:
+        php
+        rep #$30
+        lda 5,s
+        asl a
+        tax
+        lda 7,s
+.REPT HM_FRAC
+        asl a
+.ENDR
+        sta.l hx_map_dp+hm_bx,x
+        lda 9,s
+.REPT HM_FRAC
+        asl a
+.ENDR
+        sta.l hx_map_dp+hm_by,x
+        plp
+        rtl
+
+hx_map_x:
+        php
+        rep #$30
+        lda 5,s
+        asl a
+        tax
+        lda.l hx_map_dp+hm_bx,x
+        HM_WHOLE
+        sta.b tcc__r0
+        plp
+        rtl
+
+hx_map_y:
+        php
+        rep #$30
+        lda 5,s
+        asl a
+        tax
+        lda.l hx_map_dp+hm_by,x
+        HM_WHOLE
+        sta.b tcc__r0
+        plp
+        rtl
+
+;    after php: 5,s n   7,s slot
+hx_map_place:
+        php
+        rep #$30
+        lda 7,s
+        asl a
+        asl a
+        asl a
+        asl a
+        tay
+        lda 5,s
+        asl a
+        tax
+        lda.l hx_map_dp+hm_bx,x
+        HM_WHOLE
+        phx
+        tyx
+        sta.l $003400,x
+        sta.l $003410,x
+        plx
+        lda.l hx_map_dp+hm_by,x
+        HM_WHOLE
+        tyx
+        sta.l $003402,x
+        sta.l $003412,x
+        plp
+        rtl
 
 ; ---- hm_cp = the cell at x, y of the layer at X, by rows ----
 ; \1 and \2: x and y on the stack

@@ -21,7 +21,7 @@ Either layer can be left out, and if both are there they must be the same size.
 - **The PNGs are indexed,** and every PNG of an area shares one palette: up to 8 palettes of 16, so
   colours 0–127.
 - **Each 16×16 block uses one palette.** Colours 0, 16, 32 and so on are see-through in every palette.
-- **A map is 32 to 1024 cells each way,** so its size in pixels is a multiple of 16.
+- **A map is 32 to 512 cells each way,** so its size in pixels is a multiple of 16.
 - **An area has 231 different tiles and 24 animated ones.** Tile 0 is the empty tile.
 
 ## map.txt
@@ -33,6 +33,8 @@ anim torch.png holds=8,12,6,10              # how many vblanks each frame shows
 anim falls.png size=32x16 fps=10            # frames of several tiles, which change together
 attr 1 solid.png                            # these tiles get bit 1 of their attribute
 attr 2 water_edge.png
+shape solid.png                             # these tiles collide on their opaque pixels
+shape shore.png mask=shore_mask.png         # or on the opaque pixels of a sheet the same size
 ```
 
 **Animation.** Put a block on the map that matches an animation's first frame, flipped or not, and
@@ -49,6 +51,35 @@ damage. A sheet holds examples of the tiles that have those bits, and a flipped 
 counts as the same tile. A sheet's blocks that aren't on the map are ignored, and the tool says how
 many there were.
 
+**Shapes.** A tile with a shape stops `hx_map_move`, down to the pixel, and tiles share shapes. The
+tile's pixels are the mask by default, or a mask sheet's when collision isn't the art: a tree where
+only the trunk is solid. Flipped cells flip their shape, so one corner tile makes all four.
+
+A curve steers what walks into it. The tool bakes it all, so the game only looks things up: each cell
+with something solid gets a type, from its solid pixels and those of the 8 cells around it, and
+each type has a table saying, for each pixel, what to add to the other axis when a move is blocked
+there. So inner and outer curves slide a character around, a flat wall stops it, and a character that
+clips a corner by up to 3 pixels eases around it. The slide is 2 pixels a frame at a 45-degree
+surface, whatever the character's speed.
+
+A change to the map doesn't rebake anything: `hx_map_shape` gives a cell the collision of another.
+
+**The footprint.** The tool grows everything solid by an oval around a body's feet, 12x8 unless
+`footprint <width> <height>` in `map.txt` says otherwise, up to 16 each way. A body is then one point,
+so collision is one lookup, nothing is too thin to hit, and every corner comes out rounded. All the
+bodies on a map share the footprint. Its height is how far the feet stop below an obstacle, so a
+taller one keeps a character standing further in front of things, and changes nothing from behind.
+
+`footprint 12 12 4` lifts the oval 4 pixels above the feet, so walking down, the feet come 4 pixels
+closer to an obstacle's top, and walking up they stop 4 further from its bottom. Under a canopy he
+stands closer to the trunk. Height and offset can add up to 16. The feet then overlap the top of
+what's on `bg2` when he's north of it, so keep the offset small.
+
+A tile's sheet also sets what's in front. `bg1` always draws over the characters and `bg2` under. For
+a trunk, keep it one tile tall on `bg2` and mask all of that tile's trunk: from the north his feet
+stop before his body reaches it. For something tall to walk behind, use an actor standing at its base
+and let the actor engine's depth sort do it.
+
 ## The file
 
 Little-endian. **Load it at a 64 KB boundary:** block frames are placed so that no frame crosses a
@@ -64,7 +95,7 @@ bank at that address, because a DMA can't.
 | 12 | 2 | block frames stored |
 | 14 | 2 | timeline entries |
 | 16 | 4 | offset of the palette: 256 bytes, BGR555, for CGRAM from colour 0 |
-| 20 | 4 | offset of the attributes: 256 bytes, by tile number (animated tiles from 232) |
+| 20 | 4 | offset of the tile records: 256 of 4 bytes, by tile number (animated tiles from 232) |
 | 24 | 4 | offset of the tiles, for VRAM at the tileset's start |
 | 28 | 4 | length of the tiles |
 | 32 | 4 | offset of the first block frame |
@@ -78,12 +109,24 @@ bank at that address, because a DMA can't.
 | 60 | 4 | offset of `bg2`, by columns |
 | 64 | 2 | bytes from one row to the next |
 | 66 | 2 | bytes from one column to the next |
-| 68 | 4 | unused |
+| 68 | 4 | offset of the horizontal deflection table |
+| 72 | 4 | offset of the vertical deflection table |
+| 76 | 4 | offset of the collision map |
 
 Each layer is there twice, by rows and by columns, so scrolling can DMA a strip straight from the file
 with nothing copied. A row's cells are `width` 16-bit cells at `y * row stride`, and a column's are
 `height` cells at `x * column stride`. Strides are powers of two and each section starts on a bank, so
 no row or column crosses a bank. A layer that isn't there has an offset of 0.
+
+**A tile record** is the attribute, and three spare bytes.
+
+**The collision map** starts on a bank, a 16-bit word for each cell at 1,024 bytes a row, so a cell
+is at `y * 1024 + x * 2`. 0 means nothing solid, and anything else is a cell type.
+
+**The deflection tables** each start on a bank, and page `n` is cell type `n`, so a pixel is at
+`n << 8 | y << 4 | x`, running on across banks. A byte is 0 if the pixel is free, $80 if it's solid with nothing to add, or
+a signed amount to add to the other axis in 13.3 fixed point: the horizontal table for a blocked
+vertical move, the vertical table for a blocked horizontal one.
 
 **Cells** are the PPU's own tilemap entries: bits 0–9 the character, 10–12 the palette, 13 priority
 (1 on `bg1`, 0 on `bg2`), 14 horizontal flip, 15 vertical flip. A cell of 0 is empty.

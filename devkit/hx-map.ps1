@@ -12,6 +12,10 @@
     anim water.png fps=6                 # 16x16 frames, left to right
     anim torch.png size=16x32 holds=8,12,6,10   # vblanks each frame shows
     attr 1 solid.png                     # these tiles get bit 1 of their attribute
+    shape rock.png                       # these tiles collide on their opaque pixels
+    shape tree.png mask=tree_mask.png    # or on another sheet's
+    footprint 12 8                       # the oval around a body's feet: this is the default
+    footprint 12 12 4                    # taller, and lifted 4 pixels above the feet
 
   hx-build makes a .hxm from each folder in gfx\maps.
 

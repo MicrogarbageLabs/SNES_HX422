@@ -30,6 +30,12 @@
  *  (bank 0 of sprites, at VRAM $6000), two 16x16 sprites. Their frames can't
  *  cross a bank.
  *
+ *  As actors, a character is two adjacent slots with the same flicker group:
+ *  the upper with z = 8, the lower with z = -8, so they sort on the same feet
+ *  (hx_map_place keeps them together). Give everything the same sprite
+ *  priority, 2: bg1 then draws over it and bg2 under it. To walk behind
+ *  something tall, make it an actor standing at its base.
+ *
  *  Text can go over the map on BG3: HX_MAP_TEXT_ON turns it on. It uses
  *  colours 1-3 of palette 0, so leave those free in the art, or set them
  *  after the load.
@@ -52,7 +58,20 @@ void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2);   /* forced blank: fills the t
 u16  hx_map_frame(u16 x1, u16 y1, u16 x2, u16 y2);  /* 0, or 1: last frame's list is still waiting, so skip this one */
 void hx_map_char(u16 n, u32 src);               /* character 0-5's new 192-byte frame */
 void hx_map_set(u16 layer, u16 x, u16 y, u16 cell);  /* changes a cell, between frame and end */
+u16  hx_map_shape_at(u16 x, u16 y);             /* a cell's collision type, 0 = nothing solid */
+void hx_map_shape(u16 x, u16 y, u16 t);         /* gives a cell that type: hx_map_set leaves collision alone */
 void hx_map_end(void);                          /* last: the list goes at the next waited vblank */
+
+/* Bodies: up to 8 positions, 13.3 fixed point, each one point at its feet:
+ * hx-map grows the map's shapes by the footprint, so all bodies share it.
+ * HX_PX(2) is 2 pixels a frame. */
+#define HX_PX(n)     ((s16) ((n) * 8))
+#define HX_MAP_BODIES 8
+void hx_map_body(u16 n, u16 x, u16 y);          /* puts it there, in whole pixels */
+void hx_map_move(u16 n, s16 vx, s16 vy);        /* moves it, sliding around the map's shapes */
+u16  hx_map_x(u16 n);                           /* where it is, in whole pixels */
+u16  hx_map_y(u16 n);
+void hx_map_place(u16 n, u16 slot);             /* writes it to actors slot and slot + 1: a character */
 
 u16  hx_map_cell(u16 layer, u16 x, u16 y);      /* a cell, 0 past the edge */
 u16  hx_map_attr(u16 x, u16 y);                 /* both layers' tile attributes, or'd */

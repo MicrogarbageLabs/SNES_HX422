@@ -218,7 +218,14 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `u16  hx_map_frame(u16 x1, u16 y1, u16 x2, u16 y2);` | 0, or 1: last frame's list is still waiting, so skip this one |
 | `void hx_map_char(u16 n, u32 src);` | character 0-5's new 192-byte frame |
 | `void hx_map_set(u16 layer, u16 x, u16 y, u16 cell);` | changes a cell, between frame and end |
+| `u16  hx_map_shape_at(u16 x, u16 y);` | a cell's collision type, 0 = nothing solid |
+| `void hx_map_shape(u16 x, u16 y, u16 t);` | gives a cell that type: hx_map_set leaves collision alone |
 | `void hx_map_end(void);` | last: the list goes at the next waited vblank |
+| `void hx_map_body(u16 n, u16 x, u16 y);` | puts it there, in whole pixels |
+| `void hx_map_move(u16 n, s16 vx, s16 vy);` | moves it, sliding around the map's shapes |
+| `u16  hx_map_x(u16 n);` | where it is, in whole pixels |
+| `u16  hx_map_y(u16 n);` |  |
+| `void hx_map_place(u16 n, u16 slot);` | writes it to actors slot and slot + 1: a character |
 | `u16  hx_map_cell(u16 layer, u16 x, u16 y);` | a cell, 0 past the edge |
 | `u16  hx_map_attr(u16 x, u16 y);` | both layers' tile attributes, or'd |
 | `u16  hx_map_size(u16 which);` | 0 width, 1 height, in cells |

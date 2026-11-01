@@ -109,6 +109,106 @@ public class HxTile {
     }
 }
 
+// Collision, baked for the runtime to look up. Everything solid is first grown
+// by the footprint, an oval around a body's feet, so a body is one point: if
+// that point is outside the grown shapes, the whole oval is clear. Every cell
+// with something solid after that gets a cell type, which is its solid pixels
+// with those of the 8 cells around it, so a wall knows it's a wall and a corner
+// knows it's a corner. A type has two 256-byte pages, by y << 4 | x. Each pixel's byte is 0 if it's
+// free, or what to add to the other axis when a move is blocked there, in 13.3:
+// horizontal for a blocked vertical move, vertical for a blocked horizontal one.
+// $80 is solid with nothing to add.
+public class HxShape {
+    public const int None = 0x80;
+    const int Reach = 5;                   // how far past the nearest free pixel to look
+    const int Flat = 0;                    // a slope this slight (of 7) is a flat wall
+    const int Speed = 16;                  // the slide's speed: 2 pixels a frame, in 13.3
+    const int Least = 4;                   // half a pixel a frame, so a glance still creeps
+    const int Clip = 3;                    // clip a corner by this much and ease around it
+    const int Ease = 8;                    // at a pixel a frame
+
+    static int Side(int n, bool freeUp, bool freeDown) {
+        if (n != 0) {
+            int v = Math.Max(Least, Speed * Math.Abs(n) / 8);
+            return n > 0 ? v : -v;
+        }
+        if (freeUp) return Ease;
+        if (freeDown) return -Ease;
+        return 0;
+    }
+
+    // region: 48x48, this cell in the middle
+    public static void Bake(bool[] region, byte[] outH, byte[] outV) {
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++) {
+                int rx = x + 16, ry = y + 16;
+                if (!region[ry * 48 + rx]) continue;
+                double best = double.MaxValue;
+                for (int v = 0; v < 48; v++)
+                    for (int u = 0; u < 48; u++) {
+                        if (region[v * 48 + u]) continue;
+                        double d = Math.Sqrt((u - rx) * (u - rx) + (v - ry) * (v - ry));
+                        if (d < best) best = d;
+                    }
+                if (best == double.MaxValue) { outH[y * 16 + x] = None; outV[y * 16 + x] = None; continue; }
+                double gx = 0, gy = 0;
+                for (int v = 0; v < 48; v++)
+                    for (int u = 0; u < 48; u++) {
+                        if (region[v * 48 + u]) continue;
+                        double d = Math.Sqrt((u - rx) * (u - rx) + (v - ry) * (v - ry));
+                        if (d > best + Reach) continue;
+                        gx += (u - rx) / (d * d * d);
+                        gy += (v - ry) / (d * d * d);
+                    }
+                double len = Math.Sqrt(gx * gx + gy * gy);
+                int nx = 0, ny = 0;
+                if (len > 0) {
+                    nx = (int) Math.Round(gx / len * 7);
+                    ny = (int) Math.Round(gy / len * 7);
+                }
+                if (Math.Abs(nx) <= Flat) nx = 0;
+                if (Math.Abs(ny) <= Flat) ny = 0;
+                // a corner clipped by a few pixels has free space just along it
+                bool right = false, left = false, down = false, up = false;
+                for (int k = 1; k <= Clip; k++) {
+                    right |= !region[ry * 48 + rx + k];
+                    left |= !region[ry * 48 + rx - k];
+                    down |= !region[(ry + k) * 48 + rx];
+                    up |= !region[(ry - k) * 48 + rx];
+                }
+                int h = Side(nx, right, left), w = Side(ny, down, up);
+                outH[y * 16 + x] = h == 0 ? (byte) None : (byte) h;
+                outV[y * 16 + x] = w == 0 ? (byte) None : (byte) w;
+            }
+    }
+
+    // A cell's pixels where a body's feet can't go. region: 48x48, this cell in
+    // the middle. The oval's bottom edge is footUp pixels above the feet
+    public static bool[] Grow(bool[] region, int footW, int footH, int footUp) {
+        double rx = footW / 2.0, ry = footH / 2.0;
+        List<int> ox = new List<int>(), oy = new List<int>();
+        for (int j = -footH; j <= 0; j++)
+            for (int i = -footW; i <= footW; i++) {
+                double u = (i + 0.5) / rx, v = (j + ry - 0.5) / ry;
+                if (u * u + v * v <= 1) { ox.Add(i); oy.Add(j - footUp); }
+            }
+        bool[] o = new bool[256];
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++)
+                for (int n = 0; n < ox.Count; n++)
+                    if (region[(y + 16 + oy[n]) * 48 + x + 16 + ox[n]]) { o[y * 16 + x] = true; break; }
+        return o;
+    }
+
+    public static bool[] Flip(bool[] m, bool h, bool v) {
+        bool[] o = new bool[256];
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++)
+                o[y * 16 + x] = m[(v ? 15 - y : y) * 16 + (h ? 15 - x : x)];
+        return o;
+    }
+}
+
 public struct HxUse {
     public int Tile;
     public bool H, V;
@@ -182,6 +282,10 @@ public class HxMap {
     List<HxAnim> anims = new List<HxAnim>();
     List<HxTile[]> animSlots = new List<HxTile[]>();
     int[] attr = new int[256];
+    bool[][] maskOf = new bool[256][];
+    int footW = 12, footH = 8, footUp = 0;
+    List<byte[]> pagesH = new List<byte[]>(), pagesV = new List<byte[]>();
+    byte[] collide;
     int cellsSeen, cellsEmpty, flipsSaved;
 
     static int Gcd(int a, int b) { while (b != 0) { int t = a % b; a = b; b = t; } return a; }
@@ -321,6 +425,168 @@ public class HxMap {
         Log.Add("attr " + bits + ": " + hit + " tiles from " + m.Name + (miss > 0 ? ", " + miss + " in it aren't on the map" : ""));
     }
 
+    // "shape rock.png": the tiles in the sheet collide on their opaque pixels.
+    // "shape rock.png mask=rock_mask.png": on the opaque pixels of a sheet of
+    // the same layout, for when collision isn't the art
+    void ReadShape(string[] w, int line) {
+        if (w.Length < 2 || w.Length > 3 || (w.Length == 3 && !w[2].StartsWith("mask=")))
+            throw new HxMapException("map.txt line " + line + ": shape <png> [mask=<png>]");
+        HxImage m = Open(w[1]);
+        HxImage k = null;
+        if (w.Length == 3) {
+            string p = Path.Combine(dir, w[2].Substring(5));
+            if (!File.Exists(p)) throw new HxMapException("no " + w[2].Substring(5));
+            k = HxImage.Load(p);
+            if (k.W != m.W || k.H != m.H) throw new HxMapException(k.Name + " isn't the size of " + m.Name);
+        }
+        if (m.W % 16 != 0 || m.H % 16 != 0) throw new HxMapException(m.Name + ": " + m.W + "x" + m.H + " isn't a multiple of 16");
+        int hit = 0, miss = 0;
+        for (int y = 0; y < m.H; y += 16)
+            for (int x = 0; x < m.W; x += 16) {
+                HxTile t = HxTile.Cut(m, x, y);
+                if (t.Empty) continue;
+                HxUse u;
+                if (!known.TryGetValue(t.Key, out u)) { miss++; continue; }
+                bool[] solid = new bool[256];
+                bool any = false;
+                for (int v = 0; v < 16; v++)
+                    for (int h = 0; h < 16; h++) {
+                        bool s = k != null ? k.Px[(y + v) * k.W + x + h] != 0 : t.Nib[v * 16 + h] != 0;
+                        solid[v * 16 + h] = s;
+                        any |= s;
+                    }
+                if (!any) continue;
+                // the sheet's block may be a flip of the tile as stored
+                bool[] stored = HxShape.Flip(solid, u.H, u.V);
+                if (maskOf[u.Tile] != null) {
+                    bool same = true;
+                    for (int i = 0; i < 256; i++) same &= maskOf[u.Tile][i] == stored[i];
+                    if (!same) throw new HxMapException(m.Name + ": the tile at (" + x + "," + y + ") already has a different shape");
+                }
+                maskOf[u.Tile] = stored;
+                hit++;
+            }
+        Log.Add("shapes: " + hit + " tiles from " + m.Name + (miss > 0 ? ", " + miss + " in it aren't on the map" : ""));
+    }
+
+    static int TileOf(int cell) {
+        int ch = cell & 1023;
+        return ((ch >> 1) & 7) | ((ch >> 5) << 3);
+    }
+
+    // every cell's solid pixels, from both layers, then a type for each
+    // different neighbourhood
+    void BakeCollision(int[] c1, int[] c2, int width, int height) {
+        collide = new byte[height * 1024L];
+        List<bool[]> masks = new List<bool[]>();
+        Dictionary<string, int> maskAt = new Dictionary<string, int>();
+        int[] maskIdx = new int[width * height];        // -1 = nothing solid
+        for (int i = 0; i < maskIdx.Length; i++) {
+            bool[] m = null;
+            foreach (int[] layer in new int[][] { c2, c1 }) {
+                if (layer == null || layer[i] == 0) continue;
+                bool[] t = maskOf[TileOf(layer[i])];
+                if (t == null) continue;
+                bool[] f = HxShape.Flip(t, (layer[i] & 0x4000) != 0, (layer[i] & 0x8000) != 0);
+                if (m == null) m = f;
+                else { bool[] o2 = new bool[256]; for (int k = 0; k < 256; k++) o2[k] = m[k] | f[k]; m = o2; }
+            }
+            if (m == null) { maskIdx[i] = -1; continue; }
+            StringBuilder k2 = new StringBuilder();
+            foreach (bool b in m) k2.Append(b ? '1' : '0');
+            string key = k2.ToString();
+            int n;
+            if (!maskAt.TryGetValue(key, out n)) { n = masks.Count; masks.Add(m); maskAt[key] = n; }
+            maskIdx[i] = n;
+        }
+        // grow by the footprint: each cell from the raw pixels around it
+        List<bool[]> grown = new List<bool[]>();
+        Dictionary<string, int> grownAt = new Dictionary<string, int>();
+        int[] grownIdx = new int[width * height];
+        Dictionary<string, int> rawAt = new Dictionary<string, int>();
+        for (int cy = 0; cy < height; cy++)
+            for (int cx = 0; cx < width; cx++) {
+                StringBuilder k4 = new StringBuilder();
+                bool any = false;
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++) {
+                        int ox = cx + dx, oy = cy + dy;
+                        bool off = ox < 0 || oy < 0 || ox >= width || oy >= height;
+                        int mi = off ? -2 : maskIdx[oy * width + ox];
+                        any |= mi != -1;
+                        k4.Append(mi).Append(',');
+                    }
+                if (!any) { grownIdx[cy * width + cx] = -1; continue; }
+                string rk = k4.ToString();
+                int g;
+                if (!rawAt.TryGetValue(rk, out g)) {
+                    bool[] region = new bool[48 * 48];
+                    for (int dy = -1; dy <= 1; dy++)
+                        for (int dx = -1; dx <= 1; dx++) {
+                            int ox = cx + dx, oy = cy + dy;
+                            bool off = ox < 0 || oy < 0 || ox >= width || oy >= height;
+                            int mi = off ? -2 : maskIdx[oy * width + ox];
+                            for (int v = 0; v < 16; v++)
+                                for (int u = 0; u < 16; u++)
+                                    region[((dy + 1) * 16 + v) * 48 + (dx + 1) * 16 + u] = off || (mi >= 0 && masks[mi][v * 16 + u]);
+                        }
+                    bool[] gm = HxShape.Grow(region, footW, footH, footUp);
+                    bool some = false;
+                    StringBuilder gk = new StringBuilder();
+                    foreach (bool b in gm) { some |= b; gk.Append(b ? '1' : '0'); }
+                    if (!some) g = -1;
+                    else if (!grownAt.TryGetValue(gk.ToString(), out g)) {
+                        g = grown.Count;
+                        grown.Add(gm);
+                        grownAt[gk.ToString()] = g;
+                    }
+                    rawAt[rk] = g;
+                }
+                grownIdx[cy * width + cx] = g;
+            }
+        maskIdx = grownIdx;
+        masks = grown;
+
+        pagesH.Add(new byte[256]);             // type 0: nothing solid, never read
+        pagesV.Add(new byte[256]);
+        Dictionary<string, int> typeAt = new Dictionary<string, int>();
+        Dictionary<string, int> pageAt = new Dictionary<string, int>();
+        for (int cy = 0; cy < height; cy++)
+            for (int cx = 0; cx < width; cx++) {
+                if (maskIdx[cy * width + cx] < 0) continue;
+                StringBuilder k3 = new StringBuilder();
+                bool[] region = new bool[48 * 48];
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++) {
+                        int ox = cx + dx, oy = cy + dy;
+                        bool off = ox < 0 || oy < 0 || ox >= width || oy >= height;
+                        int mi = off ? -2 : maskIdx[oy * width + ox];       // past the map is solid
+                        k3.Append(mi).Append(',');
+                        for (int v = 0; v < 16; v++)
+                            for (int u = 0; u < 16; u++)
+                                region[((dy + 1) * 16 + v) * 48 + (dx + 1) * 16 + u] = off || (mi >= 0 && masks[mi][v * 16 + u]);
+                    }
+                string key = k3.ToString();
+                int ty;
+                if (!typeAt.TryGetValue(key, out ty)) {
+                    byte[] h = new byte[256], w = new byte[256];
+                    HxShape.Bake(region, h, w);
+                    // different neighbourhoods often bake to the same tables
+                    string baked = Convert.ToBase64String(h) + Convert.ToBase64String(w);
+                    if (!pageAt.TryGetValue(baked, out ty)) {
+                        if (pagesH.Count == 65536) throw new HxMapException("more than 65,535 kinds of cell to collide with");
+                        ty = pagesH.Count;
+                        pagesH.Add(h);
+                        pagesV.Add(w);
+                        pageAt[baked] = ty;
+                    }
+                    typeAt[key] = ty;
+                }
+                collide[cy * 1024L + cx * 2] = (byte) ty;
+                collide[cy * 1024L + cx * 2 + 1] = (byte) (ty >> 8);
+            }
+    }
+
     static void Put16(byte[] b, int o, int v) { b[o] = (byte) v; b[o + 1] = (byte) (v >> 8); }
     static void Put32(byte[] b, int o, long v) { Put16(b, o, (int) (v & 0xFFFF)); Put16(b, o + 2, (int) ((v >> 16) & 0xFFFF)); }
 
@@ -341,7 +607,13 @@ public class HxMap {
                 if (c >= 0) l = l.Substring(0, c);
                 string[] w = l.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
                 if (w.Length == 0) continue;
-                if (w[0] != "anim" && w[0] != "attr") throw new HxMapException("map.txt line " + n + ": anim or attr, not " + w[0]);
+                if (w[0] == "footprint") {
+                    if (w.Length < 3 || w.Length > 4 || !int.TryParse(w[1], out footW) || !int.TryParse(w[2], out footH) || footW < 1 || footH < 1 || footW > 16
+                        || (w.Length == 4 && !int.TryParse(w[3], out footUp)) || footUp < 0 || footH + footUp > 16)
+                        throw new HxMapException("map.txt line " + n + ": footprint <width> <height> [<pixels above the feet>]: up to 16 wide, and height and offset up to 16 together");
+                    continue;
+                }
+                if (w[0] != "anim" && w[0] != "attr" && w[0] != "shape") throw new HxMapException("map.txt line " + n + ": anim, attr, shape or footprint, not " + w[0]);
                 lines.Add(w);
                 numbers.Add(n);
             }
@@ -357,12 +629,14 @@ public class HxMap {
         HxImage first = has1 ? m1 : m2;
         int width = first.W / 16, height = first.H / 16;
         if (first.W % 16 != 0 || first.H % 16 != 0) throw new HxMapException(first.Name + ": " + first.W + "x" + first.H + " isn't a multiple of 16");
-        if (width < 32 || height < 32 || width > 1024 || height > 1024) throw new HxMapException("a map is 32 to 1024 cells each way, and this is " + width + "x" + height);
+        if (width < 32 || height < 32 || width > 512 || height > 512) throw new HxMapException("a map is 32 to 512 cells each way, and this is " + width + "x" + height);
 
         // bg1 draws over the characters, bg2 under them
         int[] c1 = has1 ? MakeLayer(m1, 1) : null, c2 = has2 ? MakeLayer(m2, 0) : null;
         for (int i = 0; i < lines.Count; i++)
             if (lines[i][0] == "attr") ReadAttr(lines[i], numbers[i]);
+            else if (lines[i][0] == "shape") ReadShape(lines[i], numbers[i]);
+        BakeCollision(c1, c2, width, height);
 
         // The block: walk the common cycle, keep each different combination of
         // frames once, and a timeline of which one shows and for how long. Only
@@ -416,8 +690,8 @@ public class HxMap {
         if (blockFrames > 65535 || stepFrame.Count > 65535) throw new HxMapException("the animations need more than 65,535 block frames: shorten one");
 
         // the file
-        const int HEADER = 72;
-        int offPal = HEADER, offAttr = offPal + 256, offChr = offAttr + 256;
+        const int HEADER = 80;
+        int offPal = HEADER, offAttr = offPal + 256, offChr = offAttr + 1024;
         int lastRow = (tiles.Count - 1) >> 3;
         int chrLen = (lastRow + 1) * BlockRowBytes;
         long offBlock = offChr + chrLen;
@@ -445,6 +719,17 @@ public class HxMap {
             offs[i] = pos;
             pos += i < 2 ? rowBytes : colBytes;
         }
+        // the collision map, a word a cell at 1,024 a row, then each table from a
+        // bank: page n is cell type n, and page 0 is never read
+        pos = (pos + 0xFFFF) & ~0xFFFFL;
+        long offCollide = pos;
+        pos += collide.Length;
+        pos = (pos + 0xFFFF) & ~0xFFFFL;
+        long offH = pos;
+        pos += pagesH.Count * 256L;
+        pos = (pos + 0xFFFF) & ~0xFFFFL;
+        long offV = pos;
+        pos += pagesV.Count * 256L;
         long size = pos;
         if (size > 0x400000) throw new HxMapException("the file would be " + size + " bytes: more than the 4 MB of cart memory");
         byte[] o = new byte[size];
@@ -471,13 +756,23 @@ public class HxMap {
         Put32(o, 60, offs[3]);
         Put16(o, 64, rowStride);
         Put16(o, 66, colStride);
+        Put32(o, 68, offH);
+        Put32(o, 72, offV);
+        Put32(o, 76, offCollide);
 
         for (int i = 0; i < 128; i++) {
             if (pal[i] == null) continue;
             Color c = pal[i].Value;
             Put16(o, offPal + i * 2, (c.R >> 3) | ((c.G >> 3) << 5) | ((c.B >> 3) << 10));
         }
-        for (int i = 0; i < 256; i++) o[offAttr + i] = (byte) attr[i];
+        for (int i = 0; i < 256; i++) {
+            o[offAttr + i * 4] = (byte) attr[i];
+        }
+        Array.Copy(collide, 0, o, offCollide, collide.Length);
+        for (int i = 0; i < pagesH.Count; i++) {
+            Array.Copy(pagesH[i], 0, o, offH + i * 256L, 256);
+            Array.Copy(pagesV[i], 0, o, offV + i * 256L, 256);
+        }
         for (int t = 1; t < tiles.Count; t++)
             tiles[t].Write(o, offChr + (t >> 3) * BlockRowBytes + (t & 7) * 64);
 
@@ -504,6 +799,7 @@ public class HxMap {
         Log.Add((tiles.Count - 1) + " of " + (MaxTiles - 1) + " static tiles, from " + (cellsSeen - cellsEmpty) + " filled cells; " + flipsSaved + " cells used a flip");
         if (animSlots.Count > 0)
             Log.Add(animSlots.Count + " of " + MaxAnim + " animated tiles: " + blockFrames + " block frames of " + blockLen + " B (" + (blockFrames * (long) blockLen / 1024) + " KB), " + stepFrame.Count + " changes in a " + total + "-vblank cycle");
+        Log.Add((pagesH.Count - 1) + " kinds of cell to collide with");
         Log.Add(size + " bytes");
     }
 }
