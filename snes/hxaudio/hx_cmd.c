@@ -204,13 +204,26 @@ void hx_psram_reset(void) {
 }
 
 u8 *hx_psram_ptr(u32 p) {
-    if (p < 0x400000UL) p |= 0xC00000UL;    /* the fast window is $C0-$FF */
+#ifdef HX_WINDOWS
+    if (p >= 0x800000UL) {                  /* only there through the window */
+        p &= 0x1FFFFFUL;
+        p |= 0xE00000UL;
+    }
+#endif
+    if (p < 0x400000UL) p |= 0xC00000UL;    /* the fast range is $C0-$FF */
     return (u8 *)p;
 }
 
 u32 hx_psram_addr(const void *p) {
     u32 a;
     a = (u32) p;
+#ifdef HX_WINDOWS
+    if (a >= 0xE00000UL) {
+        a &= 0x1FFFFFUL;
+        a += HX_WIN_PSRAM(HX_WIN);
+        return a;
+    }
+#endif
     if (a >= 0xC00000UL) a -= 0xC00000UL;
     return a;
 }

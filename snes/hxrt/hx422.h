@@ -188,6 +188,28 @@ void hx_ae_oam(u16 on);                /* 1: vblanks upload the engine's OAM; 0:
 #define HX_AE_STATUS   (*(volatile u8 *)0x003C20)   /* R: BUSY, TAKEN, OAM READY, RESULTS READY */
 #define HX_AE_OPTS     (*(volatile u8 *)0x003C21)   /* HX_AE_OPT_* */
 #define HX_AE_OBSEL    (*(volatile u8 *)0x003C22)   /* what the game wrote to $2101 */
+/* ---- the PSRAM window (core rev 0.51): which 2 MB the 65816 and DMA see at
+ *  $E0-$FF. HX_WIN_OWN is that range's own memory and the value after reset;
+ *  A-D are the upper 8 MB. A store is the whole switch: nothing moves, so a
+ *  window keeps what was put in it. Switch between frames, never with a vblank
+ *  list or a playing stream still pointing into the old one. Anything that
+ *  must survive a switch lives below $E0. Text and C globals do. A 2M ROM
+ *  fills the banks below $E0, so it gets no window and these aren't defined.
+ *
+ *    HX_WIN = HX_WIN_B;
+ *    hx_asset_load("a.bin", HX_WIN_PSRAM(HX_WIN_B), len);    (any window: loads don't look)
+ * ---- */
+#if !defined(HX_ROM_BANKS) || HX_ROM_BANKS <= 16
+#define HX_WINDOWS
+#define HX_WIN         (*(volatile u8 *)0x003CD0)
+#define HX_WIN_OWN     1
+#define HX_WIN_A       4
+#define HX_WIN_B       5
+#define HX_WIN_C       6
+#define HX_WIN_D       7
+#define HX_WIN_PSRAM(w) ((u32) (w) << 21)       /* where that window is in PSRAM */
+#endif
+
 #define HX_AE_CAM_X    (*(volatile u16 *)0x003C24)
 #define HX_AE_CAM_Y    (*(volatile u16 *)0x003C26)
 #define HX_AE_DROPS    (*(volatile u16 *)0x003C28)  /* the leave-out counter CLEAR loads */
@@ -319,6 +341,7 @@ extern u8  hx_time_hour, hx_time_min, hx_time_sec;
  *  address: (u32) of a pointer, or hx_psram_ptr's. A file: hx_load_vram.
  */
 void hx_vram(u16 vaddr, u32 src, u16 len);        /* to VRAM word address vaddr */
+void hx_vram_zero(u16 vaddr, u16 len);            /* len bytes of zero, by DMA, in forced blank */
 void hx_cgram(u16 index, u32 src, u16 len);       /* to the palette at colour index */
 
 /* ---- the video queue (hxrt/gfx.asm) ----

@@ -220,6 +220,12 @@ hx_start:
         jml hx_fast                     ; re-enter through bank $C0: FastROM speed
 
 hx_fast:
+        ; the window register outlives a reset: back to the range's own memory
+        sep #$20
+.accu 8
+        lda #1
+        sta.l $003CD0
+.accu 16
         rep #$18                        ; binary mode, X/Y 16 bit
         ldx #$1FFF
         txs                             ; stack at $1FFF

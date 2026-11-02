@@ -1395,3 +1395,26 @@ in that memory. On the cart, 2026-11-02: ALL OK, `00045054` (282,708 us, 7.4 MB/
 The first run said `BANK SWEEP ERR 03BC`, and that was the compiler: `(u16 *)((u32) x << 16)` lost the
 bank, so all 960 words went to bank 0, where the last four landed in low RAM and matched. Any cast of a
 computed `u32` to a pointer did that; fixed in the 816-tcc fork, case `ptr_from_u32`.
+
+## Running WIN2, the window in the runtime (lean core rev 0.51+)
+
+Does the runtime live with a window selected, and can a real map play from one? Copy
+`devkit\templates\maps\gfx` to `snes\win2\gfx`, build from `devkit` with `.\build.ps1 ..\snes\win2`, and
+copy `out\sd` to the card. The town goes into windows A and B, with B's copy tinted.
+
+| Line | What it does |
+|---|---|
+| WINDOW AT START | Reads 1. Reset from inside the map to test startup putting it back. |
+| PRINTED IN WINDOW B | Appearing at all is the test: shadow text is below the window now. |
+| POINTERS | `hx_psram_ptr` and `hx_psram_addr` both ways in all five windows. |
+| FAST STACK | Fills it, checks it ends at `$1FF800` and refuses more. |
+| LOAD US | An area off the card: the map, characters and bodies. |
+| ENTER US | `hx_map_enter`, the same map from memory. |
+
+Start plays the map from window A, and X switches to B with no card access. A changes a tile, which has
+to survive going to B and back, and bodies must still collide after each switch.
+
+On the cart, 2026-11-02: all four OK, LOAD US `00043312` (275,218 us), ENTER US `00002B75` (11,125 us),
+and the map, the switching, the tile and the reset all fine. ENTER US first read `0002BA1B`, 178,715 us:
+about 130 ms was clearing all 64 KB of body regions on each entry and about 25 ms a C loop blanking
+character rows. The regions now clear what bodies marked, and the rows go by DMA.

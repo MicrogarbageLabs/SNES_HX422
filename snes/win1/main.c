@@ -2,14 +2,11 @@
  *  win1 -- cart test of the PSRAM window (core rev 0.51): are the five
  *  windows separate memory, can card loads and DMA reach them, and does
  *  everything else stay put?
- *
- *  It only prints with window 1 selected: text goes through bank $FF.
  * ============================================================ */
 
 #include "hx422.h"
 #include "hx_audio.h"
 
-#define HX_WIN      (*(volatile u8 *)0x003CD0)
 #define W_MDMAEN    (*(volatile u8 *)0x00420B)
 #define W_WMADDL    (*(volatile u8 *)0x002181)
 #define W_WMADDM    (*(volatile u8 *)0x002182)

@@ -2923,6 +2923,45 @@ hx_map_body_tables:
         plp
         rtl
 
+; Every body out of the regions it marked, instead of clearing all 64 KB,
+; which is 130 ms: hx_map_enter's way to start clean. In a window that holds
+; its own masks, what the last visit left is only a body checked for nothing.
+hx_map_regions_clear:
+        php
+        phd
+        rep #$30
+        lda #hx_map_dp+256
+        tcd
+        ldx #30
+hm_rc_body:
+        lda.b hb_reg,x
+        bmi hm_rc_next
+        sta.b hb_cx
+        stx.b hb_n
+        lda #$FFFF
+        sta.b hb_reg,x
+        lda.l hx_map_notbit,x
+        sta.b hb_i
+        ldx #16
+-       lda.l hx_map_around,x
+        clc
+        adc.b hb_cx
+        tay
+        lda [hb_mp],y
+        and.b hb_i
+        sta [hb_mp],y
+        dex
+        dex
+        bpl -
+        ldx.b hb_n
+hm_rc_next:
+        dex
+        dex
+        bpl hm_rc_body
+        pld
+        plp
+        rtl
+
 hx_map_x:
         php
         rep #$30

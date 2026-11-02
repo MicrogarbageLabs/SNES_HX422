@@ -1,7 +1,8 @@
 # Areas, zones and rooms
 
-**Draft, for review.** The PSRAM window is built and proven on the cart (core rev 0.51). The rest isn't
-built yet: this defines the terms, the memory plan and the file format the map work should move to.
+**Draft, for review.** The PSRAM window and its runtime are built and proven on the cart (core rev 0.51).
+The rest isn't built yet: this defines the terms, the memory plan and the file format the map work
+should move to.
 Items marked **Open** still need a decision.
 
 ## The three levels
@@ -71,7 +72,7 @@ A hook's target decides the work, and most need no load:
 | Another room, same zone | New camera bounds and contents | Nothing to load: `hx_map_goto` in a short blank, or a slide |
 | Another zone, same pack | The same, plus the new tilemap | No tiles to upload |
 | Another zone, another pack | The same, plus that pack's resident tiles | About 2 frames of VRAM upload, no card access |
-| Another area, cached or pinned | A window switch | The same as a zone change |
+| Another area, cached or pinned | A window switch | The same as a zone change, 11 ms measured |
 | Another area, not cached | Evict one, load it from the card | The only case that loads |
 
 **Open:** whether the game can intercept a hook. The proposal is that `hx_room_exit()` tells the game
@@ -117,8 +118,8 @@ windowed.
 every frame, so areas belong in FastROM space. `$40-$5F` is the cheapest alternative to arrange but
 runs at 2.68 MHz. This choice has three costs:
 
-- Bank `$FF:0000`'s shadow text has to move, for example to `$DF`.
-- The fast stack shrinks from 3.4 MB to about 1.4 MB.
+- Shadow text moved from `$FF:0000` to `$DF:F800`.
+- The fast stack shrank from 3.4 MB to about 1.4 MB.
 - `-RomSize 2M` no longer fits: it fills `$C0-$DF`, and cart RAM moves to `$E0`, inside the window. A
   game with windows stops at `1M`, which puts cart RAM at `$D0`. Bigger tables can load to the fast
   stack or a pinned window instead.
@@ -139,8 +140,16 @@ least recently used. A window switch can't happen while a vblank list still poin
 so a load still parks the SNES. Refilling a cached window during play means short releases, which cost
 frames. Reloading at a door, behind a transition, costs nothing visible.
 
-**A load's cost.** 2 MB from the card took 282,708 us on the cart, 7.4 MB/s: about 17 frames with the
-SNES parked. **Open:** what that does to music playing across an uncached area change.
+**What it costs.** Measured on the cart with the `maps` town, 631 KB:
+
+| Move | Time |
+|---|---|
+| To a cached area: `hx_map_enter` | 11.1 ms, under a frame, plus filling the tilemaps |
+| To an uncached area: the town, its characters and bodies off the card | 275 ms, about 17 frames |
+| A full 2 MB off the card | 283 ms, 7.4 MB/s |
+
+The SNES is parked during a load. **Open:** what that does to music playing across an uncached area
+change.
 
 ### What the core does
 
@@ -155,8 +164,12 @@ Rev 0.51 adds `hx_win.v`, a 3-bit register and a mux on the top address bits: 14
 - **The firmware doesn't mind.** Its menu data lives up there too. After the test wrote into all four
   windows, the menu worked and a game started.
 
-The runtime doesn't use the window yet. Until it does, keep the register at 1: shadow text is still in
-`$FF`.
+`snes/win2` proved the runtime the same day: the town played from a hidden window, with X switching
+to a second copy in another window with no card access. Each copy kept its own changes, and bodies
+still collided after every switch.
+
+The calls are in [api.md](api.md). `MAP_BANK` and friends stay until the `.hxa` tool places things,
+and the templates' `$EE` and `$F0` still work, because a game that never switches sees window 1.
 
 ## The area file
 

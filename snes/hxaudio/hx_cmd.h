@@ -72,19 +72,23 @@ u16  hx_load_cgram(const char *path, u16 index);        /* to the palette at col
  *  Addresses here are PSRAM byte addresses, what hx_asset_load,
  *  hx_sfx_load_kept and hx_data_copy take. Two stacks:
  *
- *    HX_PSRAM_FAST  $C8:0000-$FE:FFFF  3.4 MB  the 65816 reads it at FastROM
+ *    HX_PSRAM_FAST  $C9:0000-$DF:F7FF  1.4 MB  the 65816 reads it at FastROM
  *                   speed: tables and maps the game walks itself
  *    HX_PSRAM_BULK  $41:0000-$7D:FFFF  3.8 MB  2.68 MHz like any DMA: kept
  *                   sounds, graphics to DMA, pack files, data to copy
  *
  *  The rest is taken: $C0-$C7 is the ROM (the 65816 can't write it),
- *  $FF:0000 the shadow text, $40:0000 the FMV header. hx_psram_alloc
+ *  $DF:F800 the shadow text, $40:0000 the FMV header, and $E0-$FF the
+ *  window (hx422.h): a game places what goes there itself, and it isn't
+ *  in the stack, which has to stay put when the window moves. With a 2M
+ *  ROM, which has no window, the stack is $E1-$FE. hx_psram_alloc
  *  rounds to 4 bytes, and a block of 64 KB or less never crosses a bank
  *  (DMA and C pointers can't), so a bank's tail may be skipped. Marks
  *  work as hx_bank_mark's: take one before a scene's loads, release it
  *  after. The stacks only keep count: nothing is cleared or checked.
  *  hx_psram_ptr turns an address into a C pointer (the fast stack's are
- *  $C0 up; the bulk stack's are as they are). With cart RAM (hx422.h,
+ *  $C0 up; the bulk stack's are as they are; one in the upper 8 MB is
+ *  $E0 up, and is only right with its window selected). With cart RAM (hx422.h,
  *  HX_CARTRAM: the C globals in bank $C8), the fast stack starts at the
  *  bank after it. */
 #define HX_PSRAM_FAST       0
@@ -98,7 +102,11 @@ u16  hx_load_cgram(const char *path, u16 index);        /* to the palette at col
 #define HX_PSRAM_FAST_BASE  0x080000UL
 #endif
 #endif
+#ifdef HX_WINDOWS
+#define HX_PSRAM_FAST_END   0x1FF800UL
+#else
 #define HX_PSRAM_FAST_END   0x3F0000UL
+#endif
 #define HX_PSRAM_BULK_BASE  0x410000UL
 #define HX_PSRAM_BULK_END   0x7E0000UL
 u32  hx_psram_alloc(u16 arena, u32 len);     /* 0 when it doesn't fit */
@@ -107,6 +115,6 @@ u32  hx_psram_mark(u16 arena);               /* the top, to release back to */
 void hx_psram_release(u16 arena, u32 mark);
 void hx_psram_reset(void);                   /* both stacks empty */
 u8  *hx_psram_ptr(u32 psram);                /* the 65816's address for it */
-u32  hx_psram_addr(const void *p);          /* and back: for hx_write of a C global in cart RAM */
+u32  hx_psram_addr(const void *p);          /* and back, through the selected window: for hx_write of a C global in cart RAM */
 
 #endif

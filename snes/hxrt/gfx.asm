@@ -60,6 +60,40 @@ hx_vram:
 
 .accu 16
 ; ---------------------------------------------------------------
+;  void hx_vram_zero(u16 vaddr, u16 len)
+;
+;  len bytes of zero to VRAM at word address vaddr, by DMA, in forced blank.
+;    after php: 5,s vaddr   7,s len
+; ---------------------------------------------------------------
+hx_vram_zero:
+        php
+        rep #$30
+        lda 5,s
+        sta.l $002116
+        lda #hx_zero_word
+        sta.l $004312
+        lda 7,s
+        sta.l $004315
+        sep #$20
+.accu 8
+        lda #:hx_zero_word
+        sta.l $004314
+        lda #$80
+        sta.l $002115
+        lda #$09                         ; a fixed source, two registers
+        sta.l $004310
+        lda #$18
+        sta.l $004311
+        lda #$02
+        sta.l $00420B
+        plp
+        rtl
+
+hx_zero_word:
+        .dw 0
+
+.accu 16
+; ---------------------------------------------------------------
 ;  void hx_cgram(u16 index, u32 src, u16 len)
 ;
 ;  len bytes from src to the palette at colour index (2 bytes a colour).

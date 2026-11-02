@@ -41,6 +41,7 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `extern u8  hx_time_month, hx_time_day, hx_time_wday;` |  |
 | `extern u8  hx_time_hour, hx_time_min, hx_time_sec;` |  |
 | `void hx_vram(u16 vaddr, u32 src, u16 len);` | to VRAM word address vaddr |
+| `void hx_vram_zero(u16 vaddr, u16 len);` | len bytes of zero, by DMA, in forced blank |
 | `void hx_cgram(u16 index, u32 src, u16 len);` | to the palette at colour index |
 | `u16  hx_vq_begin(void);` | 0, or 1: the last list is still waiting |
 | `u16  hx_vq_add(u16 vaddr, u32 src, u16 len, u16 vmain);` | 0, or 1: its group is full, or len is 0 |
@@ -75,7 +76,7 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `void hx_psram_release(u16 arena, u32 mark);` |  |
 | `void hx_psram_reset(void);` | both stacks empty |
 | `u8  *hx_psram_ptr(u32 psram);` | the 65816's address for it |
-| `u32  hx_psram_addr(const void *p);` | and back: for hx_write of a C global in cart RAM |
+| `u32  hx_psram_addr(const void *p);` | and back, through the selected window: for hx_write of a C global in cart RAM |
 
 ## Start-up
 
@@ -218,6 +219,7 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | Call | |
 |---|---|
 | `u16  hx_map_load(const char *path, u16 bank);` | forced blank; HX_OK or a status; the PPU set up for it |
+| `u16  hx_map_enter(u16 bank);` | the same, for a map already in memory: no card, so a window switch |
 | `void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2);` | forced blank: fills the tilemaps around the cameras |
 | `u16  hx_map_frame(u16 x1, u16 y1, u16 x2, u16 y2);` | 0, or 1: last frame's list is still waiting, so skip this one |
 | `void hx_map_char(u16 n, u32 src);` | character 0-31's new 192-byte frame, on its group's turn |
@@ -235,6 +237,7 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `u16  hx_map_bodies_load(const char *path, u16 bank);` | bodies.tab, in forced blank, before any radius. It uses this bank and the next |
 | `void hx_map_radius(u16 n, u16 r);` | its radius against other bodies; 0, the default: none |
 | `void hx_map_body_tables(u16 bank);` | inside hx_map_bodies_load |
+| `void hx_map_regions_clear(void);` | inside hx_map_enter |
 | `void hx_map_body(u16 n, u16 x, u16 y);` | puts it there, in whole pixels |
 | `void hx_map_move(u16 n, s16 vx, s16 vy);` | moves it, sliding around the map's shapes |
 | `u16  hx_map_x(u16 n);` | where it is, in whole pixels |

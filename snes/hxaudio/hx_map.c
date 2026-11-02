@@ -17,11 +17,6 @@
 #define REG_BG12NBA   REG(0x00210B)
 #define REG_BG34NBA   REG(0x00210C)
 #define REG_BG3SC     REG(0x002109)
-#define REG_VMAIN     REG(0x002115)
-#define REG_VMADDL    REG(0x002116)
-#define REG_VMADDH    REG(0x002117)
-#define REG_VMDATAL   REG(0x002118)
-#define REG_VMDATAH   REG(0x002119)
 #define REG_CGADD     REG(0x002121)
 #define REG_CGDATA    REG(0x002122)
 #define REG_TM        REG(0x00212C)
@@ -39,6 +34,10 @@ static u32 far_addr(u16 bank, u32 off) {
     a <<= 16;
     a += off;
     return a;
+}
+
+static u32 bank_psram(u16 bank) {       /* through the window, for $E0 up */
+    return hx_psram_addr((const void *) far_addr(bank, 0UL));
 }
 
 static u16 rd16(const u8 *p, u16 at) {
@@ -72,19 +71,24 @@ void hx_char_actor(u16 slot, u16 n, u16 attr, u16 group, u32 frame) {
 
 u16 hx_map_load(const char *path, u16 bank) {
     u32 psram;
-    const u8 *h;
-    u16 st, i, g, zone;
+    u16 st;
 
-    psram = (u16) (bank - 0xC0);
-    psram <<= 16;
+    psram = bank_psram(bank);
     st = hx_asset_load(path, psram, 134UL);
     if (st) return st;
-    h = hx_psram_ptr(psram);
-    st = hx_asset_load(path, psram, rd32(h, 48));
+    st = hx_asset_load(path, psram, rd32(hx_psram_ptr(psram), 48));
     if (st) return st;
+    return hx_map_enter(bank);
+}
+
+u16 hx_map_enter(u16 bank) {
+    const u8 *h;
+    u16 g, zone;
+
+    h = (const u8 *) far_addr(bank, 0UL);
+    if (bodies_bank) hx_map_regions_clear();
     if (hx_map_setup(bank)) return HX_ST_FORMAT;
     hx_vq_begin();                  /* puts the chains in RAM: hx_map_frame doesn't look */
-    if (bodies_bank) hx_map_body_tables(bodies_bank);
 
     zone = rd16(h, 88);
     hx_vram(zone ? V_ZONE : V_CHR, far_addr(bank, rd32(h, 24)), (u16) rd32(h, 28));
@@ -111,25 +115,14 @@ u16 hx_map_load(const char *path, u16 bank) {
     }
 
     /* characters only stream three rows of their four, in each of four groups */
-    REG_VMAIN = 0x80;
-    for (g = 0; g < 4; g++) {
-        i = (u16) (V_OBJ + 0x300 + g * 0x400);
-        REG_VMADDL = (u8) i;
-        REG_VMADDH = (u8) (i >> 8);
-        for (i = 0; i < 256; i++) { /* a row of 16 characters: 256 words */
-            REG_VMDATAL = 0;
-            REG_VMDATAH = 0;
-        }
-    }
+    for (g = 0; g < 4; g++)         /* a row of 16 characters: 256 words */
+        hx_vram_zero((u16) (V_OBJ + 0x300 + g * 0x400), 512);
     return HX_OK;
 }
 
 u16 hx_map_bodies_load(const char *path, u16 bank) {
-    u32 psram;
     u16 st;
-    psram = (u16) (bank - 0xC0);
-    psram <<= 16;
-    st = hx_asset_load(path, psram, 0xC000UL);
+    st = hx_asset_load(path, bank_psram(bank), 0xC000UL);
     if (st) return st;
     bodies_bank = bank;
     hx_map_body_tables(bank);

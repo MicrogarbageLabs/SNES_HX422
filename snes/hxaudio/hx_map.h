@@ -84,6 +84,7 @@
 #define HX_CHAR_TILE(n)   ((u16) (((n) & 7) * 2 + ((n) >> 3) * 64))     /* its upper piece: the lower is 32 on */
 
 u16  hx_map_load(const char *path, u16 bank);   /* forced blank; HX_OK or a status; the PPU set up for it */
+u16  hx_map_enter(u16 bank);                    /* the same, for a map already in memory: no card, so a window switch */
 void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2);   /* forced blank: fills the tilemaps around the cameras */
 
 u16  hx_map_frame(u16 x1, u16 y1, u16 x2, u16 y2);  /* 0, or 1: last frame's list is still waiting, so skip this one */
@@ -113,6 +114,7 @@ void hx_map_end(void);                          /* last: the list goes at the ne
 u16  hx_map_bodies_load(const char *path, u16 bank);   /* bodies.tab, in forced blank, before any radius. It uses this bank and the next */
 void hx_map_radius(u16 n, u16 r);               /* its radius against other bodies; 0, the default: none */
 void hx_map_body_tables(u16 bank);              /* inside hx_map_bodies_load */
+void hx_map_regions_clear(void);                /* inside hx_map_enter */
 void hx_map_body(u16 n, u16 x, u16 y);          /* puts it there, in whole pixels */
 void hx_map_move(u16 n, s16 vx, s16 vy);        /* moves it, sliding around the map's shapes */
 u16  hx_map_x(u16 n);                           /* where it is, in whole pixels */

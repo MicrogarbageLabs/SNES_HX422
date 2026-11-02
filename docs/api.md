@@ -265,9 +265,32 @@ unless `-NoCartRam`): every C global lives in PSRAM bank `$C8`. `-CartRam` names
   touches gets `HX_WRAM` (`u8 HX_WRAM table[64];`). That means HDMA tables and DMA sources read
   during a release. Such variables start zeroed and take no initial value.
 - **The allocator:** `hx_psram_alloc`'s fast stack starts at the bank after cart RAM, `$09:0000`
-  for `$C8` (`HX_PSRAM_FAST_BASE`).
+  for `$C8` (`HX_PSRAM_FAST_BASE`), and ends under the window at `$DF:F7FF`, about 1.4 MB.
 - **The helper library:** the build assembles the fork's copy of `libtcc` instead of PVSnesLib's.
   Its divide routine read the direct page through DB, which was only right while DB was `$7E`.
+
+**The PSRAM window (core rev 0.51):** `HX_WIN` picks which 2 MB the 65816 and DMA see at `$E0-$FF`:
+
+```c
+HX_WIN = HX_WIN_B;                          /* HX_WIN_OWN, the default, or HX_WIN_A-D */
+hx_map_load("town.hxm", 0xE0);              /* loads through the selected window */
+HX_WIN = HX_WIN_A;
+hx_map_enter(0xE0);                         /* a map already there: no card, 11 ms for the town */
+```
+
+- **Everything stays where it was put.** A store is the whole switch, so a window keeps its contents.
+- **`hx_asset_load` takes a PSRAM address,** so it can fill any window, selected or not:
+  `HX_WIN_PSRAM(HX_WIN_B)` is where that window starts.
+- **Switch between frames,** with no vblank list or playing stream pointing into the old window.
+- **Below `$E0` never moves.** C globals, shadow text and the fast stack are there, so they're safe in
+  any window.
+- **`hx_psram_ptr` and `hx_psram_addr`** follow the selected window, and `$E0` up only means what's in
+  that window.
+- **Startup puts the window back to `HX_WIN_OWN`,** because the register outlives a reset.
+- **A 2M ROM has no window.** It fills the banks below `$E0`, so `HX_WIN` isn't defined for it, and
+  shadow text and the fast stack stay in `$E1-$FF`.
+
+The plan for what goes in a window is [areas.md](areas.md).
 
 **Using the scratch:** it's plain memory from C, and engines take the same addresses the 65816
 uses (`HX_SCRATCH`). The only rule is that the 65816 and an engine mustn't write the same bytes at

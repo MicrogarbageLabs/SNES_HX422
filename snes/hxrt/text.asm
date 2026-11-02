@@ -29,7 +29,10 @@
 .DEFINE HX_TEXT_MAP_W $0000
 .DEFINE HX_TEXT_CHR_W $1000
 .DEFINE HX_TEXT_GLYPHS 95
-.DEFINE HX_TEXT_SHADOW $FF0000                ; the shadow tilemap, 2 KB of PSRAM
+.DEFINE HX_TEXT_SHADOW $DFF800                ; the shadow tilemap, 2 KB of PSRAM, under the window
+.IFGR HX_ROM_BANKS 16
+.REDEFINE HX_TEXT_SHADOW $FF0000              ; a 2M ROM fills that bank, and has no window
+.ENDIF
 
 .BASE $00
 .RAMSECTION ".text_vars" BANK 0 SLOT 1
