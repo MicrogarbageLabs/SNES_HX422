@@ -7,18 +7,42 @@ format the map work should move to. Items marked **Open** still need a decision.
 
 | Level | What it is | What it owns | Cost to move within it |
 |---|---|---|---|
-| **Area** | One place in the game's world, up to 2 MB, loaded from one file. The world map, a city, a dungeon. | One or more zones, and everything they share: characters, sprites, palettes, collision tables, routes. | Leaving an area loads it from the card, or switches windows if it's cached. |
-| **Zone** | One set of graphics: up to 64 KB of VRAM data, and the tilemap that uses it. A town's streets, its interiors. | Its tileset, animations, palettes, liquids, tilemap and collision map. One or more rooms. | Moving between zones reloads VRAM in forced blank, about 2 frames, with no card access. |
+| **Area** | One place in the game's world, up to 2 MB, loaded from one file. The world map, a city, a dungeon. | One or more asset packs, one or more zones, and what they all share: characters, sprites, collision tables, routes. | Leaving an area loads it from the card, or switches windows if it's cached. |
+| **Zone** | One tilemap, drawn with one asset pack. A town's streets, its interiors. | Its tilemap and collision map, and which asset pack it uses. One or more rooms. | Moving to a zone on the same pack uploads no tiles. On another pack it uploads that pack's tiles in forced blank, about 2 frames, with no card access. |
 | **Room** | A rectangle of a zone's tilemap that the camera stays inside. | Its bounds, doors, and who's in it. | Moving between rooms is a camera change, with nothing to load. |
 
 ```
 area  city.hxa                      2 MB, one window
-  zone  streets                     64 KB of VRAM
+  pack  town                        a zone type: tiles, streaming tiles, palettes
+  pack  indoors                     another
+  zone  streets                     uses town
     room  market                    a rectangle of the tilemap
     room  docks
-  zone  interiors                   64 KB of VRAM
+  zone  sewers                      uses town
+  zone  interiors                   uses indoors
     room  inn, shop, house 1, house 2 ...   packed into one tilemap
 ```
+
+### Asset packs
+
+An asset pack is everything one type of zone draws with, packed together. An area has one or more, for
+the different zone types in it, and any number of zones can use the same one.
+
+| In a pack | Where it goes |
+|---|---|
+| Resident tiles | VRAM, when a zone on this pack is entered |
+| Streaming tiles: animation frames | Stay in the area's window, and DMA a tile at a time as they play |
+| BG palettes, palette timelines, liquids | CGRAM and the timelines |
+
+- **A pack can be larger than 64 KB.** Only its resident tiles go to VRAM, and they're limited by tile
+  space, about 40 KB: 294 tiles and the 24 animated ones. Streaming frames stay in PSRAM, so they're
+  limited only by the area's 2 MB.
+- **A pack is stored once,** however many zones use it.
+- **A zone uses one pack.** The tool builds the pack first and each zone's tilemap against it, so tile
+  numbers always match, and no VRAM layout has to be planned across packs.
+- **Moving between zones on one pack** uploads no tiles, only the tilemap around the camera.
+
+### Rooms and doors
 
 - **Rooms pack into a zone.** Small interiors share one large tilemap and one tileset, each with camera
   bounds, so a house needs no file, no tiles and no VRAM of its own.
@@ -117,15 +141,13 @@ area:
 | Directory | area | Zones, rooms, doors, section offsets. |
 | Character frames | area | Streamed 16×24 frames, 192 bytes each. |
 | Resident sprites | area | Sprite tiles with their `.frm` frame and mask records. |
-| Palettes | area | Sprite palettes, and each zone's BG palettes. |
+| Sprite palettes | area | |
 | Deflection tables | area | Shared: a shape used in two zones is stored once. |
 | Body distance tables | game | The same for every area, so it doesn't belong in each file. **Open:** a game-wide file, or a pinned window. |
 | Routes | area | NPC paths. |
-| VRAM image | zone | Tiles and first animation frames, up to 64 KB. |
+| Asset packs | area | One or more: resident tiles, streaming tiles, BG palettes and their timelines. Over 64 KB is fine. |
 | Tilemaps | zone | Each layer by rows and by columns. |
 | Collision map | zone | |
-| Animation frames and timelines | zone | |
-| Palette timelines | zone | Liquids. |
 
 **Open:** whether sound belongs in the file. Resident sound effects are per-area in practice, but they
 live on the second bus through a different load.
@@ -139,13 +161,17 @@ A folder of art becomes one `.hxa`. **Open:** the exact layout. The proposal:
 
 ```
 gfx/areas/city/
-  area.txt                  zones, rooms, doors
+  area.txt                  packs, zones, rooms, doors
   chars/*.png
   actors/*.png
-  streets/                  a zone: today's map folder
-    bg1.png bg2.png map.txt
+  town/                     a pack: its art, palettes and animations
+    tiles.png map.txt
+  indoors/
+    tiles.png map.txt
+  streets/                  a zone: its layers, naming its pack
+    bg1.png bg2.png zone.txt
   interiors/
-    bg1.png bg2.png map.txt
+    bg1.png bg2.png zone.txt
 ```
 
 ## What this changes in the API
