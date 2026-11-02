@@ -38,6 +38,22 @@
  *  the price of one. A crowd of guards is one frame, or two or three to vary
  *  them, and flipping an actor's attr gives it the other facing for nothing.
  *
+ *  Past 8 different characters in unison, use pages: hx_map_pages(4) makes
+ *  characters 0-15 double-buffered, in all four groups of sprite bank 0, so put
+ *  objects in bank 1. New frames go to the page you can't see, as many vblanks
+ *  as that takes, then hx_map_flip shows all 16 in one frame. Every flip, on its
+ *  turn, at most 15 fps; hx_map_pages(2) makes it 30. Each frame:
+ *
+ *    if (!hx_map_flip_waiting()) {
+ *        hx_map_page_char(n, frame_address);   (those that change, not all 16)
+ *        hx_map_flip(first, count);            (those actors' slots, all together)
+ *    }
+ *
+ *  Those actors must show characters of this set: the flip toggles bit 7 of
+ *  their tiles. One you write yourself adds hx_map_page(). A character changed
+ *  on one page is sent to the other after the flip, so it costs two sends. With
+ *  pages on, don't use hx_map_char or hx_map_char_now.
+ *
  *  As actors, a character is two adjacent slots with the same flicker group:
  *  the upper with z = 8, the lower with z = -8, so they sort on the same feet
  *  (hx_map_place keeps them together). Give everything the same sprite
@@ -73,6 +89,11 @@ u16  hx_map_frame(u16 x1, u16 y1, u16 x2, u16 y2);  /* 0, or 1: last frame's lis
 void hx_map_char(u16 n, u32 src);               /* character 0-31's new 192-byte frame, on its group's turn */
 void hx_map_char_now(u16 n, u32 src);           /* at the next vblank, for the player: one a frame */
 void hx_map_phases(u16 n);                      /* 1, 2 or 4 groups of 8 characters take turns */
+void hx_map_pages(u16 n);                       /* 2 or 4: two pages of 16 characters, a flip at most every n frames. 0 off */
+void hx_map_page_char(u16 n, u32 src);          /* character 0-15's new frame, on the hidden page */
+void hx_map_flip(u16 first, u16 count);         /* those actors go to the hidden page when it's all up, between frame and end */
+u16  hx_map_flip_waiting(void);                 /* 1 until that's happened */
+u16  hx_map_page(void);                         /* 0 or 128: add to a character's tile you write yourself */
 void hx_map_set(u16 layer, u16 x, u16 y, u16 cell);  /* changes a cell, between frame and end */
 u16  hx_map_shape_at(u16 x, u16 y);             /* a cell's collision type, 0 = nothing solid */
 void hx_map_shape(u16 x, u16 y, u16 t);         /* gives a cell that type: hx_map_set leaves collision alone */

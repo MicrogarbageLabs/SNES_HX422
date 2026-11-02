@@ -154,6 +154,13 @@ hc_s        dw
 hc_b        dw
 hc_v        dw
 hc_tmp      dw
+hc_pmask    dw                           ; pages: a flip waits for these turn bits. 0 = off
+hc_hide     dw                           ; the hidden page's first group, * 2: 0 or 4
+hc_page     dw                           ; the page showing, as tile bit 7: 0 or 128
+hc_sent     dsb 4                        ; by group of the page: went to the hidden one
+hc_flip     dw                           ; a flip is waiting
+hc_ff       dw                           ; its first slot
+hc_fc       dw                           ; how many
 .ENDE
 
 .DEFINE HP_P     0                       ; its next entry
@@ -877,6 +884,98 @@ hx_map_phases:
         plp
         rtl
 
+; ---------------------------------------------------------------
+;  void hx_map_pages(u16 n)     0 off; 2 or 4: 16 characters on two pages, and
+;                               a flip every 2 or every 4 frames at most
+; ---------------------------------------------------------------
+hx_map_pages:
+        php
+        rep #$30
+        lda 5,s
+        beq +
+        dec a
++       sta.l hx_map_dp+1024+hc_pmask
+        lda #0
+        sta.l hx_map_dp+1024+hc_flip
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void hx_map_page_char(u16 n, u32 src)
+;
+;  Character 0-15's new frame, into the hidden page. Both pages' slots keep the
+;  source: a flip sends what's newest to the page that needs catching up.
+;    after php: 5,s n   7,s src low   9,s src high
+; ---------------------------------------------------------------
+hx_map_page_char:
+        php
+        rep #$30
+        lda 5,s
+        and #15
+        asl a
+        tax
+        lda 7,s
+        sta.l hx_map_dp+1024+hc_src,x
+        sta.l hx_map_dp+1024+hc_src+32,x
+        lda 9,s
+        and #$00FF
+        sta.l hx_map_dp+1024+hc_bk,x
+        sta.l hx_map_dp+1024+hc_bk+32,x
+        lda 5,s
+        and #7
+        asl a
+        tax
+        lda.l hx_map_bits,x
+        tay
+        lda 5,s
+        lsr a
+        lsr a
+        and #$0002
+        ora.l hx_map_dp+1024+hc_hide
+        tax
+        tya
+        ora.l hx_map_dp+1024+hc_on,x
+        sta.l hx_map_dp+1024+hc_on,x
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void hx_map_flip(u16 first, u16 count)
+;
+;  Shows the hidden page once its frames are all up: count actors from slot
+;  first move to it, in the same vblank as the last of them.
+; ---------------------------------------------------------------
+hx_map_flip:
+        php
+        rep #$30
+        lda.l hx_map_dp+1024+hc_pmask
+        beq +
+        lda 5,s
+        sta.l hx_map_dp+1024+hc_ff
+        lda 7,s
+        sta.l hx_map_dp+1024+hc_fc
+        lda #1
+        sta.l hx_map_dp+1024+hc_flip
++       plp
+        rtl
+
+; ---- u16 hx_map_flip_waiting(void), u16 hx_map_page(void) ----
+hx_map_flip_waiting:
+        php
+        rep #$30
+        lda.l hx_map_dp+1024+hc_flip
+        sta.b tcc__r0
+        plp
+        rtl
+
+hx_map_page:
+        php
+        rep #$30
+        lda.l hx_map_dp+1024+hc_page
+        sta.b tcc__r0
+        plp
+        rtl
+
 ; ---- group \1's character \2: three rows, in three small slots, at once ----
 .MACRO HM_CHAR
         lda.b hc_cur
@@ -973,6 +1072,66 @@ hm_char_now:
         sta.w hx_vq_code+2*VQ_S_SIZE+11,x
         rts
 
+; ---- the flip: the pages swap, and the listed actors move over ----
+;
+; Whatever just went to one page is now owed to the other. The tiles are one
+; unrolled line a slot, entered partway: the table's base is one table lower so
+; X can stay positive and still end on the last line.
+hm_flip:
+        stz.b hc_flip
+        lda.b hc_page
+        eor #$0080
+        sta.b hc_page
+        lda.b hc_hide
+        eor #4
+        sta.b hc_hide
+        tax
+        lda.b hc_sent
+        ora.b hc_on,x
+        sta.b hc_on,x
+        lda.b hc_sent+2
+        ora.b hc_on+2,x
+        sta.b hc_on+2,x
+        stz.b hc_sent
+        stz.b hc_sent+2
+        lda.b hc_fc
+        bne +
+        rts
++       asl a                            ; 9 bytes a slot
+        asl a
+        asl a
+        clc
+        adc.b hc_fc
+        sta.b hc_tmp
+        lda.b hc_ff
+        clc
+        adc.b hc_fc
+        asl a
+        asl a
+        asl a
+        asl a
+        tax
+        phb
+        pea $0000
+        plb
+        plb
+        pea hm_flip_back-1
+        lda #hm_flip_end-1
+        sec
+        sbc.b hc_tmp
+        pha
+        rts
+.REPT 128 INDEX hm_i
+        lda.w $3400-$800+12+hm_i*16,x
+        eor #$0080
+        sta.w $3400-$800+12+hm_i*16,x
+.ENDR
+hm_flip_end:
+        rts
+hm_flip_back:
+        plb
+        rts
+
 ; ---------------------------------------------------------------
 ;  void hx_map_end(void)   last in the frame: the list goes at the next
 ;                          waited vblank
@@ -1000,7 +1159,27 @@ hx_map_end:
         lda.b hc_now
         beq +
         jsr hm_char_now
-+       lda.l hx_map_dp+hm_turn
++       lda.b hc_pmask
+        beq hm_end_plain
+        lda.l hx_map_dp+hm_turn          ; pages: the hidden page's groups in turn
+        and #1
+        asl a
+        sta.b hc_tmp
+        ora.b hc_hide
+        tax
+        lda.b hc_on,x
+        bne +
+        brl hx_map_nogroup
++       sta.b hc_cur
+        stz.b hc_on,x
+        phx
+        ldx.b hc_tmp
+        ora.b hc_sent,x
+        sta.b hc_sent,x
+        plx
+        bra hm_end_group
+hm_end_plain:
+        lda.l hx_map_dp+hm_turn
         and.b hc_phase
         asl a
         tax
@@ -1009,6 +1188,7 @@ hx_map_end:
         brl hx_map_nogroup
 +       sta.b hc_cur
         stz.b hc_on,x
+hm_end_group:
         cpx #0
         beq hx_map_group0
         cpx #2
@@ -1032,6 +1212,18 @@ hx_map_group2:
 hx_map_group3:
         HM_GROUP 3
 hx_map_nogroup:
+        lda.b hc_flip                    ; on its turn, with the page all up
+        beq hm_end_noflip
+        lda.l hx_map_dp+hm_turn
+        and.b hc_pmask
+        cmp.b hc_pmask
+        bne hm_end_noflip
+        ldx.b hc_hide
+        lda.b hc_on,x
+        ora.b hc_on+2,x
+        bne hm_end_noflip
+        jsr hm_flip
+hm_end_noflip:
         lda #hx_map_dp
         tcd
 hx_map_nochars:
@@ -1773,6 +1965,14 @@ hx_map_setup:
         bne -
         lda #3
         sta.l hx_map_dp+1024+hc_phase    ; four groups, unless told
+        lda #0
+        sta.l hx_map_dp+1024+hc_pmask    ; one page
+        sta.l hx_map_dp+1024+hc_flip
+        sta.l hx_map_dp+1024+hc_page
+        sta.l hx_map_dp+1024+hc_sent
+        sta.l hx_map_dp+1024+hc_sent+2
+        lda #4
+        sta.l hx_map_dp+1024+hc_hide
         stz.b hm_turn
         stz.b hm_ticked
         HA_ENTRY 0, hm_ae0

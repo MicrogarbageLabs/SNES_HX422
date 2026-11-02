@@ -222,6 +222,11 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `void hx_map_char(u16 n, u32 src);` | character 0-31's new 192-byte frame, on its group's turn |
 | `void hx_map_char_now(u16 n, u32 src);` | at the next vblank, for the player: one a frame |
 | `void hx_map_phases(u16 n);` | 1, 2 or 4 groups of 8 characters take turns |
+| `void hx_map_pages(u16 n);` | 2 or 4: two pages of 16 characters, a flip at most every n frames. 0 off |
+| `void hx_map_page_char(u16 n, u32 src);` | character 0-15's new frame, on the hidden page |
+| `void hx_map_flip(u16 first, u16 count);` | those actors go to the hidden page when it's all up, between frame and end |
+| `u16  hx_map_flip_waiting(void);` | 1 until that's happened |
+| `u16  hx_map_page(void);` | 0 or 128: add to a character's tile you write yourself |
 | `void hx_map_set(u16 layer, u16 x, u16 y, u16 cell);` | changes a cell, between frame and end |
 | `u16  hx_map_shape_at(u16 x, u16 y);` | a cell's collision type, 0 = nothing solid |
 | `void hx_map_shape(u16 x, u16 y, u16 t);` | gives a cell that type: hx_map_set leaves collision alone |
