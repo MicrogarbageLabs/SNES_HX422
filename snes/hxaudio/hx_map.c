@@ -53,6 +53,9 @@ static u32 rd32(const u8 *p, u16 at) {
 }
 
 static u16 bodies_bank;                 /* a new area starts with clear regions */
+static u16 map_bank;
+
+u16 hx_cam_l, hx_cam_t, hx_cam_r, hx_cam_b, hx_cam_fx, hx_cam_fy;
 
 void hx_char_actor(u16 slot, u16 n, u16 attr, u16 group, u32 frame) {
     u16 i, tile, s;
@@ -88,6 +91,8 @@ u16 hx_map_enter(u16 bank) {
     h = (const u8 *) far_addr(bank, 0UL);
     if (bodies_bank) hx_map_regions_clear();
     if (hx_map_setup(bank)) return HX_ST_FORMAT;
+    map_bank = bank;
+    hx_map_bounds(0, 0, (u16) (hx_map_size(0) << 4), (u16) (hx_map_size(1) << 4));
     hx_vq_begin();                  /* puts the chains in RAM: hx_map_frame doesn't look */
 
     zone = rd16(h, 88);
@@ -117,6 +122,44 @@ u16 hx_map_enter(u16 bank) {
     /* characters only stream three rows of their four, in each of four groups */
     for (g = 0; g < 4; g++)         /* a row of 16 characters: 256 words */
         hx_vram_zero((u16) (V_OBJ + 0x300 + g * 0x400), 512);
+    return HX_OK;
+}
+
+/* a rectangle narrower than the screen centres, and can't go left of the map */
+static u16 cam_low(u16 lo, u16 hi, u16 screen) {
+    u16 sum;
+    if ((u16) (hi - lo) >= screen) return lo;
+    sum = (u16) (lo + hi);
+    if (sum < screen) return 0;
+    return (u16) ((sum - screen) >> 1);
+}
+
+static u16 cam_high(u16 lo, u16 hi, u16 screen) {
+    if ((u16) (hi - lo) >= screen) return (u16) (hi - screen);
+    return cam_low(lo, hi, screen);
+}
+
+void hx_map_bounds(u16 left, u16 top, u16 right, u16 bottom) {
+    hx_cam_l = cam_low(left, right, 256);
+    hx_cam_r = cam_high(left, right, 256);
+    hx_cam_t = cam_low(top, bottom, 224);
+    hx_cam_b = cam_high(top, bottom, 224);
+    hx_cam_fx = (u16) (hx_cam_l + HX_CAM_FOCUS_X);
+    hx_cam_fy = (u16) (hx_cam_t + HX_CAM_FOCUS_Y);
+}
+
+u16 hx_map_rooms(void) {
+    return rd16((const u8 *) far_addr(map_bank, 0UL), 132);
+}
+
+u16 hx_map_room(u16 n) {
+    const u8 *h, *r;
+    u16 count;
+    h = (const u8 *) far_addr(map_bank, 0UL);
+    count = rd16(h, 132);
+    if (n >= count) return HX_ST_RANGE;
+    r = (const u8 *) far_addr(map_bank, rd32(h, 48) - (u32) ((u16) (count - n) << 3));
+    hx_map_bounds(rd16(r, 0), rd16(r, 2), rd16(r, 4), rd16(r, 6));
     return HX_OK;
 }
 

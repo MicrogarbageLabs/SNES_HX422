@@ -1418,3 +1418,19 @@ On the cart, 2026-11-02: all four OK, LOAD US `00043312` (275,218 us), ENTER US 
 and the map, the switching, the tile and the reset all fine. ENTER US first read `0002BA1B`, 178,715 us:
 about 130 ms was clearing all 64 KB of body regions on each entry and about 25 ms a C loop blanking
 character rows. The regions now clear what bodies marked, and the rows go by DMA.
+
+## Running WIN3, rooms and camera bounds
+
+Copy `devkit\templates\maps\gfx` to `snes\win3\gfx`, add the four `room` lines from the top of
+`snes\win3\main.c` to its `map.txt`, build from `devkit` with `.\build.ps1 ..\snes\win3`, and copy
+`out\sd` to the card. The rooms are rectangles of the one town, overlapping, around the hero's start.
+
+| Line | What it does |
+|---|---|
+| HOW MANY | `hx_map_rooms` reads 4. |
+| ROOM TABLE | Each room's camera limits, and a room past the end refused. |
+| CAMERA | `HX_MAP_CAMERA` at both corners, the last held place, a small room, and a small room at the map's corner. |
+| GOTO US | `hx_map_goto`, what a room change costs. |
+
+Start plays the map and Y steps through the rooms. On the cart, 2026-11-02: ALL OK, GOTO US `00001A83`
+(6,787 us), and switching rooms works.

@@ -55,7 +55,14 @@ attr 1 solid.png                            # these tiles get bit 1 of their att
 attr 2 water_edge.png
 shape solid.png                             # these tiles collide on their opaque pixels
 shape shore.png mask=shore_mask.png         # or on the opaque pixels of a sheet the same size
+room 40 12 16 14                            # x, y, width, height in cells: hx_map_room(0), and so on
 ```
+
+**Rooms.** A room is a rectangle of the map that the camera stays inside, so small interiors can share
+one big tilemap and tileset. They're numbered in the order they're listed, and can overlap. A room
+narrower than 16 cells or shorter than 14 stays centred on screen, so the map shows around it: `hx-map`
+says how many cells, and that much around it should be blank. Two small rooms side by side can share
+a gap as wide as what either needs.
 
 **Animation.** Put a block on the map that matches an animation's first frame, flipped or not, and
 that cell animates. Each animation has its own timeline, with its own frame count and rate, and costs
@@ -190,7 +197,7 @@ bank at that address, because a DMA can't.
 | 92 | 2 | palette timelines, up to 3 |
 | 94 | 30 | each, 10 bytes: offset (4), entries (2), first colour (2), bytes in a state (2) |
 | 124 | 8 | animations on each of the four turns |
-| 132 | 2 | unused |
+| 132 | 2 | rooms, listed in the file's last 8 bytes each: left, top, right, bottom, in pixels |
 
 Each layer is there twice, by rows and by columns, so scrolling can DMA a strip straight from the file
 with nothing copied. A row's cells are `width` 16-bit cells at `y * row stride`, and a column's are

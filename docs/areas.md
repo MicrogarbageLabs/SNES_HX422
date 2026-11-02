@@ -1,8 +1,8 @@
 # Areas, zones and rooms
 
-**Draft, for review.** The PSRAM window and its runtime are built and proven on the cart (core rev 0.51).
-The rest isn't built yet: this defines the terms, the memory plan and the file format the map work
-should move to.
+**Draft, for review.** The PSRAM window, its runtime and rooms' camera bounds are built and proven on
+the cart (core rev 0.51). The rest isn't built yet: this defines the terms, the memory plan and the
+file format the map work should move to.
 Items marked **Open** still need a decision.
 
 ## The three levels
@@ -50,6 +50,12 @@ the different zone types in it, and any number of zones can use the same one.
   bounds, so a house needs no file, no tiles and no VRAM of its own.
 - **A map with no rooms** is a zone with one room as big as its tilemap. The town in the `maps` template
   is that.
+- **A room smaller than the screen stays centred,** so the map shows around it. Packed rooms need that
+  much blank between them, which `hx-map` reports, and it costs nothing at run time.
+- **Bounds hold the camera, not characters.** Walls keep a character in a room.
+
+`map.txt`'s `room` lines, `hx_map_room`, `hx_map_bounds` and `HX_MAP_CAMERA` are built. `.hxa` will carry
+the same table, with each room's exits and contents.
 
 A room lists its **exits**: places on its map, such as a doorway, a stair or the edge of a path, that
 something happens at when the player reaches them. Each exit links to an **exit hook**, a record in the
@@ -69,7 +75,7 @@ A hook's target decides the work, and most need no load:
 
 | Target | What happens | Cost |
 |---|---|---|
-| Another room, same zone | New camera bounds and contents | Nothing to load: `hx_map_goto` in a short blank, or a slide |
+| Another room, same zone | New camera bounds and contents | Nothing to load: `hx_map_goto` in a short blank, 6.8 ms measured, or a slide |
 | Another zone, same pack | The same, plus the new tilemap | No tiles to upload |
 | Another zone, another pack | The same, plus that pack's resident tiles | About 2 frames of VRAM upload, no card access |
 | Another area, cached or pinned | A window switch | The same as a zone change, 11 ms measured |
@@ -240,7 +246,7 @@ hx_zone_enter(ZONE_INTERIORS);      /* forced blank: VRAM, palettes, tilemap */
 hx_room_enter(ROOM_INN);            /* camera bounds, and what's in the room */
 hook = hx_room_exit(x, y);          /* an exit's hook at the player's feet, or 0 */
 hx_hook_go(hook);                   /* does whatever that target needs */
-hx_map_bounds(left, top, right, bottom);    /* a room is this underneath */
+hx_map_bounds(left, top, right, bottom);    /* built: a room is this underneath */
 ```
 
 The game stops choosing banks: `MAP_BANK`, `HERO_BANK` and `BODY_BANK` go away, because an area's layout

@@ -120,12 +120,7 @@ static void wander(void) {
 
 /* from his whole-pixel position, so the hero and map round together */
 static void camera(void) {
-    camx = 0;
-    camy = 0;
-    if (px > 128) camx = (u16) (px - 128);
-    if (py > 120) camy = (u16) (py - 120);
-    if (camx > mapw - 256) camx = (u16) (mapw - 256);
-    if (camy > maph - 224) camy = (u16) (maph - 224);
+    HX_MAP_CAMERA(camx, camy, px, py);
 }
 
 /* Guards march behind the NPC: actors showing its character, so hx_map_char

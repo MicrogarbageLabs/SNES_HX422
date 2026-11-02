@@ -87,6 +87,36 @@ u16  hx_map_load(const char *path, u16 bank);   /* forced blank; HX_OK or a stat
 u16  hx_map_enter(u16 bank);                    /* the same, for a map already in memory: no card, so a window switch */
 void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2);   /* forced blank: fills the tilemaps around the cameras */
 
+/* Rooms: a rectangle of the map that the camera stays inside, from map.txt's
+ * room lines. A map starts with the whole map as its bounds. Going into one:
+ *
+ *    hx_map_room(n);                           (forced blank: it's a jump)
+ *    HX_MAP_CAMERA(camx, camy, px, py);
+ *    hx_map_goto(camx, camy, camx, camy);
+ *
+ * Each frame, HX_MAP_CAMERA puts the camera on (x, y), held inside the bounds.
+ * A room narrower or shorter than the screen stays centred, so the map shows
+ * around it: hx-map says how many cells, and packed rooms need that much blank
+ * between them. Only the camera is bound: walls keep a character in a room. */
+#define HX_CAM_FOCUS_X 128              /* how far from the screen's corner (x, y) sits */
+#define HX_CAM_FOCUS_Y 120
+extern u16 hx_cam_l, hx_cam_t, hx_cam_r, hx_cam_b, hx_cam_fx, hx_cam_fy;
+#define HX_MAP_CAMERA(cx, cy, x, y) do { \
+    (cx) = hx_cam_l; \
+    if ((x) > hx_cam_fx) { \
+        (cx) = (u16) ((x) - HX_CAM_FOCUS_X); \
+        if ((cx) > hx_cam_r) (cx) = hx_cam_r; \
+    } \
+    (cy) = hx_cam_t; \
+    if ((y) > hx_cam_fy) { \
+        (cy) = (u16) ((y) - HX_CAM_FOCUS_Y); \
+        if ((cy) > hx_cam_b) (cy) = hx_cam_b; \
+    } \
+} while (0)
+void hx_map_bounds(u16 left, u16 top, u16 right, u16 bottom);   /* in pixels: right and bottom are just outside */
+u16  hx_map_rooms(void);                        /* how many */
+u16  hx_map_room(u16 n);                        /* its bounds; HX_OK, or HX_ST_RANGE */
+
 u16  hx_map_frame(u16 x1, u16 y1, u16 x2, u16 y2);  /* 0, or 1: last frame's list is still waiting, so skip this one */
 void hx_map_char(u16 n, u32 src);               /* character 0-31's new 192-byte frame, on its group's turn */
 void hx_map_char_now(u16 n, u32 src);           /* at the next vblank, for the player: one a frame */

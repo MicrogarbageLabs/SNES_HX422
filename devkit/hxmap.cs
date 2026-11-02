@@ -430,6 +430,7 @@ public class HxMap {
     List<HxTile> tiles3 = new List<HxTile>();
     Dictionary<string, HxUse> known3 = new Dictionary<string, HxUse>();
     int footW = 12, footH = 8, footUp = 0;
+    const int MaxRooms = 256;
     List<byte[]> pagesH = new List<byte[]>(), pagesV = new List<byte[]>();
     byte[] collide;
     int cellsSeen, cellsEmpty, flipsSaved;
@@ -852,6 +853,8 @@ public class HxMap {
         tiles[0].Pal = -1;
 
         List<string[]> lines = new List<string[]>();
+        List<int[]> rooms = new List<int[]>();
+        List<int> roomLines = new List<int>();
         List<int> numbers = new List<int>();
         string cfg = Path.Combine(dir, "map.txt");
         if (File.Exists(cfg)) {
@@ -921,6 +924,16 @@ public class HxMap {
                         throw new HxMapException("map.txt line " + n + ": footprint <width> <height> [<pixels above the feet>]: up to 16 wide, and height and offset up to 16 together");
                     continue;
                 }
+                if (w[0] == "room") {
+                    int[] r = new int[4];
+                    if (w.Length != 5) throw new HxMapException("map.txt line " + n + ": room <x> <y> <width> <height>, in cells");
+                    for (int i = 0; i < 4; i++)
+                        if (!int.TryParse(w[i + 1], out r[i]) || r[i] < 0 || (i >= 2 && r[i] < 1))
+                            throw new HxMapException("map.txt line " + n + ": room <x> <y> <width> <height>, in cells");
+                    rooms.Add(r);
+                    roomLines.Add(n);
+                    continue;
+                }
                 if (w[0] != "anim" && w[0] != "attr" && w[0] != "shape") throw new HxMapException("map.txt line " + n + ": anim, attr, shape, layout, cycle, sparkle, frame or footprint, not " + w[0]);
                 lines.Add(w);
                 numbers.Add(n);
@@ -936,6 +949,12 @@ public class HxMap {
         if (has1 && has2 && (m1.W != m2.W || m1.H != m2.H)) throw new HxMapException("bg1.png and bg2.png are different sizes");
         HxImage first = has1 ? m1 : m2;
         int width = first.W / 16, height = first.H / 16;
+        if (rooms.Count > MaxRooms) throw new HxMapException("map.txt has " + rooms.Count + " rooms: " + MaxRooms + " at most");
+        for (int i = 0; i < rooms.Count; i++) {
+            int[] r = rooms[i];
+            if (r[0] + r[2] > width || r[1] + r[3] > height)
+                throw new HxMapException("map.txt line " + roomLines[i] + ": that room runs off the " + width + "x" + height + " map");
+        }
         if (first.W % 16 != 0 || first.H % 16 != 0) throw new HxMapException(first.Name + ": " + first.W + "x" + first.H + " isn't a multiple of 16");
         if (width < 32 || height < 32 || width > 512 || height > 512) throw new HxMapException("a map is 32 to 512 cells each way, and this is " + width + "x" + height);
 
@@ -1128,6 +1147,10 @@ public class HxMap {
         pos = (pos + 0xFFFF) & ~0xFFFFL;
         long offV = pos;
         pos += pagesV.Count * 256L;
+        // the rooms come last, the last 8 bytes each, and all in one bank
+        if ((pos & 0xFFFF) + rooms.Count * 8L > 0x10000) pos = (pos + 0xFFFF) & ~0xFFFFL;
+        long offRooms = pos;
+        pos += rooms.Count * 8L;
         long size = pos;
         if (size > 0x400000) throw new HxMapException("the file would be " + size + " bytes: more than the 4 MB of cart memory");
         byte[] o = new byte[size];
@@ -1150,6 +1173,14 @@ public class HxMap {
         Put32(o, 40, offs[0]);
         Put32(o, 44, offs[1]);
         Put32(o, 48, size);
+        Put16(o, 132, rooms.Count);
+        for (int i = 0; i < rooms.Count; i++) {
+            int[] r = rooms[i];
+            Put16(o, (int) offRooms + i * 8, r[0] * 16);
+            Put16(o, (int) offRooms + i * 8 + 2, r[1] * 16);
+            Put16(o, (int) offRooms + i * 8 + 4, (r[0] + r[2]) * 16);
+            Put16(o, (int) offRooms + i * 8 + 6, (r[1] + r[3]) * 16);
+        }
         Put32(o, 52, offAnims);
         Put32(o, 56, offs[2]);
         Put32(o, 60, offs[3]);
@@ -1248,6 +1279,12 @@ public class HxMap {
         foreach (HxPalGroup g in palList)
             Log.Add("palette: colours from " + g.First + ", " + g.States.Count + " states, " + g.Frame.Count + " changes in a " + g.Total + "-vblank cycle");
         Log.Add((pagesH.Count - 1) + " kinds of cell to collide with");
+        for (int i = 0; i < rooms.Count; i++) {
+            int gapX = rooms[i][2] < 16 ? (16 - rooms[i][2] + 1) / 2 : 0, gapY = rooms[i][3] < 14 ? (14 - rooms[i][3] + 1) / 2 : 0;
+            if (gapX > 0 || gapY > 0)
+                Log.Add("note: room " + i + " is smaller than the screen, which shows " + gapX + " cells past its sides and " + gapY + " past its top and bottom");
+        }
+        if (rooms.Count > 0) Log.Add(rooms.Count + " rooms");
         Log.Add(size + " bytes");
     }
 }
