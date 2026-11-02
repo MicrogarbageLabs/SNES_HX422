@@ -1,5 +1,5 @@
 # a town or dungeon: 64 + 192 + 64 tiles, and bg3.png
-layout zone
+layout shared
 footprint 12 12 2
 anim torch.png holds=8,12,6
 # BG3's liquids, each a palette. Water: its two blues swap slowly, and a few

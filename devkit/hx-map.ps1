@@ -16,7 +16,7 @@
     shape tree.png mask=tree_mask.png    # or on another sheet's
     footprint 12 8                       # the oval around a body's feet: this is the default
     footprint 12 12 4                    # taller, and lifted 4 pixels above the feet
-    layout zone                          # for a town or dungeon: more tiles, and bg3.png
+    layout shared                          # for a town or dungeon: more tiles, and bg3.png
     cycle 1 2 hold=30                    # colours turning round, for water
     sparkle 3 A8C8F0 every=70 hold=3 fade=6   # a colour glinting
     frame 5 hold=30 fade=45 C84010 F07818 C84010   # palette frames, which loop

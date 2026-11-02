@@ -289,6 +289,9 @@ hx_map_enter(0xE0);                         /* a map already there: no card, 11 
 - **Startup puts the window back to `HX_WIN_OWN`,** because the register outlives a reset.
 - **A 2M ROM has no window.** It fills the banks below `$E0`, so `HX_WIN` isn't defined for it, and
   shadow text and the fast stack stay in `$E1-$FF`.
+- **`hx_area.h` manages them for you.** `hx_area_load` keeps five areas: a cached one is a switch of
+  0.76 ms, and a new one loads over the least recently used. `hx_area_pin` keeps one for good, and
+  `hx_zone_enter` starts a zone. Use it or `HX_WIN`, not both.
 
 **Using the scratch:** it's plain memory from C, and engines take the same addresses the 65816
 uses (`HX_SCRATCH`). The only rule is that the 65816 and an engine mustn't write the same bytes at

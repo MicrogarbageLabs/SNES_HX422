@@ -261,7 +261,7 @@ try {
     foreach ($f in Get-ChildItem (Join-Path $projFull "*.c") | Where-Object { $_.Name -ne "main.c" } | Sort-Object Name) {
         $cfiles += @{ c = "$src\$($f.Name)"; name = "p_" + $f.BaseName; hdr = "$lib\asmhdr" }
     }
-    foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_frame", "hx_fmv", "hx_fmv2", "hx_fx", "hx_map")) {
+    foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_frame", "hx_fmv", "hx_fmv2", "hx_fx", "hx_map", "hx_area")) {
         $cfiles += @{ c = "$lib\$l.c"; name = $l; hdr = "$lib\asmhdr" }
     }
     foreach ($f in $cfiles) {
@@ -376,6 +376,13 @@ try {
         $files = @(Get-ChildItem $assets -File | Where-Object { $_.Name -ne "README.md" })
         foreach ($f in $files) { Copy-Item $f.FullName (Join-Path $devkit $sd) -Force }
         Step "$($files.Count) asset(s) -> $sd"
+    }
+
+    foreach ($d in @(Get-ChildItem (Join-Path $projFull "gfx\areas") -Directory -ErrorAction SilentlyContinue)) {
+        if ($d.Name -notmatch '^[A-Za-z0-9_-]{1,24}$') { throw "$($d.Name): letters, digits, _ and - only (the game loads it by name)" }
+        Step "area $($d.Name)"
+        & (Join-Path $devkit "hx-area.ps1") $d.FullName -Out (Join-Path $devkit "$sd\$($d.Name).hxa") -Files (Join-Path $devkit $sd)
+        & (Join-Path $devkit "hx-map.ps1") -Bodies -Out (Join-Path $devkit "$sd\bodies.tab")
     }
 
     # ---- the core ----

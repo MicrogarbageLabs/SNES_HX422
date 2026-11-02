@@ -867,8 +867,8 @@ public class HxMap {
                 string[] w = l.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
                 if (w.Length == 0) continue;
                 if (w[0] == "layout") {
-                    if (w.Length != 2 || (w[1] != "zone" && w[1] != "world")) throw new HxMapException("map.txt line " + n + ": layout zone, or layout world");
-                    zone = w[1] == "zone";
+                    if (w.Length != 2 || (w[1] != "shared" && w[1] != "world")) throw new HxMapException("map.txt line " + n + ": layout shared, or layout world");
+                    zone = w[1] == "shared";
                     continue;
                 }
                 if (w[0] == "frame") {
@@ -967,7 +967,7 @@ public class HxMap {
 
         int[] c3 = null;
         if (File.Exists(Path.Combine(dir, "bg3.png"))) {
-            if (!zone) throw new HxMapException("bg3.png needs layout zone in map.txt");
+            if (!zone) throw new HxMapException("bg3.png needs layout shared in map.txt");
             c3 = MakeBg3(HxImage.Load(Path.Combine(dir, "bg3.png")), width, height);
         }
         int bg3Rows = zone ? Math.Max(1, (tiles3.Count + 15) / 16) : 0;     // the box's border needs the first

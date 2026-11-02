@@ -1,0 +1,185 @@
+/* ============================================================
+ *  hx_area.c -- the areas kept in the PSRAM windows: an LRU over five
+ *  slots, each a window, and reading a .hxa's directory (hx_area.h).
+ *
+ *  Public domain (CC0). No warranty.
+ * ============================================================ */
+
+#include "hx422.h"
+#include "hx_cmd.h"
+#include "hx_map.h"
+#include "hx_area.h"
+
+#ifdef HX_WINDOWS
+
+#define NAME_MAX_LEN 32
+#define DIR_ZONES    16
+#define ZONE_BYTES   12
+#define FILE_BYTES   8
+
+static const u8 slot_win[HX_AREAS] = { HX_WIN_OWN, HX_WIN_A, HX_WIN_B, HX_WIN_C, HX_WIN_D };
+static char slot_name[HX_AREAS][NAME_MAX_LEN];      /* "" = empty */
+static u16 slot_used[HX_AREAS], slot_pin[HX_AREAS], area_clock, area_slot;
+
+static const u8 *dir(void) {
+    return (const u8 *) ((u32) HX_AREA_BANK << 16);
+}
+
+static u16 rd16(const u8 *p, u16 at) {
+    return (u16) (p[at] | ((u16) p[at + 1] << 8));
+}
+
+static u32 rd32(const u8 *p, u16 at) {
+    u32 v;
+    v = rd16(p, (u16) (at + 2));
+    v <<= 16;
+    v += rd16(p, at);
+    return v;
+}
+
+static u16 same(const char *a, const char *b) {
+    u16 i;
+    for (i = 0; a[i] == b[i]; i++)
+        if (!a[i]) return 1;
+    return 0;
+}
+
+static u16 find(const char *path) {
+    u16 i;
+    for (i = 0; i < HX_AREAS; i++)
+        if (slot_name[i][0] && same(slot_name[i], path)) return i;
+    return HX_AREAS;
+}
+
+static u16 victim(void) {
+    u16 i, best, age, oldest;
+    best = HX_AREAS;
+    oldest = 0;
+    for (i = 0; i < HX_AREAS; i++) {
+        if (!slot_name[i][0]) return i;
+        if (slot_pin[i]) continue;
+        age = (u16) (area_clock - slot_used[i]);    /* survives the clock wrapping */
+        if (best == HX_AREAS || age > oldest) {
+            best = i;
+            oldest = age;
+        }
+    }
+    return best;
+}
+
+static void select(u16 i) {
+    area_slot = i;
+    slot_used[i] = ++area_clock;
+    HX_WIN = slot_win[i];
+}
+
+/* the card, into slot i. A failure leaves it empty and the last area selected */
+static u16 fill(u16 i, const char *path) {
+    u32 at, size;
+    u16 st, n, last;
+    const u8 *d;
+
+    for (n = 0; path[n]; n++) ;
+    if (n >= NAME_MAX_LEN) return HX_ST_RANGE;
+    last = area_slot;
+    slot_name[i][0] = 0;
+    slot_pin[i] = 0;
+    at = HX_WIN_PSRAM(slot_win[i]);
+    HX_WIN = slot_win[i];
+    d = dir();
+    st = hx_asset_load(path, at, 16UL);
+    if (!st) {
+        if (d[0] != 'H' || d[1] != 'X' || d[2] != 'A' || d[3] != '1') st = HX_ST_FORMAT;
+    }
+    if (!st) {
+        size = rd32(d, 4);
+        if (size > 0x200000UL) st = HX_ST_FORMAT;
+    }
+    if (!st) st = hx_asset_load(path, at, size);
+    if (st) {
+        HX_WIN = slot_win[last];
+        return st;
+    }
+    for (n = 0; path[n]; n++) slot_name[i][n] = path[n];
+    slot_name[i][n] = 0;
+    select(i);
+    return HX_OK;
+}
+
+u16 hx_area_load(const char *path) {
+    u16 i;
+    i = find(path);
+    if (i < HX_AREAS) {
+        select(i);
+        return HX_OK;
+    }
+    i = victim();
+    if (i == HX_AREAS) return HX_ST_RANGE;  /* every one pinned */
+    return fill(i, path);
+}
+
+u16 hx_area_pin(const char *path) {
+    u16 st;
+    st = hx_area_load(path);
+    if (!st) slot_pin[area_slot] = 1;
+    return st;
+}
+
+void hx_area_unpin(const char *path) {
+    u16 i;
+    i = find(path);
+    if (i < HX_AREAS) slot_pin[i] = 0;
+}
+
+u16 hx_area_cached(const char *path) {
+    return (u16) (find(path) < HX_AREAS);
+}
+
+u16 hx_area_window(void) {
+    return slot_win[area_slot];
+}
+
+u16 hx_area_zones(void) {
+    return rd16(dir(), 8);
+}
+
+static u16 zone_at(u16 n) {
+    return (u16) (DIR_ZONES + n * ZONE_BYTES);
+}
+
+static u16 file_at(u16 n) {
+    return (u16) (DIR_ZONES + rd16(dir(), 8) * ZONE_BYTES + n * FILE_BYTES);
+}
+
+u16 hx_zone_bank(u16 n) {
+    return (u16) (HX_AREA_BANK + rd16(dir(), zone_at(n)));
+}
+
+u16 hx_zone_enter(u16 n) {
+    if (n >= hx_area_zones()) return HX_ST_RANGE;
+    return hx_map_enter(hx_zone_bank(n));
+}
+
+const char *hx_zone_music(u16 n, u16 kind) {
+    u16 at;
+    at = rd16(dir(), (u16) (zone_at(n) + 2 + kind * 2));
+    if (!at) return 0;
+    return (const char *) (dir() + at);
+}
+
+u16 hx_area_files(void) {
+    return rd16(dir(), 10);
+}
+
+u32 hx_area_file(u16 n) {
+    u32 a;
+    a = rd32(dir(), file_at(n));
+    a += (u32) HX_AREA_BANK << 16;
+    return a;
+}
+
+u32 hx_area_file_len(u16 n) {
+    return rd32(dir(), (u16) (file_at(n) + 4));
+}
+
+#endif

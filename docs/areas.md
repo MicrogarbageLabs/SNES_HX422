@@ -1,8 +1,8 @@
 # Areas, zones and rooms
 
-**Draft, for review.** The PSRAM window, its runtime and rooms' camera bounds are built and proven on
-the cart (core rev 0.51). The rest isn't built yet: this defines the terms, the memory plan and the
-file format the map work should move to.
+**Draft, for review.** The PSRAM window, rooms' camera bounds and the area cache are built and proven
+on the cart (core rev 0.51). `.hxa` is built as a container, with each zone a whole `.hxm`. Shared
+asset packs, tight packing and exit hooks aren't built yet.
 Items marked **Open** still need a decision.
 
 ## The three levels
@@ -78,7 +78,7 @@ A hook's target decides the work, and most need no load:
 | Another room, same zone | New camera bounds and contents | Nothing to load: `hx_map_goto` in a short blank, 6.8 ms measured, or a slide |
 | Another zone, same pack | The same, plus the new tilemap | No tiles to upload |
 | Another zone, another pack | The same, plus that pack's resident tiles | About 2 frames of VRAM upload, no card access |
-| Another area, cached or pinned | A window switch | The same as a zone change, 11 ms measured |
+| Another area, cached or pinned | A window switch, 0.76 ms measured | The same as a zone change, 11 ms measured |
 | Another area, not cached | Evict one, load it from the card | The only case that loads |
 
 **Open:** whether the game can intercept a hook. The proposal is that `hx_room_exit()` tells the game
@@ -88,8 +88,7 @@ first, at no cost to an exit that doesn't care.
 **Open:** how an exit is marked. An attribute on the tile is the cheapest to test, because `hx_map_attr`
 is already there, and a rectangle in `area.txt` is the most flexible.
 
-The existing `layout zone` line in `map.txt` means a VRAM layout, not this kind of zone. **Open:** it
-should be renamed so one word doesn't mean two things. `layout shared` is the proposal.
+`map.txt`'s `layout shared` line, formerly `layout zone`, is a VRAM layout and not this kind of zone.
 
 ## Memory
 
@@ -189,8 +188,10 @@ Today's `.hxm` puts every section on a 64 KB bank. That's wasteful:
 At that rate a 2 MB area holds two or three zones. Sections only have to keep each DMA and each table
 walk from crossing a bank, so they can pack tightly, and shared data can be stored once.
 
-One file, `.hxa`, replaces `.hxm`, `.chr`, `.frm`, `.pic`, `.pal` and `bodies.tab` for everything in an
-area:
+One file, `.hxa`, replaces `.hxm`, `.chr`, `.frm`, `.pic` and `.pal` for everything in an area. The
+first step is built: `hx-area` makes a directory, zones, music names and files, and `docs/map-format.md`
+has that format. The packing below is the next one, and needs the map tool and the scrolling code to
+stop starting every section on a bank:
 
 - **One load.** The whole file goes to a window in one DMA, with nothing unpacked or relocated.
 - **Baked addresses.** Every window has the same address, so the tool can write real addresses into the
@@ -199,19 +200,29 @@ area:
 
 | Section | One per | Notes |
 |---|---|---|
-| Directory | area | Packs, zones, rooms, exits, exit hooks, section offsets. |
+| Directory | area | Packs, zones and their music, rooms, exits, exit hooks, section offsets. |
 | Character frames | area | Streamed 16×24 frames, 192 bytes each. |
 | Resident sprites | area | Sprite tiles with their `.frm` frame and mask records. |
 | Sprite palettes | area | |
 | Deflection tables | area | Shared: a shape used in two zones is stored once. |
-| Body distance tables | game | The same for every area, so it doesn't belong in each file. **Open:** a game-wide file, or a pinned window. |
+| Body distance tables | game | Not in this file. One `bodies.tab`, loaded once at game start below the window, so every area sees it: 128 KB on a bank boundary, the tables and the regions' working table. A second set could follow it if a game ever needs one. |
 | Routes | area | NPC paths. |
 | Asset packs | area | One or more: resident tiles, streaming tiles, BG palettes and their timelines. Over 64 KB is fine. |
 | Tilemaps | zone | Each layer by rows and by columns. |
 | Collision map | zone | |
 
-**Open:** whether sound belongs in the file. Resident sound effects are per-area in practice, but they
-live on the second bus through a different load.
+**Sound stays out of the file.** Sound effects are WAV files loaded for the mixer, a separate part of
+the engine. A zone only names its music: four long WAV tracks, played from the card:
+
+| Track | Plays for |
+|---|---|
+| Map | The zone itself |
+| Battle | A normal fight |
+| Mid-boss | A mid-boss |
+| Main boss | A main boss |
+
+Most zones name the same generic theme, and some have their own for atmosphere. They're references, so
+a theme used by every zone is one file on the card.
 
 **Open:** whether by-rows and by-columns both stay. Storing each layer twice lets scrolling DMA straight
 from the file. Rooms packed into a tilemap make the columns less of a saving.
@@ -240,9 +251,9 @@ gfx/areas/city/
 A sketch, to be settled with the API review:
 
 ```c
-hx_area_load("city.hxa");           /* cached: a window switch. Otherwise a load */
-hx_area_pin("world.hxa");           /* never evicted */
-hx_zone_enter(ZONE_INTERIORS);      /* forced blank: VRAM, palettes, tilemap */
+hx_area_load("city.hxa");           /* built. Cached: a window switch. Otherwise a load */
+hx_area_pin("world.hxa");           /* built: never evicted */
+hx_zone_enter(ZONE_INTERIORS);      /* built: forced blank, VRAM, palettes, tilemap */
 hx_room_enter(ROOM_INN);            /* camera bounds, and what's in the room */
 hook = hx_room_exit(x, y);          /* an exit's hook at the player's feet, or 0 */
 hx_hook_go(hook);                   /* does whatever that target needs */

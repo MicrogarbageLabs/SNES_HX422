@@ -1434,3 +1434,26 @@ Copy `devkit\templates\maps\gfx` to `snes\win3\gfx`, add the four `room` lines f
 
 Start plays the map and Y steps through the rooms. On the cart, 2026-11-02: ALL OK, GOTO US `00001A83`
 (6,787 us), and switching rooms works.
+
+## Running WIN4, areas and the cache (lean core rev 0.51+)
+
+Run `python snes\win4\mk_gfx.py`, build from `devkit` with `.\build.ps1 ..\snes\win4`, and copy `out\sd`
+to the card. It makes six tiny areas to fill the cache, and `city.hxa`, the town twice.
+
+| Line | What it does |
+|---|---|
+| FIVE WINDOWS | Five areas, each in its own window, each still the right file. |
+| LRU | A sixth replaces the least recently used, not a pinned one. |
+| ALL PINNED | With all five pinned, a load is refused and the area stays selected. |
+| MISSING FILE | A failed load keeps the selected area. |
+| CITY DIRECTORY | Zones, music names and the file table. |
+| SWITCH US, LOAD US, ENTER US | A cached area, `city.hxa` off the card, a zone. |
+
+Start plays the first zone with the hero's frames from the `.hxa`, and X changes zone. On the cart,
+2026-11-02: ALL OK, SWITCH US `000002F5` (757 us), LOAD US `0002E3BE` (189,374 us, 1.35 MB), ENTER US
+`00005A80` (23,168 us), and the map, zones and collisions fine.
+
+ENTER US is 12 ms over WIN2's, likely the first entry copying the video queue's code to cart RAM. The
+first run failed FIVE WINDOWS `0500` and LRU `0400`, and that was the compiler: a shift by more than 4
+used Y as its count while Y held the loop's counter, so the LRU search always answered slot 0. Fixed in
+the 816-tcc fork, case `yloop_index`.

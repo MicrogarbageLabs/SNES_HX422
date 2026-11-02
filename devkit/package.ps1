@@ -65,7 +65,7 @@ New-Item -ItemType Directory -Force $stage | Out-Null
 
 # the kit itself. The tools and core READMEs below are for the repo's empty
 # folders: in the kit those are full, so it gets its own words
-foreach ($f in "build.ps1", "new-project.ps1", "shell.ps1", "make-reference.ps1", "hx-map.ps1", "hxmap.cs", "HX422 Shell.bat", "README.md") {
+foreach ($f in "build.ps1", "new-project.ps1", "shell.ps1", "make-reference.ps1", "hx-map.ps1", "hx-area.ps1", "hxmap.cs", "HX422 Shell.bat", "README.md") {
     Copy-Item -LiteralPath (Join-Path $devkit $f) (Join-Path $stage $f)
 }
 Copy-Item (Join-Path $devkit "templates") (Join-Path $stage "templates") -Recurse

@@ -265,3 +265,21 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `u16  hx_map_size(u16 which);` | 0 width, 1 height, in cells |
 | `u16  hx_map_setup(u16 bank);` | inside hx_map_load |
 | `void hx_map_seed(u16 layer, u16 l, u16 t);` | inside hx_map_goto |
+
+## Areas
+
+`hx_area.h`
+
+| Call | |
+|---|---|
+| `u16  hx_area_load(const char *path);` | selects it, from the card if it isn't kept; HX_OK or a status |
+| `u16  hx_area_pin(const char *path);` | that, and it's never evicted |
+| `void hx_area_unpin(const char *path);` |  |
+| `u16  hx_area_cached(const char *path);` | 1: hx_area_load needs no card |
+| `u16  hx_area_window(void);` | HX_WIN_* of the selected area |
+| `u16  hx_area_zones(void);` | how many, in the selected area |
+| `u16  hx_zone_bank(u16 n);` | where its map is |
+| `u16  hx_zone_enter(u16 n);` | forced blank: hx_map_enter on it; HX_OK or a status |
+| `u16  hx_area_files(void);` | area.txt's file lines |
+| `u32  hx_area_file(u16 n);` | its address, for the 65816 and DMA |
+| `u32  hx_area_file_len(u16 n);` |  |

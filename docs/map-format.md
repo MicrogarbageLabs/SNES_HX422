@@ -23,7 +23,7 @@ Either layer can be left out, and if both are there they must be the same size.
 - **Each 16×16 block uses one palette.** Colours 0, 16, 32 and so on are see-through in every palette.
 - **A map is 32 to 512 cells each way,** so its size in pixels is a multiple of 16.
 - **An area has 231 different tiles and 24 animated ones.** Tile 0 is the empty tile.
-- **`layout zone` in `map.txt`** is for towns and dungeons: 294 different tiles, sorted by the tool
+- **`layout shared` in `map.txt`** is for towns and dungeons: 294 different tiles, sorted by the tool
   into 64 for BG1 alone, 63 for BG2 alone and 167 for both, with the 24 animated tiles usable by
   both. It also gives a third layer.
 
@@ -158,6 +158,34 @@ a blind, so sliding is just calling it each frame. It's drawn over everything, w
 behind the text. It takes HDMA channels 2-6 while it shows, and a change to its text costs 512 bytes
 of vblank. Tile 15 of the BG3 tiles is its border, so a map's own tiles skip it.
 
+## An area
+
+A folder in `gfx\areas` becomes one `.hxa`, loaded whole into a PSRAM window. Its `area.txt` lists:
+
+```
+# a zone: a folder like one in gfx\maps, with its music: map, battle, mid-boss, main boss
+zone streets music=theme.wav,battle.wav,midboss.wav,boss.wav
+zone interiors music=inn.wav
+# any other file made or copied to the card: hx_area_file(0) is the first
+file hero.chr
+```
+
+Any track can be left off. A zone names its music: the audio stays in its own files, so a theme every
+zone uses is one file on the card. An area is 2 MB at most, and the build says if it isn't.
+`bodies.tab` isn't part of an area: load it once below the window.
+
+| Offset | Size | What it is |
+|---|---|---|
+| 0 | 4 | `HXA1` |
+| 4 | 4 | file size |
+| 8 | 2 | zones |
+| 10 | 2 | files |
+| 16 | 12 each | the zones: its bank in the file (2), then each track's name as an offset in the file, or 0 (8), 2 unused |
+| after | 8 each | the files: offset (4), length (4) |
+
+Then the names, with each one once. A file of 64 KB or less doesn't cross a bank. Each zone is a whole
+`.hxm`, on a bank.
+
 ## The file
 
 Little-endian. **Load it at a 64 KB boundary:** frames are placed so that no frame crosses a
@@ -192,7 +220,7 @@ bank at that address, because a DMA can't.
 | 76 | 4 | offset of the collision map |
 | 80 | 4 | offset of `bg3`, by rows, or 0 |
 | 84 | 4 | offset of `bg3`, by columns |
-| 88 | 2 | 1 for `layout zone` |
+| 88 | 2 | 1 for `layout shared` |
 | 90 | 2 | VRAM word of the animated block |
 | 92 | 2 | palette timelines, up to 3 |
 | 94 | 30 | each, 10 bytes: offset (4), entries (2), first colour (2), bytes in a state (2) |
