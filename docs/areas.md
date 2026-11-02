@@ -1,9 +1,8 @@
 # Areas, zones and rooms
 
-**Draft, for review.** The PSRAM window, rooms' camera bounds and the area cache are built and proven
-on the cart (core rev 0.51). `.hxa` is built as a container, with each zone a whole `.hxm`. Shared
-asset packs, tight packing and exit hooks aren't built yet.
-Items marked **Open** still need a decision.
+**Draft, for review.** The PSRAM window, rooms' camera bounds, the area cache and `.hxa` with shared
+asset packs and tight packing are built and run on the cart (core rev 0.51). Exit hooks aren't built
+yet. Items marked **Open** still need a decision.
 
 ## The three levels
 
@@ -54,8 +53,8 @@ the different zone types in it, and any number of zones can use the same one.
   much blank between them, which `hx-map` reports, and it costs nothing at run time.
 - **Bounds hold the camera, not characters.** Walls keep a character in a room.
 
-`map.txt`'s `room` lines, `hx_map_room`, `hx_map_bounds` and `HX_MAP_CAMERA` are built. `.hxa` will carry
-the same table, with each room's exits and contents.
+`room` lines in `map.txt` or a zone's `zone.txt`, `hx_map_room`, `hx_map_bounds` and `HX_MAP_CAMERA` are
+built. Each zone in a `.hxa` carries its room table, and each room's exits and contents will join it.
 
 A room lists its **exits**: places on its map, such as a doorway, a stair or the edge of a path, that
 something happens at when the player reaches them. Each exit links to an **exit hook**, a record in the
@@ -152,6 +151,7 @@ frames. Reloading at a door, behind a transition, costs nothing visible.
 | To a cached area: `hx_map_enter` | 11.1 ms, under a frame, plus filling the tilemaps |
 | To an uncached area: the town, its characters and bodies off the card | 275 ms, about 17 frames |
 | A full 2 MB off the card | 283 ms, 7.4 MB/s |
+| `snes/win5`'s `city.hxa`, 573 KB, off the card | 86 ms |
 
 The SNES is parked during a load. **Open:** what that does to music playing across an uncached area
 change.
@@ -186,17 +186,20 @@ Today's `.hxm` puts every section on a 64 KB bank. That's wasteful:
 | `town.hxm`, 128×96 cells | 631 KB | about 298 KB | about 52% |
 
 At that rate a 2 MB area holds two or three zones. Sections only have to keep each DMA and each table
-walk from crossing a bank, so they can pack tightly, and shared data can be stored once.
+walk from crossing a bank, so `.hxa` packs them tightly and stores shared data once. `snes/win5`'s area
+has the town, a 64×48 piece of it and the `zone` template's map in 573 KB, where the three as `.hxm`
+files take about 1.7 MB.
 
-One file, `.hxa`, replaces `.hxm`, `.chr`, `.frm`, `.pic` and `.pal` for everything in an area. The
-first step is built: `hx-area` makes a directory, zones, music names and files, and `docs/map-format.md`
-has that format. The packing below is the next one, and needs the map tool and the scrolling code to
-stop starting every section on a bank:
+`hx-area` builds it, and [map-format.md](map-format.md) has the format as built:
 
 - **One load.** The whole file goes to a window in one DMA, with nothing unpacked or relocated.
-- **Baked addresses.** Every window has the same address, so the tool can write real addresses into the
-  file, and the runtime never adds a base.
-- **A directory** at the start lists packs, zones, rooms, exits and hooks, then sections by type.
+- **Offsets from the start.** Every window has the same address, so a zone's header holds offsets from
+  the area's bank, and zones on a pack hold the same ones.
+- **A directory** at the start lists the zones and their music, then the files. Rooms are in each
+  zone's header. Exits and hooks will join them.
+
+Today a `file` line carries characters, sprites and anything else. The sections below are the plan for
+those, and only the tilemaps, collision maps and packs are placed this way so far:
 
 | Section | One per | Notes |
 |---|---|---|
@@ -229,18 +232,16 @@ from the file. Rooms packed into a tilemap make the columns less of a saving.
 
 ## Build
 
-A folder of art becomes one `.hxa`. **Open:** the exact layout. The proposal:
+A folder of art becomes one `.hxa`. This much is built, and `chars` and `actors` stay in `gfx`:
 
 ```
 gfx/areas/city/
-  area.txt                  packs, zones, rooms, exits and their hooks
-  chars/*.png
-  actors/*.png
+  area.txt                  packs, zones, files
   town/                     a pack: its art, palettes and animations
-    tiles.png map.txt
+    map.txt ...
   indoors/
-    tiles.png map.txt
-  streets/                  a zone: its layers, naming its pack
+    map.txt ...
+  streets/                  a zone: its layers, on a pack named in area.txt
     bg1.png bg2.png zone.txt
   interiors/
     bg1.png bg2.png zone.txt

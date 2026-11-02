@@ -151,13 +151,16 @@ static u16 file_at(u16 n) {
     return (u16) (DIR_ZONES + rd16(dir(), 8) * ZONE_BYTES + n * FILE_BYTES);
 }
 
-u16 hx_zone_bank(u16 n) {
-    return (u16) (HX_AREA_BANK + rd16(dir(), zone_at(n)));
+u32 hx_zone_header(u16 n) {
+    u32 a;
+    a = rd16(dir(), zone_at(n));
+    a += (u32) HX_AREA_BANK << 16;
+    return a;
 }
 
 u16 hx_zone_enter(u16 n) {
     if (n >= hx_area_zones()) return HX_ST_RANGE;
-    return hx_map_enter(hx_zone_bank(n));
+    return hx_map_enter_at(HX_AREA_BANK, rd16(dir(), zone_at(n)));
 }
 
 const char *hx_zone_music(u16 n, u16 kind) {

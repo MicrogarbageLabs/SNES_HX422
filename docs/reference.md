@@ -220,6 +220,7 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 |---|---|
 | `u16  hx_map_load(const char *path, u16 bank);` | forced blank; HX_OK or a status; the PPU set up for it |
 | `u16  hx_map_enter(u16 bank);` | the same, for a map already in memory: no card, so a window switch |
+| `u16  hx_map_enter_at(u16 bank, u16 at);` | its header at bank:at, its offsets from the bank: a zone of a .hxa |
 | `void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2);` | forced blank: fills the tilemaps around the cameras |
 | `extern u16 hx_cam_l, hx_cam_t, hx_cam_r, hx_cam_b, hx_cam_fx, hx_cam_fy;` |  |
 | `void hx_map_bounds(u16 left, u16 top, u16 right, u16 bottom);` | in pixels: right and bottom are just outside |
@@ -263,7 +264,7 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `u16  hx_map_cell(u16 layer, u16 x, u16 y);` | a cell, 0 past the edge |
 | `u16  hx_map_attr(u16 x, u16 y);` | both layers' tile attributes, or'd |
 | `u16  hx_map_size(u16 which);` | 0 width, 1 height, in cells |
-| `u16  hx_map_setup(u16 bank);` | inside hx_map_load |
+| `u16  hx_map_setup(u16 bank, u16 at);` | inside hx_map_load |
 | `void hx_map_seed(u16 layer, u16 l, u16 t);` | inside hx_map_goto |
 
 ## Areas
@@ -278,7 +279,7 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `u16  hx_area_cached(const char *path);` | 1: hx_area_load needs no card |
 | `u16  hx_area_window(void);` | HX_WIN_* of the selected area |
 | `u16  hx_area_zones(void);` | how many, in the selected area |
-| `u16  hx_zone_bank(u16 n);` | where its map is |
+| `u32  hx_zone_header(u16 n);` | its map's header, for the 65816 |
 | `u16  hx_zone_enter(u16 n);` | forced blank: hx_map_enter on it; HX_OK or a status |
 | `u16  hx_area_files(void);` | area.txt's file lines |
 | `u32  hx_area_file(u16 n);` | its address, for the 65816 and DMA |

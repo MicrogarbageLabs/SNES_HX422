@@ -163,12 +163,21 @@ of vblank. Tile 15 of the BG3 tiles is its border, so a map's own tiles skip it.
 A folder in `gfx\areas` becomes one `.hxa`, loaded whole into a PSRAM window. Its `area.txt` lists:
 
 ```
-# a zone: a folder like one in gfx\maps, with its music: map, battle, mid-boss, main boss
-zone streets music=theme.wav,battle.wav,midboss.wav,boss.wav
-zone interiors music=inn.wav
+# a pack: a zone type's folder, with its map.txt and sheets, as in gfx\maps
+pack town
+# a zone on that pack, with its music: map, battle, mid-boss, main boss
+zone streets pack=town music=theme.wav,battle.wav,midboss.wav,boss.wav
+zone sewers pack=town music=theme.wav
+# a zone with no pack= is a whole folder like one in gfx\maps, with a pack of its own
+zone hideout music=inn.wav
 # any other file made or copied to the card: hx_area_file(0) is the first
 file hero.chr
 ```
+
+A zone on a pack has a folder of its own with `bg1.png`, `bg2.png` and optionally `bg3.png`. Its rooms
+go in a `zone.txt` there, as `room` lines. Everything else comes from the pack and is stored once:
+tiles, tile records, palette, animations, palette timelines, collision tables and frames. So zones on
+a pack must use only the tiles the pack's folder lists, and can be any size.
 
 Any track can be left off. A zone names its music: the audio stays in its own files, so a theme every
 zone uses is one file on the card. An area is 2 MB at most, and the build says if it isn't.
@@ -180,11 +189,22 @@ zone uses is one file on the card. An area is 2 MB at most, and the build says i
 | 4 | 4 | file size |
 | 8 | 2 | zones |
 | 10 | 2 | files |
-| 16 | 12 each | the zones: its bank in the file (2), then each track's name as an offset in the file, or 0 (8), 2 unused |
+| 16 | 12 each | the zones: its header's offset in the file (2), then each track's name as an offset in the file, or 0 (8), 2 unused |
 | after | 8 each | the files: offset (4), length (4) |
 
-Then the names, with each one once. A file of 64 KB or less doesn't cross a bank. Each zone is a whole
-`.hxm`, on a bank.
+Then the names, with each one once. A file of 64 KB or less doesn't cross a bank.
+
+Each zone has a header as in [The file](#the-file), with these differences:
+
+- **Offsets are from the start of the `.hxa`,** not the header, so zones on a pack hold the same offsets
+  for what they share. A header's own size at 48 is where its rooms end.
+- **Tilemaps don't start on a bank.** A row or a column still doesn't cross one: a section is placed
+  so that none does, and the gaps left hold smaller sections. The runtime adds a low word to a strip's
+  address, which costs about 4 cycles per strip.
+- **What still starts on a bank:** the collision map and the deflection tables, whose addresses are
+  built by joining bits. Each zone's collision map has its own.
+- **What must stay in the file's first 64 KB:** headers, palettes and tile records, which are read by low
+  word.
 
 ## The file
 

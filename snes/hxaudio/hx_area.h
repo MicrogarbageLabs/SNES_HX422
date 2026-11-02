@@ -39,7 +39,7 @@ u16  hx_area_cached(const char *path);  /* 1: hx_area_load needs no card */
 u16  hx_area_window(void);              /* HX_WIN_* of the selected area */
 
 u16  hx_area_zones(void);               /* how many, in the selected area */
-u16  hx_zone_bank(u16 n);               /* where its map is */
+u32  hx_zone_header(u16 n);             /* its map's header, for the 65816 */
 u16  hx_zone_enter(u16 n);              /* forced blank: hx_map_enter on it; HX_OK or a status */
 const char *hx_zone_music(u16 n, u16 kind);     /* a HX_MUSIC_* track's file name, or 0 */
 

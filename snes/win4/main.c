@@ -241,10 +241,9 @@ static u16 city_check(void) {
 static void tint(void) {
     u16 *pal;
     u16 i, c;
-    u32 base, at;
-    base = (u32) hx_zone_bank(1) << 16;
-    at = *(u32 *) (base + 16);
-    at += base;
+    u32 at;
+    at = *(u32 *) (hx_zone_header(1) + 16);
+    at += (u32) HX_AREA_BANK << 16;
     pal = (u16 *) at;
     for (i = 0; i < 128; i++) {
         c = pal[i];

@@ -53,7 +53,7 @@ static u32 rd32(const u8 *p, u16 at) {
 }
 
 static u16 bodies_bank;                 /* a new area starts with clear regions */
-static u16 map_bank;
+static u16 map_bank, map_at;
 
 u16 hx_cam_l, hx_cam_t, hx_cam_r, hx_cam_b, hx_cam_fx, hx_cam_fy;
 
@@ -85,13 +85,18 @@ u16 hx_map_load(const char *path, u16 bank) {
 }
 
 u16 hx_map_enter(u16 bank) {
+    return hx_map_enter_at(bank, 0);
+}
+
+u16 hx_map_enter_at(u16 bank, u16 at) {
     const u8 *h;
     u16 g, zone;
 
-    h = (const u8 *) far_addr(bank, 0UL);
+    h = (const u8 *) far_addr(bank, (u32) at);
     if (bodies_bank) hx_map_regions_clear();
-    if (hx_map_setup(bank)) return HX_ST_FORMAT;
+    if (hx_map_setup(bank, at)) return HX_ST_FORMAT;
     map_bank = bank;
+    map_at = at;
     hx_map_bounds(0, 0, (u16) (hx_map_size(0) << 4), (u16) (hx_map_size(1) << 4));
     hx_vq_begin();                  /* puts the chains in RAM: hx_map_frame doesn't look */
 
@@ -117,6 +122,9 @@ u16 hx_map_enter(u16 bank) {
         REG_BG12NBA = 0x22;         /* both $2000 */
         REG_BG34NBA = 0x01;         /* the text's font, at $1000 */
         REG_TM = 0x13;              /* BG1, BG2, sprites: HX_MAP_TEXT_ON adds the text */
+        REG_TS = 0;                 /* no colour math: a zone in the other layout leaves it on */
+        REG_CGWSEL = 0;
+        REG_CGADSUB = 0;
     }
 
     /* characters only stream three rows of their four, in each of four groups */
@@ -149,13 +157,13 @@ void hx_map_bounds(u16 left, u16 top, u16 right, u16 bottom) {
 }
 
 u16 hx_map_rooms(void) {
-    return rd16((const u8 *) far_addr(map_bank, 0UL), 132);
+    return rd16((const u8 *) far_addr(map_bank, (u32) map_at), 132);
 }
 
 u16 hx_map_room(u16 n) {
     const u8 *h, *r;
     u16 count;
-    h = (const u8 *) far_addr(map_bank, 0UL);
+    h = (const u8 *) far_addr(map_bank, (u32) map_at);
     count = rd16(h, 132);
     if (n >= count) return HX_ST_RANGE;
     r = (const u8 *) far_addr(map_bank, rd32(h, 48) - (u32) ((u16) (count - n) << 3));

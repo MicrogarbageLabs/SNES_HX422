@@ -85,6 +85,7 @@
 
 u16  hx_map_load(const char *path, u16 bank);   /* forced blank; HX_OK or a status; the PPU set up for it */
 u16  hx_map_enter(u16 bank);                    /* the same, for a map already in memory: no card, so a window switch */
+u16  hx_map_enter_at(u16 bank, u16 at);         /* its header at bank:at, its offsets from the bank: a zone of a .hxa */
 void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2);   /* forced blank: fills the tilemaps around the cameras */
 
 /* Rooms: a rectangle of the map that the camera stays inside, from map.txt's
@@ -212,7 +213,7 @@ u16  hx_map_cell(u16 layer, u16 x, u16 y);      /* a cell, 0 past the edge */
 u16  hx_map_attr(u16 x, u16 y);                 /* both layers' tile attributes, or'd */
 u16  hx_map_size(u16 which);                    /* 0 width, 1 height, in cells */
 
-u16  hx_map_setup(u16 bank);                    /* inside hx_map_load */
+u16  hx_map_setup(u16 bank, u16 at);                    /* inside hx_map_load */
 void hx_map_seed(u16 layer, u16 l, u16 t);      /* inside hx_map_goto */
 
 #endif

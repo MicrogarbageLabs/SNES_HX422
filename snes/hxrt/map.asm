@@ -46,6 +46,7 @@ hm_fbank    dw                           ; where the file is
 hm_ly1      dsb 12
 hm_ly2      dsb 12
 hm_ly3      dsb 12                       ; BG3, in a zone with a bg3.png
+hm_lylow    dsb 28                       ; each layer's HM_RL and HM_CL
 hm_aofs     dw                           ; BG1's tile number to its attribute: 64 in a zone
 hm_pal      dsb 3*18                     ; three palette timelines: see HP_*
 hm_pgo      dw                           ; changes in this frame's list, * 2
@@ -177,6 +178,8 @@ hc_fc       dw                           ; how many
 .DEFINE HM_VM  6
 .DEFINE HM_RB  8
 .DEFINE HM_CB  10
+.DEFINE HM_RL  36                        ; low words of the rows and columns, past hm_ly3
+.DEFINE HM_CL  38                        ;   at the same 12 bytes a layer: 0 on a bank
 
 .BASE $00
 .RAMSECTION ".hx_map_vars" BANK 0 SLOT 1 ALIGN 256
@@ -297,6 +300,7 @@ _hml_y\@:
         asl a
         clc
         adc.l $003C34
+        adc.b \1+HM_CL                    ; no carry: no strip crosses a bank
         sta.b hm_tsrc
         lda.b \1+HM_CB
         clc
@@ -361,6 +365,7 @@ _hml_nocol\@:
         asl a
         clc
         adc.l $003C34
+        adc.b \1+HM_RL
         sta.b hm_tsrc
         lda.b \1+HM_RB
         clc
@@ -1771,7 +1776,7 @@ hx_box_line:
 ; ---- everything below is for a load, or for the odd call: not hurried ----
 
 ; ---------------------------------------------------------------
-;  u16 hx_map_setup(u16 bank)
+;  u16 hx_map_setup(u16 bank, u16 at)   the header at bank:at
 ;
 ;  Reads the header of the file at bank:0000 into the variables, and the
 ;  attributes into WRAM. Returns 0, or 1 if it isn't a .hxm.
@@ -1794,7 +1799,8 @@ hx_map_setup:
         dex
         dex
         bpl -
-        stz.b hm_tp
+        lda 9,s
+        sta.b hm_tp
         lda 7,s
         and #$00FF
         sta.b hm_fbank
@@ -1823,7 +1829,26 @@ hx_map_setup:
         lda [hm_tp],y
         sta.b hm_cstr
 
-        ; the layers: offsets are on banks, so the third byte is all of it
+        ; the layers: the third byte is the bank, the low word where in it
+        ; and a layer is there if the offset isn't 0: any part of it, as one can be in bank 0
+        ldy #40
+        lda [hm_tp],y
+        sta.b hm_ly1+HM_RL
+        ldy #44
+        lda [hm_tp],y
+        sta.b hm_ly2+HM_RL
+        ldy #56
+        lda [hm_tp],y
+        sta.b hm_ly1+HM_CL
+        ldy #60
+        lda [hm_tp],y
+        sta.b hm_ly2+HM_CL
+        ldy #80
+        lda [hm_tp],y
+        sta.b hm_ly3+HM_RL
+        ldy #84
+        lda [hm_tp],y
+        sta.b hm_ly3+HM_CL
         ldy #40+2
         lda [hm_tp],y
         sta.b hm_tmp
@@ -1831,6 +1856,7 @@ hx_map_setup:
         adc.b hm_fbank
         sta.b hm_ly1+HM_RB
         lda.b hm_tmp
+        ora.b hm_ly1+HM_RL
         sta.b hm_ly1+HM_ON
         ldy #44+2
         lda [hm_tp],y
@@ -1839,6 +1865,7 @@ hx_map_setup:
         adc.b hm_fbank
         sta.b hm_ly2+HM_RB
         lda.b hm_tmp
+        ora.b hm_ly2+HM_RL
         sta.b hm_ly2+HM_ON
         ldy #56+2
         lda [hm_tp],y
@@ -1857,6 +1884,7 @@ hx_map_setup:
         adc.b hm_fbank
         sta.b hm_ly3+HM_RB
         lda.b hm_tmp
+        ora.b hm_ly3+HM_RL
         sta.b hm_ly3+HM_ON
         ldy #84+2
         lda [hm_tp],y
@@ -2073,6 +2101,7 @@ hx_map_seed_row:
         asl a
         clc
         adc.l $003C34
+        adc.b hm_ly1+HM_RL,x
         sta.b hm_tsrc
         lda.b hm_ly1+HM_RB,x
         clc
@@ -3054,6 +3083,7 @@ hx_map_place:
         asl a
         clc
         adc.l $003C34
+        adc.b hm_ly1+HM_RL,x
         sta.b hm_cp
         lda.b hm_ly1+HM_RB,x
         clc
@@ -3216,6 +3246,7 @@ hx_map_set_in:
         asl a
         clc
         adc.l $003C34
+        adc.b hm_ly1+HM_CL,x
         sta.b hm_cp
         lda.b hm_ly1+HM_CB,x
         clc

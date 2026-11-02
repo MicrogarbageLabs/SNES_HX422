@@ -1457,3 +1457,34 @@ ENTER US is 12 ms over WIN2's, likely the first entry copying the video queue's 
 first run failed FIVE WINDOWS `0500` and LRU `0400`, and that was the compiler: a shift by more than 4
 used Y as its count while Y held the loop's counter, so the LRU search always answered slot 0. Fixed in
 the 816-tcc fork, case `yloop_index`.
+
+## Running WIN5, asset packs and tight packing (lean core rev 0.51+)
+
+Run `python snes\win5\mk_gfx.py`, build from `devkit` with `.\build.ps1 ..\snes\win5`, and copy `out\sd`
+to the card. `city.hxa` has three zones: `streets`, the whole town, and `north`, a 64×48 piece of it with
+two rooms, share the `town` pack. `harbor`, the `zone` template's map, has a pack of its own, in
+`layout shared` with a BG3 layer.
+
+| Line | What it does |
+|---|---|
+| SHARED PACK | The first two zones have one set of tiles, tables and palette, and the third doesn't. |
+| TIGHT TILEMAPS | At least one tilemap isn't on a bank. |
+| MUSIC NAMES | A zone's four tracks, the ones left off, and names shared between zones. |
+| A ZONE'S ROOMS | A zone's size and rooms read from inside the file. |
+| LOAD US, FIRST ENTER US, NEXT ENTER US | `city.hxa` off the card, and the same zone entered twice. |
+
+Start plays the first zone. Scroll far in all four directions to test the strips, A changes a tile, and
+X steps through the zones, which also tests colour math going back from `harbor`.
+
+The zones' art looks alike, so the test recolours two of them in CGRAM: `streets` is as drawn, `north`
+swaps red and blue, and `harbor` swaps red and green.
+
+On the cart, 2026-11-02: ALL OK, LOAD US `00014FCC` (85,964 us, 573 KB), FIRST ENTER US `00005A89`
+(23,177 us), NEXT ENTER US `00002CE2` (11,490 us). So WIN4's extra 12 ms is a cost of the first entry
+only.
+
+That run's first map was blank on the left with random characters on the right, and every line still
+said OK. `hx_map_setup` called a layer absent if the third byte of its offset was 0, which was only
+safe while tilemaps started on banks past the first. A tilemap in the file's first 64 KB wasn't drawn
+at all, so the screen showed what VRAM held. It now tests the whole offset. After that fix all three
+zones played correctly, and `maps`, `zone`, `crowd`, `win2`, `win3` and `win4` still worked.
