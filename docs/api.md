@@ -290,8 +290,6 @@ hx_map_enter(0xE0);                         /* a map already there: no card, 11 
 - **A 2M ROM has no window.** It fills the banks below `$E0`, so `HX_WIN` isn't defined for it, and
   shadow text and the fast stack stay in `$E1-$FF`.
 
-The plan for what goes in a window is [areas.md](areas.md).
-
 **Using the scratch:** it's plain memory from C, and engines take the same addresses the 65816
 uses (`HX_SCRATCH`). The only rule is that the 65816 and an engine mustn't write the same bytes at
 the same moment. Engines mostly run while the CPU is parked, so in practice that rarely comes up.
