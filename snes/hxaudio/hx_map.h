@@ -54,7 +54,8 @@
  *  on one page is sent to the other after the flip, so it costs two sends. With
  *  pages on, don't use hx_map_char or hx_map_char_now.
  *
- *  As actors, a character is two adjacent slots with the same flicker group:
+ *  As actors, a character is two adjacent slots (hx_char_actor sets them up)
+ *  with the same flicker group:
  *  the upper with z = 8, the lower with z = -8, so they sort on the same feet
  *  (hx_map_place keeps them together). Give everything the same sprite
  *  priority, 2: bg1 then draws over it and bg2 under it. To walk behind
@@ -118,6 +119,30 @@ u16  hx_map_x(u16 n);                           /* where it is, in whole pixels 
 u16  hx_map_y(u16 n);
 void hx_map_place(u16 n, u16 slot);             /* writes it to actors slot and slot + 1: a character */
 void hx_map_place3(u16 n, u16 slot);            /* and to slot + 2: a character that wades */
+
+/* The same with no call, for the frame loop: about 12 cycles a read, where
+ * hx_map_x is 65, and 48 a place, where hx_map_place is 127. n and slot must be
+ * constants for HX_MAP_PLACE: plain numbers or #defines of them, no casts. */
+extern u16 hx_map_bx[16], hx_map_by[16];
+#define HX_MAP_X(n)  (hx_map_bx[n] >> 3)
+#define HX_MAP_Y(n)  (hx_map_by[n] >> 3)
+#define HX_STR_(x)   #x
+#define HX_STR(x)    HX_STR_(x)
+#define HX_MAP_WHOLE "\n lsr a\n lsr a\n lsr a\n"
+#define HX_ACT_STA(s, off)  " sta.l $3400+16*(" HX_STR(s) ")+" #off "\n"
+#define HX_MAP_PLACE(n, s) asm( \
+    "lda.l hx_map_bx+2*(" HX_STR(n) ")" HX_MAP_WHOLE HX_ACT_STA(s, 0) HX_ACT_STA(s, 16) \
+    " lda.l hx_map_by+2*(" HX_STR(n) ")" HX_MAP_WHOLE HX_ACT_STA(s, 2) HX_ACT_STA(s, 18))
+#define HX_MAP_PLACE3(n, s) asm( \
+    "lda.l hx_map_bx+2*(" HX_STR(n) ")" HX_MAP_WHOLE HX_ACT_STA(s, 0) HX_ACT_STA(s, 16) HX_ACT_STA(s, 32) \
+    " lda.l hx_map_by+2*(" HX_STR(n) ")" HX_MAP_WHOLE HX_ACT_STA(s, 2) HX_ACT_STA(s, 18) HX_ACT_STA(s, 34))
+
+/* a character with no body, at a place: with a constant slot, four long stores */
+#define HX_CHAR_AT(s, px, py) do { hx_act[s].x = (px); hx_act[(s) + 1].x = (px); \
+    hx_act[s].y = (py); hx_act[(s) + 1].y = (py); } while (0)
+/* one more character's actors: slot and slot + 1, showing character n, sharing a
+ * flicker group. frame is a block of hx_data_load'd .frm records. In set-up */
+void hx_char_actor(u16 slot, u16 n, u16 attr, u16 group, u32 frame);
 
 /* Routes: an NPC follows steps, and loops. It never slides: if something's in the
  * way it waits, keeping its place, and carries on when the way is clear, and

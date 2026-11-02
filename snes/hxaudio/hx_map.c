@@ -7,6 +7,7 @@
 #include "hx422.h"
 #include "hx_cmd.h"
 #include "hx_map.h"
+#include "hx_frame.h"
 
 #define REG(a)        (*(volatile u8 *)(a))
 #define REG_OBSEL     REG(0x002101)
@@ -53,6 +54,21 @@ static u32 rd32(const u8 *p, u16 at) {
 }
 
 static u16 bodies_bank;                 /* a new area starts with clear regions */
+
+void hx_char_actor(u16 slot, u16 n, u16 attr, u16 group, u32 frame) {
+    u16 i, tile, s;
+    tile = HX_CHAR_TILE(n);
+    for (i = 0; i < 2; i++) {
+        s = (u16) (slot + i);
+        hx_actor_mask(s, frame);
+        hx_act[s].flags = HX_AE_F_ACTIVE | 1;
+        hx_act[s].tile = (u8) (tile + i * 32);
+        hx_act[s].attr = (u8) attr;
+        hx_act[s].size = (u8) (1 | (group << 1));   /* large, one flicker group */
+    }
+    hx_act[slot].z = 8;
+    hx_act[slot + 1].z = -8;
+}
 
 u16 hx_map_load(const char *path, u16 bank) {
     u32 psram;

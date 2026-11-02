@@ -30,6 +30,7 @@
 u16  hx_frame_begin(void);      /* HX_FB_* */
 /* waits for the engine to be idle, then GO: a macro, no call */
 #define hx_frame_end()  do { while (HX_AE_STATUS & HX_AE_BUSY) ; HX_AE_CMD = HX_AE_GO; } while (0)
+void hx_ae_start(void);         /* first GO, waits for it, and OAM comes from the engine from then on */
 void hx_frame_budget(u16 bytes);    /* copy bytes per hx_frame_begin; 0 = the default */
 
 #define HX_FB_RESULTS  0x01     /* last frame's collision results are complete, and latched */

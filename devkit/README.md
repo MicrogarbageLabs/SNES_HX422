@@ -59,10 +59,11 @@ unzips it into a clean environment and builds from it to check it stands on its 
 |---|---|
 | `minimal` | Text, the pad and a frame loop. Nothing else in the way. |
 | `sprites` | Pictures from PNG files: a scrolling background and two sprites. Start here for anything with graphics. |
-| `actors` | Forty sprites sorted, drawn and pixel-collided by the FPGA. Start here for a crowd. |
+| `actors` | Forty sprites sorted, drawn and pixel-collided by the FPGA. Start here for many resident sprites. |
 | `saves` | A save game: the card unlocked just long enough to write it. |
 | `zone` | A town or dungeon: more tiles in the zone layout, water on BG3 to wade through, and a dialogue box that slides in. Everything else as `maps`. |
 | `maps` | An overhead town: two scrolling layers, animated tiles, and a streamed 16x24 hero walking with collision. Start here for an RPG. |
+| `crowd` | The `maps` town with 16 different characters changing in the same frame, on two pages. |
 | `fmv` | Plays a video from the card, with the screen set up again afterwards. |
 | `game` | A game's shape: boot, title, play, pause and the frame loop, with sound handles, a sound steered every frame with the player (`HX_STEER`), one-shots panned to where the player is, and optional looping music. |
 
@@ -131,16 +132,64 @@ if (!hx_map_frame(x, y, x, y)) {                /* each layer's camera, in pixel
 hx_wait_vblank();
 ```
 
-- **One vblank carries** the animated block, a row and column on both layers, and six characters.
-  That's been measured to fit on the cart, with 24 animated tiles.
-- **An area has** 231 tiles, 24 animated tiles and six streamed characters. Each character is two
-  16×16 sprites, tiles `n * 2` and `n * 2 + 32`, and the sprite sizes are 8×8 and 16×16.
+- **Two layouts.** The default has 231 tiles and 24 animated ones. `layout zone` in `map.txt`, for
+  towns and dungeons, has 294 tiles, a third layer of water and a dialogue box.
 - **A camera moves up to 16 pixels a frame.** Further is `hx_map_goto`, in forced blank.
-- **The frame's work is about 2,000 CPU cycles at worst,** all inline.
-- **Print text before `hx_map_end`.** A text upload holds characters back a frame, and the block too
-  if strips are going.
-- **`hx_map_attr(x, y)`** gives both layers' tile attributes at a cell, for collision.
-- **`hx_map_set`** changes a cell between `hx_map_frame` and `hx_map_end`, and shows it.
+- **`hx_map_frame` costs** about 1,100 CPU cycles a frame on average and 4,300 at worst under a stress
+  test, of about 60,000.
+- **Print text before `hx_map_end`.** A text upload holds characters and animations back a frame.
+- **`hx_map_set`** changes a cell between `hx_map_frame` and `hx_map_end`, and `hx_map_shape` changes
+  its collision. `hx_map_attr(x, y)` gives both layers' tile attributes at a cell.
+
+### Vblank
+
+Tiles and characters take turns, four a cycle, so each vblank carries a row and column of each
+layer, a quarter of the animated tiles, and one group of up to 8 characters. All of that has been
+measured to fit on the cart, with the whole palette going up every frame as well.
+
+- **Animations** each have their own frame count and rate, down to one tile, and `hx-map` spreads them
+  across the turns. A frame shows for a multiple of 4 vblanks, so they change at 15 fps at most.
+- **`hx_map_phases`** says how many groups of 8 characters take turns: 4 (32 characters at 15 fps, the
+  default), 2 (16 at 30) or 1 (8 at 60). The game stays at 60 fps whichever you pick.
+- **`hx_vblank_extend(4, 15)`** blanks 4 lines at the top and bottom of the picture for about 1,300
+  bytes more vblank. Turn it on after loading, and off before any `hx_vram` or `hx_cgram`.
+
+### Characters
+
+A character is 16×24, two 16×16 sprites, and the sprite sizes are 8×8 and 16×16. `HX_CHAR_TILE(n)` is
+its upper piece's tile, and the lower piece is 32 on.
+
+- **Past 8 characters, objects go in sprite bank 1.** Each group takes 64 tiles of bank 0, so the
+  second group starts where the first template's objects sit.
+- **A character is a place in VRAM, not a person.** Any number of actors can show it, and one
+  `hx_map_char` moves them all. The `zone` template's guards share the NPC's. Flipping an actor's
+  `attr` gives the other facing for nothing.
+- **For more than 8 different characters in the same frame,** `hx_map_pages` gives 16 on two pages:
+  frames fill a hidden page over several vblanks, then `hx_map_flip` shows them all. It needs no extra
+  bandwidth. The `crowd` template shows it, and `hx_map.h` has the rules.
+- **`hx_map_char_now`** sends one character at the next vblank, whatever the turn: for the player.
+- **`hx_char_actor`** sets up a character's two actors. In the frame loop, use the macros, which make
+  no call: `HX_MAP_PLACE`, `HX_MAP_PLACE3`, `HX_MAP_X`, `HX_MAP_Y` and `HX_CHAR_AT`. With constant
+  slots they compile to a few long loads and stores.
+
+### Moving around
+
+- **Bodies:** up to 16, in subpixels. `hx_map_move` stops a body at the map's shapes and slides it
+  around curves, the same frame, from tables baked by `hx-map`.
+- **Against each other** they're circles, with `hx_map_radius`. Bodies far apart cost nothing.
+- **Routes:** `hx_map_route` walks an NPC through a table of steps. It waits if something's in the way,
+  and the player can slide around it.
+- **Depth:** the actor engine sorts by feet, so an actor standing at the base of something tall is
+  walked behind and in front of. `bg1` always draws over characters and `bg2` under them.
+
+### Colour
+
+- **Liquids:** in a zone, three palettes of 3 colours each, for water, lava, acid, with `cycle`,
+  `sparkle` and `frame` lines in `map.txt`. `hx_map_liquid_hold` hands one to the game.
+- **The whole palette:** set `hx_pal_bytes = 512` before loading, and `hx_palette[]` goes up every
+  frame, so any colour can change on any frame.
+- **The dialogue box:** in a zone, `hx_box_init` and `hx_box_show`, on any line, sliding or opening
+  like a blind, with a colour gradient behind the text.
 
 ## Saves
 

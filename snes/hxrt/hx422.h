@@ -367,4 +367,5 @@ void hx_text_shadow_on(void);
  * (HX_ST_*, or any number of the game's), then a stop. Interrupts and
  * HDMA go off; sound plays on. Works without the HX-422 too. */
 void hx_fail(const char *what, u16 status);
+#define HX_MUST(call, what) do { u16 hx_st = (call); if (hx_st) hx_fail(what, hx_st); } while (0)
 #endif /* HX422_H */

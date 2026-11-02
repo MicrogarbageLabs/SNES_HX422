@@ -180,7 +180,10 @@ hc_fc       dw                           ; how many
 
 .BASE $00
 .RAMSECTION ".hx_map_vars" BANK 0 SLOT 1 ALIGN 256
-hx_map_dp         dsb 1280               ; five pages: the map's, movement's, routes', animations', characters'
+hx_map_dp         dsb 256+hb_bx          ; five pages: the map's, movement's, routes', animations', characters'
+hx_map_bx         dsb 32                 ;   hb_bx and hb_by, named for hx_map.h's macros
+hx_map_by         dsb 32
+hx_map_dp_end     dsb 1280-256-hb_bx-64
 hx_map_attrs      dsb 320                ; by slot: animated tiles from 232
 .ENDS
 
@@ -1780,6 +1783,17 @@ hx_map_setup:
         rep #$30
         lda #hx_map_dp
         tcd
+        lda #0                           ; nothing left of the last map, or of
+        ldx #254                         ;   power-on: bodies set their own below
+-       sta.b 0,x
+        dex
+        dex
+        bpl -
+        ldx #766
+-       sta.l hx_map_dp+512,x
+        dex
+        dex
+        bpl -
         stz.b hm_tp
         lda 7,s
         and #$00FF
@@ -1956,22 +1970,9 @@ hx_map_setup:
         HM_PAL_SETUP 36, 114
 
         ; the animations: the first frames are already in VRAM
-        ldx #0                           ; no character has a frame
-        lda #0
--       sta.l hx_map_dp+1024+hc_on,x
-        inx
-        inx
-        cpx #10
-        bne -
         lda #3
         sta.l hx_map_dp+1024+hc_phase    ; four groups, unless told
-        lda #0
-        sta.l hx_map_dp+1024+hc_pmask    ; one page
-        sta.l hx_map_dp+1024+hc_flip
-        sta.l hx_map_dp+1024+hc_page
-        sta.l hx_map_dp+1024+hc_sent
-        sta.l hx_map_dp+1024+hc_sent+2
-        lda #4
+        lda #4                           ; one page: 0 and 1 show
         sta.l hx_map_dp+1024+hc_hide
         stz.b hm_turn
         stz.b hm_ticked

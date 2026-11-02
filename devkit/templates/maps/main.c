@@ -89,8 +89,8 @@ static void walk(void) {
      * steady: speeding up, slowing down, slopes. */
 
     if (held & HX_PAD_B) {              /* running through everything */
-        px = hx_map_x(BODY_HERO);
-        py = hx_map_y(BODY_HERO);
+        px = HX_MAP_X(BODY_HERO);
+        py = HX_MAP_Y(BODY_HERO);
         if (vx > 0 && px < mapw - 16) px += 6;
         if (vx < 0 && px >= 16) px -= 6;
         if (vy > 0 && py < maph - 8) py += 6;
@@ -101,8 +101,8 @@ static void walk(void) {
     if (moved) {
         if (++tick >= WALK_RATE) { tick = 0; step = (u16) ((step + 1) & 3); }
     } else step = 0;
-    px = hx_map_x(BODY_HERO);
-    py = hx_map_y(BODY_HERO);
+    px = HX_MAP_X(BODY_HERO);
+    py = HX_MAP_Y(BODY_HERO);
 }
 
 /* along its route: it waits if someone's in the way, and carries on */
@@ -124,20 +124,6 @@ static void camera(void) {
     if (camy > maph - 224) camy = (u16) (maph - 224);
 }
 
-/* a character: the upper piece and the lower, on the same feet */
-static void character(u16 slot, u16 tile, u16 group) {
-    u16 i;
-    for (i = 0; i < 2; i++) {
-        hx_actor_mask((u16) (slot + i), frames_at);
-        hx_act[slot + i].flags = HX_AE_F_ACTIVE | 1;
-        hx_act[slot + i].tile = (u8) (tile + i * 32);
-        hx_act[slot + i].attr = ATTR_CHAR;
-        hx_act[slot + i].size = (u8) (1 | (group << 1));    /* large, one flicker group */
-    }
-    hx_act[slot].z = 8;
-    hx_act[slot + 1].z = -8;
-}
-
 static void lamp(u16 x, u16 y) {
     u16 i;
     for (i = 0; i < 2; i++) {
@@ -152,30 +138,18 @@ static void lamp(u16 x, u16 y) {
     hx_act[SLOT_LAMP].z = 16;
 }
 
-static void cameras(void) {
-    HX_AE_CAM_X = camx;
-    HX_AE_CAM_Y = camy;
-}
-
 static void load(void) {
     u16 st;
     REG_INIDISP = 0x80;
-    st = hx_map_load("town.hxm", MAP_BANK);
-    if (st) { REG_INIDISP = 0x0F; hx_fail("TOWN.HXM", st); }
-    st = hx_asset_load("hero.chr", HERO_PSRAM, (u32) FRAMES * FRAME_SIZE);
-    if (st) { REG_INIDISP = 0x0F; hx_fail("HERO.CHR", st); }
-    st = hx_load_cgram("hero.pal", 128);
-    if (st) { REG_INIDISP = 0x0F; hx_fail("HERO.PAL", st); }
-    st = hx_map_bodies_load("bodies.tab", BODY_BANK);
-    if (st) { REG_INIDISP = 0x0F; hx_fail("BODIES.TAB", st); }
-    st = hx_load_vram("objects.pic", OBJ_CHR);
-    if (st) { REG_INIDISP = 0x0F; hx_fail("OBJECTS.PIC", st); }
-    st = hx_load_cgram("objects.pal", 144);
-    if (st) { REG_INIDISP = 0x0F; hx_fail("OBJECTS.PAL", st); }
+    HX_MUST(hx_map_load("town.hxm", MAP_BANK), "TOWN.HXM");
+    HX_MUST(hx_asset_load("hero.chr", HERO_PSRAM, (u32) FRAMES * FRAME_SIZE), "HERO.CHR");
+    HX_MUST(hx_load_cgram("hero.pal", 128), "HERO.PAL");
+    HX_MUST(hx_map_bodies_load("bodies.tab", BODY_BANK), "BODIES.TAB");
+    HX_MUST(hx_load_vram("objects.pic", OBJ_CHR), "OBJECTS.PIC");
+    HX_MUST(hx_load_cgram("objects.pal", 144), "OBJECTS.PAL");
     frames_at = hx_data_alloc((u32) FRM_BYTES * FRM_BLOCKS);
-    if (!frames_at) { REG_INIDISP = 0x0F; hx_fail("NO ROOM FOR FRAMES", 0); }
-    st = hx_data_load("objects.frm", 0UL, (u32) FRM_BYTES * FRM_BLOCKS, frames_at);
-    if (st) { REG_INIDISP = 0x0F; hx_fail("OBJECTS.FRM", st); }
+    if (!frames_at) hx_fail("NO ROOM FOR FRAMES", 0);
+    HX_MUST(hx_data_load("objects.frm", 0UL, (u32) FRM_BYTES * FRM_BLOCKS, frames_at), "OBJECTS.FRM");
 }
 
 int main(void) {
@@ -203,16 +177,14 @@ int main(void) {
     camera();
 
     hx_ae_init(OBSEL_VAL, HX_AE_OPT_NO_COLLIDE);
-    character(SLOT_HERO, 0, 1);
-    character(SLOT_NPC, 2, 2);
+    hx_char_actor(SLOT_HERO, 0, ATTR_CHAR, 1, frames_at);
+    hx_char_actor(SLOT_NPC, 1, ATTR_CHAR, 2, frames_at);
     lamp(1048, 860);
-    hx_map_place(BODY_HERO, SLOT_HERO);
-    hx_map_place(BODY_NPC, SLOT_NPC);
-    cameras();
-    hx_frame_end();
-    for (n = 0; n < 30 && !(HX_AE_STATUS & HX_AE_OAM_READY); n++) hx_wait_vblank();
-    if (!(HX_AE_STATUS & HX_AE_OAM_READY)) { REG_INIDISP = 0x0F; hx_fail("ENGINE NEVER READY", HX_AE_STATUS); }
-    hx_ae_oam(1);
+    HX_MAP_PLACE(BODY_HERO, SLOT_HERO);
+    HX_MAP_PLACE(BODY_NPC, SLOT_NPC);
+    HX_AE_CAM_X = camx;
+    HX_AE_CAM_Y = camy;
+    hx_ae_start();
 
     hx_map_goto(camx, camy, camx, camy);
     hx_map_frame(camx, camy, camx, camy);
@@ -231,9 +203,10 @@ int main(void) {
         wander();
         camera();
 
-        hx_map_place(BODY_HERO, SLOT_HERO);
-        hx_map_place(BODY_NPC, SLOT_NPC);
-        cameras();
+        HX_MAP_PLACE(BODY_HERO, SLOT_HERO);
+        HX_MAP_PLACE(BODY_NPC, SLOT_NPC);
+        HX_AE_CAM_X = camx;
+        HX_AE_CAM_Y = camy;
 
         frame = (u16) (facing * 3 + (step == 1 ? 1 : step == 3 ? 2 : 0));
         if (!hx_map_frame(camx, camy, camx, camy)) {

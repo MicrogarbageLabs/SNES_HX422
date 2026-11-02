@@ -93,8 +93,8 @@ static void walk(void) {
      * steady: speeding up, slowing down, slopes. */
 
     if (held & HX_PAD_B) {              /* running through everything */
-        px = hx_map_x(BODY_HERO);
-        py = hx_map_y(BODY_HERO);
+        px = HX_MAP_X(BODY_HERO);
+        py = HX_MAP_Y(BODY_HERO);
         if (vx > 0 && px < mapw - 16) px += 6;
         if (vx < 0 && px >= 16) px -= 6;
         if (vy > 0 && py < maph - 8) py += 6;
@@ -105,8 +105,8 @@ static void walk(void) {
     if (moved) {
         if (++tick >= WALK_RATE) { tick = 0; step = (u16) ((step + 1) & 3); }
     } else step = 0;
-    px = hx_map_x(BODY_HERO);
-    py = hx_map_y(BODY_HERO);
+    px = HX_MAP_X(BODY_HERO);
+    py = HX_MAP_Y(BODY_HERO);
 }
 
 /* along its route: it waits if someone's in the way, and carries on */
@@ -128,34 +128,18 @@ static void camera(void) {
     if (camy > maph - 224) camy = (u16) (maph - 224);
 }
 
-/* a character: the upper piece and the lower, on the same feet */
-static void character(u16 slot, u16 tile, u16 group) {
-    u16 i;
-    for (i = 0; i < 2; i++) {
-        hx_actor_mask((u16) (slot + i), frames_at);
-        hx_act[slot + i].flags = HX_AE_F_ACTIVE | 1;
-        hx_act[slot + i].tile = (u8) (tile + i * 32);
-        hx_act[slot + i].attr = ATTR_CHAR;
-        hx_act[slot + i].size = (u8) (1 | (group << 1));    /* large, one flicker group */
-    }
-    hx_act[slot].z = 8;
-    hx_act[slot + 1].z = -8;
-}
-
 /* Guards march behind the NPC: actors showing its character, so hx_map_char
  * moves all four for one character's DMA. They only need placing */
 static void guards(void) {
-    u16 n, s, x, y;
-    x = hx_map_x(BODY_NPC);
-    y = hx_map_y(BODY_NPC);
-    for (n = 0; n < GUARDS; n++) {
-        s = (u16) (SLOT_GUARD + n * 2);
-        x = (u16) (x - 20);
-        hx_act[s].x = x;
-        hx_act[s + 1].x = x;
-        hx_act[s].y = y;
-        hx_act[s + 1].y = y;
-    }
+    u16 x, y;
+    x = HX_MAP_X(BODY_NPC);
+    y = HX_MAP_Y(BODY_NPC);
+    x -= 20;
+    HX_CHAR_AT(SLOT_GUARD, x, y);
+    x -= 20;
+    HX_CHAR_AT(SLOT_GUARD + 2, x, y);
+    x -= 20;
+    HX_CHAR_AT(SLOT_GUARD + 4, x, y);
 }
 
 /* Y: the game takes the water and turns it red, a little at a time, from code.
@@ -271,37 +255,24 @@ static void lamp(u16 x, u16 y) {
     hx_act[SLOT_LAMP].z = 16;
 }
 
-static void cameras(void) {
-    HX_AE_CAM_X = camx;
-    HX_AE_CAM_Y = camy;
-}
-
 static void load(void) {
     u16 st;
     REG_INIDISP = 0x80;
     hx_pal_bytes = 512;                 /* all of CGRAM, from hx_palette, every frame */
-    st = hx_map_load("zone.hxm", MAP_BANK);
-    if (st) { REG_INIDISP = 0x0F; hx_fail("ZONE.HXM", st); }
-    st = hx_asset_load("hero.chr", HERO_PSRAM, (u32) FRAMES * FRAME_SIZE);
-    if (st) { REG_INIDISP = 0x0F; hx_fail("HERO.CHR", st); }
-    st = hx_load_cgram("hero.pal", 128);
-    if (st) { REG_INIDISP = 0x0F; hx_fail("HERO.PAL", st); }
-    st = hx_map_bodies_load("bodies.tab", BODY_BANK);
-    if (st) { REG_INIDISP = 0x0F; hx_fail("BODIES.TAB", st); }
-    st = hx_load_vram("objects.pic", OBJ_CHR);
-    if (st) { REG_INIDISP = 0x0F; hx_fail("OBJECTS.PIC", st); }
-    st = hx_load_cgram("objects.pal", 144);
-    if (st) { REG_INIDISP = 0x0F; hx_fail("OBJECTS.PAL", st); }
+    HX_MUST(hx_map_load("zone.hxm", MAP_BANK), "ZONE.HXM");
+    HX_MUST(hx_asset_load("hero.chr", HERO_PSRAM, (u32) FRAMES * FRAME_SIZE), "HERO.CHR");
+    HX_MUST(hx_load_cgram("hero.pal", 128), "HERO.PAL");
+    HX_MUST(hx_map_bodies_load("bodies.tab", BODY_BANK), "BODIES.TAB");
+    HX_MUST(hx_load_vram("objects.pic", OBJ_CHR), "OBJECTS.PIC");
+    HX_MUST(hx_load_cgram("objects.pal", 144), "OBJECTS.PAL");
     pieces_at = hx_data_alloc(24UL);
-    if (!pieces_at) { REG_INIDISP = 0x0F; hx_fail("NO ROOM FOR FRAMES", 0); }
-    st = hx_data_load("hero.frm", 0UL, 24UL, pieces_at);
-    if (st) { REG_INIDISP = 0x0F; hx_fail("HERO.FRM", st); }
+    if (!pieces_at) hx_fail("NO ROOM FOR FRAMES", 0);
+    HX_MUST(hx_data_load("hero.frm", 0UL, 24UL, pieces_at), "HERO.FRM");
     st = hx_load_cgram("hero.pal", 192);           /* palette 4: the same, for the water to tint */
     if (st) { REG_INIDISP = 0x0F; hx_fail("HERO.PAL", st); }
     frames_at = hx_data_alloc((u32) FRM_BYTES * FRM_BLOCKS);
-    if (!frames_at) { REG_INIDISP = 0x0F; hx_fail("NO ROOM FOR FRAMES", 0); }
-    st = hx_data_load("objects.frm", 0UL, (u32) FRM_BYTES * FRM_BLOCKS, frames_at);
-    if (st) { REG_INIDISP = 0x0F; hx_fail("OBJECTS.FRM", st); }
+    if (!frames_at) hx_fail("NO ROOM FOR FRAMES", 0);
+    HX_MUST(hx_data_load("objects.frm", 0UL, (u32) FRM_BYTES * FRM_BLOCKS, frames_at), "OBJECTS.FRM");
 }
 
 int main(void) {
@@ -330,18 +301,16 @@ int main(void) {
 
     hx_ae_init(OBSEL_VAL, HX_AE_OPT_NO_COLLIDE);
     hero();
-    character(SLOT_NPC, HX_CHAR_TILE(CHAR_NPC), 2);
+    hx_char_actor(SLOT_NPC, CHAR_NPC, ATTR_CHAR, 2, frames_at);
     for (n = 0; n < GUARDS; n++)
-        character((u16) (SLOT_GUARD + n * 2), HX_CHAR_TILE(CHAR_NPC), (u16) (20 + n));
+        hx_char_actor((u16) (SLOT_GUARD + n * 2), CHAR_NPC, ATTR_CHAR, (u16) (20 + n), frames_at);
     lamp(300, 240);
-    hx_map_place3(BODY_HERO, SLOT_HERO);
-    hx_map_place(BODY_NPC, SLOT_NPC);
+    HX_MAP_PLACE3(BODY_HERO, SLOT_HERO);
+    HX_MAP_PLACE(BODY_NPC, SLOT_NPC);
     guards();
-    cameras();
-    hx_frame_end();
-    for (n = 0; n < 30 && !(HX_AE_STATUS & HX_AE_OAM_READY); n++) hx_wait_vblank();
-    if (!(HX_AE_STATUS & HX_AE_OAM_READY)) { REG_INIDISP = 0x0F; hx_fail("ENGINE NEVER READY", HX_AE_STATUS); }
-    hx_ae_oam(1);
+    HX_AE_CAM_X = camx;
+    HX_AE_CAM_Y = camy;
+    hx_ae_start();
 
     for (n = 0; n < 16; n++) hero_base[n] = hx_palette[128 + n];
     hx_box_init(0x7C00, 0x1000, 0x7FFF, 0x0421);    /* blue to dark, white text, grey shadow */
@@ -366,10 +335,11 @@ int main(void) {
         wander();
         camera();
 
-        hx_map_place3(BODY_HERO, SLOT_HERO);
-        hx_map_place(BODY_NPC, SLOT_NPC);
+        HX_MAP_PLACE3(BODY_HERO, SLOT_HERO);
+        HX_MAP_PLACE(BODY_NPC, SLOT_NPC);
         guards();
-        cameras();
+        HX_AE_CAM_X = camx;
+        HX_AE_CAM_Y = camy;
         wading();
 
         frame = (u16) (facing * 3 + (step == 1 ? 1 : step == 3 ? 2 : 0));

@@ -144,3 +144,11 @@ void hx_collide(u16 on) {
     if (on) HX_AE_OPTS = HX_AE_OPTS & ~HX_AE_OPT_NO_COLLIDE;
     else    HX_AE_OPTS = HX_AE_OPTS | HX_AE_OPT_NO_COLLIDE;
 }
+
+void hx_ae_start(void) {
+    u16 n;
+    hx_frame_end();
+    for (n = 0; n < 30 && !(HX_AE_STATUS & HX_AE_OAM_READY); n++) hx_wait_vblank();
+    if (!(HX_AE_STATUS & HX_AE_OAM_READY)) hx_fail("ENGINE NEVER READY", HX_AE_STATUS);
+    hx_ae_oam(1);
+}

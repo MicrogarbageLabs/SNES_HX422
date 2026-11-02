@@ -172,6 +172,7 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 |---|---|
 | `u16  hx_frame_begin(void);` | HX_FB_* |
 | `hx_frame_end()` | a macro |
+| `void hx_ae_start(void);` | first GO, waits for it, and OAM comes from the engine from then on |
 | `void hx_frame_budget(u16 bytes);` | copy bytes per hx_frame_begin; 0 = the default |
 | `void hx_apu_cmd(u16 port, u16 val);` |  |
 | `u16  hx_data_load(const char *path, u32 file_off, u32 len, u32 sram_dst);` | SD -> SRAM now (LOAD2, no release) |
@@ -240,6 +241,8 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `u16  hx_map_y(u16 n);` |  |
 | `void hx_map_place(u16 n, u16 slot);` | writes it to actors slot and slot + 1: a character |
 | `void hx_map_place3(u16 n, u16 slot);` | and to slot + 2: a character that wades |
+| `extern u16 hx_map_bx[16], hx_map_by[16];` |  |
+| `void hx_char_actor(u16 slot, u16 n, u16 attr, u16 group, u32 frame);` |  |
 | `void hx_map_route(u16 n, const hx_route *r);` | body n follows r, from its start |
 | `u16  hx_map_route_step(u16 n);` | a frame of it: 0 if it waited, or the step's tag + 1 |
 | `void hx_map_liquid_hold(u16 palette, u16 on);` | 1: the game has it; 0: its timeline does |

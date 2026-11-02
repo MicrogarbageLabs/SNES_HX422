@@ -1,0 +1,15 @@
+# how far around his feet a character keeps from things: width, height, and how
+# far above the feet it sits. The height is how far in front of an obstacle he
+# stands. The last lifts it, so he comes closer to things walking down and
+# stops further from them walking up
+footprint 12 12 2
+# animated tiles: put the first frame on the map and it plays
+anim water.png fps=6
+anim torch.png holds=8,12,6
+# what stops a character: full tiles on their own art
+shape solid.png
+# and round ones, where a mask sheet says what's solid in an opaque tile.
+# Flipped cells flip the shape, so one corner tile makes all four
+shape curves.png mask=curves_mask.png
+# the game's own: bit 1 here is water, for sounds or whatever it likes
+attr 1 water.png
