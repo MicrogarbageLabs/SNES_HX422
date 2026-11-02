@@ -19,7 +19,8 @@
 //      $C0-$FF:0000-FFFF             P = A[21:0]              0x000000-0x3FFFFF
 //      $40-$7D:0000-FFFF             P = 0x400000 | A[21:0]   0x400000-0x7DFFFF
 //      $00-$3F,$80-$BF:8000-FFFF     P = A[21:0]  (HiROM mirror of $C0-$FF)
-//  i.e. P = {0, ~A23 & A22, A[21:0]}, selected by /ROMSEL alone. PSRAM
+//  i.e. P = {0, ~A23 & A22, A[21:0]}, selected by /ROMSEL alone, but for
+//  $E0-$FF, where bits 21-23 come from the window register (hx_win.v). PSRAM
 //  0x7E0000-0x7FFFFF sits behind the WRAM banks and is unreachable, as on
 //  any ExHiROM cart. Reset vectors and the header come from PSRAM 0x00FFxx,
 //  so ROM images use the HiROM layout.
@@ -103,7 +104,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd50;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd51;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -135,6 +136,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd50;   // 0.9 cycle stealing (failed on har
                                             // 0.47 actor sort modes: shuffle (2D, random order and leave-outs), direct (slot = OAM entry); locked actors keep their slot's entry
                                             // 0.49 effects: an echo (8-tap FIR, feedback, ping-pong) and a Freeverb reverb on the mix, delay lines on the second bus; sends in W7 / H2 ($3CE0)
                                             // 0.50 steering: a playing handle's volume, pan and pitch changed live through the play machine ($3CE8-$3CEF), stale steers ignored
+                                            // 0.51 PSRAM window: $3CD0 picks the 2 MB at $E0-$FF, reaching the upper 8 MB
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -185,7 +187,20 @@ reg ReadOrWrite_r; always @(posedge CLK2) ReadOrWrite_r <= ~(SNES_READr[1] & SNE
 
 // ---- address decode ------------------------------------------------------
 wire        ROM_HIT     = ~SNES_ROMSEL;
-wire [23:0] MAPPED_ADDR = {1'b0, ~ADDR_q[23] & ADDR_q[22], ADDR_q[21:0]};
+wire        WIN_HIT, WIN_ON;
+wire [2:0]  WIN_TOP;
+wire [7:0]  win_dout;
+hx_win win (
+  .clk(CLK2),
+  .addr_q(ADDR_q),
+  .wr_end(SNES_WR_end),
+  .din(SNES_DATA),
+  .reg_hit(WIN_HIT),
+  .dout(win_dout),
+  .in_window(WIN_ON),
+  .top(WIN_TOP)
+);
+wire [23:0] MAPPED_ADDR = {WIN_ON ? WIN_TOP : {1'b0, ~ADDR_q[23] & ADDR_q[22], ADDR_q[21]}, ADDR_q[20:0]};
 wire        IS_WRITABLE = (~ADDR_q[23] & ADDR_q[22]) | (|ADDR_q[21:19]);   // P >= 0x080000
 
 // snescmd: $2A00-$2FFF in banks with A22 = 0 (stock decode)
@@ -716,13 +731,14 @@ assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
                                : AE_HIT ? ae_dout
                                : MUL_HIT ? mul_dout
                                : M7_HIT ? m7_dout
+                               : WIN_HIT ? win_dout
                                : (FS_HIT | FS_REG_HIT) ? fs_dout
                                : (ROM_ADDR0 ? ROM_DATA[7:0] : ROM_DATA[15:8]))
                               : 8'bZ;
 
 // transceiver enable (active low): on for cartridge accesses and our
 // register windows, off otherwise so we never fight WRAM or the PPU
-assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | MV_REG_HIT | SR2_REG_HIT | MIX_HIT | AE_HIT | MUL_HIT | M7_HIT | FS_HIT | FS_REG_HIT) & ReadOrWrite_r) ? 1'b0
+assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | MV_REG_HIT | SR2_REG_HIT | MIX_HIT | AE_HIT | WIN_HIT | MUL_HIT | M7_HIT | FS_HIT | FS_REG_HIT) & ReadOrWrite_r) ? 1'b0
                        : (SNES_ROMSEL | (SNES_READ & SNES_WRITE));
 // direction: 1 = FPGA -> SNES, only while the SNES reads
 assign SNES_DATABUS_DIR = ~SNES_READ;

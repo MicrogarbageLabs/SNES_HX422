@@ -483,6 +483,10 @@ sends 0-15 to each (W7, or a handle's H2, or the one-play override `$3CE5`).
   (19,000 passes: the reverb's fill without known clear, and its comb feedback), with the effects'
   mutants. Cart test FX1 in `bringup.md`.
 
+**Rev 0.51** (2026-11-01): **the PSRAM window** (`$3CD0`, `hx_win.v`). The register picks which 2 MB
+shows at `$E0-$FF`: 1 its own, 4-7 the upper 8 MB, anything else 1. 14,429 LE (94%), +0.104 ns. Bench
+`hx_win_tb.v` with eight mutants; cart test WIN1 in `bringup.md`; plan in `areas.md`.
+
 **Rev 0.50** (2026-10-25): **steering playing sounds** (`$3CE8-$3CEF`, `HX_STEER`). A game
 changes a playing handle's volume, pan and pitch while it plays, every frame if need be: five
 stores (handle, pan, volume, ratio, then the voice), and the play machine reads the record again

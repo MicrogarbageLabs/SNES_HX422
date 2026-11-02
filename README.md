@@ -15,9 +15,11 @@ with the compiler, libraries, tools and core, ready to unzip and use. The compil
 The rest of this page is for working on the cart itself. The API is in [docs/api.md](docs/api.md),
 and [docs/bringup.md](docs/bringup.md) is the history of what was proven on the hardware and how.
 
-## Where `lean-audio` stands (core rev 0.50)
+## Where `lean-audio` stands (core rev 0.51)
 
-- **Core:** 14,342 of 15,408 LE (93%), timing met at 96 MHz. This is the core the kit ships.
+- **Core:** 14,429 of 15,408 LE (94%), timing met at 96 MHz. This is the core the kit ships.
+- **PSRAM window:** `$3CD0` shows any of five 2 MB windows at `$E0-$FF`, reaching the upper 8 MB. Proven
+  on the cart; the runtime doesn't use it yet. Plan: [docs/areas.md](docs/areas.md).
 - **Mode 7 unit:** in the source but not in the released core. `tools/build-fpga.ps1 -M7` builds it
   in, at 97% and +0.135 ns, but that core lost T3's text on the cart (2026-10-31), so it stays out.
 - **FMV:** one `.hxv` file in either of two modes, through the stream port: 240×200 4bpp, leaving

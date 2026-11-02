@@ -75,7 +75,7 @@ mkdir -p mix_s10
 mkdir -p mix_s11
 ./mix_ref scene 11 mix_s11
 
-for m in sys sram2 mix dac mcu mul fstream mover; do
+for m in sys sram2 mix dac mcu mul win fstream mover; do
   iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
   vvp -n "hx_${m}_sim" | grep -E "^(PASS|FAIL)"
   vvp -n "hx_${m}_sim" | grep -q "^PASS" || { echo "TB FAIL: hx_$m"; exit 1; }
@@ -394,6 +394,16 @@ mutant mul "A high byte never written"                  "s#4'h1: a\[15:8\] <= di
 mutant mul "decode ignores A22"                         "s#assign reg_hit = ~addr_q\[22\] \& #assign reg_hit = #"
 mutant mul "unsigned product bytes 0 and 1 swapped"     "s#4'h5:    dout = pu\[15:8\];#4'h5:    dout = pu[7:0];#"
 mutant mul "signed top byte read from the unsigned product" "s#4'hB:    dout = ps\[31:24\];#4'hB:    dout = pu[31:24];#"
+
+# rev 0.51: the PSRAM window
+mutant win "the default isn't the range's own"          "s#initial top = 3'b001;#initial top = 3'b100;#"
+mutant win "0 is taken, showing the ROM writable"       "s#top <= din\[2\] ? din\[2:0\] : 3'b001;#top <= din[2:0];#"
+mutant win "decode ignores A22"                         "s#assign reg_hit   = ~addr_q\[22\] \& #assign reg_hit   = #"
+mutant win "decode misses the low address bit"          "s#addr_q\[15:0\] == 16'h3CD0#addr_q[15:1] == 15'h1E68#"
+mutant win "window covers \$C0-\$FF"                    "s#assign in_window = \&addr_q\[23:21\];#assign in_window = \&addr_q[23:22];#"
+mutant win "window misses bank \$FF's neighbour rule"    "s#assign in_window = \&addr_q\[23:21\];#assign in_window = \&addr_q[23:21] \& ~\&addr_q[20:16];#"
+mutant win "a read writes"                              "s#if (wr_end \& reg_hit)#if (reg_hit)#"
+mutant win "bit 0 reads back as 0"                      "s#assign dout      = {5'b00000, top};#assign dout      = {5'b00000, top[2:1], 1'b0};#"
 
 rm -rf "$T"
 [ "$bad" -eq 0 ] && echo "TB PASS: directed tests + negative controls" || { echo "TB FAIL"; exit 1; }

@@ -1372,3 +1372,26 @@ NULL US): STEER US, one `HX_STEER`, estimated about 20 us plus NULL; FN US, one 
 US `0030` with NULL `1A`, so one `HX_STEER` is about 22 us; the STEER storm `04ED` (1.26 ms, ~105 us
 a voice: 816-tcc indexing three arrays, not the steer). LIST, one `hx_steer_list` over the twelve,
 is estimated at 0.2 ms. Earlier, with macros on the multiplier, `0961`; one asm batch call, `03BC`.
+
+## Running WIN1, the PSRAM window (lean core rev 0.51+)
+
+Are the five windows separate memory, can card loads and DMA reach them, and does everything else stay
+put? Run `python snes\win1\mk_assets.py`, then build from `devkit` with `.\build.ps1 ..\snes\win1`, and
+copy `out\sd` to the card. Each line prints OK, or ERR and a count:
+
+| Line | What it does |
+|---|---|
+| REGISTER | Reads back, and refuses 0 and 3. |
+| BANK SWEEP | Six words in every bank of every window, all written first, so aliasing shows. |
+| FULL BANK | Every word of `$E5` in every window: the data lines and both chips. |
+| CARD LOADS | 64 KB off the card into each hidden window, through the 24-bit load address. |
+| DMA | 4 KB from a window to WRAM. |
+| ELSE UNTOUCHED | The ROM, cart RAM, `$41` and `$DF` around all of that. |
+| 2 MB LOAD | A whole window off the card, then MICROSECONDS in hex. |
+
+Afterwards hold reset for the menu, check it works, and start a game: the firmware keeps its own data
+in that memory. On the cart, 2026-11-02: ALL OK, `00045054` (282,708 us, 7.4 MB/s), menu and game fine.
+
+The first run said `BANK SWEEP ERR 03BC`, and that was the compiler: `(u16 *)((u32) x << 16)` lost the
+bank, so all 960 words went to bank 0, where the last four landed in low RAM and matched. Any cast of a
+computed `u32` to a pointer did that; fixed in the 816-tcc fork, case `ptr_from_u32`.

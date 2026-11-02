@@ -1,7 +1,8 @@
 # Areas, zones and rooms
 
-**Draft, for review.** None of this is built yet. It defines the terms, the memory plan and the file
-format the map work should move to. Items marked **Open** still need a decision.
+**Draft, for review.** The PSRAM window is built and proven on the cart (core rev 0.51). The rest isn't
+built yet: this defines the terms, the memory plan and the file format the map work should move to.
+Items marked **Open** still need a decision.
 
 ## The three levels
 
@@ -9,7 +10,7 @@ format the map work should move to. Items marked **Open** still need a decision.
 |---|---|---|---|
 | **Area** | One place in the game's world, up to 2 MB, loaded from one file. The world map, a city, a dungeon. | One or more asset packs, one or more zones, and what they all share: characters, sprites, collision tables, routes. | Leaving an area loads it from the card, or switches windows if it's cached. |
 | **Zone** | One tilemap, drawn with one asset pack. A town's streets, its interiors. | Its tilemap and collision map, and which asset pack it uses. One or more rooms. | Moving to a zone on the same pack uploads no tiles. On another pack it uploads that pack's tiles in forced blank, about 2 frames, with no card access. |
-| **Room** | A rectangle of a zone's tilemap that the camera stays inside. | Its bounds, doors, and who's in it. | Moving between rooms is a camera change, with nothing to load. |
+| **Room** | A rectangle of a zone's tilemap that the camera stays inside. | Its bounds, exits, and who's in it. | Moving between rooms is a camera change, with nothing to load. |
 
 ```
 area  city.hxa                      2 MB, one window
@@ -42,14 +43,43 @@ the different zone types in it, and any number of zones can use the same one.
   numbers always match, and no VRAM layout has to be planned across packs.
 - **Moving between zones on one pack** uploads no tiles, only the tilemap around the camera.
 
-### Rooms and doors
+### Rooms and exits
 
 - **Rooms pack into a zone.** Small interiors share one large tilemap and one tileset, each with camera
   bounds, so a house needs no file, no tiles and no VRAM of its own.
 - **A map with no rooms** is a zone with one room as big as its tilemap. The town in the `maps` template
   is that.
-- **Doors are data.** A door names a target room and the place to arrive. If the target is in another
-  zone or area, the runtime does the load that needs.
+
+A room lists its **exits**: places on its map, such as a doorway, a stair or the edge of a path, that
+something happens at when the player reaches them. Each exit links to an **exit hook**, a record in the
+area's directory saying where it goes:
+
+| Hook field | What it is |
+|---|---|
+| Target | An area, zone and room. Any of them can be "this one". |
+| Arrival | Where the player appears, and facing which way. |
+| Transition | How it looks: a cut, a fade, a slide. |
+
+Exits and hooks are separate so several exits can share a hook, such as the two doors of one building,
+and so a hook can change without touching the map: a door that leads somewhere else after the story
+moves on.
+
+A hook's target decides the work, and most need no load:
+
+| Target | What happens | Cost |
+|---|---|---|
+| Another room, same zone | New camera bounds and contents | Nothing to load: `hx_map_goto` in a short blank, or a slide |
+| Another zone, same pack | The same, plus the new tilemap | No tiles to upload |
+| Another zone, another pack | The same, plus that pack's resident tiles | About 2 frames of VRAM upload, no card access |
+| Another area, cached or pinned | A window switch | The same as a zone change |
+| Another area, not cached | Evict one, load it from the card | The only case that loads |
+
+**Open:** whether the game can intercept a hook. The proposal is that `hx_room_exit()` tells the game
+which hook fired and the game calls `hx_hook_go()`, so a locked door or a cutscene can stop it or run
+first, at no cost to an exit that doesn't care.
+
+**Open:** how an exit is marked. An attribute on the tile is the cheapest to test, because `hx_map_attr`
+is already there, and a rectangle in `area.txt` is the most flexible.
 
 The existing `layout zone` line in `map.txt` means a VRAM layout, not this kind of zone. **Open:** it
 should be renamed so one word doesn't mean two things. `layout shared` is the proposal.
@@ -63,7 +93,7 @@ of memory rather than two banks to choose between. The SNES map reaches only the
 |---|---|---|---|
 | `$C0-$FF` | `$000000-$3FFFFF` | FastROM | ROM, C globals, fast stack |
 | `$40-$7D` | `$400000-$7DFFFF` | 2.68 MHz | Bulk stack, the FMV header |
-| none | `$800000-$FFFFFF` | | Unreachable by the SNES today |
+| `$E0-$FF`, through the window | `$800000-$FFFFFF` | FastROM | Areas |
 
 Loads don't go through the SNES map, and the load command already carries a 24-bit PSRAM address.
 
@@ -72,17 +102,20 @@ Loads don't go through the SNES map, and the load command already carries a 24-b
 One write to a core register chooses which 2 MB the SNES sees in one 2 MB range of its map. Each window
 is the same address range, so an area's internal addresses never change wherever it's cached.
 
-| Window | PSRAM |
+| `$3CD0` | PSRAM at `$E0-$FF` |
 |---|---|
-| 0 | the range's own 2 MB |
-| 1 | `$800000-$9FFFFF` |
-| 2 | `$A00000-$BFFFFF` |
-| 3 | `$C00000-$DFFFFF` |
-| 4 | `$E00000-$FFFFFF` |
+| 1 | `$200000-$3FFFFF`, the range's own 2 MB, and the value after reset |
+| 4 | `$800000-$9FFFFF` |
+| 5 | `$A00000-$BFFFFF` |
+| 6 | `$C00000-$DFFFFF` |
+| 7 | `$E00000-$FFFFFF` |
+
+Any other value selects 1. The register reads back, and the mirrors in `$00-$3F` and `$80-$BF` aren't
+windowed.
 
 **The range is `$E0-$FF`, decided 2026-11-01, with the ROM capped at `1M`.** The map runtime reads collision and deflection tables from the 65816
 every frame, so areas belong in FastROM space. `$40-$5F` is the cheapest alternative to arrange but
-runs at 2.68 MHz. This choice has two costs:
+runs at 2.68 MHz. This choice has three costs:
 
 - Bank `$FF:0000`'s shadow text has to move, for example to `$DF`.
 - The fast stack shrinks from 3.4 MB to about 1.4 MB.
@@ -106,15 +139,24 @@ least recently used. A window switch can't happen while a vblank list still poin
 so a load still parks the SNES. Refilling a cached window during play means short releases, which cost
 frames. Reloading at a door, behind a transition, costs nothing visible.
 
-### What the core needs
+**A load's cost.** 2 MB from the card took 282,708 us on the cart, 7.4 MB/s: about 17 frames with the
+SNES parked. **Open:** what that does to music playing across an uncached area change.
 
-A 3-bit register and a mux on the top address bits, likely tens of LEs of the 1,066 free. The risks
-are not the size:
+### What the core does
 
-- **Timing.** The core is at 93% and this adds logic on the PSRAM address path.
-- **The upper 8 MB is unproven.** Nothing has used it on this core, so the first test is a pattern
-  written through a load and read back through each window.
-- **The firmware's own use of that memory** has to be checked.
+Rev 0.51 adds `hx_win.v`, a 3-bit register and a mux on the top address bits: 14,429 of 15,408 LE
+(94%), +0.104 ns worst slack. `snes/win1` proved it on the cart, 2026-11-02:
+
+- **The upper 8 MB works.** The five windows are separate memory in every bank, and a whole bank of
+  each holds its pattern.
+- **Loads and DMA reach it.** The card loads into all four hidden windows, and DMA reads a window as
+  the 65816 does.
+- **Nothing else moves.** ROM, cart RAM, `$41` and the bank under the window are untouched.
+- **The firmware doesn't mind.** Its menu data lives up there too. After the test wrote into all four
+  windows, the menu worked and a game started.
+
+The runtime doesn't use the window yet. Until it does, keep the register at 1: shadow text is still in
+`$FF`.
 
 ## The area file
 
@@ -134,11 +176,11 @@ area:
 - **One load.** The whole file goes to a window in one DMA, with nothing unpacked or relocated.
 - **Baked addresses.** Every window has the same address, so the tool can write real addresses into the
   file, and the runtime never adds a base.
-- **A directory** at the start lists zones, rooms and doors, then sections by type.
+- **A directory** at the start lists packs, zones, rooms, exits and hooks, then sections by type.
 
 | Section | One per | Notes |
 |---|---|---|
-| Directory | area | Zones, rooms, doors, section offsets. |
+| Directory | area | Packs, zones, rooms, exits, exit hooks, section offsets. |
 | Character frames | area | Streamed 16×24 frames, 192 bytes each. |
 | Resident sprites | area | Sprite tiles with their `.frm` frame and mask records. |
 | Sprite palettes | area | |
@@ -161,7 +203,7 @@ A folder of art becomes one `.hxa`. **Open:** the exact layout. The proposal:
 
 ```
 gfx/areas/city/
-  area.txt                  packs, zones, rooms, doors
+  area.txt                  packs, zones, rooms, exits and their hooks
   chars/*.png
   actors/*.png
   town/                     a pack: its art, palettes and animations
@@ -183,6 +225,8 @@ hx_area_load("city.hxa");           /* cached: a window switch. Otherwise a load
 hx_area_pin("world.hxa");           /* never evicted */
 hx_zone_enter(ZONE_INTERIORS);      /* forced blank: VRAM, palettes, tilemap */
 hx_room_enter(ROOM_INN);            /* camera bounds, and what's in the room */
+hook = hx_room_exit(x, y);          /* an exit's hook at the player's feet, or 0 */
+hx_hook_go(hook);                   /* does whatever that target needs */
 hx_map_bounds(left, top, right, bottom);    /* a room is this underneath */
 ```
 
