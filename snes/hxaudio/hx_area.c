@@ -14,12 +14,21 @@
 
 #define NAME_MAX_LEN 32
 #define DIR_ZONES    16
-#define ZONE_BYTES   12
+#define ZONE_BYTES   16
 #define FILE_BYTES   8
+#define HOOK_BYTES   12
+#define ZONE_NONE    0xFFFF
+#define REG_INIDISP  (*(volatile u8 *)0x002100)
 
 static const u8 slot_win[HX_AREAS] = { HX_WIN_OWN, HX_WIN_A, HX_WIN_B, HX_WIN_C, HX_WIN_D };
 static char slot_name[HX_AREAS][NAME_MAX_LEN];      /* "" = empty */
 static u16 slot_used[HX_AREAS], slot_pin[HX_AREAS], area_clock, area_slot;
+static u16 zone_now, exit_w, exit_h, exit_last, hook_fade;
+static u32 exit_at;
+static char hook_name[NAME_MAX_LEN];
+
+u16 hx_exit_px, hx_exit_py;
+u16 hx_hook_x, hx_hook_y, hx_hook_face;
 
 static const u8 *dir(void) {
     return (const u8 *) ((u32) HX_AREA_BANK << 16);
@@ -67,7 +76,20 @@ static u16 victim(void) {
     return best;
 }
 
+/* a lookup after this one only notes where the player is: arriving on an exit
+ * doesn't fire it, leaving it and coming back does */
+static void exits_rearm(void) {
+    hx_exit_px = 0xFFFF;
+    exit_last = 0xFFFF;
+}
+
+static void leave_zone(void) {
+    zone_now = ZONE_NONE;
+    exit_at = 0;
+}
+
 static void select(u16 i) {
+    if (i != area_slot) leave_zone();
     area_slot = i;
     slot_used[i] = ++area_clock;
     HX_WIN = slot_win[i];
@@ -100,6 +122,7 @@ static u16 fill(u16 i, const char *path) {
         HX_WIN = slot_win[last];
         return st;
     }
+    leave_zone();                   /* what was here is gone, even if it was this slot */
     for (n = 0; path[n]; n++) slot_name[i][n] = path[n];
     slot_name[i][n] = 0;
     select(i);
@@ -159,8 +182,107 @@ u32 hx_zone_header(u16 n) {
 }
 
 u16 hx_zone_enter(u16 n) {
+    u16 st;
     if (n >= hx_area_zones()) return HX_ST_RANGE;
-    return hx_map_enter_at(HX_AREA_BANK, rd16(dir(), zone_at(n)));
+    st = hx_map_enter_at(HX_AREA_BANK, rd16(dir(), zone_at(n)));
+    if (st) return st;
+    zone_now = n;
+    exit_at = rd32(dir(), (u16) (zone_at(n) + 10));
+    if (exit_at) exit_at += (u32) HX_AREA_BANK << 16;
+    exit_w = hx_map_size(0);
+    exit_h = hx_map_size(1);
+    exits_rearm();
+    return HX_OK;
+}
+
+u16 hx_zone_now(void) {
+    return zone_now;
+}
+
+u16 hx_room_exit(u16 x, u16 y) {
+    u32 a;
+    u16 cx, cy, v, armed;
+    hx_exit_px = x;
+    hx_exit_py = y;
+    if (!exit_at) return 0;
+    cx = (u16) (x >> 4);
+    cy = (u16) (y >> 4);
+    v = 0;
+    if (cx < exit_w && cy < exit_h) {
+        a = (u32) cy * exit_w;
+        a += exit_at;
+        a += cx;
+        v = *(const u8 *) a;
+    }
+    armed = (u16) (exit_last != 0xFFFF);
+    if (v == exit_last) return 0;
+    exit_last = v;
+    return armed ? v : 0;
+}
+
+u16 hx_area_hooks(void) {
+    return rd16(dir(), 12);
+}
+
+static u16 hook_at(u16 n) {
+    return (u16) (DIR_ZONES + rd16(dir(), 8) * ZONE_BYTES + rd16(dir(), 10) * FILE_BYTES + (n - 1) * HOOK_BYTES);
+}
+
+u16 hx_hook_go(u16 n) {
+    const u8 *d;
+    u16 at, area, zone, room, i, st;
+
+    if (!n || n > hx_area_hooks()) return HX_ST_RANGE;
+    d = dir();
+    at = hook_at(n);
+    area = rd16(d, at);
+    zone = rd16(d, (u16) (at + 2));
+    room = rd16(d, (u16) (at + 4));
+    hx_hook_x = rd16(d, (u16) (at + 6));
+    hx_hook_y = rd16(d, (u16) (at + 8));
+    hx_hook_face = d[at + 10];
+    hook_fade = d[at + 11];
+    hook_name[0] = 0;
+    if (area) {                     /* a copy: the name's in the window that's about to change */
+        for (i = 0; d[area + i]; i++) hook_name[i] = (char) d[area + i];
+        hook_name[i] = 0;
+    }
+
+    if (hook_fade)
+        for (i = 15; i > 0; i--) {
+            hx_wait_vblank();
+            REG_INIDISP = (u8) (i - 1);
+        }
+    REG_INIDISP = 0x80;
+
+    if (hook_name[0] && !same(hook_name, slot_name[area_slot])) {
+        st = hx_area_load(hook_name);
+        if (st) return st;
+    }
+    if (zone == ZONE_NONE) zone = zone_now;
+    if (zone != zone_now) {
+        st = hx_zone_enter(zone);
+        if (st) return st;
+    }
+    if (room != 0xFFFF) {
+        st = hx_map_room(room);
+        if (st) return st;
+    }
+    exits_rearm();
+    return HX_OK;
+}
+
+void hx_hook_show(void) {
+    u16 i;
+    if (hook_fade) {
+        for (i = 1; i < 16; i++) {
+            hx_wait_vblank();
+            REG_INIDISP = (u8) i;
+        }
+    } else {
+        hx_wait_vblank();
+        REG_INIDISP = 0x0F;
+    }
 }
 
 const char *hx_zone_music(u16 n, u16 kind) {

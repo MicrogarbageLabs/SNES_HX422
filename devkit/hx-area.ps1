@@ -15,6 +15,11 @@
     zone hideout
     # any other file, from -Files: hx_area_file(0) is the first
     file hero.chr
+    # exit hooks, numbered from 1: where an exit goes, and the cell it arrives on
+    hook inn zone=hideout room=2 at=12,8 face=up fade
+    hook world area=world.hxa zone=0 at=40,22
+
+  A zone's zone.txt marks its exits, in cells: exit <x> <y> <width> <height> <hook>
 
   hx-build makes a .hxa from each folder in gfx\areas.
 

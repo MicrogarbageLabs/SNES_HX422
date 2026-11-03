@@ -292,6 +292,12 @@ hx_map_enter(0xE0);                         /* a map already there: no card, 11 
 - **`hx_area.h` manages them for you.** `hx_area_load` keeps five areas: a cached one is a switch of
   0.76 ms, and a new one loads over the least recently used. `hx_area_pin` keeps one for good, and
   `hx_zone_enter` starts a zone. Use it or `HX_WIN`, not both.
+- **Exits fire hooks.** `HX_ROOM_EXIT(x, y)`, once a frame with the player's feet, is an inline test
+  that calls `hx_room_exit` only when the feet have reached another cell, and gives a hook's number on
+  arriving at an exit, otherwise 0. The game can drop or change it, then `hx_hook_go(n)` fades or cuts
+  to the target, loading only for an area that isn't kept, and leaves forced blank on with
+  `hx_hook_x`, `hx_hook_y` and `hx_hook_face` set. The game places everyone, redraws, and calls
+  `hx_hook_show`. Arriving on an exit doesn't fire it. The header comment in `hx_area.h` has the loop.
 
 **Using the scratch:** it's plain memory from C, and engines take the same addresses the 65816
 uses (`HX_SCRATCH`). The only rule is that the 65816 and an engine mustn't write the same bytes at

@@ -172,12 +172,30 @@ zone sewers pack=town music=theme.wav
 zone hideout music=inn.wav
 # any other file made or copied to the card: hx_area_file(0) is the first
 file hero.chr
+# exit hooks, numbered from 1 in this order: where an exit goes
+hook inn zone=hideout at=12,8 face=up fade        # another zone, arriving at cell 12,8
+hook market room=2 at=30,14                       # another room of the zone it's used in
+hook world area=world.hxa zone=0 at=40,22 fade    # another area, its zone by number
 ```
 
 A zone on a pack has a folder of its own with `bg1.png`, `bg2.png` and optionally `bg3.png`. Its rooms
 go in a `zone.txt` there, as `room` lines. Everything else comes from the pack and is stored once:
 tiles, tile records, palette, animations, palette timelines, collision tables and frames. So zones on
 a pack must use only the tiles the pack's folder lists, and can be any size.
+
+**Exits.** A zone's `zone.txt` marks its exits, in cells, on any zone, with or without a pack:
+
+```
+exit 30 12 2 1 inn          # x, y, width, height, and the hook it fires
+exit 0 40 1 8 world         # several exits can fire one hook
+```
+
+A hook is `hook <name>`, then any of `area=<file.hxa>`, `zone=<name>`, `room=<n>`, then `at=<x>,<y>`,
+the cell it arrives on, `face=down|up|right|left` (down if left off), and `fade` for a fade rather
+than a cut. Whatever it leaves off stays as it is: no `zone=` is the zone the exit is in, and no
+`room=` keeps the room. A hook to another area must give `zone=` as a number, since the tool can't
+see that file. An area has 255 hooks at most. The game gets a hook's number from `hx_room_exit` and
+decides whether to run it, so a locked door is an `if`.
 
 Any track can be left off. A zone names its music: the audio stays in its own files, so a theme every
 zone uses is one file on the card. An area is 2 MB at most, and the build says if it isn't.
@@ -189,10 +207,21 @@ zone uses is one file on the card. An area is 2 MB at most, and the build says i
 | 4 | 4 | file size |
 | 8 | 2 | zones |
 | 10 | 2 | files |
-| 16 | 12 each | the zones: its header's offset in the file (2), then each track's name as an offset in the file, or 0 (8), 2 unused |
+| 12 | 2 | hooks |
+| 16 | 16 each | the zones: its header's offset in the file (2), then each track's name as an offset in the file, or 0 (8), its exit map's offset, or 0 (4), 2 unused |
 | after | 8 each | the files: offset (4), length (4) |
+| after | 12 each | the hooks: below |
 
 Then the names, with each one once. A file of 64 KB or less doesn't cross a bank.
+
+**A hook** is the other area's name as an offset in the file, or 0 for this area (2), the zone's number,
+or `$FFFF` for the one the exit is in (2), the room, or `$FFFF` to keep it (2), where it arrives in
+pixels, at the centre of the cell: x (2) and y (2), the facing: 0 down, 1 up, 2 right, 3 left (1), and
+1 for a fade (1).
+
+**An exit map** is a byte a cell, `width` to a row, holding the hook its cell fires, or 0. A zone with no
+exits has none. One of 64 KB or less doesn't cross a bank, and a bigger one starts on one. It will be
+replaced by the metatiles' actions: [metatiles.md](metatiles.md).
 
 Each zone has a header as in [The file](#the-file), with these differences:
 

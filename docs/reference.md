@@ -281,6 +281,14 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `u16  hx_area_zones(void);` | how many, in the selected area |
 | `u32  hx_zone_header(u16 n);` | its map's header, for the 65816 |
 | `u16  hx_zone_enter(u16 n);` | forced blank: hx_map_enter on it; HX_OK or a status |
+| `u16  hx_zone_now(void);` | the zone entered, or 0xFFFF |
 | `u16  hx_area_files(void);` | area.txt's file lines |
 | `u32  hx_area_file(u16 n);` | its address, for the 65816 and DMA |
 | `u32  hx_area_file_len(u16 n);` |  |
+| `extern u16 hx_exit_px, hx_exit_py;` |  |
+| `u16  hx_room_exit(u16 x, u16 y);` | a hook, on reaching its exit; else 0. Use HX_ROOM_EXIT |
+| `u16  hx_area_hooks(void);` | how many, in the selected area |
+| `u16  hx_hook_go(u16 n);` | ends in forced blank; HX_OK or a status |
+| `void hx_hook_show(void);` | the screen back, after hx_hook_go and redrawing |
+| `extern u16 hx_hook_x, hx_hook_y;` | where it arrives, in pixels |
+| `extern u16 hx_hook_face;` | 0 down, 1 up, 2 right, 3 left |

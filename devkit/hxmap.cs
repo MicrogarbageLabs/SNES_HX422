@@ -411,8 +411,19 @@ public class HxZoneOut {
     public byte[] Collide;
     public List<int[]> Rooms = new List<int[]>();
     public List<int> RoomLines = new List<int>();
+    public List<int[]> Exits = new List<int[]>();      // x, y, width, height, in cells
+    public List<string> ExitHooks = new List<string>();
+    public List<int> ExitLines = new List<int>();
+    public byte[] ExitMap;                     // a byte a cell: its hook, 0 for none
+    public long OffExits;
     public long Hdr, OffCollide, OffRooms, End, RowBytes, ColBytes;
     public long[] Offs = new long[6];          // rows 1, 2; columns 1, 2; rows 3, columns 3
+}
+
+// Where a hook goes. The game gets it as a number: the first hook line is 1
+public class HxHook {
+    public string Name, Area, Zone;
+    public int Room = -1, X = -1, Y = -1, Face, Fade, Line;
 }
 
 // Where sections go. Loose, every section that has to start a bank starts one
@@ -1013,7 +1024,7 @@ public class HxMap {
 
 
         foreach (HxZoneOut z in zones) {
-            if (!ownRooms) ReadRooms(z);
+            ReadZoneTxt(z, ownRooms);
             dir = z.Dir;
             bool has1 = File.Exists(Path.Combine(dir, "bg1.png")), has2 = File.Exists(Path.Combine(dir, "bg2.png"));
             if (!has1 && !has2) throw new HxMapException("no bg1.png or bg2.png in " + dir);
@@ -1184,7 +1195,8 @@ public class HxMap {
     }
 
     // a pack's zones in a .hxa each list their rooms in zone.txt
-    void ReadRooms(HxZoneOut z) {
+    void ReadZoneTxt(HxZoneOut z, bool ownRooms) {
+        if (z.Dir == null) return;
         string cfg = Path.Combine(z.Dir, "zone.txt");
         if (!File.Exists(cfg)) return;
         int n = 0;
@@ -1196,6 +1208,17 @@ public class HxMap {
             string[] w = l.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
             if (w.Length == 0) continue;
             int[] r = new int[4];
+            if (w[0] == "exit") {
+                if (w.Length != 6) throw new HxMapException("zone.txt line " + n + ": exit <x> <y> <width> <height> <hook>, in cells");
+                for (int i = 0; i < 4; i++)
+                    if (!int.TryParse(w[i + 1], out r[i]) || r[i] < 0 || (i >= 2 && r[i] < 1))
+                        throw new HxMapException("zone.txt line " + n + ": exit <x> <y> <width> <height> <hook>, in cells");
+                z.Exits.Add(r);
+                z.ExitHooks.Add(w[5]);
+                z.ExitLines.Add(n);
+                continue;
+            }
+            if (ownRooms && w[0] == "room") throw new HxMapException("zone.txt line " + n + ": a zone with a pack of its own has its rooms in map.txt");
             if (w[0] != "room" || w.Length != 5) throw new HxMapException("zone.txt line " + n + ": room <x> <y> <width> <height>, in cells");
             for (int i = 0; i < 4; i++)
                 if (!int.TryParse(w[i + 1], out r[i]) || r[i] < 0 || (i >= 2 && r[i] < 1))
@@ -1466,6 +1489,7 @@ public class HxArea {
         List<string> own = new List<string>();
         List<HxZoneOut> zones = new List<HxZoneOut>();
         List<string> fileNames = new List<string>();
+        List<HxHook> hooks = new List<HxHook>();
         int n = 0;
         foreach (string raw in File.ReadAllLines(cfg)) {
             n++;
@@ -1480,6 +1504,8 @@ public class HxArea {
                 packZones[w[1]] = new List<HxZoneOut>();
             } else if (w[0] == "file" && w.Length == 2) {
                 fileNames.Add(w[1]);
+            } else if (w[0] == "hook" && w.Length >= 2) {
+                hooks.Add(ReadHook(w, n));
             } else if (w[0] == "zone" && w.Length >= 2) {
                 HxZoneOut z = new HxZoneOut();
                 z.Name = w[1];
@@ -1503,7 +1529,7 @@ public class HxArea {
                 if (!packZones.ContainsKey(pack)) throw new HxMapException("area.txt line " + n + ": no pack " + pack + " above this");
                 packZones[pack].Add(z);
                 zones.Add(z);
-            } else throw new HxMapException("area.txt line " + n + ": pack, zone or file");
+            } else throw new HxMapException("area.txt line " + n + ": pack, zone, hook or file");
         }
 
         List<HxMap> packs = new List<HxMap>();
@@ -1515,8 +1541,10 @@ public class HxArea {
             packs.Add(m);
         }
 
+        BakeExits(zones, hooks);
+
         // the directory and its names
-        long dirBytes = 16 + zones.Count * 12L + fileNames.Count * 8L;
+        long dirBytes = 16 + zones.Count * 16L + fileNames.Count * 8L + hooks.Count * 12L;
         Dictionary<string, long> strAt = new Dictionary<string, long>();
         MemoryStream strings = new MemoryStream();
         foreach (HxZoneOut z in zones)
@@ -1526,6 +1554,12 @@ public class HxArea {
                 byte[] b = Encoding.ASCII.GetBytes(m + "\0");
                 strings.Write(b, 0, b.Length);
             }
+        foreach (HxHook h in hooks) {
+            if (h.Area == null || strAt.ContainsKey(h.Area)) continue;
+            strAt[h.Area] = dirBytes + strings.Length;
+            byte[] b = Encoding.ASCII.GetBytes(h.Area + "\0");
+            strings.Write(b, 0, b.Length);
+        }
 
         HxPlace p = new HxPlace(true);
         p.Take(dirBytes + strings.Length);
@@ -1540,6 +1574,8 @@ public class HxArea {
         }
         foreach (HxMap m in packs) m.PlaceBig(p);
         foreach (HxMap m in packs) m.PlaceSmall(p);
+        foreach (HxZoneOut z in zones)
+            if (z.ExitMap != null) z.OffExits = p.Fit(z.ExitMap.Length);
         for (int i = 0; i < fileNames.Count; i++)
             if (files[i].Length <= 0x10000) fileAt[i] = p.NoCross(files[i].Length);
         long size = p.Top;
@@ -1551,12 +1587,17 @@ public class HxArea {
         Put32(o, 4, size);
         Put16(o, 8, zones.Count);
         Put16(o, 10, fileNames.Count);
+        Put16(o, 12, hooks.Count);
         long at = 16;
         foreach (HxZoneOut z in zones) {
             Put16(o, at, (int) z.Hdr);
             for (int i = 0; i < 4; i++)
                 if (!string.IsNullOrEmpty(z.Music[i])) Put16(o, at + 2 + i * 2, (int) strAt[z.Music[i]]);
-            at += 12;
+            if (z.ExitMap != null) {
+                Put32(o, at + 10, z.OffExits);
+                Array.Copy(z.ExitMap, 0, o, z.OffExits, z.ExitMap.Length);
+            }
+            at += 16;
         }
         for (int i = 0; i < fileNames.Count; i++) {
             Put32(o, at, fileAt[i]);
@@ -1564,10 +1605,87 @@ public class HxArea {
             at += 8;
             Array.Copy(files[i], 0, o, fileAt[i], files[i].Length);
         }
+        foreach (HxHook h in hooks) {
+            if (h.Area != null) Put16(o, at, (int) strAt[h.Area]);
+            Put16(o, at + 2, ZoneNumber(h, zones));
+            Put16(o, at + 4, h.Room < 0 ? 0xFFFF : h.Room);
+            Put16(o, at + 6, h.X * 16 + 8);
+            Put16(o, at + 8, h.Y * 16 + 8);
+            o[at + 10] = (byte) h.Face;
+            o[at + 11] = (byte) h.Fade;
+            at += 12;
+        }
         byte[] st = strings.ToArray();
         Array.Copy(st, 0, o, dirBytes, st.Length);
         File.WriteAllBytes(outFile, o);
         foreach (HxMap m in packs) { m.Summary(0); Log.AddRange(m.Log); }
+        for (int i = 0; i < hooks.Count; i++) Log.Add("hook " + (i + 1) + ": " + hooks[i].Name);
         Log.Add(zones.Count + " zones, " + packs.Count + " packs, " + size + " bytes of 2097152");
+    }
+
+    // hook <name> [area=file.hxa] [zone=name] [room=n] at=x,y [face=down] [fade]
+    static HxHook ReadHook(string[] w, int line) {
+        HxHook h = new HxHook();
+        h.Name = w[1];
+        h.Line = line;
+        for (int i = 2; i < w.Length; i++) {
+            string a = w[i];
+            if (a.StartsWith("area=")) h.Area = a.Substring(5);
+            else if (a.StartsWith("zone=")) h.Zone = a.Substring(5);
+            else if (a.StartsWith("room=")) {
+                if (!int.TryParse(a.Substring(5), out h.Room) || h.Room < 0) throw new HxMapException("area.txt line " + line + ": " + a + "?");
+            } else if (a.StartsWith("at=")) {
+                string[] xy = a.Substring(3).Split(',');
+                if (xy.Length != 2 || !int.TryParse(xy[0], out h.X) || !int.TryParse(xy[1], out h.Y) || h.X < 0 || h.Y < 0)
+                    throw new HxMapException("area.txt line " + line + ": at=<x>,<y>, in cells");
+            } else if (a.StartsWith("face=")) {
+                h.Face = Array.IndexOf(new string[] { "down", "up", "right", "left" }, a.Substring(5));
+                if (h.Face < 0) throw new HxMapException("area.txt line " + line + ": face=down, up, right or left");
+            } else if (a == "fade") h.Fade = 1;
+            else throw new HxMapException("area.txt line " + line + ": what's " + a + "?");
+        }
+        if (h.X < 0) throw new HxMapException("area.txt line " + line + ": a hook needs at=<x>,<y>");
+        if (h.Area != null && h.Zone == null) throw new HxMapException("area.txt line " + line + ": a hook to another area needs zone=<number>");
+        return h;
+    }
+
+    // A name in this area, or for another area its number. 0xFFFF is this zone.
+    static int ZoneNumber(HxHook h, List<HxZoneOut> zones) {
+        if (h.Zone == null) return 0xFFFF;
+        int v;
+        if (h.Area != null) {
+            if (!int.TryParse(h.Zone, out v) || v < 0) throw new HxMapException("area.txt line " + h.Line + ": a hook to another area names its zone by number");
+            return v;
+        }
+        for (int i = 0; i < zones.Count; i++)
+            if (zones[i].Name == h.Zone) return i;
+        throw new HxMapException("area.txt line " + h.Line + ": no zone " + h.Zone);
+    }
+
+    static void BakeExits(List<HxZoneOut> zones, List<HxHook> hooks) {
+        if (hooks.Count > 255) throw new HxMapException(hooks.Count + " hooks: 255 at most");
+        Dictionary<string, int> number = new Dictionary<string, int>();
+        for (int i = 0; i < hooks.Count; i++) {
+            if (number.ContainsKey(hooks[i].Name)) throw new HxMapException("area.txt line " + hooks[i].Line + ": hook " + hooks[i].Name + " twice");
+            number[hooks[i].Name] = i + 1;
+            HxHook h = hooks[i];
+            if (h.Area != null || h.Zone == null) continue;
+            HxZoneOut t = zones[ZoneNumber(h, zones)];
+            if (h.X >= t.Width || h.Y >= t.Height) throw new HxMapException("area.txt line " + h.Line + ": at= is off " + t.Name + "'s map");
+            if (h.Room >= 0 && h.Room >= t.Rooms.Count) throw new HxMapException("area.txt line " + h.Line + ": " + t.Name + " has " + t.Rooms.Count + " rooms");
+        }
+        foreach (HxZoneOut z in zones) {
+            if (z.Exits.Count == 0) continue;
+            z.ExitMap = new byte[z.Width * z.Height];
+            for (int i = 0; i < z.Exits.Count; i++) {
+                int[] r = z.Exits[i];
+                string where = z.Name + "\\zone.txt line " + z.ExitLines[i];
+                if (!number.ContainsKey(z.ExitHooks[i])) throw new HxMapException(where + ": no hook " + z.ExitHooks[i] + " in area.txt");
+                if (r[0] + r[2] > z.Width || r[1] + r[3] > z.Height) throw new HxMapException(where + ": that exit runs off the map");
+                for (int y = r[1]; y < r[1] + r[3]; y++)
+                    for (int x = r[0]; x < r[0] + r[2]; x++)
+                        z.ExitMap[y * z.Width + x] = (byte) number[z.ExitHooks[i]];
+            }
+        }
     }
 }

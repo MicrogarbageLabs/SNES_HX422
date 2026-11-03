@@ -1,15 +1,17 @@
 # Areas, zones and rooms
 
 **Draft, for review.** The PSRAM window, rooms' camera bounds, the area cache and `.hxa` with shared
-asset packs and tight packing are built and run on the cart (core rev 0.51). Exit hooks aren't built
-yet. Items marked **Open** still need a decision.
+asset packs and tight packing are built and run on the cart (core rev 0.51), and so are exit hooks.
+Metatiles and global sprites are planned, not built:
+[metatiles.md](metatiles.md) and [Global sprites](#global-sprites). Items marked **Open** still need a
+decision.
 
 ## The three levels
 
 | Level | What it is | What it owns | Cost to move within it |
 |---|---|---|---|
-| **Area** | One place in the game's world, up to 2 MB, loaded from one file. The world map, a city, a dungeon. | One or more asset packs, one or more zones, and what they all share: characters, sprites, collision tables, routes. | Leaving an area loads it from the card, or switches windows if it's cached. |
-| **Zone** | One tilemap, drawn with one asset pack. A town's streets, its interiors. | Its tilemap and collision map, and which asset pack it uses. One or more rooms. | Moving to a zone on the same pack uploads no tiles. On another pack it uploads that pack's tiles in forced blank, about 2 frames, with no card access. |
+| **Area** | One place in the game's world, up to 2 MB, loaded from one file. The world map, a city, a dungeon. | One or more asset packs, one or more zones, and what they all share: collision tables, routes, exit hooks, its own actions and dialogue. Sprites are global. | Leaving an area loads it from the card, or switches windows if it's cached. |
+| **Zone** | One tilemap, drawn with one asset pack. A town's streets, its interiors. | Its tilemap and collision map, which become one metatile map in the plan, and which asset pack it uses. One or more rooms. | Moving to a zone on the same pack uploads no tiles. On another pack it uploads that pack's tiles in forced blank, about 2 frames, with no card access. |
 | **Room** | A rectangle of a zone's tilemap that the camera stays inside. | Its bounds, exits, and who's in it. | Moving between rooms is a camera change, with nothing to load. |
 
 ```
@@ -80,12 +82,16 @@ A hook's target decides the work, and most need no load:
 | Another area, cached or pinned | A window switch, 0.76 ms measured | The same as a zone change, 11 ms measured |
 | Another area, not cached | Evict one, load it from the card | The only case that loads |
 
-**Open:** whether the game can intercept a hook. The proposal is that `hx_room_exit()` tells the game
-which hook fired and the game calls `hx_hook_go()`, so a locked door or a cutscene can stop it or run
-first, at no cost to an exit that doesn't care.
+**Decided: the game intercepts.** `hx_room_exit()` tells the game which hook fired and the game calls
+`hx_hook_go()`, so a locked door or a cutscene can stop it or run first, at no cost to an exit that
+doesn't care. Built and run on the cart in `snes/win6`.
 
-**Open:** how an exit is marked. An attribute on the tile is the cheapest to test, because `hx_map_attr`
-is already there, and a rectangle in `area.txt` is the most flexible.
+**Decided: how an exit is marked.** Not a tile attribute: tiles dedupe, so identical doors are one
+tile and a tile can't say which door it is. `snes/win6` builds a byte per cell, the exit map, from
+`exit` rectangles in `zone.txt`, with the hooks in `area.txt`: [map-format.md](map-format.md#an-area).
+A lookup reads one byte, and only when the player reaches another cell. Transitions are a cut or a
+fade; a slide isn't built. The plan replaces it with the metatile's action ref, so an exit is
+one kind of action: [metatiles.md](metatiles.md#actions).
 
 `map.txt`'s `layout shared` line, formerly `layout zone`, is a VRAM layout and not this kind of zone.
 
@@ -97,7 +103,7 @@ of memory rather than two banks to choose between. The SNES map reaches only the
 | SNES banks | PSRAM | Speed | Used for |
 |---|---|---|---|
 | `$C0-$FF` | `$000000-$3FFFFF` | FastROM | ROM, C globals, fast stack |
-| `$40-$7D` | `$400000-$7DFFFF` | 2.68 MHz | Bulk stack, the FMV header |
+| `$40-$7D` | `$400000-$7DFFFF` | 2.68 MHz | The FMV header, then the global sprites (planned), then the bulk stack |
 | `$E0-$FF`, through the window | `$800000-$FFFFFF` | FastROM | Areas |
 
 Loads don't go through the SNES map, and the load command already carries a 24-bit PSRAM address.
@@ -176,6 +182,32 @@ still collided after every switch.
 The calls are in [api.md](api.md). `MAP_BANK` and friends stay until the `.hxa` tool places things,
 and the templates' `$EE` and `$F0` still work, because a game that never switches sees window 1.
 
+### Global sprites
+
+**Plan, agreed 2026-11-03.** Every sprite in the game is global: NPCs, enemies on the map, the party,
+vehicles. They load once at game start into the bottom of the bulk area, `$41:0000` up, and stay
+there, so a sprite has the same PSRAM address in every area and no area carries any.
+
+- **Speed doesn't matter for them.** `$40-$7D` is SlowROM to the 65816, but DMA moves 2.68 MB/s from
+  any bank, so streaming a frame to VRAM costs the same as from FastROM. Only the CPU's reads of frame
+  records are slower, and those are small: hot ones can be copied to FastROM.
+- **It's enough for the whole game, uncompressed.** The bulk area is 3.81 MB, `HX_PSRAM_BULK_BASE` to
+  `HX_PSRAM_BULK_END`:
+
+| Character | Frames | Size | Types in 3 MB |
+|---|---|---|---|
+| NPC, 16×24 | 24 | 4.6 KB | about 650 |
+| NPC, 16×32 | 24 | 6 KB | about 500 |
+| NPC, 32×32 | 24 | 12 KB | about 250 |
+| Playable, 32×32, with cutscene poses | about 120 | 60 KB | 7 is 420 KB |
+
+- **Loading takes about 0.4 s** for 3 MB at the measured 7.4 MB/s, once at boot.
+- **The bulk stack starts above it,** so `HX_PSRAM_BULK_BASE` moves up by the set's size. Anything
+  else kept in the bulk area, such as an SFX bank, shares what's left.
+
+**Open:** the file: one set built from `gfx\chars` and `gfx\actors`, its directory, and how a game
+names a sprite in it.
+
 ## The area file
 
 Today's `.hxm` puts every section on a 64 KB bank. That's wasteful:
@@ -196,7 +228,7 @@ files take about 1.7 MB.
 - **Offsets from the start.** Every window has the same address, so a zone's header holds offsets from
   the area's bank, and zones on a pack hold the same ones.
 - **A directory** at the start lists the zones and their music, then the files. Rooms are in each
-  zone's header. Exits and hooks will join them.
+  zone's header. Exit hooks follow the files, and each zone's record has its exit map's offset.
 
 Today a `file` line carries characters, sprites and anything else. The sections below are the plan for
 those, and only the tilemaps, collision maps and packs are placed this way so far:
@@ -204,15 +236,17 @@ those, and only the tilemaps, collision maps and packs are placed this way so fa
 | Section | One per | Notes |
 |---|---|---|
 | Directory | area | Packs, zones and their music, rooms, exits, exit hooks, section offsets. |
-| Character frames | area | Streamed 16×24 frames, 192 bytes each. |
-| Resident sprites | area | Sprite tiles with their `.frm` frame and mask records. |
-| Sprite palettes | area | |
+| Character frames | game | Not in this file: [Global sprites](#global-sprites). Streamed 16×24 frames, 192 bytes each. |
+| Resident sprites | game | The same: sprite tiles with their `.frm` frame and mask records. |
+| Sprite palettes | game | The same. |
 | Deflection tables | area | Shared: a shape used in two zones is stored once. |
 | Body distance tables | game | Not in this file. One `bodies.tab`, loaded once at game start below the window, so every area sees it: 128 KB on a bank boundary, the tables and the regions' working table. A second set could follow it if a game ever needs one. |
 | Routes | area | NPC paths. |
 | Asset packs | area | One or more: resident tiles, streaming tiles, BG palettes and their timelines. Over 64 KB is fine. |
-| Tilemaps | zone | Each layer by rows and by columns. |
-| Collision map | zone | |
+| Tilemaps | zone | Each layer by rows and by columns. The plan replaces them with one metatile map. |
+| Collision map | zone | The plan moves it into the metatile tables, as a ref to a deflection page. |
+| Metatile tables | pack | Planned: [metatiles.md](metatiles.md). |
+| Actions | area | Planned: the area's own; the global ones load once, like `bodies.tab`. |
 
 **Sound stays out of the file.** Sound effects are WAV files loaded for the mixer, a separate part of
 the engine. A zone only names its music: four long WAV tracks, played from the card:
@@ -227,8 +261,8 @@ the engine. A zone only names its music: four long WAV tracks, played from the c
 Most zones name the same generic theme, and some have their own for atmosphere. They're references, so
 a theme used by every zone is one file on the card.
 
-**Open:** whether by-rows and by-columns both stay. Storing each layer twice lets scrolling DMA straight
-from the file. Rooms packed into a tilemap make the columns less of a saving.
+**Decided: neither stays.** With metatiles, the seam builder expands strips from the metatile map,
+all three layers at once, so no layer is stored for DMA: [metatiles.md](metatiles.md#drawing-the-seam-builder).
 
 ## Build
 
@@ -256,8 +290,8 @@ hx_area_load("city.hxa");           /* built. Cached: a window switch. Otherwise
 hx_area_pin("world.hxa");           /* built: never evicted */
 hx_zone_enter(ZONE_INTERIORS);      /* built: forced blank, VRAM, palettes, tilemap */
 hx_room_enter(ROOM_INN);            /* camera bounds, and what's in the room */
-hook = hx_room_exit(x, y);          /* an exit's hook at the player's feet, or 0 */
-hx_hook_go(hook);                   /* does whatever that target needs */
+hook = HX_ROOM_EXIT(x, y);          /* built: an exit's hook on reaching it, or 0 */
+hx_hook_go(hook);                   /* built: does whatever that target needs */
 hx_map_bounds(left, top, right, bottom);    /* built: a room is this underneath */
 ```
 

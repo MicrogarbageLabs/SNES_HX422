@@ -19,7 +19,8 @@ and [docs/bringup.md](docs/bringup.md) is the history of what was proven on the 
 
 - **Core:** 14,429 of 15,408 LE (94%), timing met at 96 MHz. This is the core the kit ships.
 - **PSRAM window:** `HX_WIN` shows any of five 2 MB windows at `$E0-$FF`, reaching the upper 8 MB.
-  Entering a cached map takes 11 ms and no card access. Plan: [docs/areas.md](docs/areas.md).
+  Entering a cached map takes 11 ms and no card access. Plan: [docs/areas.md](docs/areas.md), and
+  metatiles, the next map format: [docs/metatiles.md](docs/metatiles.md).
 - **Mode 7 unit:** in the source but not in the released core. `tools/build-fpga.ps1 -M7` builds it
   in, at 97% and +0.135 ns, but that core lost T3's text on the cart (2026-10-31), so it stays out.
 - **FMV:** one `.hxv` file in either of two modes, through the stream port: 240×200 4bpp, leaving

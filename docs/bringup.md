@@ -1488,3 +1488,31 @@ said OK. `hx_map_setup` called a layer absent if the third byte of its offset wa
 safe while tilemaps started on banks past the first. A tilemap in the file's first 64 KB wasn't drawn
 at all, so the screen showed what VRAM held. It now tests the whole offset. After that fix all three
 zones played correctly, and `maps`, `zone`, `crowd`, `win2`, `win3` and `win4` still worked.
+
+## Running WIN6, exits and hooks (lean core rev 0.51+)
+
+Run `python snes\win6\mk_gfx.py`, build from `devkit` with `.\build.ps1 ..\snes\win6`, and copy `out\sd`
+to the card. `city.hxa` has `streets`, `north` with two rooms, and `harbor`, and eleven hooks, one to
+`far.hxa`, a second area, and one to a file that isn't there.
+
+| Line | What it does |
+|---|---|
+| HOOK TABLE | The hooks as `area.txt` wrote them: targets, arrivals, facings, fades. |
+| EXIT LOOKUP | Walking onto, along and off exits, and that arriving on one doesn't fire it. |
+| SHARED HOOK | Two exits firing one hook. |
+| EVERY TARGET | A room, a zone, another pack, a kept area and an area off the card. |
+| MISSING AREA | A hook to a missing area fails and leaves everything where it was. |
+| ROOM US, ZONE US, PACK US, AREA KEPT US, AREA CARD US | Each kind of move, with the redraw. |
+
+Start plays `streets`. Its colours are as drawn, `north` swaps red and blue, `harbor` red and green,
+and `far` blue and green. From the start: right fades to `north`, left cuts to `harbor`, down fades to
+`far`, and up fires a hook the test refuses unless Y is held, then goes to `north`'s second room. In
+`north`, right goes to room 1, right again back to room 0, and left back to `streets`. Both sides of
+`harbor` and `far` go back to `streets`. B runs through walls.
+
+On the cart, 2026-11-03: ALL OK, ROOM US `000021FF` (8,703 us), ZONE US `000048C0` (18,624 us), PACK US `00008D04`
+(36,100 us), AREA KEPT US `00009241` (37,441 us), AREA CARD US `0001355F` (79,199 us, `far.hxa` is 240 KB). Each is
+the hook and redrawing the map, in forced blank, with no fade. Another pack costs about 17.5 ms more
+than a zone on the same one, which is its tiles going to VRAM: about 40 KB at DMA's 2.68 MB/s is 15 ms.
+A kept area is the same as another pack plus the window switch, and `far` has its own pack. Every exit went where it should, with no re-firing on arrival, and
+`win4`, `win5`, `maps` and `zone` still worked.
