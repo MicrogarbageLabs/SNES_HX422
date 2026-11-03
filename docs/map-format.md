@@ -220,8 +220,8 @@ pixels, at the centre of the cell: x (2) and y (2), the facing: 0 down, 1 up, 2 
 1 for a fade (1).
 
 **An exit map** is a byte a cell, `width` to a row, holding the hook its cell fires, or 0. A zone with no
-exits has none. One of 64 KB or less doesn't cross a bank, and a bigger one starts on one. It will be
-replaced by the metatiles' actions: [metatiles.md](metatiles.md).
+exits has none. One of 64 KB or less doesn't cross a bank, and a bigger one starts on one. A planned
+metatile format will replace it with each metatile's action.
 
 Each zone has a header as in [The file](#the-file), with these differences:
 
