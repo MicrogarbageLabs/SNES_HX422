@@ -1,0 +1,23 @@
+# The zone template's dialogue (docs/dialogue.md). hx-text lays each entry out
+# for its box, in the font named first, and main.c says them by number:
+# DIALOGUE_KEEPER, and so on, from dialogue_text.h.
+font main
+
+== keeper face=keeper side=left
+Welcome to the Rusty Anchor! The water's only deep in the middle, so wade
+along the edge if you're going round to the lamp.
+
+Rooms are ten gold a night. Breakfast is whatever the cat didn't get to
+first, which some mornings is nothing at all.
+--
+A new page clears the box. Hold A to read faster, and the text scrolls two
+pixels a frame instead of one.
+
+== keeper_right face=keeper side=right
+The same face can sit on the right, and the text moves over to make room
+for it. Nothing in the game measured a word: hx-text did, when it built this.
+
+== sign align=center wrap=off
+THE RUSTY ANCHOR
+Rooms, meals, and somewhere dry.
+No wading in the lobby.

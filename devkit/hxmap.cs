@@ -1,5 +1,6 @@
 /*
- * hxmap.cs -- the map tool's work: an area's PNGs into one .hxm file.
+ * hxmap.cs -- the map tool's work: an area's PNGs into one .hxm file, and
+ * the dialogue box's fonts, faces and scripts.
  * hx-map.ps1 compiles this with what comes with Windows. docs\map-format.md
  * has the file format and the art rules.
  *
@@ -405,7 +406,7 @@ public class HxPalGroup {
 public class HxZoneOut {
     public string Dir, Name = "";
     public string[] Music = new string[4];
-    public int Width, Height, RowStride, ColStride;
+    public int Width, Height;
     public bool Has1, Has2;
     public int[] C1, C2, C3;
     public byte[] Collide;
@@ -415,9 +416,9 @@ public class HxZoneOut {
     public List<string> ExitHooks = new List<string>();
     public List<int> ExitLines = new List<int>();
     public byte[] ExitMap;                     // a byte a cell: its hook, 0 for none
-    public long OffExits;
-    public long Hdr, OffCollide, OffRooms, End, RowBytes, ColBytes;
-    public long[] Offs = new long[6];          // rows 1, 2; columns 1, 2; rows 3, columns 3
+    public int[] Meta;                         // each cell's metatile
+    public long Hdr, OffMap, OffRooms, End;
+    public long MapBytes { get { return Width * (long) Height * 2; } }
 }
 
 // Where a hook goes. The game gets it as a number: the first hook line is 1
@@ -497,8 +498,11 @@ public class HxMap {
     List<byte[]> pagesH = new List<byte[]>(), pagesV = new List<byte[]>();
     Dictionary<string, int> pageAt = new Dictionary<string, int>();
     public List<HxZoneOut> Zones = new List<HxZoneOut>();
-    int blockLen, holdsRounded, animSteps, chrLen, offPal, offAttr, offChr;
-    long offBlock, offAnims, offH, offV, palAt, animBytes, palBytes, frameBytes;
+    public const int MaxMeta = 8192;       // a bank of 8-byte records
+    List<int[]> metas = new List<int[]>(); // BG1, BG2, BG3 entries, collision type, attribute, action
+    Dictionary<string, int> metaAt = new Dictionary<string, int>();
+    int blockLen, holdsRounded, animSteps, chrLen, offPal, offChr;
+    long offBlock, offAnims, offH, offV, offMetaA, offMetaB, palAt, animBytes, palBytes, frameBytes;
     byte[] firstBlock;
     List<HxAnimBake> bakes;
     int[] bankCount;
@@ -716,7 +720,8 @@ public class HxMap {
             if (z.C2 != null) foreach (int v in z.C2) if (v != 0 && TileOf(v) < tiles.Count) in2[TileOf(v)] = true;
         }
         Queue<int> own2 = new Queue<int>(), own1 = new Queue<int>(), shared = new Queue<int>();
-        for (int g = 1; g < 64; g++) if ((g >> 3) < 1 || (g >> 3) > bg3Rows) own2.Enqueue(g);
+        // rows 6 and 7 of BG2's own are the dialogue box's text (docs/dialogue.md)
+        for (int g = 1; g < 48; g++) if ((g >> 3) < 1 || (g >> 3) > bg3Rows) own2.Enqueue(g);
         for (int g = 65; g < 232; g++) shared.Enqueue(g);
         for (int g = 256; g < 320; g++) own1.Enqueue(g);
         int nOwn1 = 0, nOwn2 = 0, nShared = 0;
@@ -727,7 +732,7 @@ public class HxMap {
             gOf[t] = q.Dequeue();
             if (q == own1) nOwn1++; else if (q == own2) nOwn2++; else nShared++;
         }
-        Log.Add(nShared + " of 167 shared tiles, " + nOwn1 + " of 64 BG1, " + nOwn2 + " of " + (63 - bg3Rows * 8) + " BG2");
+        Log.Add(nShared + " of 167 shared tiles, " + nOwn1 + " of 64 BG1, " + nOwn2 + " of " + (47 - bg3Rows * 8) + " BG2");
     }
 
     // what the PPU reads: this layer's number for the tile. BG1's window is 64 on
@@ -767,7 +772,7 @@ public class HxMap {
                     pl = t.Pal;
                     HxUse u;
                     if (!known3.TryGetValue(t.Key, out u)) {
-                        if (tiles3.Count == 56 * 2) throw new HxMapException(m.Name + ": too many different tiles for BG2 to give up");
+                        if (tiles3.Count == 80) throw new HxMapException(m.Name + ": more than 78 different tiles: BG2 gives up 5 rows of its own at most, beside the dialogue box's 2");
                         // tile 15 is the dialogue box's border
                         if (tiles3.Count == 15) { HxTile hole = new HxTile(); hole.Pal = -1; tiles3.Add(hole); }
                         u = new HxUse(tiles3.Count, false, false);
@@ -1181,17 +1186,42 @@ public class HxMap {
         palBytes = 0;
         foreach (HxPalGroup g in palList) palBytes += g.States.Count * (long) g.Bytes + g.Frame.Count * 6L;
         if (palBytes > 0x10000) throw new HxMapException("the palette animation needs more than a bank: shorten it");
-        // Each layer twice, by rows and by columns, so a strip is one DMA straight
-        // from here with nothing copied. Strides are powers of two, so no row or
-        // column crosses a bank.
-        foreach (HxZoneOut z in zones) {
-            z.RowStride = 64;
-            z.ColStride = 64;
-            while (z.RowStride < z.Width * 2) z.RowStride *= 2;
-            while (z.ColStride < z.Height * 2) z.ColStride *= 2;
-            z.RowBytes = z.Height * (long) z.RowStride;
-            z.ColBytes = z.Width * (long) z.ColStride;
+    }
+
+    // BG3's entry for an empty cell: its tile 0, which isn't character 0
+    int Bg3Empty { get { return tiles3.Count > 0 ? Bg3Char | (1 << 13) : 0; } }
+
+    // Every cell of every zone on the pack becomes a metatile: what each layer
+    // draws, its collision type, its tiles' attributes and its action, and each
+    // different set once. Metatile 0 is the empty cell. After the exits are
+    // known, since a cell's action makes it a metatile of its own.
+    public void BuildMetas() {
+        metas.Clear();
+        metaAt.Clear();
+        Meta(new int[] { 0, 0, Bg3Empty, 0, 0, 0 });
+        foreach (HxZoneOut z in Zones) {
+            int n = z.Width * z.Height;
+            z.Meta = new int[n];
+            for (int i = 0; i < n; i++) {
+                int x = i % z.Width, y = i / z.Width;
+                int c1 = z.C1 != null ? z.C1[i] : 0, c2 = z.C2 != null ? z.C2[i] : 0;
+                int a = (c1 != 0 ? attr[TileOf(c1)] : 0) | (c2 != 0 ? attr[TileOf(c2)] : 0);
+                z.Meta[i] = Meta(new int[] {
+                    Hw(c1, true), Hw(c2, false), z.C3 != null ? z.C3[i] : Bg3Empty,
+                    z.Collide[y * 1024 + x * 2] | (z.Collide[y * 1024 + x * 2 + 1] << 8),
+                    a, z.ExitMap != null ? z.ExitMap[i] : 0 });
+            }
         }
+    }
+
+    int Meta(int[] m) {
+        string k = string.Join(",", m);
+        int at;
+        if (metaAt.TryGetValue(k, out at)) return at;
+        if (metas.Count == MaxMeta) throw new HxMapException("more than " + MaxMeta + " metatiles in a pack: different cells, counting collision and actions");
+        metaAt[k] = metas.Count;
+        metas.Add(m);
+        return metas.Count - 1;
     }
 
     // a pack's zones in a .hxa each list their rooms in zone.txt
@@ -1228,9 +1258,6 @@ public class HxMap {
         }
     }
 
-    bool LayerUsed(HxZoneOut z, int i) { return i < 4 ? ((i & 1) == 0 ? z.Has1 : z.Has2) : z.C3 != null; }
-    long LayerBytes(HxZoneOut z, int i) { return i == 0 || i == 1 || i == 4 ? z.RowBytes : z.ColBytes; }
-
     void PlaceFrames(HxPlace p) {
         frameBytes = 0;
         foreach (HxAnimBake b in bakes) {
@@ -1257,7 +1284,6 @@ public class HxMap {
         HxZoneOut z = Zones[0];
         z.Hdr = p.Take(134);
         offPal = (int) p.Take(256);
-        offAttr = (int) p.Take(1280);
         offChr = (int) p.Take(chrLen);
         offBlock = p.Take(animSlots.Count > 0 ? blockLen : 0);
         offAnims = 0;
@@ -1265,10 +1291,11 @@ public class HxMap {
             offAnims = p.Bank(animBytes);
             PlaceFrames(p);
         }
-        for (int i = 0; i < 6; i++) if (LayerUsed(z, i)) z.Offs[i] = p.Bank(LayerBytes(z, i));
+        z.OffMap = p.Bank(z.MapBytes);
         palAt = 0;
         if (palList.Count > 0) PlacePal(p.Bank(palBytes));
-        z.OffCollide = p.Bank(z.Collide.Length);
+        offMetaA = p.Bank(metas.Count * 8L);
+        offMetaB = p.NoCross(metas.Count * 4L);
         offH = p.Bank(pagesH.Count * 256L);
         offV = p.Bank(pagesV.Count * 256L);
         z.OffRooms = p.NoCross(z.Rooms.Count * 8L);
@@ -1281,21 +1308,19 @@ public class HxMap {
     public void PlaceFirst(HxPlace p) {
         foreach (HxZoneOut z in Zones) z.Hdr = p.NoCross(134);
         offPal = (int) p.NoCross(256);
-        offAttr = (int) p.NoCross(1280);
-        if (offAttr >= 0x10000 || offPal >= 0x10000) throw new HxMapException("too many packs and zones for the file's first bank");
+        if (offPal >= 0x10000) throw new HxMapException("too many packs and zones for the file's first bank");
     }
 
     public void PlaceBig(HxPlace p) {
         offH = p.Bank(pagesH.Count * 256L);
         offV = p.Bank(pagesV.Count * 256L);
-        foreach (HxZoneOut z in Zones) {
-            z.OffCollide = p.Bank(z.Collide.Length);
-            for (int i = 0; i < 6; i++)
-                if (LayerUsed(z, i) && LayerBytes(z, i) > 0x10000) z.Offs[i] = p.Bank(LayerBytes(z, i));
-        }
+        offMetaA = p.Bank(metas.Count * 8L);
+        foreach (HxZoneOut z in Zones)
+            if (z.MapBytes > 0x10000) z.OffMap = p.Bank(z.MapBytes);
     }
 
     public void PlaceSmall(HxPlace p) {
+        offMetaB = p.NoCross(metas.Count * 4L);
         offChr = (int) p.NoCross(chrLen);
         offBlock = p.NoCross(animSlots.Count > 0 ? blockLen : 0);
         offAnims = 0;
@@ -1306,8 +1331,7 @@ public class HxMap {
         palAt = 0;
         if (palList.Count > 0) PlacePal(p.NoCross(palBytes));
         foreach (HxZoneOut z in Zones) {
-            for (int i = 0; i < 6; i++)
-                if (LayerUsed(z, i) && LayerBytes(z, i) <= 0x10000) z.Offs[i] = p.NoCross(LayerBytes(z, i));
+            if (z.MapBytes <= 0x10000) z.OffMap = p.NoCross(z.MapBytes);
             z.OffRooms = p.NoCross(z.Rooms.Count * 8L);
             z.End = z.OffRooms + z.Rooms.Count * 8L;
         }
@@ -1320,8 +1344,12 @@ public class HxMap {
             Color c = pal[i].Value;
             Put16(o, offPal + i * 2, (c.R >> 3) | ((c.G >> 3) << 5) | ((c.B >> 3) << 10));
         }
-        for (int t = 0; t < tiles.Count; t++) o[offAttr + gOf[t] * 4] = (byte) attr[t];
-        for (int t = 0; t < 24; t++) o[offAttr + (232 + t) * 4] = (byte) attr[AnimId + t];
+        for (int m = 0; m < metas.Count; m++) {
+            int[] r = metas[m];
+            for (int i = 0; i < 4; i++) Put16(o, (int) (offMetaA + m * 8L) + i * 2, r[i]);
+            Put16(o, (int) (offMetaB + m * 4L), r[4]);
+            Put16(o, (int) (offMetaB + m * 4L) + 2, r[5]);
+        }
         foreach (HxPalGroup g in palList) {
             for (int f = 0; f < g.States.Count; f++)
                 for (int i = 0; i < g.Bytes / 2; i++)
@@ -1373,27 +1401,24 @@ public class HxMap {
     }
 
     void WriteZone(byte[] o, HxZoneOut z) {
-        int h = (int) z.Hdr, width = z.Width, height = z.Height, rowStride = z.RowStride, colStride = z.ColStride;
-        bool has1 = z.Has1, has2 = z.Has2;
-        long[] offs = z.Offs;
-        int[] c1 = z.C1, c2 = z.C2, c3 = z.C3;
-        Encoding.ASCII.GetBytes("HXM1", 0, 4, o, h);
+        int h = (int) z.Hdr, width = z.Width, height = z.Height;
+        Encoding.ASCII.GetBytes("HXM2", 0, 4, o, h);
         Put16(o, h + 4, width);
         Put16(o, h + 6, height);
-        Put16(o, h + 8, (has1 ? 1 : 0) | (has2 ? 2 : 0));
+        Put16(o, h + 8, (z.Has1 ? 1 : 0) | (z.Has2 ? 2 : 0) | (z.C3 != null ? 4 : 0));
         Put16(o, h + 10, tiles.Count);
         Put16(o, h + 12, bakes.Count);
         Put16(o, h + 14, animSteps);
         for (int t = 0; t < 4; t++) Put16(o, h + 124 + t * 2, bankCount[t]);
         Put32(o, h + 16, offPal);
-        Put32(o, h + 20, offAttr);
+        Put32(o, h + 20, offMetaA);
         Put32(o, h + 24, offChr);
         Put32(o, h + 28, chrLen);
         Put32(o, h + 32, offBlock);
         Put16(o, h + 36, blockLen);
         Put16(o, h + 38, animSlots.Count);
-        Put32(o, h + 40, offs[0]);
-        Put32(o, h + 44, offs[1]);
+        Put32(o, h + 40, z.OffMap);
+        Put32(o, h + 44, offMetaB);
         Put32(o, h + 48, z.End);
         Put16(o, h + 132, z.Rooms.Count);
         for (int i = 0; i < z.Rooms.Count; i++) {
@@ -1404,15 +1429,10 @@ public class HxMap {
             Put16(o, (int) z.OffRooms + i * 8 + 6, (r[1] + r[3]) * 16);
         }
         Put32(o, h + 52, offAnims);
-        Put32(o, h + 56, offs[2]);
-        Put32(o, h + 60, offs[3]);
-        Put16(o, h + 64, rowStride);
-        Put16(o, h + 66, colStride);
+        Put16(o, h + 56, metas.Count);
+        Put16(o, h + 64, width * 2);
         Put32(o, h + 68, offH);
         Put32(o, h + 72, offV);
-        Put32(o, h + 76, z.OffCollide);
-        Put32(o, h + 80, offs[4]);
-        Put32(o, h + 84, offs[5]);
         Put16(o, h + 88, zone ? 1 : 0);
         Put16(o, h + 90, zone ? 0x4A00 : 0x5A00);
         Put16(o, h + 92, palList.Count);
@@ -1423,18 +1443,8 @@ public class HxMap {
             Put16(o, h + 102 + i * 10, palList[i].Bytes);
         }
 
-        Array.Copy(z.Collide, 0, o, z.OffCollide, z.Collide.Length);
-        for (int layer = 0; layer < 3; layer++) {
-            int[] cells = layer == 0 ? c1 : layer == 1 ? c2 : c3;
-            if (cells == null) continue;
-            long rowsAt = layer == 2 ? offs[4] : offs[layer], colsAt = layer == 2 ? offs[5] : offs[2 + layer];
-            for (int y = 0; y < height; y++)
-                for (int x = 0; x < width; x++) {
-                    int v = layer == 2 ? cells[y * width + x] : Hw(cells[y * width + x], layer == 0);
-                    Put16(o, (int) (rowsAt + y * (long) rowStride) + x * 2, v);
-                    Put16(o, (int) (colsAt + x * (long) colStride) + y * 2, v);
-                }
-        }
+        // a cell is its metatile's record: the number * 8
+        for (int i = 0; i < z.Meta.Length; i++) Put16(o, (int) z.OffMap + i * 2, z.Meta[i] * 8);
     }
 
     public void Summary(long size) {
@@ -1448,6 +1458,7 @@ public class HxMap {
         foreach (HxPalGroup g in palList)
             Log.Add("palette: colours from " + g.First + ", " + g.States.Count + " states, " + g.Frame.Count + " changes");
         Log.Add((pagesH.Count - 1) + " kinds of cell to collide with");
+        Log.Add(metas.Count + " of " + MaxMeta + " metatiles");
         foreach (HxZoneOut y in Zones) {
             for (int i = 0; i < y.Rooms.Count; i++) {
                 int gapX = y.Rooms[i][2] < 16 ? (16 - y.Rooms[i][2] + 1) / 2 : 0, gapY = y.Rooms[i][3] < 14 ? (14 - y.Rooms[i][3] + 1) / 2 : 0;
@@ -1463,6 +1474,7 @@ public class HxMap {
         HxZoneOut z = new HxZoneOut();
         z.Dir = folder;
         Prepare(folder, new List<HxZoneOut> { z }, true);
+        BuildMetas();
         HxPlace p = new HxPlace(false);
         PlaceHxm(p);
         long size = p.Top;
@@ -1542,6 +1554,7 @@ public class HxArea {
         }
 
         BakeExits(zones, hooks);
+        foreach (HxMap m in packs) m.BuildMetas();
 
         // the directory and its names
         long dirBytes = 16 + zones.Count * 16L + fileNames.Count * 8L + hooks.Count * 12L;
@@ -1574,8 +1587,6 @@ public class HxArea {
         }
         foreach (HxMap m in packs) m.PlaceBig(p);
         foreach (HxMap m in packs) m.PlaceSmall(p);
-        foreach (HxZoneOut z in zones)
-            if (z.ExitMap != null) z.OffExits = p.Fit(z.ExitMap.Length);
         for (int i = 0; i < fileNames.Count; i++)
             if (files[i].Length <= 0x10000) fileAt[i] = p.NoCross(files[i].Length);
         long size = p.Top;
@@ -1593,10 +1604,6 @@ public class HxArea {
             Put16(o, at, (int) z.Hdr);
             for (int i = 0; i < 4; i++)
                 if (!string.IsNullOrEmpty(z.Music[i])) Put16(o, at + 2 + i * 2, (int) strAt[z.Music[i]]);
-            if (z.ExitMap != null) {
-                Put32(o, at + 10, z.OffExits);
-                Array.Copy(z.ExitMap, 0, o, z.OffExits, z.ExitMap.Length);
-            }
             at += 16;
         }
         for (int i = 0; i < fileNames.Count; i++) {
@@ -1687,5 +1694,319 @@ public class HxArea {
                         z.ExitMap[y * z.Width + x] = (byte) number[z.ExitHooks[i]];
             }
         }
+    }
+}
+
+// ---- the dialogue box's art and text (docs/dialogue.md) ----
+
+// A font: a sheet of 16x16 cells, a glyph in each, ink drawn in any colour but
+// 0 inside the top 11 rows and left 15 columns (the shadow takes one more each
+// way). A .txt beside it says which character each cell is. Out comes a .hxf:
+// 64 bytes a glyph, glyph g at g * 64, so 1,024 to a bank. Glyph 0 is the
+// header and glyph 1 the space. A glyph's record: its advance (0), 1 if it
+// draws nothing (1), then from 16 its 12 rows, each the text's 16 pixels then
+// the shadow's, a word each, the left pixel in bit 15.
+public class HxFont {
+    public const int Rows = 12;
+    public int Count;
+    public List<int> Adv = new List<int>();
+    public Dictionary<char, int> Of = new Dictionary<char, int>();
+    public byte[] Data;
+    public string Name;
+
+    public static HxFont Load(string png) {
+        HxFont f = new HxFont();
+        f.Name = Path.GetFileName(png);
+        string txt = Path.ChangeExtension(png, ".txt");
+        if (!File.Exists(txt)) throw new HxMapException(f.Name + ": no " + Path.GetFileName(txt) + " beside it to say which character each cell is");
+        StringBuilder chars = new StringBuilder();
+        int space = 4, gap = 1, n = 0;
+        foreach (string raw in File.ReadAllLines(txt, Encoding.UTF8)) {
+            n++;
+            if (raw.StartsWith("chars ")) { chars.Append(raw.Substring(6)); continue; }
+            string l = raw;
+            int h = l.IndexOf('#');
+            if (h >= 0) l = l.Substring(0, h);
+            l = l.Trim();
+            if (l.Length == 0) continue;
+            string[] w = l.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            if (w[0] == "space" && w.Length == 2) space = int.Parse(w[1]);
+            else if (w[0] == "gap" && w.Length == 2) gap = int.Parse(w[1]);
+            else throw new HxMapException(Path.GetFileName(txt) + " line " + n + ": chars, space or gap");
+        }
+        HxImage m = HxImage.Load(png);
+        if (m.W % 16 != 0 || m.H % 16 != 0) throw new HxMapException(f.Name + ": " + m.W + "x" + m.H + " isn't whole 16x16 cells");
+        int cols = m.W / 16;
+        string cs = chars.ToString();
+        if (cs.Length > cols * (m.H / 16)) throw new HxMapException(f.Name + ": " + cs.Length + " characters for " + cols * (m.H / 16) + " cells");
+        f.Count = cs.Length + 2;
+        if (f.Count > 32767) throw new HxMapException(f.Name + ": more than 32,765 glyphs");
+        f.Data = new byte[f.Count * 64];
+        Encoding.ASCII.GetBytes("HXF1").CopyTo(f.Data, 0);
+        f.Data[4] = (byte) f.Count; f.Data[5] = (byte) (f.Count >> 8);
+        f.Data[6] = Rows;
+        f.Adv.Add(0);
+        f.Adv.Add(space);
+        f.Data[64] = (byte) space;
+        f.Data[65] = 1;
+        f.Of[' '] = 1;
+        for (int i = 0; i < cs.Length; i++) {
+            char c = cs[i];
+            if (f.Of.ContainsKey(c)) throw new HxMapException(Path.GetFileName(txt) + ": '" + c + "' is there twice");
+            int cx = (i % cols) * 16, cy = (i / cols) * 16;
+            bool[,] ink = new bool[16, 16];
+            int x0 = 16, x1 = -1;
+            for (int y = 0; y < 16; y++)
+                for (int x = 0; x < 16; x++) {
+                    if (m.Px[(cy + y) * m.W + cx + x] == 0) continue;
+                    if (y >= Rows - 1 || x >= 15) throw new HxMapException(f.Name + ": '" + c + "' has ink past the top 11 rows or the left 15 columns of its cell");
+                    ink[x, y] = true;
+                    x0 = Math.Min(x0, x);
+                    x1 = Math.Max(x1, x);
+                }
+            if (x1 < 0) throw new HxMapException(f.Name + ": '" + c + "' has no ink");
+            int g = i + 2, at = g * 64;
+            f.Of[c] = g;
+            f.Adv.Add(x1 - x0 + 1 + gap);
+            f.Data[at] = (byte) (x1 - x0 + 1 + gap);
+            for (int y = 0; y < Rows; y++) {
+                int tx = 0, sh = 0;
+                for (int x = 0; x < 16; x++) {
+                    int sx = x + x0;
+                    bool on = sx < 16 && ink[sx, y];
+                    bool sd = !on && ((sx - 1 >= 0 && sx - 1 < 16 && ink[sx - 1, y]) ||
+                                      (y > 0 && sx < 16 && ink[sx, y - 1]) ||
+                                      (y > 0 && sx - 1 >= 0 && sx - 1 < 16 && ink[sx - 1, y - 1]));
+                    if (on) tx |= 0x8000 >> x;
+                    if (sd) sh |= 0x8000 >> x;
+                }
+                f.Data[at + 16 + y * 4] = (byte) tx;
+                f.Data[at + 17 + y * 4] = (byte) (tx >> 8);
+                f.Data[at + 18 + y * 4] = (byte) sh;
+                f.Data[at + 19 + y * 4] = (byte) (sh >> 8);
+            }
+        }
+        return f;
+    }
+
+    public static string Build(string png, string outHxf) {
+        HxFont f = Load(png);
+        File.WriteAllBytes(outHxf, f.Data);
+        return f.Name + ": " + (f.Count - 2) + " glyphs and the space, " + f.Data.Length + " bytes";
+    }
+}
+
+// A face: a 48x48 sheet of 16 colours, colour 0 see-through. Out comes its 36
+// tiles, 6 rows of 6 (a DMA a row), then its 16 colours: 1,184 bytes.
+public class HxFace {
+    public static string Build(string png, string outFace) {
+        HxImage m = HxImage.Load(png);
+        if (m.W != 48 || m.H != 48) throw new HxMapException(m.Name + ": a face is 48x48, and this is " + m.W + "x" + m.H);
+        byte[] o = new byte[1152 + 32];
+        for (int ty = 0; ty < 6; ty++)
+            for (int tx = 0; tx < 6; tx++) {
+                int c = (ty * 6 + tx) * 32;
+                for (int y = 0; y < 8; y++) {
+                    int p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+                    for (int x = 0; x < 8; x++) {
+                        int v = m.Px[(ty * 8 + y) * 48 + tx * 8 + x];
+                        if (v > 15) throw new HxMapException(m.Name + ": a face has 16 colours, and this uses colour " + v);
+                        p0 |= (v & 1) << (7 - x);
+                        p1 |= ((v >> 1) & 1) << (7 - x);
+                        p2 |= ((v >> 2) & 1) << (7 - x);
+                        p3 |= ((v >> 3) & 1) << (7 - x);
+                    }
+                    o[c + y * 2] = (byte) p0;
+                    o[c + y * 2 + 1] = (byte) p1;
+                    o[c + 16 + y * 2] = (byte) p2;
+                    o[c + 17 + y * 2] = (byte) p3;
+                }
+            }
+        for (int i = 0; i < 16 && i < m.Pal.Length; i++) {
+            Color cl = m.Pal[i];
+            int v = (cl.R >> 3) | ((cl.G >> 3) << 5) | ((cl.B >> 3) << 10);
+            o[1152 + i * 2] = (byte) v;
+            o[1153 + i * 2] = (byte) (v >> 8);
+        }
+        File.WriteAllBytes(outFace, o);
+        return m.Name + ": 1,184 bytes";
+    }
+}
+
+// A script: entries of text, laid out for the box with the font it names.
+//
+//   font main                              gfx\fonts\main.png, what it's measured in
+//   == keeper face=keeper side=left        an entry, its face and where it goes
+//   Words, wrapped to the box.             a paragraph: lines until a blank one
+//                                          a blank line: a pause, then the next scrolls in
+//   --                                     a pause, then a new page
+//   == sign align=center wrap=off          no face, each line its own and centred
+//
+// The .hxt: "HXT1", entries (2), faces (2), each entry's offset (4 each), each
+// face's name's offset (4 each), the names, then the entries, none across a
+// 64 KB boundary, so load it at one. An entry is its side (2) and face (2,
+// 0 for none), then words: a glyph, $8000 | x for a line at pixel x of the
+// canvas, $FFFE a pause, $FFFD a new page, $FFFF the end.
+public class HxScript {
+    class Entry { public string Name; public int Side, Face; public bool Center, Keep; public List<int> Ops = new List<int>(); }
+
+    public static string Build(string txt, string fontDir, string outHxt, string outH) {
+        string file = Path.GetFileName(txt);
+        string prefix = Ident(Path.GetFileNameWithoutExtension(txt));
+        HxFont font = null;
+        List<Entry> entries = new List<Entry>();
+        List<string> faces = new List<string>();
+        Entry e = null;
+        List<string> para = new List<string>();
+        int pending = 0;            // what comes before the next paragraph: 0, a pause, a page
+        int n = 0, paraLine = 0;
+        string[] lines = File.ReadAllLines(txt, Encoding.UTF8);
+        for (int li = 0; li <= lines.Length; li++) {
+            string raw = li < lines.Length ? lines[li].TrimEnd() : null;
+            n = li + 1;
+            bool blank = raw == null || raw.Trim().Length == 0;
+            bool head = raw != null && raw.StartsWith("==");
+            bool page = raw != null && raw.Trim() == "--";
+            if (raw != null && raw.StartsWith("#")) continue;
+            if (blank || head || page) {
+                if (para.Count > 0) {
+                    if (e == null) throw new HxMapException(file + " line " + paraLine + ": text before the first == entry");
+                    if (pending == 1) e.Ops.Add(0xFFFE);
+                    if (pending == 2) { e.Ops.Add(0xFFFE); e.Ops.Add(0xFFFD); }
+                    if (e.Keep) for (int k = 0; k < para.Count; k++) Layout(font, e, para[k], file, paraLine + k, true);
+                    else Layout(font, e, string.Join(" ", para.ToArray()), file, paraLine, false);
+                    para.Clear();
+                    pending = 1;
+                }
+                if (page && e != null) pending = 2;
+                if (head) {
+                    if (e != null) e.Ops.Add(0xFFFF);
+                    if (font == null) throw new HxMapException(file + " line " + n + ": a font line comes first");
+                    string[] w = raw.Substring(2).Trim().Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (w.Length == 0) throw new HxMapException(file + " line " + n + ": == and a name");
+                    e = new Entry();
+                    e.Name = w[0];
+                    string side = null;
+                    for (int k = 1; k < w.Length; k++) {
+                        string[] kv = w[k].Split('=');
+                        if (kv.Length != 2) throw new HxMapException(file + " line " + n + ": " + w[k] + "?");
+                        if (kv[0] == "face") {
+                            int fi = faces.IndexOf(kv[1]);
+                            if (fi < 0) { faces.Add(kv[1]); fi = faces.Count - 1; }
+                            e.Face = fi + 1;
+                        } else if (kv[0] == "side") side = kv[1];
+                        else if (kv[0] == "align" && (kv[1] == "center" || kv[1] == "left")) e.Center = kv[1] == "center";
+                        else if (kv[0] == "wrap" && (kv[1] == "on" || kv[1] == "off")) e.Keep = kv[1] == "off";
+                        else throw new HxMapException(file + " line " + n + ": face=, side=left|right|none, align=left|center or wrap=on|off");
+                    }
+                    if (side == null) side = e.Face > 0 ? "left" : "none";
+                    if (side == "left") e.Side = 1; else if (side == "right") e.Side = 2; else if (side == "none") e.Side = 0;
+                    else throw new HxMapException(file + " line " + n + ": side=left, right or none");
+                    if (e.Side == 0 && e.Face > 0) throw new HxMapException(file + " line " + n + ": a face needs side=left or right");
+                    foreach (Entry o in entries) if (o.Name == e.Name) throw new HxMapException(file + " line " + n + ": " + e.Name + " is there twice");
+                    entries.Add(e);
+                    pending = 0;
+                }
+                continue;
+            }
+            string t = raw.Trim();
+            if (t.StartsWith("font ") && e == null && para.Count == 0) {
+                font = HxFont.Load(Path.Combine(fontDir, t.Substring(5).Trim() + ".png"));
+                continue;
+            }
+            if (para.Count == 0) paraLine = n;
+            para.Add(t);
+        }
+        if (e != null) e.Ops.Add(0xFFFF);
+        if (entries.Count == 0) throw new HxMapException(file + ": no == entries");
+
+        // the file
+        List<byte> o2 = new List<byte>();
+        int headLen = 8 + 4 * entries.Count + 4 * faces.Count;
+        byte[] hdr = new byte[headLen];
+        List<byte> names = new List<byte>();
+        int[] nameAt = new int[faces.Count];
+        for (int i = 0; i < faces.Count; i++) {
+            nameAt[i] = headLen + names.Count;
+            names.AddRange(Encoding.ASCII.GetBytes(faces[i]));
+            names.Add(0);
+        }
+        int at = headLen + names.Count;
+        if ((at & 1) != 0) { names.Add(0); at++; }
+        List<byte> body = new List<byte>();
+        int[] entAt = new int[entries.Count];
+        foreach (Entry x in entries) {
+            int len = 4 + x.Ops.Count * 2;
+            if (len > 0x10000) throw new HxMapException(file + ": " + x.Name + " is more than 64 KB");
+            if ((at & 0xFFFF) + len > 0x10000) { int pad = 0x10000 - (at & 0xFFFF); for (int k = 0; k < pad; k++) body.Add(0); at += pad; }
+            entAt[entries.IndexOf(x)] = at;
+            body.Add((byte) x.Side); body.Add(0);
+            body.Add((byte) x.Face); body.Add((byte) (x.Face >> 8));
+            foreach (int v in x.Ops) { body.Add((byte) v); body.Add((byte) (v >> 8)); }
+            at += len;
+        }
+        Encoding.ASCII.GetBytes("HXT1").CopyTo(hdr, 0);
+        hdr[4] = (byte) entries.Count; hdr[5] = (byte) (entries.Count >> 8);
+        hdr[6] = (byte) faces.Count; hdr[7] = (byte) (faces.Count >> 8);
+        for (int i = 0; i < entries.Count; i++) Put32(hdr, 8 + i * 4, entAt[i]);
+        for (int i = 0; i < faces.Count; i++) Put32(hdr, 8 + entries.Count * 4 + i * 4, nameAt[i]);
+        o2.AddRange(hdr);
+        o2.AddRange(names);
+        o2.AddRange(body);
+        File.WriteAllBytes(outHxt, o2.ToArray());
+
+        StringBuilder h = new StringBuilder();
+        h.Append("/* " + file + ", made by hx-text: hx_box_say's entries and hx_box_face_name's faces */\n");
+        for (int i = 0; i < entries.Count; i++) h.Append("#define " + prefix + "_" + Ident(entries[i].Name) + " " + i + "\n");
+        for (int i = 0; i < faces.Count; i++) h.Append("#define " + prefix + "_FACE_" + Ident(faces[i]) + " " + (i + 1) + "\n");
+        File.WriteAllText(outH, h.ToString(), Encoding.ASCII);
+        return file + ": " + entries.Count + " entries, " + faces.Count + " faces, " + o2.Count + " bytes, in " + font.Name;
+    }
+
+    // a paragraph's lines: word-wrapped to the box beside its face, or none
+    static void Layout(HxFont font, Entry e, string text, string file, int line, bool whole) {
+        int x0 = e.Side == 1 ? 52 : 4, width = e.Side == 0 ? 232 : 184;
+        string[] words = text.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+        List<int> cur = new List<int>();
+        int w = 0;
+        foreach (string word in words) {
+            List<int> g = new List<int>();
+            int ww = 0;
+            foreach (char c in word) {
+                int gi;
+                if (!font.Of.TryGetValue(c, out gi)) throw new HxMapException(file + " line " + line + ": '" + c + "' isn't in " + font.Name);
+                g.Add(gi);
+                ww += font.Adv[gi];
+            }
+            if (ww > width) throw new HxMapException(file + " line " + line + ": \"" + word + "\" is wider than the box");
+            int need = cur.Count > 0 ? w + font.Adv[1] + ww : ww;
+            if (need > width && whole) throw new HxMapException(file + " line " + line + ": wrap=off, and this line is wider than the box");
+            if (need > width) {
+                Emit(e, cur, w, x0, width);
+                cur.Clear();
+                w = 0;
+                need = ww;
+            }
+            if (cur.Count > 0) cur.Add(1);
+            cur.AddRange(g);
+            w = need;
+        }
+        if (cur.Count > 0) Emit(e, cur, w, x0, width);
+    }
+
+    static void Emit(Entry e, List<int> glyphs, int w, int x0, int width) {
+        int x = e.Center ? x0 + (width - w) / 2 : x0;
+        e.Ops.Add(0x8000 | x);
+        e.Ops.AddRange(glyphs);
+    }
+
+    static string Ident(string s) {
+        StringBuilder b = new StringBuilder();
+        foreach (char c in s.ToUpperInvariant()) b.Append(char.IsLetterOrDigit(c) && c < 128 ? c : '_');
+        return b.ToString();
+    }
+
+    static void Put32(byte[] o, int at, int v) {
+        o[at] = (byte) v; o[at + 1] = (byte) (v >> 8); o[at + 2] = (byte) (v >> 16); o[at + 3] = (byte) (v >> 24);
     }
 }

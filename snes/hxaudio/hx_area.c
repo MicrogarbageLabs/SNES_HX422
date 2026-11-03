@@ -23,8 +23,7 @@
 static const u8 slot_win[HX_AREAS] = { HX_WIN_OWN, HX_WIN_A, HX_WIN_B, HX_WIN_C, HX_WIN_D };
 static char slot_name[HX_AREAS][NAME_MAX_LEN];      /* "" = empty */
 static u16 slot_used[HX_AREAS], slot_pin[HX_AREAS], area_clock, area_slot;
-static u16 zone_now, exit_w, exit_h, exit_last, hook_fade;
-static u32 exit_at;
+static u16 zone_now, exit_last, hook_fade;
 static char hook_name[NAME_MAX_LEN];
 
 u16 hx_exit_px, hx_exit_py;
@@ -85,7 +84,6 @@ static void exits_rearm(void) {
 
 static void leave_zone(void) {
     zone_now = ZONE_NONE;
-    exit_at = 0;
 }
 
 static void select(u16 i) {
@@ -187,10 +185,6 @@ u16 hx_zone_enter(u16 n) {
     st = hx_map_enter_at(HX_AREA_BANK, rd16(dir(), zone_at(n)));
     if (st) return st;
     zone_now = n;
-    exit_at = rd32(dir(), (u16) (zone_at(n) + 10));
-    if (exit_at) exit_at += (u32) HX_AREA_BANK << 16;
-    exit_w = hx_map_size(0);
-    exit_h = hx_map_size(1);
     exits_rearm();
     return HX_OK;
 }
@@ -199,21 +193,13 @@ u16 hx_zone_now(void) {
     return zone_now;
 }
 
+/* an exit is a cell whose metatile's action is a hook */
 u16 hx_room_exit(u16 x, u16 y) {
-    u32 a;
-    u16 cx, cy, v, armed;
+    u16 v, armed;
     hx_exit_px = x;
     hx_exit_py = y;
-    if (!exit_at) return 0;
-    cx = (u16) (x >> 4);
-    cy = (u16) (y >> 4);
-    v = 0;
-    if (cx < exit_w && cy < exit_h) {
-        a = (u32) cy * exit_w;
-        a += exit_at;
-        a += cx;
-        v = *(const u8 *) a;
-    }
+    if (zone_now == ZONE_NONE) return 0;
+    v = hx_map_action((u16) (x >> 4), (u16) (y >> 4));
     armed = (u16) (exit_last != 0xFFFF);
     if (v == exit_last) return 0;
     exit_last = v;

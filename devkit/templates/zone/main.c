@@ -11,11 +11,18 @@
  *                     The build makes zone.hxm.
  *  gfx\chars\*.png    16x24 frames. The build makes hero.chr and hero.pal.
  *  gfx\actors\*.png   the lamp post: resident sprites, for the actor engine.
+ *  gfx\fonts\main.png the dialogue box's font, and main.txt its characters.
+ *  gfx\faces\*.png    48x48 faces for it.
+ *  text\dialogue.txt  what it says, laid out by the build: dialogue.hxt, and
+ *                     dialogue_text.h with each entry's number.
  *
  *  The d-pad walks, and the pond at the middle of the map is water he wades
  *  through, 8 lines deep near the edge and 16 further in: the tiles he's on
- *  say which, and his sprites change to suit. X slides a dialogue box up and
- *  down, Y turns the water red from code, L tints the hero. B held runs through everything.
+ *  say which, and his sprites change to suit. X slides a dialogue box up with
+ *  the next entry of the script: A carries on at a pause, held it types faster,
+ *  and at the end A or X closes it. Y turns the water red from code, L tints
+ *  the hero. A with the box closed changes the cell he's on. B held runs
+ *  through everything.
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -24,6 +31,7 @@
 #include "hx_audio.h"
 #include "hx_frame.h"
 #include "hx_map.h"
+#include "dialogue_text.h"
 
 #define REG_INIDISP (*(volatile u8 *)0x002100)
 
@@ -31,6 +39,11 @@
 #define HERO_BANK  0xF0                 /* the characters' frames */
 #define BODY_BANK  0xEE                 /* bodies.tab, on a bank, and the bank after it */
 #define HERO_PSRAM ((u32) (HERO_BANK - 0xC0) << 16)
+#define FONT_BANK  0xF1                 /* the box's font, at a bank */
+#define TEXT_BANK  0xF2                 /* its script, at a bank: no entry crosses one */
+#define FACE_BANK  0xF3                 /* the keeper's face */
+#define PSRAM_OF(b) ((u32) ((b) - 0xC0) << 16)
+#define ENTRIES    3
 #define FRAMES     12
 #define FRAME_SIZE 192
 #define WALK_RATE  8                    /* vblanks on each frame of a step */
@@ -49,6 +62,7 @@
 #define SLOT_NPC   3
 #define SLOT_LAMP  5
 #define SLOT_GUARD 32                   /* three more showing the NPC: see guards() */
+#define SLOT_FACE  8                    /* the box's face: 9 slots, 8-16 */
 #define GUARDS     3
 #define CHAR_NPC   1
 
@@ -73,7 +87,7 @@ static const hx_route npc_route[] = {
 };
 u16 held, nw, cx, cy, c;
 u32 frames_at, pieces_at;
-u16 wade, box_open, box_y, red_water, tinting;
+u16 wade, box_open, box_y, red_water, tinting, box_st, talk;
 u16 hero_base[16];
 
 static void walk(void) {
@@ -174,13 +188,33 @@ static void tint(void) {
     }
 }
 
-/* X slides the box up from the bottom of the screen, and back */
+/* X slides the box up from the bottom of the screen with the script's next
+ * entry. It types while it opens; A carries on past a pause, held it hurries,
+ * and at the end A or X slides it away */
 static void dialogue(void) {
-    if (nw & HX_PAD_X) box_open ^= 1;
+    u16 face;
+    if (!box_open && box_y == 224 && (nw & HX_PAD_X)) {
+        box_open = 1;
+        face = hx_box_say(talk);
+        if (face == DIALOGUE_FACE_KEEPER) hx_box_face((u32) FACE_BANK << 16);
+        talk = (u16) (talk + 1 == ENTRIES ? 0 : talk + 1);
+    } else if (box_open) {
+        if (box_st == HX_BOX_WAIT && (nw & HX_PAD_A)) hx_box_next();
+        else if (box_st == HX_BOX_END && (nw & (HX_PAD_A | HX_PAD_X))) box_open = 0;
+    }
     if (box_open && box_y > BOX_REST) box_y = (u16) (box_y - 4);
     else if (!box_open && box_y < 224) box_y = (u16) (box_y + 4);
-    else return;
-    hx_box_show(box_y, (u16) (224 - box_y > 64 ? 64 : 224 - box_y));
+    hx_box_show(box_y, (u16) (224 - box_y > 64 ? 64 : 224 - box_y));     /* 0 lines hides it */
+    box_st = hx_box_run((held & HX_PAD_A) ? 4 : 1);
+}
+
+/* a file, whole, into PSRAM */
+static void load_whole(const char *path, u32 psram, const char *what) {
+    u32 len;
+    HX_MUST(hx_open(0, path, HX_READ), what);
+    len = hx_size();
+    hx_close(0);
+    HX_MUST(hx_asset_load(path, psram, len), what);
 }
 
 /* The hero is a 16x16 and two 8x8s, from the three rows of his streamed frame.
@@ -268,6 +302,9 @@ static void load(void) {
     frames_at = hx_data_alloc((u32) FRM_BYTES * FRM_BLOCKS);
     if (!frames_at) hx_fail("NO ROOM FOR FRAMES", 0);
     HX_MUST(hx_data_load("objects.frm", 0UL, (u32) FRM_BYTES * FRM_BLOCKS, frames_at), "OBJECTS.FRM");
+    load_whole("main.hxf", PSRAM_OF(FONT_BANK), "MAIN.HXF");
+    load_whole("dialogue.hxt", PSRAM_OF(TEXT_BANK), "DIALOGUE.HXT");
+    load_whole("keeper.face", PSRAM_OF(FACE_BANK), "KEEPER.FACE");
 }
 
 int main(void) {
@@ -309,9 +346,9 @@ int main(void) {
 
     for (n = 0; n < 16; n++) hero_base[n] = hx_palette[128 + n];
     hx_box_init(0x7C00, 0x1000, 0x7FFF, 0x0421);    /* blue to dark, white text, grey shadow */
-    hx_box_print(1, 0, "THE WATER'S ONLY DEEP");
-    hx_box_print(1, 1, "IN THE MIDDLE.");
-    hx_box_print(1, 3, "X OPENS AND CLOSES THIS.");
+    hx_box_font(FONT_BANK);
+    hx_box_text((u32) TEXT_BANK << 16);
+    hx_box_slots(SLOT_FACE);
     hx_map_goto(camx, camy, camx, camy);
     hx_map_frame(camx, camy, camx, camy);
     hx_map_char(0, (u32) HERO_BANK << 16);
@@ -351,12 +388,11 @@ int main(void) {
                 src += (u16) (npc_frame * FRAME_SIZE);
                 hx_map_char(1, src);
             }
-            if (nw & HX_PAD_A) {
+            if ((nw & HX_PAD_A) && !box_open && box_y == 224) {
                 cx = (u16) (px >> 4);
                 cy = (u16) (py >> 4);
-                c = hx_map_cell(HX_MAP_LAYER2, 0, 0);
-                hx_map_set(HX_MAP_LAYER2, cx, cy, c);
-                hx_map_shape(cx, cy, 0);    /* and nothing solid there now */
+                c = hx_map_meta(0, 0);          /* the corner's metatile: its ground, nothing solid */
+                hx_map_set(cx, cy, c);
             }
             dialogue();
             blood();

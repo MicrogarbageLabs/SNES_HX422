@@ -1,9 +1,17 @@
 # Metatiles
 
-**Plan, agreed 2026-11-03, not built.** It replaces a zone's tilemaps, its collision map, the tile
-records' attribute and the exit map with one metatile map and a set of tables. The format as built
-today is in [map-format.md](map-format.md), and areas, zones and rooms are in [areas.md](areas.md).
-Items marked **Open** still need a decision.
+**Agreed 2026-11-03. The map, records, strips, collision and `hx_map_set` are built and passed on
+the cart; the dialogue box they'll call is rebuilt ([dialogue.md](dialogue.md)) and passed on the
+cart; actions beyond exits, the global table, interact and cell states aren't yet.** It
+replaces a zone's tilemaps, its collision map, the tile records' attribute and the exit map with one
+metatile map and a set of tables. The format as built is in [map-format.md](map-format.md), and
+areas, zones and rooms are in [areas.md](areas.md). Items marked **Open** still need a decision.
+
+**As built, the records are two tables, not six.** The hot fields, what each layer draws and the
+collision type, are one 8-byte record, on a bank so a strip reads them by X with the data bank set:
+a map cell holds the metatile times 8, its record's offset. The attribute and the action, read on a
+cell change or a button, are 4 bytes a metatile elsewhere. A pack holds up to 8,192. For now an
+action is an exit's hook number.
 
 ## The idea
 

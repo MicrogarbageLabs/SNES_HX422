@@ -66,10 +66,10 @@ hx_oam_bank       dsb 1                  ;   actor engine's window ($32:6000)
 hx_ae_latch       dsb 1                  ; 1 = write LATCH OAM before the DMA
 hx_vq_go          dsb 1                  ; bit 0 run the queue, bit 1 write the scroll too
 hx_vq_opts        dsb 1                  ; what hx_vq_arm will add to bit 0
-hx_pal_src        dsw 3                  ; palette changes for bit 3 of hx_vq_go
-hx_pal_bank       dsw 3
-hx_pal_len        dsw 3
-hx_pal_idx        dsw 3                  ; each one's first colour
+hx_pal_src        dsw 4                  ; palette changes for bit 3 of hx_vq_go: the timelines', hx_map_cgram's
+hx_pal_bank       dsw 4
+hx_pal_len        dsw 4
+hx_pal_idx        dsw 4                  ; each one's first colour
 hx_pal_n          dsw 1                  ; how many, * 2
 hx_palette        dsw 256                ; bit 4 of hx_vq_go sends hx_pal_bytes of it
 hx_pal_bytes      dsw 1                  ; 24, a zone's liquids, or 512, all of it

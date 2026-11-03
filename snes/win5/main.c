@@ -167,17 +167,20 @@ static u16 pack_check(void) {
     if (field(0, 16) != field(1, 16)) n++;      /* palette */
     if (field(0, 24) == field(2, 24)) n += 16;
     if (field(0, 68) == field(2, 68)) n += 16;
-    if (field(0, 40) == field(1, 40)) n += 16;  /* the tilemaps are their own */
+    if (field(0, 20) != field(1, 20)) n++;      /* metatile records */
+    if (field(0, 20) == field(2, 20)) n += 16;
+    if (field(0, 40) == field(1, 40)) n += 16;  /* the metatile maps are their own */
     return n;
 }
 
-/* a tilemap that isn't on a bank: what the strips' new low word is for */
+/* a metatile map that isn't on a bank, and every pack's records on one: the
+ * strips read the records by the low word alone */
 static u16 tight_check(void) {
-    u16 z, a, n;
+    u16 z, n;
     n = 1;
     for (z = 0; z < ZONES; z++) {
-        for (a = 40; a <= 44; a += 4) if ((u16) field(z, a)) n = 0;
-        for (a = 56; a <= 60; a += 4) if ((u16) field(z, a)) n = 0;
+        if ((u16) field(z, 40)) n &= 2;
+        if ((u16) field(z, 20)) n |= 2;
     }
     return n;
 }
@@ -370,9 +373,8 @@ int main(void) {
             if (nw & HX_PAD_A) {
                 cx = (u16) (px >> 4);
                 cy = (u16) (py >> 4);
-                c = hx_map_cell(HX_MAP_LAYER2, 0, 0);
-                hx_map_set(HX_MAP_LAYER2, cx, cy, c);
-                hx_map_shape(cx, cy, 0);    /* and nothing solid there now */
+                c = hx_map_meta(0, 0);          /* the corner's metatile: its ground, nothing solid */
+                hx_map_set(cx, cy, c);
             }
             hx_map_end();
         }

@@ -21,6 +21,10 @@
                         collision mask for each block
     gfx\maps\<area>\    an area's map, made into <area>.hxm (docs\map-format.md)
     gfx\chars\*.png     16x24 character frames, made into .chr .pal
+    gfx\fonts\*.png     the dialogue box's fonts, each with a .txt, made into .hxf
+    gfx\faces\*.png     its 48x48 faces, made into .face
+    text\*.txt          its scripts, laid out in their fonts: .hxt, and a
+                        <name>_text.h of entry numbers for the C to include
     assets\       copied next to the ROM on the card: everything the game
                   loads by name (hx_sfx_load("jump.wav"), hx_music_load ...)
 
@@ -253,6 +257,12 @@ try {
     }
     Step "optimizer $opt"
 
+    # ---- the dialogue box's scripts first: the C includes their <name>_text.h ----
+    foreach ($f in @(Get-ChildItem (Join-Path $projFull "text\*.txt") -ErrorAction SilentlyContinue)) {
+        if ($f.BaseName -notmatch '^[A-Za-z0-9_-]{1,24}$') { throw "$($f.Name): letters, digits, _ and - only (the game loads it by name)" }
+        & (Join-Path $devkit "hx-map.ps1") $f.FullName -Text -Fonts (Join-Path $projFull "gfx\fonts") -Out (Join-Path $devkit "$sd\$($f.BaseName).hxt") -Header (Join-Path $devkit "$obj\$($f.BaseName)_text.h")
+    }
+
     # ---- C: tcc -> 816-opt -> constify -> wla ----
     # 816-tcc puts `.include "hdr.asm"` into every C file's assembly. The
     # header and vectors must exist once, so only main.c gets the project's
@@ -261,7 +271,7 @@ try {
     foreach ($f in Get-ChildItem (Join-Path $projFull "*.c") | Where-Object { $_.Name -ne "main.c" } | Sort-Object Name) {
         $cfiles += @{ c = "$src\$($f.Name)"; name = "p_" + $f.BaseName; hdr = "$lib\asmhdr" }
     }
-    foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_frame", "hx_fmv", "hx_fmv2", "hx_fx", "hx_map", "hx_area")) {
+    foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_frame", "hx_fmv", "hx_fmv2", "hx_fx", "hx_map", "hx_box", "hx_area")) {
         $cfiles += @{ c = "$lib\$l.c"; name = $l; hdr = "$lib\asmhdr" }
     }
     foreach ($f in $cfiles) {
@@ -368,6 +378,16 @@ try {
     foreach ($f in @(Get-ChildItem (Join-Path $projFull "gfx\chars\*.png") -ErrorAction SilentlyContinue)) {
         if ($f.BaseName -notmatch '^[A-Za-z0-9_-]{1,24}$') { throw "$($f.Name): letters, digits, _ and - only (the game loads it by name)" }
         & (Join-Path $devkit "hx-map.ps1") $f.FullName -Chars -Out (Join-Path $devkit "$sd\$($f.BaseName).chr")
+    }
+
+    # ---- the dialogue box's: fonts, faces, scripts (docs\dialogue.md) ----
+    foreach ($f in @(Get-ChildItem (Join-Path $projFull "gfx\fonts\*.png") -ErrorAction SilentlyContinue)) {
+        if ($f.BaseName -notmatch '^[A-Za-z0-9_-]{1,24}$') { throw "$($f.Name): letters, digits, _ and - only (the game loads it by name)" }
+        & (Join-Path $devkit "hx-map.ps1") $f.FullName -Font -Out (Join-Path $devkit "$sd\$($f.BaseName).hxf")
+    }
+    foreach ($f in @(Get-ChildItem (Join-Path $projFull "gfx\faces\*.png") -ErrorAction SilentlyContinue)) {
+        if ($f.BaseName -notmatch '^[A-Za-z0-9_-]{1,24}$') { throw "$($f.Name): letters, digits, _ and - only (the game loads it by name)" }
+        & (Join-Path $devkit "hx-map.ps1") $f.FullName -Face -Out (Join-Path $devkit "$sd\$($f.BaseName).face")
     }
 
     # ---- the assets ----

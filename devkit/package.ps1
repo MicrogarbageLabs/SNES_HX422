@@ -159,7 +159,7 @@ Copy-To (Join-Path $Pvsneslib "pvsneslib\pvsneslib_version.txt") (Join-Path $p "
 # (not the design histories: lean-audio-architecture.md and
 # sram-collision-sfx.md describe plans since changed. Not mode7-unit.md: the
 # kit's core is built without that unit)
-foreach ($f in "api.md", "file-api.md", "actor-engine.md", "mixer.md", "math-unit.md", "fmv-2layer.md", "map-format.md") {
+foreach ($f in "api.md", "file-api.md", "actor-engine.md", "mixer.md", "math-unit.md", "fmv-2layer.md", "map-format.md", "dialogue.md") {
     Copy-To (Join-Path $repo "docs\$f") (Join-Path $stage "docs\$f")
 }
 & (Join-Path $devkit "make-reference.ps1") -Sdk (Join-Path $stage "sdk") -Out (Join-Path $stage "docs\reference.md")

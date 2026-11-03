@@ -221,12 +221,12 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `u16  hx_map_load(const char *path, u16 bank);` | forced blank; HX_OK or a status; the PPU set up for it |
 | `u16  hx_map_enter(u16 bank);` | the same, for a map already in memory: no card, so a window switch |
 | `u16  hx_map_enter_at(u16 bank, u16 at);` | its header at bank:at, its offsets from the bank: a zone of a .hxa |
-| `void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2);` | forced blank: fills the tilemaps around the cameras |
+| `void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2);` | forced blank: fills the tilemaps around (x2, y2) |
 | `extern u16 hx_cam_l, hx_cam_t, hx_cam_r, hx_cam_b, hx_cam_fx, hx_cam_fy;` |  |
 | `void hx_map_bounds(u16 left, u16 top, u16 right, u16 bottom);` | in pixels: right and bottom are just outside |
 | `u16  hx_map_rooms(void);` | how many |
 | `u16  hx_map_room(u16 n);` | its bounds; HX_OK, or HX_ST_RANGE |
-| `u16  hx_map_frame(u16 x1, u16 y1, u16 x2, u16 y2);` | 0, or 1: last frame's list is still waiting, so skip this one |
+| `u16  hx_map_frame(u16 x1, u16 y1, u16 x2, u16 y2);` |  |
 | `void hx_map_char(u16 n, u32 src);` | character 0-31's new 192-byte frame, on its group's turn |
 | `void hx_map_char_now(u16 n, u32 src);` | at the next vblank, for the player: one a frame |
 | `void hx_map_phases(u16 n);` | 1, 2 or 4 groups of 8 characters take turns |
@@ -235,9 +235,7 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `void hx_map_flip(u16 first, u16 count);` | those actors go to the hidden page when it's all up, between frame and end |
 | `u16  hx_map_flip_waiting(void);` | 1 until that's happened |
 | `u16  hx_map_page(void);` | 0 or 128: add to a character's tile you write yourself |
-| `void hx_map_set(u16 layer, u16 x, u16 y, u16 cell);` | changes a cell, between frame and end |
-| `u16  hx_map_shape_at(u16 x, u16 y);` | a cell's collision type, 0 = nothing solid |
-| `void hx_map_shape(u16 x, u16 y, u16 t);` | gives a cell that type: hx_map_set leaves collision alone |
+| `void hx_map_set(u16 x, u16 y, u16 m);` | gives a cell metatile m, between frame and end |
 | `void hx_map_end(void);` | last: the list goes at the next waited vblank |
 | `u16  hx_map_bodies_load(const char *path, u16 bank);` | bodies.tab, in forced blank, before any radius. It uses this bank and the next |
 | `void hx_map_radius(u16 n, u16 r);` | its radius against other bodies; 0, the default: none |
@@ -255,17 +253,23 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `u16  hx_map_route_step(u16 n);` | a frame of it: 0 if it waited, or the step's tag + 1 |
 | `void hx_map_liquid_hold(u16 palette, u16 on);` | 1: the game has it; 0: its timeline does |
 | `void hx_box_init(u16 top, u16 bottom, u16 text, u16 shadow);` | forced blank, after hx_map_load |
-| `void hx_box_clear(void);` | the empty box |
-| `void hx_box_print(u16 x, u16 row, const char *s);` | x 0-29, row 0-5 |
+| `void hx_box_font(u16 bank);` | a .hxf, loaded at a 64 KB boundary |
+| `void hx_box_text(u32 at);` | a .hxt, loaded at at |
+| `void hx_box_slots(u16 first);` | the face's actors: first to first + 8. 0 unless told |
+| `u16  hx_box_say(u16 entry);` | a new page with that entry: returns its face, 0 for none |
+| `void hx_box_face(u32 src);` | a .face's tiles and colours, at this vblank |
 | `void hx_box_show(u16 y, u16 lines);` | its top line, and how many of its 64 show: 0 hides it |
-| `void hx_box_font(void);` | inside hx_box_init |
-| `void hx_box_setup(void);` |  |
-| `void hx_box_line(u16 line, u16 colour);` |  |
-| `u16  hx_map_cell(u16 layer, u16 x, u16 y);` | a cell, 0 past the edge |
-| `u16  hx_map_attr(u16 x, u16 y);` | both layers' tile attributes, or'd |
+| `u16  hx_box_run(u16 glyphs);` | this frame's typing and scrolling: HX_BOX_* |
+| `void hx_box_next(void);` | past a pause |
+| `void hx_map_cgram(u16 index, u32 src, u16 len);` | colours to CGRAM at this vblank: one a frame |
+| `u16  hx_map_meta(u16 x, u16 y);` | its metatile |
+| `u16  hx_map_cell(u16 layer, u16 x, u16 y);` | what a layer draws there: a tilemap entry |
+| `u16  hx_map_attr(u16 x, u16 y);` | its attribute: its tiles' attr bits, or'd |
+| `u16  hx_map_action(u16 x, u16 y);` | its action: in an area, an exit's hook |
+| `u16  hx_map_shape_at(u16 x, u16 y);` | its collision type, 0 = nothing solid |
 | `u16  hx_map_size(u16 which);` | 0 width, 1 height, in cells |
 | `u16  hx_map_setup(u16 bank, u16 at);` | inside hx_map_load |
-| `void hx_map_seed(u16 layer, u16 l, u16 t);` | inside hx_map_goto |
+| `void hx_map_seed(u16 l, u16 t);` | inside hx_map_goto |
 
 ## Areas
 

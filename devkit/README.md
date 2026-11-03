@@ -80,6 +80,9 @@ unzips it into a clean environment and builds from it to check it stands on its 
 | `gfx/actors/*.png` | Sprite sheets for the actor engine, with frames and collision masks. |
 | `gfx/maps/<area>/` | An area's map: its layers, animated tiles and tile attributes. |
 | `gfx/chars/*.png` | Streamed characters: 16×24 frames. |
+| `gfx/fonts/*.png` | The dialogue box's fonts, each with a `.txt` of its characters. |
+| `gfx/faces/*.png` | The dialogue box's 48×48 faces. |
+| `text/*.txt` | The dialogue box's scripts. |
 
 The output is `out/sd/sd2snes/` (the core) and `out/sd/<name>/`, which holds the ROM, its `.sym`
 (for a debugger) and the assets. A game's file calls can only see its own folder (the path
@@ -97,6 +100,9 @@ ROM, and the game loads them by name.
 | `gfx/actors/` | The same as sprites. | `name.pic`, `name.pal`, and `name.frm`: 40 bytes for each block, its frame and collision mask, loaded with `hx_data_load`. |
 | `gfx/maps/<area>/` | `bg1.png`, `bg2.png`, 16×16 tiles, up to 8 palettes. [docs/map-format.md](docs/map-format.md) has the rules. | `<area>.hxm`: tiles with duplicates and flips culled, both layers, animated tiles and attributes. |
 | `gfx/chars/` | Indexed, 16 colours, 16×24 frames. Colour 0 is see-through. | `name.chr`: 192 bytes a frame, for `hx_map_char`, and `name.pal`. |
+| `gfx/fonts/` | 16×16 cells, a glyph in each, any colour but 0 for ink, and `name.txt` listing the cells' characters. [docs/dialogue.md](docs/dialogue.md) has the rules. | `name.hxf`: 64 bytes a glyph, for `hx_box_font`. |
+| `gfx/faces/` | Indexed, 16 colours, 48×48. Colour 0 is see-through. | `name.face`: its tiles and colours, for `hx_box_face`. |
+| `text/` | A script: `font`, then `== entry` lines and their text. | `name.hxt` for `hx_box_text`, and `name_text.h` with each entry's number, for the C. |
 
 ```c
 /* with the screen off */
@@ -132,14 +138,16 @@ if (!hx_map_frame(x, y, x, y)) {                /* each layer's camera, in pixel
 hx_wait_vblank();
 ```
 
-- **Two layouts.** The default has 231 tiles and 24 animated ones. `layout zone` in `map.txt`, for
+- **Two layouts.** The default has 231 tiles and 24 animated ones. `layout shared` in `map.txt`, for
   towns and dungeons, has 294 tiles, a third layer of water and a dialogue box.
 - **A camera moves up to 16 pixels a frame.** Further is `hx_map_goto`, in forced blank.
 - **`hx_map_frame` costs** about 1,100 CPU cycles a frame on average and 4,300 at worst under a stress
-  test, of about 60,000.
+  test, of about 60,000, measured before metatiles. Building a new row or column from the metatile
+  map adds an estimated 1,100 to 1,500 cycles each, so about 3,000 more when scrolling diagonally.
 - **Print text before `hx_map_end`.** A text upload holds characters and animations back a frame.
-- **`hx_map_set`** changes a cell between `hx_map_frame` and `hx_map_end`, and `hx_map_shape` changes
-  its collision. `hx_map_attr(x, y)` gives both layers' tile attributes at a cell.
+- **A cell is a metatile:** what each layer draws, its collision, attribute and action.
+  `hx_map_set(x, y, m)` gives a cell metatile `m`, between `hx_map_frame` and `hx_map_end`, and
+  `hx_map_meta`, `hx_map_attr` and `hx_map_action` read one.
 
 ### Vblank
 
@@ -188,7 +196,9 @@ its upper piece's tile, and the lower piece is 32 on.
   `sparkle` and `frame` lines in `map.txt`. `hx_map_liquid_hold` hands one to the game.
 - **The whole palette:** set `hx_pal_bytes = 512` before loading, and `hx_palette[]` goes up every
   frame, so any colour can change on any frame.
-- **The dialogue box:** in a zone, `hx_box_init` and `hx_box_show`, on any line, sliding or opening
+- **The dialogue box:** in a zone, `hx_box_init`, `hx_box_say`, `hx_box_run` and `hx_box_show`: fonts
+  of any size from `gfx\fonts`, 48x48 faces from `gfx\faces`, scripts in `text\*.txt` laid out by the
+  build (`docs\dialogue.md`). On any line, sliding or opening
   like a blind, with a colour gradient behind the text.
 
 ## Saves

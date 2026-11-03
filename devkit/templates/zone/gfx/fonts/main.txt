@@ -1,0 +1,5 @@
+# main.png's cells, left to right then down: the runtime's own 8x8 font,
+# one row down in each 16x16 cell, with each glyph as wide as its ink
+chars !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~
+space 4
+gap 1

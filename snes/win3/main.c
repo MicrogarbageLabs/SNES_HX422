@@ -339,9 +339,8 @@ int main(void) {
             if (nw & HX_PAD_A) {
                 cx = (u16) (px >> 4);
                 cy = (u16) (py >> 4);
-                c = hx_map_cell(HX_MAP_LAYER2, 0, 0);
-                hx_map_set(HX_MAP_LAYER2, cx, cy, c);
-                hx_map_shape(cx, cy, 0);    /* and nothing solid there now */
+                c = hx_map_meta(0, 0);          /* the corner's metatile: its ground, nothing solid */
+                hx_map_set(cx, cy, c);
             }
             hx_map_end();
         }

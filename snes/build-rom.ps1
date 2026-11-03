@@ -155,7 +155,7 @@ try {
     $lib = "snes\hxaudio"
     $cfiles = @(@{ c = "$src\main.c"; name = "main"; hdr = $src })
     if ($Project -like "ex_*" -or $Project -like "a?_*" -or $Project -eq "game_skeleton" -or $Project -eq "fs2_engine" -or $Project -eq "fmv_demo" -or $Project -eq "fmv_game" -or $Project -eq "sf1_handles" -or $Project -eq "fx1_effects" -or $Project -eq "vc1_live" -or $Project -eq "ps1_alloc") {
-        foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_frame", "hx_fmv", "hx_fmv2", "hx_fx", "hx_map")) {
+        foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_frame", "hx_fmv", "hx_fmv2", "hx_fx", "hx_map", "hx_box")) {
             $cfiles += @{ c = "$lib\$l.c"; name = $l; hdr = "$lib\asmhdr" }
         }
     }

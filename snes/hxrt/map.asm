@@ -7,14 +7,16 @@
 ;  (gfx.asm), so nothing here calls anything. Direct page holds the variables
 ;  and DB is the chains' bank.
 ;
-;  The tilemaps are 32x32 16x16 cells, 512 pixels each way. Each holds a
-;  window of its layer, cells l..l+31 by t..t+31, kept around the camera and
+;  The tilemaps are 32x32 16x16 cells, 512 pixels each way. They hold a
+;  window of the map, cells l..l+31 by t..t+31, kept around the camera and
 ;  clamped to the map, and tilemap slot (x & 31, y & 31) holds cell (x, y).
 ;  The window moves at most one cell a frame each way, so one row and one
 ;  column at most: a camera can do 16 pixels a frame for as long as it likes,
-;  and a jump needs hx_map_goto. The .hxm has each layer by rows and by
-;  columns (docs/map-format.md), so a strip is a DMA straight from PSRAM. It
-;  can wrap the tilemap, so it's one or two.
+;  and a jump needs hx_map_goto. The map is one metatile a cell
+;  (docs/map-format.md), as the offset of its record: the number times 8. The
+;  record holds what each layer draws, so a strip is built for all three
+;  layers at once, a read of the map and then one of the record for each,
+;  into a buffer the DMA takes. It can wrap the tilemap, so it's one or two.
 ;
 ;  Bodies are positions in 13.3 fixed point, so velocities and positions are
 ;  one 16-bit add. A body is one point, its feet: hx-map grew everything solid
@@ -39,15 +41,20 @@ hm_w        dw                           ; the map, in cells
 hm_h        dw
 hm_maxl     dw                           ; furthest a window goes: size - 32
 hm_maxt     dw
-hm_rstr     dw                           ; bytes between rows, between columns
-hm_cstr     dw
+hm_rstr     dw                           ; bytes between rows of the map
 hm_fbank    dw                           ; where the file is
-; a layer: on, window left, top, tilemap, bank of the rows, of the columns
-hm_ly1      dsb 12
-hm_ly2      dsb 12
-hm_ly3      dsb 12                       ; BG3, in a zone with a bg3.png
-hm_lylow    dsb 28                       ; each layer's HM_RL and HM_CL
-hm_aofs     dw                           ; BG1's tile number to its attribute: 64 in a zone
+hm_on1      dw                           ; the layers there: nonzero for each
+hm_on2      dw
+hm_on3      dw                           ; BG3, in a zone with a bg3.png
+hm_wl       dw                           ; the window: its left and top cells
+hm_wt       dw
+hm_rbk      dw                           ; the records' bank: they start it
+hm_ra       dsb 4                        ; the records, bank:0000
+hm_rb       dsb 4                        ; the attributes and actions
+hm_sp       dsb 4                        ; a strip's first cell
+hm_brow     dw                           ; this frame's row and column, + 1, while
+hm_bcol     dw                           ;   their buffers wait for the vblank
+hm_aofs     dw                           ; nonzero in a zone
 hm_pal      dsb 3*18                     ; three palette timelines: see HP_*
 hm_pgo      dw                           ; changes in this frame's list, * 2
 hm_lhold    dw                           ; bit n: the game has liquid n, not its timeline
@@ -68,14 +75,17 @@ hm_tsrc     dw                           ; the DMA being written: source
 hm_tbl      dw                           ;   bank | length << 8
 hm_tvram    dw                           ;   VRAM
 hm_tmp      dw
+hm_dv       dw                           ; a strip's DMAs: the first's slot, the second's
+hm_dv2      dw
+hm_d1       dw                           ;   bank | length << 8, the second 0 for none
+hm_d2       dw
+hm_dn       dw                           ;   the first's bytes
 hm_aentry   dsb 8                        ; where each turn's chain is entered
 hm_turn     dw                           ; this frame's turn, 0-3
 hm_ticked   dw                           ; its animations ran
 hm_tmp2     dw
 hm_tp       dsb 4                        ; the file's header; the spare byte takes a word's write
 hm_cp       dsb 4                        ; a cell's address
-hm_attr     dsb 4                        ; tile records, in the file
-hm_cell     dw
 .ENDE
 
 ; Movement has this page's successor to itself
@@ -87,7 +97,7 @@ hb_bd       dsb 4                        ; and the deflection this axis uses
 hb_tsel     dw                           ; the bank of the table this axis uses
 hb_th       dw                           ; the horizontal table's bank
 hb_tv       dw                           ; and the vertical's
-hb_cbank    dw                           ; the collision map's
+hb_rbk      dw                           ; the records' bank
 hb_pxw      dw                           ; the map's size in pixels
 hb_pxh      dw
 hb_qx       dw                           ; a pixel to look at
@@ -172,14 +182,7 @@ hc_fc       dw                           ; how many
 .DEFINE HP_FIRST 14                      ; its first colour
 .DEFINE HP_LEN   16                      ; bytes in a state
 
-.DEFINE HM_ON  0
-.DEFINE HM_L   2
-.DEFINE HM_T   4
-.DEFINE HM_VM  6
-.DEFINE HM_RB  8
-.DEFINE HM_CB  10
-.DEFINE HM_RL  36                        ; low words of the rows and columns, past hm_ly3
-.DEFINE HM_CL  38                        ;   at the same 12 bytes a layer: 0 on a bank
+.DEFINE HM_VM3 $0000                    ; BG3's tilemap, in a zone
 
 .BASE $00
 .RAMSECTION ".hx_map_vars" BANK 0 SLOT 1 ALIGN 256
@@ -187,11 +190,54 @@ hx_map_dp         dsb 256+hb_bx          ; five pages: the map's, movement's, ro
 hx_map_bx         dsb 32                 ;   hb_bx and hb_by, named for hx_map.h's macros
 hx_map_by         dsb 32
 hx_map_dp_end     dsb 1280-256-hb_bx-64
-hx_map_attrs      dsb 320                ; by slot: animated tiles from 232
 .ENDS
 
+; each row of the map: its address, low word then bank. Then the strips being
+; built: a row of each layer, then a column of each, 32 cells
+.RAMSECTION ".hx_map_rows" BANK $7F SLOT 3
+hx_map_rows       dsb 512*4
+hx_map_strip      dsb 64                 ; a row of BG1: real labels, since a .DEFINE of
+hx_map_r2         dsb 64                 ;   one loses its bank in a long address
+hx_map_r3         dsb 64
+hx_map_c1         dsb 64
+hx_map_c2         dsb 64
+hx_map_c3         dsb 64
+.ENDS
+
+.RAMSECTION ".hx_box_cv" BANK $7F SLOT 3
+hx_box_cv         dsb 7*480              ; the text's canvas: 7 rows of 30 2-bpp characters
+.ENDS
+
+.RAMSECTION ".hx_box_vars" BANK 0 SLOT 1
+hx_box_fine       dsw 1                  ; the text's fine scroll, 0-7
+hx_box_side       dsw 1                  ; the face: 0 none, 1 left, 2 right
+hx_box_fbank      dsw 1                  ; the font's bank
+hx_box_dmin       dsb 8                  ; each ring row's columns to send: dmin > dmax, none
+hx_box_dmax       dsb 8
+hx_box_seg        dsw 6                  ; the scroll's three parts: lines, value
+hx_box_dp         dsb 32                 ; hx_box_glyph's direct page
+.ENDS
+
+; hx_box_glyph's direct page
+.ENUM 0
+bg_gp       dsb 4                        ; the glyph's record
+bg_c        dw                           ; its first column
+bg_nc       dw                           ; columns it reaches
+bg_col      dw                           ; that column's place in a row
+bg_yy       dw                           ; the ring line being drawn
+bg_j        dw
+bg_sh       dw
+bg_t0       db                           ; a row's text and shadow, shifted: three bytes each
+bg_t1       db
+bg_t2       db
+bg_s0       db
+bg_s1       db
+bg_s2       db
+bg_adv      dw
+.ENDE
+
 .RAMSECTION ".hx_box_ram" BANK $7F SLOT 3
-hx_box_map        dsb 512                ; the box's tilemap, 8 rows
+hx_box_map        dsb 576                ; the box's tilemap, 9 rows: border, the ring's 7, border
 hx_box_tab        dsb 2*4*40             ; TM/TS, BG3SC, BGMODE, BG3 scroll: two buffers
 hx_box_grad       dsb 2*272              ; head, 64 lines of fill colour, end: two buffers
 .ENDS
@@ -219,18 +265,12 @@ hx_box_grad       dsb 2*272              ; head, 64 lines of fill colour, end: t
         sta.w hx_vq_code+\3+11,x
 .ENDM
 
-; ---- a layer's frame ----
-; \1 the layer's block in direct page, \2 and \3 its camera x and y on the stack
-.MACRO HM_LAYER
-        lda.b \1+HM_ON
-        bne +
-        brl _hml_end\@
-+
+; ---- the window follows a camera: \1 and \2 its x and y on the stack. Leaves
+; hm_col and hm_row the new column and row, + 1, or 0 for none ----
+.MACRO HM_WINDOW
         stz.b hm_col
         stz.b hm_row
-
-        ; where the window should be
-        lda \2,s
+        lda \1,s
         lsr a
         lsr a
         lsr a
@@ -242,22 +282,22 @@ hx_box_grad       dsb 2*272              ; head, 64 lines of fill colour, end: t
 +       cmp.b hm_maxl
         bcc +
         lda.b hm_maxl
-+       cmp.b \1+HM_L
-        beq _hml_x\@
++       cmp.b hm_wl
+        beq _hmw_x\@
         bcc +
-        lda.b \1+HM_L                    ; right: the new column is on the far side
+        lda.b hm_wl                      ; right: the new column is on the far side
         inc a
-        sta.b \1+HM_L
+        sta.b hm_wl
         clc
         adc #32
         sta.b hm_col
-        bra _hml_x\@
-+       lda.b \1+HM_L                    ; left: the new column is the window's edge
+        bra _hmw_x\@
++       lda.b hm_wl                      ; left: the new column is the window's edge
         sta.b hm_col
         dec a
-        sta.b \1+HM_L
-_hml_x\@:
-        lda \3,s
+        sta.b hm_wl
+_hmw_x\@:
+        lda \2,s
         lsr a
         lsr a
         lsr a
@@ -269,155 +309,87 @@ _hml_x\@:
 +       cmp.b hm_maxt
         bcc +
         lda.b hm_maxt
-+       cmp.b \1+HM_T
-        beq _hml_y\@
++       cmp.b hm_wt
+        beq _hmw_y\@
         bcc +
-        lda.b \1+HM_T
+        lda.b hm_wt
         inc a
-        sta.b \1+HM_T
+        sta.b hm_wt
         clc
         adc #32
         sta.b hm_row
-        bra _hml_y\@
-+       lda.b \1+HM_T
+        bra _hmw_y\@
++       lda.b hm_wt
         sta.b hm_row
         dec a
-        sta.b \1+HM_T
-_hml_y\@:
+        sta.b hm_wt
+_hmw_y\@:
+.ENDM
 
-        ; ---- the column ----
-        lda.b hm_col
-        bne +
-        brl _hml_nocol\@
-+       dec a
-        sta.b hm_col
-        sta.b hm_strips
-        inc.b hm_strips
-        sta.l $003C30                    ; the hardware multiplier
-        lda.b hm_cstr
-        sta.l $003C32
-        lda.b \1+HM_T
-        asl a
-        clc
-        adc.l $003C34
-        adc.b \1+HM_CL                    ; no carry: no strip crosses a bank
+; ---- a strip's two DMAs, before and after the tilemap's wrap: hm_d1 and hm_d2
+; bank | length << 8, hm_d2 0 for no wrap, hm_dn the first's bytes, hm_dv and
+; hm_dv2 their slots. \1 the layer's buffer, \2 its tilemap, \3 its flag, \4 the
+; chain, \5 its slot size, \6 where its load of the source starts ----
+.MACRO HM_STRIPDMA
+        lda.b \3
+        beq _hmsd\@
+        lda #\1
         sta.b hm_tsrc
-        lda.b \1+HM_CB
-        clc
-        adc.l $003C36                    ; bank, high byte clear
-        sta.b hm_tmp                     ; the bank
-        lda.b hm_col
-        and #31
-        sta.b hm_col                     ; its slot
-        lda.b \1+HM_T
-        and #31
-        tay                              ; rows above the wrap: Y
-        asl a
-        asl a
-        asl a
-        asl a
-        asl a
-        ora.b hm_col
-        clc
-        adc.b \1+HM_VM
-        sta.b hm_tvram
-        tya
-        eor #31
-        inc a                            ; 32 - rows
-        asl a
-        xba
-        ora.b hm_tmp
+        lda.b hm_d1
         sta.b hm_tbl
-        phy
-        VQ_PATCH 2, VQ_C_SIZE, 6
-        ply
-        tya
-        beq _hml_nocol\@                 ; no wrap
-        asl a
-        xba
-        ora.b hm_tmp
-        sta.b hm_tmp                     ; second length, for its slot
-        lda.b hm_tbl
-        xba
-        and #$00FF
+        lda.b hm_dv
         clc
-        adc.b hm_tsrc
+        adc #\2
+        sta.b hm_tvram
+        VQ_PATCH \4, \5, \6
+        lda.b hm_d2
+        beq _hmsd\@
+        sta.b hm_tbl
+        lda #\1
+        clc
+        adc.b hm_dn
         sta.b hm_tsrc
-        lda.b hm_tmp
-        sta.b hm_tbl
-        lda.b hm_col
+        lda.b hm_dv2
         clc
-        adc.b \1+HM_VM
+        adc #\2
         sta.b hm_tvram
-        VQ_PATCH 2, VQ_C_SIZE, 6
-_hml_nocol\@:
+        VQ_PATCH \4, \5, \6
+_hmsd\@:
+.ENDM
 
-        ; ---- the row ----
-        lda.b hm_row
-        bne +
-        brl _hml_end\@
-+       dec a
-        sta.b hm_row
-        sta.l $003C30
-        lda.b hm_rstr
-        sta.l $003C32
-        lda.b \1+HM_L
-        asl a
-        clc
-        adc.l $003C34
-        adc.b \1+HM_RL
-        sta.b hm_tsrc
-        lda.b \1+HM_RB
-        clc
-        adc.l $003C36
-        sta.b hm_tmp
-        lda.b hm_row
-        and #31
-        asl a
-        asl a
-        asl a
-        asl a
-        asl a
-        sta.b hm_row                     ; slot row * 32, in words
-        lda.b \1+HM_L
-        and #31
+; ---- hm_d1, hm_d2 and hm_dn from A, the cells before the wrap's start ----
+.MACRO HM_SPLIT
         tay
-        ora.b hm_row
-        clc
-        adc.b \1+HM_VM
-        sta.b hm_tvram
-        tya
         eor #31
-        inc a
+        inc a                            ; 32 - that: the first DMA's cells
         asl a
+        sta.b hm_dn
         xba
-        ora.b hm_tmp
-        sta.b hm_tbl
-        phy
-        VQ_PATCH 4, VQ_S_SIZE, 0
-        ply
-        lda #1
-        sta.b hm_strips
+        ora #:hx_map_strip
+        sta.b hm_d1
+        stz.b hm_d2
         tya
-        beq _hml_end\@
+        beq +
         asl a
         xba
-        ora.b hm_tmp
-        sta.b hm_tmp
-        lda.b hm_tbl
-        xba
-        and #$00FF
-        clc
-        adc.b hm_tsrc
-        sta.b hm_tsrc
+        ora #:hx_map_strip
+        sta.b hm_d2
++
+.ENDM
+
+; ---- hm_sp = row A's address, + the cell in hm_tmp * 2 ----
+.MACRO HM_STRIP_AT
+        asl a
+        asl a
+        tax
         lda.b hm_tmp
-        sta.b hm_tbl
-        lda.b hm_row
+        asl a
         clc
-        adc.b \1+HM_VM
-        sta.b hm_tvram
-        VQ_PATCH 4, VQ_S_SIZE, 0
-_hml_end\@:
+        adc.l hx_map_rows,x
+        sta.b hm_sp
+        lda.l hx_map_rows+2,x
+        adc #0
+        sta.b hm_sp+2
 .ENDM
 
 ; a scroll register's two bytes; x & $3FF on the way: the map repeats anyway
@@ -646,16 +618,77 @@ hx_map_frame:
         lda #VQ_S_TAIL
         sta.l hx_vq_o+4
         stz.b hm_strips
+        stz.b hm_brow
+        stz.b hm_bcol
 
-        HM_LAYER hm_ly1, 8, 10
-        HM_LAYER hm_ly2, 12, 14
-        HM_LAYER hm_ly3, 12, 14          ; BG3 lies on the ground: BG2's camera
+        ; one window for the three layers, on the ground's camera
+        HM_WINDOW 12, 14
+        lda.b hm_col
+        bne +
+        brl hm_frame_nocol
++       sta.b hm_bcol
+        sta.b hm_strips
+        dec a
+        sta.b hm_tmp                     ; its cell
+        lda.b hm_wt
+        HM_STRIP_AT
+        jsr hm_strip_col
+        lda.b hm_tmp
+        and #31
+        sta.b hm_dv2                     ; its slot, at the tilemap's top
+        lda.b hm_wt
+        and #31
+        pha
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        ora.b hm_dv2
+        sta.b hm_dv
+        pla
+        HM_SPLIT
+        HM_STRIPDMA hx_map_c1, HM_VMAP1, hm_on1, 2, VQ_C_SIZE, 6
+        HM_STRIPDMA hx_map_c2, HM_VMAP2, hm_on2, 2, VQ_C_SIZE, 6
+        HM_STRIPDMA hx_map_c3, HM_VM3, hm_on3, 2, VQ_C_SIZE, 6
+hm_frame_nocol:
+        lda.b hm_row
+        bne +
+        brl hm_frame_norow
++       sta.b hm_brow
+        sta.b hm_strips
+        dec a
+        pha
+        lda.b hm_wl
+        sta.b hm_tmp
+        lda 1,s
+        HM_STRIP_AT
+        jsr hm_strip_row
+        pla
+        and #31
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        sta.b hm_dv2                     ; its slot row, at the tilemap's left
+        lda.b hm_wl
+        and #31
+        pha
+        ora.b hm_dv2
+        sta.b hm_dv
+        pla
+        HM_SPLIT
+        HM_STRIPDMA hx_map_strip, HM_VMAP1, hm_on1, 4, VQ_S_SIZE, 0
+        HM_STRIPDMA hx_map_r2, HM_VMAP2, hm_on2, 4, VQ_S_SIZE, 0
+        HM_STRIPDMA hx_map_r3, HM_VM3, hm_on3, 4, VQ_S_SIZE, 0
+hm_frame_norow:
 
         HM_SCROLL 0, 8, 0
         HM_SCROLL 1, 10, 1
         HM_SCROLL 2, 12, 0
         HM_SCROLL 3, 14, 1
-        lda.b hm_ly3+HM_ON
+        lda.b hm_on3
         beq +
         HM_SCROLL 4, 12, 0
         HM_SCROLL 5, 14, 1
@@ -799,6 +832,1318 @@ ha_large:
         sta.w hx_vq_code+16,x
         dec.b ha_cnt
         bne ha_span
+        rts
+
+; ---- a strip of the map into the buffers, every layer at once: hm_sp its
+; first cell. Direct page is the map's, and the data bank the records': a
+; cell's number is its record's offset, so X reads each layer's entry. A row's
+; cells are 2 bytes apart and a column's a row apart. Takes X and Y ----
+hm_strip_row:
+        phb
+        sep #$20
+.accu 8
+        lda.b hm_rbk
+        pha
+        plb
+        rep #$20
+.accu 16
+        ldy #0
+        lda.b hm_on3
+        beq hm_row2
+        brl hm_row3
+hm_strip_col:
+        phb
+        sep #$20
+.accu 8
+        lda.b hm_rbk
+        pha
+        plb
+        rep #$20
+.accu 16
+        ldy #0
+        lda.b hm_on3
+        bne +
+        brl hm_col2
++       brl hm_col3
+hm_row2:
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+0
+        lda.w $0002,x
+        sta.l hx_map_r2+0
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+2
+        lda.w $0002,x
+        sta.l hx_map_r2+2
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+4
+        lda.w $0002,x
+        sta.l hx_map_r2+4
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+6
+        lda.w $0002,x
+        sta.l hx_map_r2+6
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+8
+        lda.w $0002,x
+        sta.l hx_map_r2+8
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+10
+        lda.w $0002,x
+        sta.l hx_map_r2+10
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+12
+        lda.w $0002,x
+        sta.l hx_map_r2+12
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+14
+        lda.w $0002,x
+        sta.l hx_map_r2+14
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+16
+        lda.w $0002,x
+        sta.l hx_map_r2+16
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+18
+        lda.w $0002,x
+        sta.l hx_map_r2+18
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+20
+        lda.w $0002,x
+        sta.l hx_map_r2+20
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+22
+        lda.w $0002,x
+        sta.l hx_map_r2+22
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+24
+        lda.w $0002,x
+        sta.l hx_map_r2+24
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+26
+        lda.w $0002,x
+        sta.l hx_map_r2+26
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+28
+        lda.w $0002,x
+        sta.l hx_map_r2+28
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+30
+        lda.w $0002,x
+        sta.l hx_map_r2+30
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+32
+        lda.w $0002,x
+        sta.l hx_map_r2+32
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+34
+        lda.w $0002,x
+        sta.l hx_map_r2+34
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+36
+        lda.w $0002,x
+        sta.l hx_map_r2+36
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+38
+        lda.w $0002,x
+        sta.l hx_map_r2+38
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+40
+        lda.w $0002,x
+        sta.l hx_map_r2+40
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+42
+        lda.w $0002,x
+        sta.l hx_map_r2+42
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+44
+        lda.w $0002,x
+        sta.l hx_map_r2+44
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+46
+        lda.w $0002,x
+        sta.l hx_map_r2+46
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+48
+        lda.w $0002,x
+        sta.l hx_map_r2+48
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+50
+        lda.w $0002,x
+        sta.l hx_map_r2+50
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+52
+        lda.w $0002,x
+        sta.l hx_map_r2+52
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+54
+        lda.w $0002,x
+        sta.l hx_map_r2+54
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+56
+        lda.w $0002,x
+        sta.l hx_map_r2+56
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+58
+        lda.w $0002,x
+        sta.l hx_map_r2+58
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+60
+        lda.w $0002,x
+        sta.l hx_map_r2+60
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+62
+        lda.w $0002,x
+        sta.l hx_map_r2+62
+        plb
+        rts
+hm_row3:
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+0
+        lda.w $0002,x
+        sta.l hx_map_r2+0
+        lda.w $0004,x
+        sta.l hx_map_r3+0
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+2
+        lda.w $0002,x
+        sta.l hx_map_r2+2
+        lda.w $0004,x
+        sta.l hx_map_r3+2
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+4
+        lda.w $0002,x
+        sta.l hx_map_r2+4
+        lda.w $0004,x
+        sta.l hx_map_r3+4
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+6
+        lda.w $0002,x
+        sta.l hx_map_r2+6
+        lda.w $0004,x
+        sta.l hx_map_r3+6
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+8
+        lda.w $0002,x
+        sta.l hx_map_r2+8
+        lda.w $0004,x
+        sta.l hx_map_r3+8
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+10
+        lda.w $0002,x
+        sta.l hx_map_r2+10
+        lda.w $0004,x
+        sta.l hx_map_r3+10
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+12
+        lda.w $0002,x
+        sta.l hx_map_r2+12
+        lda.w $0004,x
+        sta.l hx_map_r3+12
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+14
+        lda.w $0002,x
+        sta.l hx_map_r2+14
+        lda.w $0004,x
+        sta.l hx_map_r3+14
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+16
+        lda.w $0002,x
+        sta.l hx_map_r2+16
+        lda.w $0004,x
+        sta.l hx_map_r3+16
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+18
+        lda.w $0002,x
+        sta.l hx_map_r2+18
+        lda.w $0004,x
+        sta.l hx_map_r3+18
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+20
+        lda.w $0002,x
+        sta.l hx_map_r2+20
+        lda.w $0004,x
+        sta.l hx_map_r3+20
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+22
+        lda.w $0002,x
+        sta.l hx_map_r2+22
+        lda.w $0004,x
+        sta.l hx_map_r3+22
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+24
+        lda.w $0002,x
+        sta.l hx_map_r2+24
+        lda.w $0004,x
+        sta.l hx_map_r3+24
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+26
+        lda.w $0002,x
+        sta.l hx_map_r2+26
+        lda.w $0004,x
+        sta.l hx_map_r3+26
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+28
+        lda.w $0002,x
+        sta.l hx_map_r2+28
+        lda.w $0004,x
+        sta.l hx_map_r3+28
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+30
+        lda.w $0002,x
+        sta.l hx_map_r2+30
+        lda.w $0004,x
+        sta.l hx_map_r3+30
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+32
+        lda.w $0002,x
+        sta.l hx_map_r2+32
+        lda.w $0004,x
+        sta.l hx_map_r3+32
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+34
+        lda.w $0002,x
+        sta.l hx_map_r2+34
+        lda.w $0004,x
+        sta.l hx_map_r3+34
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+36
+        lda.w $0002,x
+        sta.l hx_map_r2+36
+        lda.w $0004,x
+        sta.l hx_map_r3+36
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+38
+        lda.w $0002,x
+        sta.l hx_map_r2+38
+        lda.w $0004,x
+        sta.l hx_map_r3+38
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+40
+        lda.w $0002,x
+        sta.l hx_map_r2+40
+        lda.w $0004,x
+        sta.l hx_map_r3+40
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+42
+        lda.w $0002,x
+        sta.l hx_map_r2+42
+        lda.w $0004,x
+        sta.l hx_map_r3+42
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+44
+        lda.w $0002,x
+        sta.l hx_map_r2+44
+        lda.w $0004,x
+        sta.l hx_map_r3+44
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+46
+        lda.w $0002,x
+        sta.l hx_map_r2+46
+        lda.w $0004,x
+        sta.l hx_map_r3+46
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+48
+        lda.w $0002,x
+        sta.l hx_map_r2+48
+        lda.w $0004,x
+        sta.l hx_map_r3+48
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+50
+        lda.w $0002,x
+        sta.l hx_map_r2+50
+        lda.w $0004,x
+        sta.l hx_map_r3+50
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+52
+        lda.w $0002,x
+        sta.l hx_map_r2+52
+        lda.w $0004,x
+        sta.l hx_map_r3+52
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+54
+        lda.w $0002,x
+        sta.l hx_map_r2+54
+        lda.w $0004,x
+        sta.l hx_map_r3+54
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+56
+        lda.w $0002,x
+        sta.l hx_map_r2+56
+        lda.w $0004,x
+        sta.l hx_map_r3+56
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+58
+        lda.w $0002,x
+        sta.l hx_map_r2+58
+        lda.w $0004,x
+        sta.l hx_map_r3+58
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+60
+        lda.w $0002,x
+        sta.l hx_map_r2+60
+        lda.w $0004,x
+        sta.l hx_map_r3+60
+        iny
+        iny
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_strip+62
+        lda.w $0002,x
+        sta.l hx_map_r2+62
+        lda.w $0004,x
+        sta.l hx_map_r3+62
+        plb
+        rts
+hm_col2:
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+0
+        lda.w $0002,x
+        sta.l hx_map_c2+0
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+2
+        lda.w $0002,x
+        sta.l hx_map_c2+2
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+4
+        lda.w $0002,x
+        sta.l hx_map_c2+4
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+6
+        lda.w $0002,x
+        sta.l hx_map_c2+6
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+8
+        lda.w $0002,x
+        sta.l hx_map_c2+8
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+10
+        lda.w $0002,x
+        sta.l hx_map_c2+10
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+12
+        lda.w $0002,x
+        sta.l hx_map_c2+12
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+14
+        lda.w $0002,x
+        sta.l hx_map_c2+14
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+16
+        lda.w $0002,x
+        sta.l hx_map_c2+16
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+18
+        lda.w $0002,x
+        sta.l hx_map_c2+18
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+20
+        lda.w $0002,x
+        sta.l hx_map_c2+20
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+22
+        lda.w $0002,x
+        sta.l hx_map_c2+22
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+24
+        lda.w $0002,x
+        sta.l hx_map_c2+24
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+26
+        lda.w $0002,x
+        sta.l hx_map_c2+26
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+28
+        lda.w $0002,x
+        sta.l hx_map_c2+28
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+30
+        lda.w $0002,x
+        sta.l hx_map_c2+30
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+32
+        lda.w $0002,x
+        sta.l hx_map_c2+32
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+34
+        lda.w $0002,x
+        sta.l hx_map_c2+34
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+36
+        lda.w $0002,x
+        sta.l hx_map_c2+36
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+38
+        lda.w $0002,x
+        sta.l hx_map_c2+38
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+40
+        lda.w $0002,x
+        sta.l hx_map_c2+40
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+42
+        lda.w $0002,x
+        sta.l hx_map_c2+42
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+44
+        lda.w $0002,x
+        sta.l hx_map_c2+44
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+46
+        lda.w $0002,x
+        sta.l hx_map_c2+46
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+48
+        lda.w $0002,x
+        sta.l hx_map_c2+48
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+50
+        lda.w $0002,x
+        sta.l hx_map_c2+50
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+52
+        lda.w $0002,x
+        sta.l hx_map_c2+52
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+54
+        lda.w $0002,x
+        sta.l hx_map_c2+54
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+56
+        lda.w $0002,x
+        sta.l hx_map_c2+56
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+58
+        lda.w $0002,x
+        sta.l hx_map_c2+58
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+60
+        lda.w $0002,x
+        sta.l hx_map_c2+60
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+62
+        lda.w $0002,x
+        sta.l hx_map_c2+62
+        plb
+        rts
+hm_col3:
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+0
+        lda.w $0002,x
+        sta.l hx_map_c2+0
+        lda.w $0004,x
+        sta.l hx_map_c3+0
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+2
+        lda.w $0002,x
+        sta.l hx_map_c2+2
+        lda.w $0004,x
+        sta.l hx_map_c3+2
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+4
+        lda.w $0002,x
+        sta.l hx_map_c2+4
+        lda.w $0004,x
+        sta.l hx_map_c3+4
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+6
+        lda.w $0002,x
+        sta.l hx_map_c2+6
+        lda.w $0004,x
+        sta.l hx_map_c3+6
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+8
+        lda.w $0002,x
+        sta.l hx_map_c2+8
+        lda.w $0004,x
+        sta.l hx_map_c3+8
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+10
+        lda.w $0002,x
+        sta.l hx_map_c2+10
+        lda.w $0004,x
+        sta.l hx_map_c3+10
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+12
+        lda.w $0002,x
+        sta.l hx_map_c2+12
+        lda.w $0004,x
+        sta.l hx_map_c3+12
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+14
+        lda.w $0002,x
+        sta.l hx_map_c2+14
+        lda.w $0004,x
+        sta.l hx_map_c3+14
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+16
+        lda.w $0002,x
+        sta.l hx_map_c2+16
+        lda.w $0004,x
+        sta.l hx_map_c3+16
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+18
+        lda.w $0002,x
+        sta.l hx_map_c2+18
+        lda.w $0004,x
+        sta.l hx_map_c3+18
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+20
+        lda.w $0002,x
+        sta.l hx_map_c2+20
+        lda.w $0004,x
+        sta.l hx_map_c3+20
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+22
+        lda.w $0002,x
+        sta.l hx_map_c2+22
+        lda.w $0004,x
+        sta.l hx_map_c3+22
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+24
+        lda.w $0002,x
+        sta.l hx_map_c2+24
+        lda.w $0004,x
+        sta.l hx_map_c3+24
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+26
+        lda.w $0002,x
+        sta.l hx_map_c2+26
+        lda.w $0004,x
+        sta.l hx_map_c3+26
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+28
+        lda.w $0002,x
+        sta.l hx_map_c2+28
+        lda.w $0004,x
+        sta.l hx_map_c3+28
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+30
+        lda.w $0002,x
+        sta.l hx_map_c2+30
+        lda.w $0004,x
+        sta.l hx_map_c3+30
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+32
+        lda.w $0002,x
+        sta.l hx_map_c2+32
+        lda.w $0004,x
+        sta.l hx_map_c3+32
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+34
+        lda.w $0002,x
+        sta.l hx_map_c2+34
+        lda.w $0004,x
+        sta.l hx_map_c3+34
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+36
+        lda.w $0002,x
+        sta.l hx_map_c2+36
+        lda.w $0004,x
+        sta.l hx_map_c3+36
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+38
+        lda.w $0002,x
+        sta.l hx_map_c2+38
+        lda.w $0004,x
+        sta.l hx_map_c3+38
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+40
+        lda.w $0002,x
+        sta.l hx_map_c2+40
+        lda.w $0004,x
+        sta.l hx_map_c3+40
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+42
+        lda.w $0002,x
+        sta.l hx_map_c2+42
+        lda.w $0004,x
+        sta.l hx_map_c3+42
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+44
+        lda.w $0002,x
+        sta.l hx_map_c2+44
+        lda.w $0004,x
+        sta.l hx_map_c3+44
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+46
+        lda.w $0002,x
+        sta.l hx_map_c2+46
+        lda.w $0004,x
+        sta.l hx_map_c3+46
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+48
+        lda.w $0002,x
+        sta.l hx_map_c2+48
+        lda.w $0004,x
+        sta.l hx_map_c3+48
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+50
+        lda.w $0002,x
+        sta.l hx_map_c2+50
+        lda.w $0004,x
+        sta.l hx_map_c3+50
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+52
+        lda.w $0002,x
+        sta.l hx_map_c2+52
+        lda.w $0004,x
+        sta.l hx_map_c3+52
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+54
+        lda.w $0002,x
+        sta.l hx_map_c2+54
+        lda.w $0004,x
+        sta.l hx_map_c3+54
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+56
+        lda.w $0002,x
+        sta.l hx_map_c2+56
+        lda.w $0004,x
+        sta.l hx_map_c3+56
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+58
+        lda.w $0002,x
+        sta.l hx_map_c2+58
+        lda.w $0004,x
+        sta.l hx_map_c3+58
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+60
+        lda.w $0002,x
+        sta.l hx_map_c2+60
+        lda.w $0004,x
+        sta.l hx_map_c3+60
+        tya
+        clc
+        adc.b hm_rstr
+        tay
+        lda [hm_sp],y
+        tax
+        lda.w $0000,x
+        sta.l hx_map_c1+62
+        lda.w $0002,x
+        sta.l hx_map_c2+62
+        lda.w $0004,x
+        sta.l hx_map_c3+62
+        plb
         rts
 
 ; ---------------------------------------------------------------
@@ -1255,7 +2600,7 @@ hx_map_nochars:
         clc
         adc #hx_vq_code
         sta.l hx_vq_e_small
-        lda.b hm_bx_dirty                ; the box's text, 512 bytes
+        lda.b hm_bx_dirty                ; the box's map, 576 bytes
         beq hx_map_nobox
         stz.b hm_bx_dirty
         lda.l hx_vq_o
@@ -1268,7 +2613,8 @@ hx_map_nochars:
         sta.l hx_vq_e_large
         lda #hx_box_map
         sta.w hx_vq_code+1,x
-        lda #:hx_box_map                 ; 512: its low byte is 0
+        lda #:hx_box_map                 ; 576: $40 is its low byte
+        ora #$4000
         sta.w hx_vq_code+6,x
         lda #2
         sta.w hx_vq_code+11,x
@@ -1361,6 +2707,26 @@ _hbt_a\@:
 .accu 16
 .ENDM
 
+; one part of the box's scroll: \1 its place in hx_box_seg. 8-bit A
+.MACRO HBS_SEG
+        lda.l hx_box_seg+\1
+        beq _hbss\@
+        sta.l hx_box_tab,x
+        inx
+        lda #0
+        sta.l hx_box_tab,x
+        inx
+        sta.l hx_box_tab,x
+        inx
+        lda.l hx_box_seg+\1+2
+        sta.l hx_box_tab,x
+        inx
+        lda.l hx_box_seg+\1+3
+        sta.l hx_box_tab,x
+        inx
+_hbss\@:
+.ENDM
+
 ; Builds the buffer the PPU isn't reading. The handler swaps it in, with the
 ; scroll, so a sliding box can't tear. Direct page is the map's.
 hx_box_build:
@@ -1394,7 +2760,7 @@ hx_box_build:
         ; TM and TS: on its lines BG3 joins the main screen, and water's off
         lda #$0413
         sta.b hm_bo
-        lda #$0017
+        lda #$0014                       ; just BG3 and sprites: the face shows in the cutout
         sta.b hm_bb
         HB_TABLE 0, 2
         ; BG3SC: the box's map, in the font's slot
@@ -1421,18 +2787,71 @@ hx_box_build:
         sta.b hm_bo+3
         rep #$20
 .accu 16
-        stz.b hm_bb
         lda.b hm_bx_y
-        eor #$FFFF                       ; -y - 1
+        eor #$FFFF                       ; -y - 1: map row 0 on the box's top line
         and #$03FF
+        ; inside, three parts with their own scroll: the border's top row, the
+        ; ring's 7 rows at the text's fine scroll, then the bottom row, map row 8
+        sta.l hx_box_seg+2
+        clc
+        adc.l hx_box_fine
+        and #$03FF
+        sta.l hx_box_seg+6
+        lda.l hx_box_seg+2
+        clc
+        adc #8
+        and #$03FF
+        sta.l hx_box_seg+10
+        lda.b hm_bx_lines
+        cmp #8
+        bcc +
+        lda #8
++       sta.l hx_box_seg
+        lda.b hm_bx_lines
+        sec
+        sbc #8
+        bcs +
+        lda #0
++       cmp #48
+        bcc +
+        lda #48
++       sta.l hx_box_seg+4
+        lda.b hm_bx_lines
+        sec
+        sbc #56
+        bcs +
+        lda #0
++       sta.l hx_box_seg+8
+        lda.b hm_bx_t
+        clc
+        adc #3*40
+        tax
+        adc #hx_box_tab
+        sta.l hx_box_a1+3*2
         sep #$20
 .accu 8
-        sta.b hm_bb+2
-        xba
-        sta.b hm_bb+3
+        lda.b hm_bx_y1
+        beq _hbs_a
+        sta.l hx_box_tab,x
+        inx
+        HB_VALS hm_bo, 4
+        lda.b hm_bx_y2
+        beq _hbs_a
+        sta.l hx_box_tab,x
+        inx
+        HB_VALS hm_bo, 4
+_hbs_a:
+        HBS_SEG 0
+        HBS_SEG 4
+        HBS_SEG 8
+        lda #1
+        sta.l hx_box_tab,x
+        inx
+        HB_VALS hm_bo, 4
+        lda #0
+        sta.l hx_box_tab,x
         rep #$20
 .accu 16
-        HB_TABLE 3, 4
 
         ; the gradient only needs its start: it always runs 64 lines, and that
         ; colour only shows inside the box
@@ -1478,13 +2897,13 @@ hx_box_build:
         rts
 
 ; ---------------------------------------------------------------
-;  void hx_box_show(u16 y, u16 lines)
+;  void hx_box_place(u16 y, u16 lines)   (hx_box_show, in hx_box.c, calls it)
 ;
 ;  The box's top line, and how many of its 64 show: 0 hides it. Any frame, any
 ;  line, so sliding and opening are just calling this.
 ;    after php: 5,s y   7,s lines
 ; ---------------------------------------------------------------
-hx_box_show:
+hx_box_place:
         php
         rep #$30
         lda 5,s
@@ -1499,100 +2918,377 @@ hx_box_show:
         plp
         rtl
 
+; ---- the box's text is a canvas: BG3 characters of its own, drawn into a copy
+; in WRAM a glyph at a time and sent as they change (hx_box.c, docs/dialogue.md).
+; Its 7 rows are a ring, 30 characters a row, and the box's map shows them from
+; the ring's top row down, at a fine scroll, so text can scroll a pixel at a
+; time. Ring character t is VRAM character 421 + t, or past the old font's
+; room, 805 + t: BG2's last two rows of tiles. Character 420 is plain fill.
+
+.MACRO HBG_COL                           ; 8-bit A, X the column's row: text over fill and shadow
+        lda.b \1
+        ora.b \2
+        ora.l hx_box_cv+1,x
+        sta.l hx_box_cv+1,x
+        lda.b \2
+        eor #$FF
+        and.l hx_box_cv,x
+        ora.b \1
+        sta.l hx_box_cv,x
+.ENDM
+
 ; ---------------------------------------------------------------
-;  void hx_box_print(u16 x, u16 row, const char *s)
+;  u16 hx_box_glyph(u16 g, u16 x, u16 y)
 ;
-;  Into the box's map: row 0-5 inside its border, x 0-29.
-;    after php, phd: 7,s x   9,s row   11,s s low   13,s s bank
+;  Glyph g of the font into the canvas, its left edge at pixel x (0-239) and
+;  its top at ring line y (0-55). Returns its advance. The multiplier shifts
+;  each row: (L << 8 | R) * 2^(8 - x & 7) is the row's three bytes at once.
+;    after php, phd: 7,s g   9,s x   11,s y
 ; ---------------------------------------------------------------
-hx_box_print:
+hx_box_glyph:
         php
         phd
         rep #$30
-        lda #hx_map_dp
+        lda #hx_box_dp
         tcd
-        lda 11,s
-        sta.b hm_cp
-        lda 13,s
-        sta.b hm_cp+2
-        lda 9,s
-        inc a
+        lda 7,s                          ; its record: 64 bytes, 1,024 a bank
+        and #$03FF
         asl a
         asl a
         asl a
         asl a
         asl a
+        asl a
+        sta.b bg_gp
+        lda 7,s
+        xba
+        and #$00FF
+        lsr a
+        lsr a
         clc
-        adc 7,s
-        inc a                            ; past the border
+        adc.l hx_box_fbank
+        sta.b bg_gp+2
+        lda [bg_gp]
+        and #$00FF
+        sta.b bg_adv
+        ldy #1
+        lda [bg_gp],y
+        and #$00FF                       ; 1: nothing to draw, a space
+        beq +
+        brl hbg_out
++       lda 9,s
+        and #7
         asl a
         tax
-        ldy #0
--       lda [hm_cp],y
-        and #$00FF
-        beq +
+        lda.l hx_box_pow,x
+        sta.l $003C32
+        lda 9,s
+        lsr a
+        lsr a
+        lsr a
+        sta.b bg_c
+        asl a
+        asl a
+        asl a
+        asl a
+        sta.b bg_col
+        lda #30                          ; columns it reaches, short of the edge
+        sec
+        sbc.b bg_c
+        cmp #3
+        bcc +
+        lda #3
++       sta.b bg_nc
+        lda 11,s                         ; the ring rows it touches go up
+        sta.b bg_yy
+        lsr a
+        lsr a
+        lsr a
+        jsr hbg_dirty
+        lda 11,s
         clc
-        adc #416-32                      ; the font's first character
-        ora #$2C00                       ; palette 3, in front
+        adc #11
+        cmp #56
+        bcc +
+        sbc #56
++       lsr a
+        lsr a
+        lsr a
+        jsr hbg_dirty
+        ldy #16
+hbg_row:
+        lda [bg_gp],y                    ; the text, L << 8 | R
+        sta.l $003C30
+        sta.b bg_sh
+        iny
+        iny
+        lda [bg_gp],y                    ; the shadow
+        iny
+        iny
+        tax
+        ora.b bg_sh
+        bne +
+        brl hbg_next                     ; an empty row
++       sep #$20
+.accu 8
+        lda.l $003C36
+        sta.b bg_t0
+        lda.l $003C35
+        sta.b bg_t1
+        lda.l $003C34
+        sta.b bg_t2
+        rep #$20
+.accu 16
+        txa
+        sta.l $003C30
+        sep #$20
+.accu 8
+        lda.l $003C36
+        sta.b bg_s0
+        lda.l $003C35
+        sta.b bg_s1
+        lda.l $003C34
+        sta.b bg_s2
+        rep #$20
+.accu 16
+        lda.b bg_yy
+        asl a
+        tax
+        lda.l hx_box_rowoff,x
+        clc
+        adc.b bg_col
+        tax
+        sep #$20
+.accu 8
+        HBG_COL bg_t0, bg_s0
+        lda.b bg_nc
+        cmp #2
+        bcc hbg_next
+        rep #$21
+.accu 16
+        txa
+        adc #16
+        tax
+        sep #$20
+.accu 8
+        HBG_COL bg_t1, bg_s1
+        lda.b bg_nc
+        cmp #3
+        bcc hbg_next
+        rep #$21
+.accu 16
+        txa
+        adc #16
+        tax
+        sep #$20
+.accu 8
+        HBG_COL bg_t2, bg_s2
+hbg_next:
+        rep #$20
+.accu 16
+        lda.b bg_yy
+        inc a
+        cmp #56
+        bcc +
+        lda #0
++       sta.b bg_yy
+        cpy #64
+        beq hbg_out
+        brl hbg_row
+hbg_out:
+        lda.b bg_adv
+        pld
+        sta.b tcc__r0
+        plp
+        rtl
+
+; ---- ring row A has columns bg_c to bg_c + bg_nc - 1 to send. Takes X ----
+hbg_dirty:
+        tax
+        sep #$20
+.accu 8
+        lda.b bg_c
+        cmp.l hx_box_dmin,x
+        bcs +
+        sta.l hx_box_dmin,x
++       clc
+        adc.b bg_nc
+        dec a
+        cmp.l hx_box_dmax,x
+        bcc +
+        sta.l hx_box_dmax,x
++       rep #$20
+.accu 16
+        rts
+
+hx_box_pow:
+        .dw 256, 128, 64, 32, 16, 8, 4, 2
+
+; each ring line's place in the canvas: its row of 30 characters, its line in them
+hx_box_rowoff:
+        .dw 0, 2, 4, 6, 8, 10, 12, 14, 480, 482, 484, 486, 488, 490, 492, 494
+        .dw 960, 962, 964, 966, 968, 970, 972, 974, 1440, 1442, 1444, 1446, 1448, 1450, 1452, 1454
+        .dw 1920, 1922, 1924, 1926, 1928, 1930, 1932, 1934, 2400, 2402, 2404, 2406, 2408, 2410, 2412, 2414
+        .dw 2880, 2882, 2884, 2886, 2888, 2890, 2892, 2894
+
+; ---------------------------------------------------------------
+;  void hx_box_clear_row(u16 r)   ring row r back to fill, and all of it to send
+;    after php: 5,s r
+; ---------------------------------------------------------------
+hx_box_clear_row:
+        php
+        rep #$30
+        lda 5,s
+        tax
+        sep #$20
+.accu 8
+        lda #0
+        sta.l hx_box_dmin,x
+        lda #29
+        sta.l hx_box_dmax,x
+        rep #$20
+.accu 16
+        txa
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        sta.l hx_box_dp+bg_sh            ; r * 32
+        txa
+        xba
+        asl a                            ; r * 512
+        sec
+        sbc.l hx_box_dp+bg_sh            ; r * 480
+        tax
+        ldy #240
+        lda #$00FF                       ; plane 0 set, plane 1 clear: colour 1
+-       sta.l hx_box_cv,x
+        inx
+        inx
+        dey
+        bne -
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void hx_box_ring(u16 top)
+;
+;  Rows 1-7 of the box's map: ring rows from top down, and the face's cutout,
+;  plain fill behind the sprites (priority 0, so they show over it).
+;    after php, phd: 7,s top
+; ---------------------------------------------------------------
+hx_box_ring:
+        php
+        phd
+        rep #$30
+        lda #hx_box_dp
+        tcd
+        lda #99                          ; the cutout's columns, or none
+        sta.b bg_c
+        sta.b bg_nc
+        lda.l hx_box_side
+        beq ++
+        cmp #1
+        bne +
+        lda #1
+        sta.b bg_c
+        lda #6
+        sta.b bg_nc
+        bra ++
++       lda #25
+        sta.b bg_c
+        lda #30
+        sta.b bg_nc
+++      lda 7,s
+        sta.b bg_yy
+        ldx #64+2                        ; row 1, column 1
+        lda #7
+        sta.b bg_j
+hbr_row:
+        lda.b bg_yy                      ; its first character: row * 30
+        asl a
+        sta.b bg_adv
+        asl a
+        asl a
+        asl a
+        asl a
+        sec
+        sbc.b bg_adv
+        sta.b bg_col
+        lda #1
+        sta.b bg_sh                      ; the column
+hbr_col:
+        lda.b bg_sh
+        cmp.b bg_c
+        bcc hbr_text
+        cmp.b bg_nc
+        beq hbr_cut
+        bcs hbr_text
+hbr_cut:
+        lda #$0C00+420
+        bra hbr_put
+hbr_text:
+        lda.b bg_col
+        cmp #91
+        bcc +
+        adc #805-1                       ; carry set: 805 + t
+        bra ++
++       adc #421
+++      ora #$2C00                       ; palette 3, in front
+hbr_put:
         sta.l hx_box_map,x
         inx
         inx
-        iny
-        bra -
-+       lda #1
-        sta.b hm_bx_dirty
+        inc.b bg_col
+        inc.b bg_sh
+        lda.b bg_sh
+        cmp #31
+        bne hbr_col
+        inx                              ; past column 31 and the next row's column 0
+        inx
+        inx
+        inx
+        lda.b bg_yy
+        inc a
+        cmp #7
+        bne +
+        lda #0
++       sta.b bg_yy
+        dec.b bg_j
+        bne hbr_row
+        lda #1
+        sta.l hx_map_dp+hm_bx_dirty
         pld
         plp
         rtl
 
-; ---- the frame, edge to edge: nothing beside it on BG3's lines would have water.
-; Rows 0 and 7 are border, 1-6 text, columns 0 and 31 border ----
-; void hx_box_clear(void)
-hx_box_clear:
+; ---------------------------------------------------------------
+;  void hx_box_frame(void)   the border: rows 0 and 8, and columns 0 and 31
+;
+;  Corner char 622, top 623, side 638; flips make the rest. Nothing beside
+;  the box on BG3's lines would have water, so it's edge to edge.
+; ---------------------------------------------------------------
+hx_box_frame:
         php
         rep #$30
-        ldx #0
--       lda #576                         ; what isn't box: BG3's empty tile
-        sta.l hx_box_map,x
-        inx
-        inx
-        cpx #512
-        bne -
-        ldy #6
-        ldx #32*2+1*2
---      phy
-        ldy #30
--       lda #$2C00+416                   ; the font's space: solid fill
-        sta.l hx_box_map,x
-        inx
-        inx
-        dey
-        bne -
-        inx
-        inx
-        inx
-        inx
-        ply
-        dey
-        bne --
-        ; corner char 622, top 623, side 638; flips make the rest
         lda #$2C00+622
         sta.l hx_box_map
         ora #$4000
         sta.l hx_box_map+31*2
         ora #$8000
-        sta.l hx_box_map+7*64+31*2
+        sta.l hx_box_map+8*64+31*2
         and #$BFFF
-        sta.l hx_box_map+7*64
+        sta.l hx_box_map+8*64
         ldx #30*2-2
 -       lda #$2C00+623
         sta.l hx_box_map+1*2,x
         ora #$8000
-        sta.l hx_box_map+7*64+1*2,x
+        sta.l hx_box_map+8*64+1*2,x
         dex
         dex
         bpl -
-        ldx #5*64
+        ldx #6*64
 -       lda #$2C00+638
         sta.l hx_box_map+64,x
         ora #$4000
@@ -1608,13 +3304,55 @@ hx_box_clear:
         rtl
 
 ; ---------------------------------------------------------------
-;  void hx_box_font(void)    forced blank: the font, opaque, and the border
+;  void hx_box_send(u16 t, u16 n)
 ;
-;  Each 1-bit row becomes fill, text and a shadow down and right of it.
+;  Canvas characters t to t + n - 1 to VRAM, by the queue: one run, so it
+;  mustn't cross character 91, where VRAM jumps.
+;    after php: 5,s t   7,s n
 ; ---------------------------------------------------------------
-hx_box_font:
+hx_box_send:
         php
-        phd
+        rep #$30
+        pea $0080                        ; a word at a time
+        lda 9,s                          ; n: the length
+        asl a
+        asl a
+        asl a
+        asl a
+        pha
+        lda #:hx_box_cv
+        pha
+        lda 11,s                         ; t: the source
+        asl a
+        asl a
+        asl a
+        asl a
+        clc
+        adc #hx_box_cv
+        pha
+        lda 13,s                         ; and its VRAM, 8 words a character
+        cmp #91
+        bcc +
+        adc #805-1
+        bra ++
++       adc #421
+++      asl a
+        asl a
+        asl a
+        pha
+        jsl hx_vq_add
+        tsc
+        clc
+        adc #10
+        tcs
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void hx_box_vram(void)    forced blank: the canvas, its fill and the border
+; ---------------------------------------------------------------
+hx_box_vram:
+        php
         sep #$20
 .accu 8
         rep #$10
@@ -1622,55 +3360,20 @@ hx_box_font:
         sta.l $002115
         rep #$20
 .accu 16
-        lda #$0D00
+        lda #$0D20                       ; character 420, then the canvas's first 91
         sta.l $002116
-        lda #hx_map_dp
-        tcd
-        sep #$20
-.accu 8
-        ldx #0
-hx_box_row:
-        lda.l hx_text_font,x
-        sta.b hm_tmp                     ; the text
-        lda #0
-        pha
-        rep #$20
-.accu 16
-        txa
-        and #$0007
-        sep #$20
-.accu 8
-        beq +
-        lda.l hx_text_font-1,x           ; the row above
-        sta 1,s
-+       pla
-        sta.b hm_tmp2
-        lsr a
-        ora.b hm_tmp2
-        sta.b hm_tmp2
-        lda.b hm_tmp
-        lsr a
-        ora.b hm_tmp2
-        sta.b hm_tmp2                    ; shadow: right, down, and both
-        lda.b hm_tmp
-        eor #$FF
-        and.b hm_tmp2
-        sta.b hm_tmp2                    ; not over the text
-        ora.b hm_tmp
-        eor #$FF                         ; fill
-        ora.b hm_tmp                     ; plane 0: fill and text
-        sta.l $002118
-        lda.b hm_tmp2
-        ora.b hm_tmp                     ; plane 1: shadow and text
-        sta.l $002119
-        inx
-        cpx #760
-        bne hx_box_row
-
-        ; the border, in the last tile of BG3's first row
-        rep #$20
-.accu 16
-        lda #$1370                       ; character 622
+        ldx #736
+        lda #$00FF
+-       sta.l $002118
+        dex
+        bne -
+        lda #$1C00                       ; and its other 119
+        sta.l $002116
+        ldx #952
+-       sta.l $002118
+        dex
+        bne -
+        lda #$1370                       ; the border, in the last tile of BG3's first row
         sta.l $002116
         ldx #0
 -       lda.l hx_box_art,x
@@ -1687,9 +3390,55 @@ hx_box_row:
         inx
         cpx #48
         bne -
-        pld
+        ldx #0                           ; the copy, the same, with nothing to send
+        lda #$00FF
+-       sta.l hx_box_cv,x
+        inx
+        inx
+        cpx #7*480
+        bne -
+        sep #$20
+.accu 8
+        ldx #7
+-       lda #$FF
+        sta.l hx_box_dmin,x
+        lda #0
+        sta.l hx_box_dmax,x
+        dex
+        bpl -
         plp
         rtl
+
+.accu 16
+; ---------------------------------------------------------------
+;  void hx_map_cgram(u16 index, u32 src, u16 len)
+;
+;  Colours from src to CGRAM at index, at this frame's vblank: between
+;  hx_map_frame and hx_map_end. One a frame past the palette timelines'.
+;    after php: 5,s index   7,s src low   9,s src high   11,s len
+; ---------------------------------------------------------------
+hx_map_cgram:
+        php
+        rep #$30
+        lda.l hx_map_dp+hm_pgo
+        cmp #8
+        bcs +
+        tax
+        lda 7,s
+        sta.l hx_pal_src,x
+        lda 9,s
+        sta.l hx_pal_bank,x
+        lda 5,s
+        sta.l hx_pal_idx,x
+        lda 11,s
+        sta.l hx_pal_len,x
+        inx
+        inx
+        txa
+        sta.l hx_map_dp+hm_pgo
++       plp
+        rtl
+
 
 hx_box_art:
         .db $3F, $3F, $7F, $40, $FF, $80, $FF, $80, $FF, $80, $FF, $80, $FF, $80, $FF, $80
@@ -1825,85 +3574,72 @@ hx_map_setup:
         ldy #64
         lda [hm_tp],y
         sta.b hm_rstr
-        ldy #66
-        lda [hm_tp],y
-        sta.b hm_cstr
 
-        ; the layers: the third byte is the bank, the low word where in it
-        ; and a layer is there if the offset isn't 0: any part of it, as one can be in bank 0
-        ldy #40
-        lda [hm_tp],y
-        sta.b hm_ly1+HM_RL
-        ldy #44
-        lda [hm_tp],y
-        sta.b hm_ly2+HM_RL
-        ldy #56
-        lda [hm_tp],y
-        sta.b hm_ly1+HM_CL
-        ldy #60
-        lda [hm_tp],y
-        sta.b hm_ly2+HM_CL
-        ldy #80
-        lda [hm_tp],y
-        sta.b hm_ly3+HM_RL
-        ldy #84
-        lda [hm_tp],y
-        sta.b hm_ly3+HM_CL
-        ldy #40+2
+        ; the layers there
+        ldy #8
         lda [hm_tp],y
         sta.b hm_tmp
-        clc
-        adc.b hm_fbank
-        sta.b hm_ly1+HM_RB
+        and #1
+        sta.b hm_on1
         lda.b hm_tmp
-        ora.b hm_ly1+HM_RL
-        sta.b hm_ly1+HM_ON
-        ldy #44+2
-        lda [hm_tp],y
-        sta.b hm_tmp
-        clc
-        adc.b hm_fbank
-        sta.b hm_ly2+HM_RB
+        and #2
+        sta.b hm_on2
         lda.b hm_tmp
-        ora.b hm_ly2+HM_RL
-        sta.b hm_ly2+HM_ON
-        ldy #56+2
-        lda [hm_tp],y
-        clc
-        adc.b hm_fbank
-        sta.b hm_ly1+HM_CB
-        ldy #60+2
-        lda [hm_tp],y
-        clc
-        adc.b hm_fbank
-        sta.b hm_ly2+HM_CB
-        ldy #80+2                        ; BG3, by rows and columns
-        lda [hm_tp],y
-        sta.b hm_tmp
-        clc
-        adc.b hm_fbank
-        sta.b hm_ly3+HM_RB
-        lda.b hm_tmp
-        ora.b hm_ly3+HM_RL
-        sta.b hm_ly3+HM_ON
-        ldy #84+2
-        lda [hm_tp],y
-        clc
-        adc.b hm_fbank
-        sta.b hm_ly3+HM_CB
-        stz.b hm_ly3+HM_VM               ; its tilemap is at $0000
+        and #4
+        sta.b hm_on3
         stz.b hm_aofs
         ldy #88
         lda [hm_tp],y
         beq +
         lda #64
         sta.b hm_aofs
-+       lda #HM_VMAP1
-        sta.b hm_ly1+HM_VM
-        lda #HM_VMAP2
-        sta.b hm_ly2+HM_VM
++
+        ; the records start a bank, so the third byte is all of their address
+        ldy #20+2
+        lda [hm_tp],y
+        clc
+        adc.b hm_fbank
+        sta.b hm_rbk
+        sta.b hm_ra+2
+        sta.l hx_map_dp+256+hb_rbk
+        stz.b hm_ra
+        ldy #44
+        lda [hm_tp],y
+        sta.b hm_rb
+        ldy #44+2
+        lda [hm_tp],y
+        clc
+        adc.b hm_fbank
+        sta.b hm_rb+2
 
-        ; the collision map and tables: on banks, so the third byte is all of it
+        ; each row of the map's address, so finding a cell is a lookup
+        ldy #40
+        lda [hm_tp],y
+        sta.b hm_cp
+        ldy #40+2
+        lda [hm_tp],y
+        clc
+        adc.b hm_fbank
+        sta.b hm_cp+2
+        ldx #0
+        ldy.b hm_h
+-       lda.b hm_cp
+        sta.l hx_map_rows,x
+        clc
+        adc.b hm_rstr
+        sta.b hm_cp
+        lda.b hm_cp+2                    ; the carry runs on into the bank
+        sta.l hx_map_rows+2,x
+        adc #0
+        sta.b hm_cp+2
+        inx
+        inx
+        inx
+        inx
+        dey
+        bne -
+
+        ; the deflection tables: on banks, so the third byte is all of it
         ldy #68+2
         lda [hm_tp],y
         clc
@@ -1914,11 +3650,6 @@ hx_map_setup:
         clc
         adc.b hm_fbank
         sta.l hx_map_dp+256+hb_tv
-        ldy #76+2
-        lda [hm_tp],y
-        clc
-        adc.b hm_fbank
-        sta.l hx_map_dp+256+hb_cbank
         lda.b hm_w
         asl a
         asl a
@@ -1950,28 +3681,6 @@ hx_map_setup:
         dex
         dex
         bpl -
-
-        ; the tile records' attributes
-        ldy #20
-        lda [hm_tp],y
-        sta.b hm_attr
-        lda.b hm_fbank
-        sta.b hm_attr+2
-        ldy #0
-        sep #$20
-.accu 8
-        tyx
--       lda [hm_attr],y
-        sta.l hx_map_attrs,x
-        iny
-        iny
-        iny
-        iny
-        inx
-        cpx #320
-        bne -
-        rep #$20
-.accu 16
 
         ; the liquids' table starts as the palette, which is at +104+30 in the file
         ldy #16
@@ -2049,80 +3758,21 @@ hx_map_setup_out:
         rtl
 
 ; ---------------------------------------------------------------
-;  void hx_map_seed(u16 layer, u16 l, u16 t)
+;  void hx_map_seed(u16 l, u16 t)
 ;
-;  Sets a layer's window and fills its tilemap: forced blank.
-;    after php, phd: 7,s layer   9,s l   11,s t
+;  Sets the window and fills the tilemaps, each row built for all three
+;  layers and sent at once: forced blank.
+;    after php, phd: 7,s l   9,s t
 ; ---------------------------------------------------------------
-hx_map_seed:
-        php
-        phd
-        rep #$30
-        lda #hx_map_dp
-        tcd
-        lda 7,s                          ; X: the layer, by 12, from hm_ly1
-        asl a
-        asl a
-        sta.b hm_tmp
-        asl a
+.MACRO HM_SEED_DMA                       ; \1 the layer's flag, \2 its buffer, \3 its tilemap
+        lda.b \1
+        beq _hmsdd\@
+        lda.b hm_col
+        ora.b hm_dv2
         clc
-        adc.b hm_tmp
-        tax
-        lda 9,s
-        sta.b hm_ly1+HM_L,x
-        lda 11,s
-        sta.b hm_ly1+HM_T,x
-        lda.b hm_ly1+HM_ON,x
-        bne +
-        pld
-        plp
-        rtl
-+       sep #$20
-.accu 8
-        lda #$80
-        sta.l $002115
-        lda #$01
-        sta.l $004310
-        lda #$18
-        sta.l $004311
-        rep #$20
-.accu 16
-        stz.b hm_tmp                     ; rows done
-hx_map_seed_row:
-        ; world row t + n, into slot (t + n) & 31
-        lda.b hm_ly1+HM_T,x
-        clc
-        adc.b hm_tmp
-        sta.b hm_row
-        sta.l $003C30
-        lda.b hm_rstr
-        sta.l $003C32
-        lda.b hm_ly1+HM_L,x
-        asl a
-        clc
-        adc.l $003C34
-        adc.b hm_ly1+HM_RL,x
-        sta.b hm_tsrc
-        lda.b hm_ly1+HM_RB,x
-        clc
-        adc.l $003C36
-        sta.b hm_tbl                     ; bank
-        lda.b hm_row
-        and #31
-        asl a
-        asl a
-        asl a
-        asl a
-        asl a
-        sta.b hm_row                     ; slot row, in words
-        lda.b hm_ly1+HM_L,x
-        and #31
-        sta.b hm_col                     ; slots before the wrap's start
-        ora.b hm_row
-        clc
-        adc.b hm_ly1+HM_VM,x
+        adc #\3
         sta.l $002116
-        lda.b hm_tsrc
+        lda #\2
         sta.l $004312
         lda.b hm_col
         eor #31
@@ -2131,17 +3781,15 @@ hx_map_seed_row:
         sta.l $004315
         sep #$20
 .accu 8
-        lda.b hm_tbl
-        sta.l $004314
         lda #$02
         sta.l $00420B
         rep #$20
 .accu 16
         lda.b hm_col
-        beq hx_map_seed_next
-        lda.b hm_row                     ; the wrapped part: the source runs on
+        beq _hmsdd\@
+        lda.b hm_dv2                     ; the wrapped part: the source runs on
         clc
-        adc.b hm_ly1+HM_VM,x
+        adc #\3
         sta.l $002116
         lda.b hm_col
         asl a
@@ -2152,9 +3800,59 @@ hx_map_seed_row:
         sta.l $00420B
         rep #$20
 .accu 16
-hx_map_seed_next:
-        inc.b hm_tmp
-        lda.b hm_tmp
+_hmsdd\@:
+.ENDM
+
+hx_map_seed:
+        php
+        phd
+        rep #$30
+        lda #hx_map_dp
+        tcd
+        lda 7,s
+        sta.b hm_wl
+        lda 9,s
+        sta.b hm_wt
+        stz.b hm_brow
+        stz.b hm_bcol
+        sep #$20
+.accu 8
+        lda #$80
+        sta.l $002115
+        lda #$01
+        sta.l $004310
+        lda #$18
+        sta.l $004311
+        lda #:hx_map_strip
+        sta.l $004314
+        rep #$20
+.accu 16
+        stz.b hm_row                     ; rows done
+hx_map_seed_row:
+        lda.b hm_wl
+        sta.b hm_tmp
+        lda.b hm_wt
+        clc
+        adc.b hm_row
+        pha
+        HM_STRIP_AT
+        jsr hm_strip_row
+        pla
+        and #31                          ; into slot row (t + n) & 31
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        sta.b hm_dv2
+        lda.b hm_wl
+        and #31
+        sta.b hm_col                     ; slots before the wrap's start
+        HM_SEED_DMA hm_on1, hx_map_strip, HM_VMAP1
+        HM_SEED_DMA hm_on2, hx_map_r2, HM_VMAP2
+        HM_SEED_DMA hm_on3, hx_map_r3, HM_VM3
+        inc.b hm_row
+        lda.b hm_row
         cmp #32
         beq +
         brl hx_map_seed_row
@@ -2212,30 +3910,27 @@ hm_probe:
 hm_probe_off:
         inc.b hb_hit
         rts
-+       and #$FFF0                       ; a row is 1,024: y * 1024 + x * 2
-        asl a
-        asl a
-        asl a
-        asl a
-        asl a
-        asl a
++       lsr a                            ; the cell's row: its address
+        lsr a
+        and #$FFFC
+        tax
+        lda.l hx_map_rows,x
         sta.b hb_cp
+        lda.l hx_map_rows+2,x
+        sta.b hb_cp+2
         lda.b hb_qx
         lsr a
         lsr a
         lsr a
-        and #$01FE
-        ora.b hb_cp
-        sta.b hb_cp
-        lda.b hb_qy
-        xba
-        lsr a
-        lsr a
-        and #$003F
-        clc
-        adc.b hb_cbank
-        sta.b hb_cp+2
-        lda [hb_cp]
+        and #$FFFE
+        tay
+        lda [hb_cp],y                    ; its metatile's record
+        tay
+        lda #6                           ; and the record's collision type
+        sta.b hb_tb
+        lda.b hb_rbk
+        sta.b hb_tb+2
+        lda [hb_tb],y
         bne +
         rts                              ; nothing solid in the cell
 +       sta.b hb_tmp                     ; a type's low byte is its page, the high its bank
@@ -2630,60 +4325,6 @@ hm_move_out:
         rtl
 
 ; ---------------------------------------------------------------
-;  u16  hx_map_shape_at(u16 x, u16 y)        a cell's collision type
-;  void hx_map_shape(u16 x, u16 y, u16 t)    gives a cell that type
-; ---------------------------------------------------------------
-.MACRO HM_COLLIDE_ADDR
-        lda \2,s                         ; a row is 1,024 bytes
-        lsr a
-        lsr a
-        lsr a
-        lsr a
-        lsr a
-        lsr a
-        clc
-        adc.b hb_cbank
-        sta.b hb_cp+2
-        lda \2,s
-        xba
-        asl a
-        asl a
-        and #$FC00
-        sta.b hb_cp
-        lda \1,s
-        asl a
-        ora.b hb_cp
-        sta.b hb_cp
-.ENDM
-
-hx_map_shape_at:
-        php
-        phd
-        rep #$30
-        lda #hx_map_dp+256
-        tcd
-        HM_COLLIDE_ADDR 7, 9
-        lda [hb_cp]
-        pld
-        sta.b tcc__r0
-        plp
-        rtl
-
-;    after php, phd: 7,s x   9,s y   11,s t
-hx_map_shape:
-        php
-        phd
-        rep #$30
-        lda #hx_map_dp+256
-        tcd
-        HM_COLLIDE_ADDR 7, 9
-        lda 11,s
-        sta [hb_cp]
-        pld
-        plp
-        rtl
-
-; ---------------------------------------------------------------
 ;  void hx_map_body(u16 n, u16 x, u16 y)    body n at these whole pixels
 ;  u16  hx_map_x(u16 n), hx_map_y(u16 n)    where it is, in whole pixels
 ;  void hx_map_place(u16 n, u16 slot)       writes it to actors slot, slot + 1
@@ -3072,132 +4713,167 @@ hx_map_place:
         plp
         rtl
 
-; ---- hb_cp = the cell at x, y of the layer at X, by rows ----
-; \1 and \2: x and y on the stack
-.MACRO HM_CELL_ADDR
+; ---- a cell's record: \1 and \2 its x and y on the stack, already checked
+; to be on the map. Leaves A its record's offset, the metatile * 8, with hm_cp
+; and Y on the cell itself ----
+.MACRO HM_META
         lda \2,s
-        sta.l $003C30
-        lda.b hm_rstr
-        sta.l $003C32
+        asl a
+        asl a
+        tax
+        lda.l hx_map_rows,x
+        sta.b hm_cp
+        lda.l hx_map_rows+2,x
+        sta.b hm_cp+2
         lda \1,s
         asl a
-        clc
-        adc.l $003C34
-        adc.b hm_ly1+HM_RL,x
-        sta.b hm_cp
-        lda.b hm_ly1+HM_RB,x
-        clc
-        adc.l $003C36
-        sta.b hm_cp+2
+        tay
+        lda [hm_cp],y
+.ENDM
+
+; ---- branch to \3 if x, y (\1 and \2 on the stack) are past the map ----
+.MACRO HM_ON_MAP
+        lda \1,s
+        cmp.b hm_w
+        bcs _hmom\@
+        lda \2,s
+        cmp.b hm_h
+        bcc _hmok\@
+_hmom\@:
+        brl \3
+_hmok\@:
 .ENDM
 
 ; ---------------------------------------------------------------
-;  u16 hx_map_cell(u16 layer, u16 x, u16 y)    the cell, or 0 past the edge
-;    after php, phd: 7,s layer   9,s x   11,s y
+;  u16 hx_map_meta(u16 x, u16 y)              the cell's metatile, 0 past the edge
+;  u16 hx_map_cell(u16 layer, u16 x, u16 y)   what a layer draws there: 0 past it
+;  u16 hx_map_shape_at(u16 x, u16 y)          its collision type, 0 = nothing solid
+;  u16 hx_map_attr(u16 x, u16 y)              its attribute
+;  u16 hx_map_action(u16 x, u16 y)            its action
+;    after php, phd: 7,s the first
 ; ---------------------------------------------------------------
+hx_map_meta:
+        php
+        phd
+        rep #$30
+        lda #hx_map_dp
+        tcd
+        HM_ON_MAP 7, 9, hm_cell_none
+        HM_META 7, 9
+        lsr a
+        lsr a
+        lsr a
+        brl hm_cell_out
+
 hx_map_cell:
         php
         phd
         rep #$30
         lda #hx_map_dp
         tcd
-        lda 7,s
-        beq +
-        lda #12
-+       tax
-        lda.b hm_ly1+HM_ON,x
-        beq hx_map_cell_none
-        lda 9,s
-        cmp.b hm_w
-        bcs hx_map_cell_none
-        lda 11,s
-        cmp.b hm_h
-        bcs hx_map_cell_none
-        HM_CELL_ADDR 9, 11
-        lda [hm_cp]
-        bra hx_map_cell_out
-hx_map_cell_none:
+        HM_ON_MAP 9, 11, hm_cell_none
+        HM_META 9, 11
+        sta.b hm_tmp
+        lda 7,s                          ; the layer's entry: 2 bytes each
+        asl a
+        clc
+        adc.b hm_tmp
+        tay
+        lda [hm_ra],y
+        brl hm_cell_out
+hm_cell_none:
         lda #0
-hx_map_cell_out:
+hm_cell_out:
         pld
         sta.b tcc__r0
         plp
         rtl
 
-; ---- the attribute of the cell in A, or'd into hm_tmp ----
-.MACRO HM_ATTR_OR
-        pha
-        ldy #\1
-        and #$03E0
-        lsr a
-        lsr a
-        sta.b hm_tmp2                    ; the tile's row
-        pla
-        and #$000E
-        lsr a
-        ora.b hm_tmp2
-        cpy #0
-        beq +
+hx_map_shape_at:
+        php
+        phd
+        rep #$30
+        lda #hx_map_dp
+        tcd
+        HM_ON_MAP 7, 9, hm_cell_none
+        HM_META 7, 9
         clc
-        adc.b hm_aofs
-+       tax
-        sep #$20
-.accu 8
-        lda.l hx_map_attrs,x
-        ora.b hm_tmp
-        sta.b hm_tmp
-        rep #$20
-.accu 16
-.ENDM
+        adc #6
+        tay
+        lda [hm_ra],y
+        brl hm_cell_out
 
-; ---------------------------------------------------------------
-;  u16 hx_map_attr(u16 x, u16 y)    both layers' attributes, or'd; 0 past
-;                                   the edge
-;    after php, phd: 7,s x   9,s y
-; ---------------------------------------------------------------
+; the attributes and actions are 4 bytes a metatile: half the record's offset
 hx_map_attr:
         php
         phd
         rep #$30
         lda #hx_map_dp
         tcd
-        stz.b hm_tmp
-        lda 7,s
-        cmp.b hm_w
-        bcs +
-        lda 9,s
-        cmp.b hm_h
-        bcc hx_map_attr_in
-+       brl hx_map_attr_out
-hx_map_attr_in:
-        ldx #0
-        lda.b hm_ly1+HM_ON
-        beq +
-        HM_CELL_ADDR 7, 9
-        lda [hm_cp]
-        beq +
-        HM_ATTR_OR 1
-+       ldx #12
-        lda.b hm_ly2+HM_ON
-        beq hx_map_attr_out
-        HM_CELL_ADDR 7, 9
-        lda [hm_cp]
-        beq hx_map_attr_out
-        HM_ATTR_OR 0
-hx_map_attr_out:
-        lda.b hm_tmp
-        and #$00FF
-        pld
-        sta.b tcc__r0
-        plp
-        rtl
+        HM_ON_MAP 7, 9, hm_cell_none
+        HM_META 7, 9
+        lsr a
+        tay
+        lda [hm_rb],y
+        brl hm_cell_out
+
+hx_map_action:
+        php
+        phd
+        rep #$30
+        lda #hx_map_dp
+        tcd
+        HM_ON_MAP 7, 9, hm_cell_none
+        HM_META 7, 9
+        lsr a
+        inc a
+        inc a
+        tay
+        lda [hm_rb],y
+        brl hm_cell_out
+
+; ---- a layer's entry into this frame's strips, if they hold the cell: \1
+; its offset in the record, \2 its row buffer, \3 its column buffer. hm_tmp2 is
+; the record, hm_dn and hm_dv where in a row's buffer and a column's, or $FFFF ----
+.MACRO HM_SET_STRIP
+        lda.b hm_tmp2
+        clc
+        adc #\1
+        tay
+        lda [hm_ra],y
+        ldx.b hm_dn
+        bmi +
+        sta.l \2,x
++       ldx.b hm_dv
+        bmi +
+        sta.l \3,x
++
+.ENDM
+
+; ---- a layer's DMA of its 2 bytes: \1 its flag, \2 its offset in the record,
+; \3 its tilemap ----
+.MACRO HM_SET_DMA
+        lda.b \1
+        beq _hmsx\@
+        lda.b hm_tmp2
+        clc
+        adc #\2
+        sta.b hm_tsrc
+        lda.b hm_dv2
+        clc
+        adc #\3
+        sta.b hm_tvram
+        VQ_PATCH 4, VQ_S_SIZE, 0
+_hmsx\@:
+.ENDM
 
 ; ---------------------------------------------------------------
-;  void hx_map_set(u16 layer, u16 x, u16 y, u16 cell)
+;  void hx_map_set(u16 x, u16 y, u16 m)
 ;
-;  Changes a cell, and shows it if it's in the window. Between hx_map_frame
-;  and hx_map_end.
-;    after php, phb, phd: 8,s layer   10,s x   12,s y   14,s cell
+;  Gives a cell metatile m: what it draws, its collision, attribute and
+;  action. Shows it if it's in the window. Between hx_map_frame and
+;  hx_map_end.
+;    after php, phb, phd: 8,s x   10,s y   12,s m
 ; ---------------------------------------------------------------
 hx_map_set:
         php
@@ -3213,79 +4889,76 @@ hx_map_set:
         plb
         rep #$20
 .accu 16
-        lda 8,s
-        beq +
-        lda #12
-+       tax
-        lda.b hm_ly1+HM_ON,x
-        beq +
-        lda 10,s
-        cmp.b hm_w
-        bcs +
-        lda 12,s
-        cmp.b hm_h
-        bcc hx_map_set_in
-+       brl hx_map_set_out
-hx_map_set_in:
-
-        ; by rows
-        HM_CELL_ADDR 10, 12
-        lda 14,s
-        sta [hm_cp]
-        lda.b hm_cp
-        sta.b hm_tsrc                    ; the shown copy's source: this cell
-        lda.b hm_cp+2
-        ora #$0200                       ; 2 bytes
-        sta.b hm_tbl
-        ; by columns
-        lda 10,s
-        sta.l $003C30
-        lda.b hm_cstr
-        sta.l $003C32
+        HM_ON_MAP 8, 10, hx_map_set_out
+        HM_META 8, 10
         lda 12,s
         asl a
-        clc
-        adc.l $003C34
-        adc.b hm_ly1+HM_CL,x
-        sta.b hm_cp
-        lda.b hm_ly1+HM_CB,x
-        clc
-        adc.l $003C36
-        sta.b hm_cp+2
-        lda 14,s
-        sta [hm_cp]
+        asl a
+        asl a
+        sta [hm_cp],y
+        sta.b hm_tmp2                    ; its record
 
         ; in the window?
-        lda 10,s
+        lda 8,s
         sec
-        sbc.b hm_ly1+HM_L,x
+        sbc.b hm_wl
         cmp #32
         bcs +
-        lda 12,s
+        asl a
+        sta.b hm_tmp                     ; where in a row
+        lda 10,s
         sec
-        sbc.b hm_ly1+HM_T,x
+        sbc.b hm_wt
         cmp #32
         bcc hx_map_set_show
 +       brl hx_map_set_out
 hx_map_set_show:
-        lda 12,s
-        and #31
+        ; a strip built this frame holds the cell as it was: it changes too
         asl a
-        asl a
-        asl a
-        asl a
-        asl a
-        sta.b hm_tmp
+        sta.b hm_dv                      ; where in a column
+        lda #$FFFF
+        sta.b hm_dn
+        lda 10,s
+        inc a
+        cmp.b hm_brow
+        bne +
+        lda.b hm_tmp
+        sta.b hm_dn
++       lda 8,s
+        inc a
+        cmp.b hm_bcol
+        beq +
+        lda #$FFFF
+        sta.b hm_dv
++       HM_SET_STRIP 0, hx_map_strip, hx_map_c1
+        HM_SET_STRIP 2, hx_map_r2, hx_map_c2
+        HM_SET_STRIP 4, hx_map_r3, hx_map_c3
+
+        ; then each layer's 2 bytes, from the record itself
         lda 10,s
         and #31
-        ora.b hm_tmp
-        clc
-        adc.b hm_ly1+HM_VM,x
-        sta.b hm_tvram
-        lda.l hx_vq_o+4                  ; a full chain just doesn't show it yet
-        cmp #VQ_S_BASE
-        beq hx_map_set_out
-        VQ_PATCH 4, VQ_S_SIZE, 0
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        sta.b hm_dv2
+        lda 8,s
+        and #31
+        ora.b hm_dv2
+        sta.b hm_dv2                     ; its slot
+        lda.l hx_vq_o+4                  ; a chain too full just doesn't show it yet
+        sec
+        sbc #VQ_S_BASE
+        cmp #3*VQ_S_SIZE
+        bcs +
+        brl hx_map_set_out
++       lda.b hm_rbk
+        ora #$0200                       ; 2 bytes
+        sta.b hm_tbl
+        HM_SET_DMA hm_on1, 0, HM_VMAP1
+        HM_SET_DMA hm_on2, 2, HM_VMAP2
+        HM_SET_DMA hm_on3, 4, HM_VM3
 hx_map_set_out:
         pld
         plb

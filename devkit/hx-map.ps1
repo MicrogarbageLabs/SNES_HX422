@@ -23,6 +23,12 @@
 
   hx-build makes a .hxm from each folder in gfx\maps.
 
+  The dialogue box's art and text (docs\dialogue.md):
+
+    .\devkit\hx-map.ps1 -Font gfx\fonts\main.png -Out main.hxf     (main.txt beside it)
+    .\devkit\hx-map.ps1 -Face gfx\faces\keeper.png -Out keeper.face
+    .\devkit\hx-map.ps1 -Text text	own.txt -Fonts gfx\fonts -Out town.hxt -Header town_text.h
+
   Public domain (CC0). No warranty.
 #>
 param(
@@ -32,7 +38,14 @@ param(
     [switch] $Bodies,
     # a character sheet instead of an area: -Chars hero.png -Out hero.chr, and
     # the .pal beside it
-    [switch] $Chars
+    [switch] $Chars,
+    # the dialogue box's: a font sheet, a 48x48 face, or a script laid out in
+    # its font from -Fonts, with its entries' numbers in -Header
+    [switch] $Font,
+    [switch] $Face,
+    [switch] $Text,
+    [string] $Fonts,
+    [string] $Header
 )
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -45,11 +58,30 @@ if ($Bodies) {
 if (-not $Folder) { throw "hx-map <folder>" }
 if (-not (Test-Path $Folder)) { throw "no such file or folder: $Folder" }
 $Folder = (Resolve-Path $Folder).Path
-if (-not $Out) { $Out = Join-Path (Get-Location) ([IO.Path]::GetFileNameWithoutExtension($Folder) + $(if ($Chars) { ".chr" } else { ".hxm" })) }
+$ext = if ($Chars) { ".chr" } elseif ($Font) { ".hxf" } elseif ($Face) { ".face" } elseif ($Text) { ".hxt" } else { ".hxm" }
+if (-not $Out) { $Out = Join-Path (Get-Location) ([IO.Path]::GetFileNameWithoutExtension($Folder) + $ext) }
 $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 
 if (-not ("HxMap" -as [type])) {
     Add-Type -Path (Join-Path $here "hxmap.cs") -ReferencedAssemblies "System.Drawing"
+}
+if ($Font -or $Face -or $Text) {
+    if (-not ("HxMap" -as [type])) { Add-Type -Path (Join-Path $here "hxmap.cs") -ReferencedAssemblies "System.Drawing" }
+    try {
+        if ($Font) { Write-Host ("hx-map: " + [HxFont]::Build($Folder, $Out)) }
+        elseif ($Face) { Write-Host ("hx-map: " + [HxFace]::Build($Folder, $Out)) }
+        else {
+            if (-not $Fonts) { $Fonts = Join-Path (Split-Path -Parent $Folder) "..\gfx\fonts" }
+            if (-not $Header) { $Header = [IO.Path]::ChangeExtension($Out, ".h") }
+            $Header = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Header)
+            Write-Host ("hx-map: " + [HxScript]::Build($Folder, (Resolve-Path $Fonts).Path, $Out, $Header))
+        }
+    } catch {
+        $e = $_.Exception
+        while ($e.InnerException) { $e = $e.InnerException }
+        throw "hx-map: $($e.Message)"
+    }
+    return
 }
 if ($Chars) {
     try { Write-Host ("hx-map: " + [HxChars]::Build($Folder, $Out, [IO.Path]::ChangeExtension($Out, ".pal"))) }

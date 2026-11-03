@@ -1516,3 +1516,53 @@ the hook and redrawing the map, in forced blank, with no fade. Another pack cost
 than a zone on the same one, which is its tiles going to VRAM: about 40 KB at DMA's 2.68 MB/s is 15 ms.
 A kept area is the same as another pack plus the window switch, and `far` has its own pack. Every exit went where it should, with no re-firing on arrival, and
 `win4`, `win5`, `maps` and `zone` still worked.
+
+## Running MT1, metatiles (lean core rev 0.51+)
+
+No new ROM: every map ROM now draws from the metatile map. `hx-map` and `hx-area` write `HXM2`, and the
+runtime builds each new row and column for all three layers from the map and the metatile records,
+then DMAs it from WRAM. Collision, attributes and exits read the cell's metatile.
+
+Before the cart, a script rebuilt every cell of the `maps` town, the `zone` map and
+`win6`'s three zones from their metatiles and matched the old `.hxm` and `.hxa` exactly: both layers,
+BG3, collision types and exit hooks. The town went from 631 KB to 369 KB, and `win6`'s `city.hxa` from
+586 KB to 394 KB.
+
+On the cart, the strips are the test: scroll far each way and diagonally in `maps`, `zone` (BG3 water
+and the dialogue box), `crowd`, `win2`-`win5`, and `win6`. A changes the cell in front to the
+corner's metatile, so it draws ground and can be walked through. Collision and the curves' slide
+should feel the same as before. In `win5` and `win6`, SHARED PACK and TIGHT TILEMAPS now check the
+metatile records: shared by a pack's zones and on a bank, with the maps off one.
+
+**PASSED on the cart 2026-11-03:** every map ROM scrolls, collides, changes cells and takes exits as
+before, and `win5` and `win6` report ALL OK. The first build booted every map ROM mangled: the strip
+buffers were named with `.DEFINE` aliases of a label, and WLA dropped the bank from each long store
+through them, so the strips went to `$00:0800` over the runtime's variables. Real labels fixed it.
+
+## Running DL1, the dialogue box (lean core rev 0.51+)
+
+No new ROM: the `zone` template's box is the new one ([dialogue.md](dialogue.md)). Before the cart,
+a model of `hx_box.c` and `map.asm`'s glyph, ring and scroll code, run over the template's real
+`main.hxf`, `dialogue.hxt` and `keeper.face`, rendered every entry correctly: wrapping, centring, the
+face on both sides, and the text mid-scroll. That checks the layout and the arithmetic, not the
+65816 code.
+
+On the cart, in `zone`:
+
+1. X slides the box up with the keeper's first paragraph typing beside his face, on the left.
+2. At the pause, A goes on: the next paragraph scrolls in under the last, a pixel a frame, with
+   no flicker or stale rows at the bottom of the box. Holding A types 4 glyphs a frame and scrolls
+   2 pixels.
+3. After the second pause, the box clears for a new page.
+4. At the end, A or X slides it away. X again: the face on the right, and the text on the left.
+   X a third time: the sign, centred, with no face.
+5. Opening, closing and sliding the box leave the map, the water and the characters as before,
+   and the face slides up and down with the box, never showing below it or at the top of the
+   screen.
+6. With the box closed, A still changes the cell he's on.
+
+Everything else that uses the map should be as before: `maps`, `crowd` and `win2`-`win6`. A zone
+can no longer put BG2 tiles in BG2's own rows 6 and 7, so check `win5` and `win6` still say ALL OK.
+
+**PASSED on the cart 2026-11-03,** with the face sliding with the box: every step above, and the
+other map ROMs as before, `win5` and `win6` ALL OK.

@@ -104,8 +104,8 @@ A colour that's used on only a few scattered pixels, and matches the water the r
 those pixels twinkle. Each BG3 palette has its own timeline, so one liquid's rhythm doesn't multiply
 with another's. Like tiles, the states are baked, so only a change costs a DMA: 2 bytes a colour.
 
-**Attributes.** Each tile has one attribute byte, for the game to use as it likes: walkable, water,
-damage. A sheet holds examples of the tiles that have those bits, and a flipped or recoloured copy
+**Attributes.** Each tile has attribute bits, for the game to use as it likes: walkable, water,
+damage. A cell's attribute is its two layers' tiles' bits together, and `hx_map_attr` reads it. A sheet holds examples of the tiles that have those bits, and a flipped or recoloured copy
 counts as the same tile. A sheet's blocks that aren't on the map are ignored, and the tool says how
 many there were.
 
@@ -120,7 +120,9 @@ there. So inner and outer curves slide a character around, a flat wall stops it,
 clips a corner by up to 3 pixels eases around it. The slide is 2 pixels a frame at a 45-degree
 surface, whatever the character's speed.
 
-A change to the map doesn't rebake anything: `hx_map_shape` gives a cell the collision of another.
+A change to the map doesn't rebake anything: `hx_map_set` gives a cell another metatile, with that
+metatile's collision. The neighbours keep theirs, so a wall taken away leaves the edge its footprint
+grew into them.
 
 **The footprint.** The tool grows everything solid by an oval around a body's feet, 12x8 unless
 `footprint <width> <height>` in `map.txt` says otherwise, up to 16 each way. A body is then one point,
@@ -151,12 +153,14 @@ while the player can still slide around it. Two NPCs meeting head on both wait, 
 
 ## The dialogue box
 
-In a zone, `hx_box_init` sets up a box: 8 rows of BG3, the full width of the screen, border and all, with
-room for 6 lines of 30 characters. BG3 can't be water and text on one line, so nothing shows beside
-it. Keep text a column in, as a CRT can crop the screen's edges. `hx_box_show(y, lines)` puts it on any line, and changing `lines` opens it like
-a blind, so sliding is just calling it each frame. It's drawn over everything, with a colour gradient
-behind the text. It takes HDMA channels 2-6 while it shows, and a change to its text costs 512 bytes
-of vblank. Tile 15 of the BG3 tiles is its border, so a map's own tiles skip it.
+In a zone, `hx_box_init` sets up a box: 9 rows of BG3, the full width of the screen, border and all,
+with 4 lines of text that type in and scroll, in a font of any size, and a 48x48 face beside them if
+the entry has one. [dialogue.md](dialogue.md) has its fonts, faces, scripts and calls. BG3 can't be
+water and text on one line, so nothing shows beside it. `hx_box_show(y, lines)` puts it on any line,
+and changing `lines` opens it like a blind, so sliding is just calling it each frame. It takes HDMA
+channels 2-6 while it shows. Tile 15 of the BG3 tiles is its border, so a map's own tiles skip it, and
+its text takes BG2's own tile rows 6 and 7: a zone has 47 tiles of BG2's own, less 8 for each row of
+16 that BG3's water uses, and the water 78 different tiles at most.
 
 ## An area
 
@@ -180,7 +184,7 @@ hook world area=world.hxa zone=0 at=40,22 fade    # another area, its zone by nu
 
 A zone on a pack has a folder of its own with `bg1.png`, `bg2.png` and optionally `bg3.png`. Its rooms
 go in a `zone.txt` there, as `room` lines. Everything else comes from the pack and is stored once:
-tiles, tile records, palette, animations, palette timelines, collision tables and frames. So zones on
+tiles, metatiles, palette, animations, palette timelines, collision tables and frames. So zones on
 a pack must use only the tiles the pack's folder lists, and can be any size.
 
 **Exits.** A zone's `zone.txt` marks its exits, in cells, on any zone, with or without a pack:
@@ -194,8 +198,9 @@ A hook is `hook <name>`, then any of `area=<file.hxa>`, `zone=<name>`, `room=<n>
 the cell it arrives on, `face=down|up|right|left` (down if left off), and `fade` for a fade rather
 than a cut. Whatever it leaves off stays as it is: no `zone=` is the zone the exit is in, and no
 `room=` keeps the room. A hook to another area must give `zone=` as a number, since the tool can't
-see that file. An area has 255 hooks at most. The game gets a hook's number from `hx_room_exit` and
-decides whether to run it, so a locked door is an `if`.
+see that file. An area has 255 hooks at most. An exit's cells become metatiles of their own, with the
+hook as their action. The game gets a hook's number from `hx_room_exit` and decides whether to run
+it, so a locked door is an `if`.
 
 Any track can be left off. A zone names its music: the audio stays in its own files, so a theme every
 zone uses is one file on the card. An area is 2 MB at most, and the build says if it isn't.
@@ -208,7 +213,7 @@ zone uses is one file on the card. An area is 2 MB at most, and the build says i
 | 8 | 2 | zones |
 | 10 | 2 | files |
 | 12 | 2 | hooks |
-| 16 | 16 each | the zones: its header's offset in the file (2), then each track's name as an offset in the file, or 0 (8), its exit map's offset, or 0 (4), 2 unused |
+| 16 | 16 each | the zones: its header's offset in the file (2), then each track's name as an offset in the file, or 0 (8), 6 unused |
 | after | 8 each | the files: offset (4), length (4) |
 | after | 12 each | the hooks: below |
 
@@ -219,21 +224,15 @@ or `$FFFF` for the one the exit is in (2), the room, or `$FFFF` to keep it (2), 
 pixels, at the centre of the cell: x (2) and y (2), the facing: 0 down, 1 up, 2 right, 3 left (1), and
 1 for a fade (1).
 
-**An exit map** is a byte a cell, `width` to a row, holding the hook its cell fires, or 0. A zone with no
-exits has none. One of 64 KB or less doesn't cross a bank, and a bigger one starts on one. A planned
-metatile format will replace it with each metatile's action.
-
 Each zone has a header as in [The file](#the-file), with these differences:
 
 - **Offsets are from the start of the `.hxa`,** not the header, so zones on a pack hold the same offsets
   for what they share. A header's own size at 48 is where its rooms end.
-- **Tilemaps don't start on a bank.** A row or a column still doesn't cross one: a section is placed
-  so that none does, and the gaps left hold smaller sections. The runtime adds a low word to a strip's
-  address, which costs about 4 cycles per strip.
-- **What still starts on a bank:** the collision map and the deflection tables, whose addresses are
-  built by joining bits. Each zone's collision map has its own.
-- **What must stay in the file's first 64 KB:** headers, palettes and tile records, which are read by low
-  word.
+- **A metatile map doesn't start on a bank.** One of 64 KB or less doesn't cross one, and the gaps
+  other sections leave hold it.
+- **What still starts on a bank:** each pack's metatile records, which the strips read by the low
+  word, and the deflection tables, whose addresses are built by joining bits.
+- **What must stay in the file's first 64 KB:** headers and palettes, which are read by low word.
 
 ## The file
 
@@ -242,33 +241,28 @@ bank at that address, because a DMA can't.
 
 | Offset | Size | What it is |
 |---|---|---|
-| 0 | 4 | `HXM1` |
+| 0 | 4 | `HXM2` |
 | 4 | 2 | width, in cells |
 | 6 | 2 | height |
-| 8 | 2 | layers: bit 0 `bg1`, bit 1 `bg2` |
+| 8 | 2 | layers: bit 0 `bg1`, bit 1 `bg2`, bit 2 `bg3` |
 | 10 | 2 | tiles used, counting tile 0 |
 | 12 | 2 | animations that move |
 | 14 | 2 | their timeline entries |
 | 16 | 4 | offset of the palette: 256 bytes, BGR555, for CGRAM from colour 0 |
-| 20 | 4 | offset of the tile records: 320 of 4 bytes, by slot (animated tiles from 232) |
+| 20 | 4 | offset of the metatile records, on a bank: 8 bytes each |
 | 24 | 4 | offset of the tiles, for VRAM at the tileset's start |
 | 28 | 4 | length of the tiles |
 | 32 | 4 | offset of the first frames, as a block for VRAM |
 | 36 | 2 | bytes in that block: 1,024 for each row of 8 animated tiles |
 | 38 | 2 | animated tiles |
-| 40 | 4 | offset of `bg1`, by rows |
-| 44 | 4 | offset of `bg2`, by rows |
+| 40 | 4 | offset of the metatile map |
+| 44 | 4 | offset of the attributes and actions: 4 bytes a metatile |
 | 48 | 4 | file size |
 | 52 | 4 | offset of the timeline |
-| 56 | 4 | offset of `bg1`, by columns |
-| 60 | 4 | offset of `bg2`, by columns |
-| 64 | 2 | bytes from one row to the next |
-| 66 | 2 | bytes from one column to the next |
+| 56 | 2 | metatiles, counting metatile 0 |
+| 64 | 2 | bytes from one row of the map to the next: width * 2 |
 | 68 | 4 | offset of the horizontal deflection table |
 | 72 | 4 | offset of the vertical deflection table |
-| 76 | 4 | offset of the collision map |
-| 80 | 4 | offset of `bg3`, by rows, or 0 |
-| 84 | 4 | offset of `bg3`, by columns |
 | 88 | 2 | 1 for `layout shared` |
 | 90 | 2 | VRAM word of the animated block |
 | 92 | 2 | palette timelines, up to 3 |
@@ -276,16 +270,26 @@ bank at that address, because a DMA can't.
 | 124 | 8 | animations on each of the four turns |
 | 132 | 2 | rooms, listed in the file's last 8 bytes each: left, top, right, bottom, in pixels |
 
-Each layer is there twice, by rows and by columns, so scrolling can DMA a strip straight from the file
-with nothing copied. A row's cells are `width` 16-bit cells at `y * row stride`, and a column's are
-`height` cells at `x * column stride`. Strides are powers of two and each section starts on a bank, so
-no row or column crosses a bank. A layer that isn't there has an offset of 0.
+**The metatile map** is one 16-bit value a cell, `width` to a row, a row after another. A value is a
+metatile's number times 8: the offset of its record. Scrolling builds each new row and column from
+it, all three layers at once, so no layer is stored as the PPU sees it.
 
-**A tile record** is the attribute, and three spare bytes. A tile's slot is its tile number, but in
-a zone a BG1 tile's slot is its number plus 64.
+**A metatile** is everything about a cell, and the tool makes one for each different set of what it
+draws, its collision type, its attribute and its action. Metatile 0 is the empty cell. A pack's
+zones share its metatiles, up to 8,192. Its record is 8 bytes:
 
-**The collision map** starts on a bank, a 16-bit word for each cell at 1,024 bytes a row, so a cell
-is at `y * 1024 + x * 2`. 0 means nothing solid, and anything else is a cell type.
+| Offset | Size | What it is |
+|---|---|---|
+| 0 | 2 | what `bg1` draws: a cell, as below |
+| 2 | 2 | what `bg2` draws |
+| 4 | 2 | what `bg3` draws |
+| 6 | 2 | its collision type: 0 for nothing solid |
+
+Then at the offset at 44, 4 bytes for metatile `n` at `n * 4`, half its record's offset: the attribute
+(2) and the action (2). In an area the action is an exit's hook, or 0.
+
+A cell's collision type comes from its own solid pixels and its neighbours', grown by the footprint,
+so the same art in different surroundings is different metatiles. That's most of a map's count.
 
 **The deflection tables** each start on a bank, and page `n` is cell type `n`, so a pixel is at
 `n << 8 | y << 4 | x`, running on across banks. A byte is 0 if the pixel is free, $80 if it's solid with nothing to add, or

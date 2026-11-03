@@ -1,7 +1,8 @@
 /* ============================================================
  *  hx_map.h -- an overhead map: two scrolling layers of 16x16 tiles sharing
  *  a tileset, animated tiles and streamed characters, from a .hxm
- *  (docs/map-format.md).
+ *  (docs/map-format.md). Each cell is a metatile: what every layer draws
+ *  there, its collision, attribute and action.
  *
  *  At a loading screen, in forced blank:
  *
@@ -14,7 +15,7 @@
  *
  *  Then each frame, after the game's logic:
  *
- *    if (!hx_map_frame(x, y, x, y)) {          (x, y: each layer's camera, in pixels)
+ *    if (!hx_map_frame(x, y, x, y)) {          (x, y: the camera, in pixels)
  *        hx_map_char(0, frame_address);        (only when its frame changes)
  *        hx_map_end();
  *    }
@@ -80,13 +81,14 @@
 
 #define HX_MAP_LAYER1 0         /* bg1.png, over the characters */
 #define HX_MAP_LAYER2 1         /* bg2.png, under them */
+#define HX_MAP_LAYER3 2         /* bg3.png, in a zone: the water */
 #define HX_MAP_TEXT_ON()  (*(volatile u8 *)0x00212C = 0x17)
 #define HX_CHAR_TILE(n)   ((u16) (((n) & 7) * 2 + ((n) >> 3) * 64))     /* its upper piece: the lower is 32 on */
 
 u16  hx_map_load(const char *path, u16 bank);   /* forced blank; HX_OK or a status; the PPU set up for it */
 u16  hx_map_enter(u16 bank);                    /* the same, for a map already in memory: no card, so a window switch */
 u16  hx_map_enter_at(u16 bank, u16 at);         /* its header at bank:at, its offsets from the bank: a zone of a .hxa */
-void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2);   /* forced blank: fills the tilemaps around the cameras */
+void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2);   /* forced blank: fills the tilemaps around (x2, y2) */
 
 /* Rooms: a rectangle of the map that the camera stays inside, from map.txt's
  * room lines. A map starts with the whole map as its bounds. Going into one:
@@ -118,7 +120,8 @@ void hx_map_bounds(u16 left, u16 top, u16 right, u16 bottom);   /* in pixels: ri
 u16  hx_map_rooms(void);                        /* how many */
 u16  hx_map_room(u16 n);                        /* its bounds; HX_OK, or HX_ST_RANGE */
 
-u16  hx_map_frame(u16 x1, u16 y1, u16 x2, u16 y2);  /* 0, or 1: last frame's list is still waiting, so skip this one */
+u16  hx_map_frame(u16 x1, u16 y1, u16 x2, u16 y2);  /* 0, or 1: last frame's list is still waiting, so skip this one.
+                                                       The tilemaps follow (x2, y2); BG1 scrolls by (x1, y1) */
 void hx_map_char(u16 n, u32 src);               /* character 0-31's new 192-byte frame, on its group's turn */
 void hx_map_char_now(u16 n, u32 src);           /* at the next vblank, for the player: one a frame */
 void hx_map_phases(u16 n);                      /* 1, 2 or 4 groups of 8 characters take turns */
@@ -127,9 +130,7 @@ void hx_map_page_char(u16 n, u32 src);          /* character 0-15's new frame, o
 void hx_map_flip(u16 first, u16 count);         /* those actors go to the hidden page when it's all up, between frame and end */
 u16  hx_map_flip_waiting(void);                 /* 1 until that's happened */
 u16  hx_map_page(void);                         /* 0 or 128: add to a character's tile you write yourself */
-void hx_map_set(u16 layer, u16 x, u16 y, u16 cell);  /* changes a cell, between frame and end */
-u16  hx_map_shape_at(u16 x, u16 y);             /* a cell's collision type, 0 = nothing solid */
-void hx_map_shape(u16 x, u16 y, u16 t);         /* gives a cell that type: hx_map_set leaves collision alone */
+void hx_map_set(u16 x, u16 y, u16 m);           /* gives a cell metatile m, between frame and end */
 void hx_map_end(void);                          /* last: the list goes at the next waited vblank */
 
 /* Bodies: up to 16 positions, 13.3 fixed point, each one point at its feet:
@@ -196,24 +197,63 @@ u16  hx_map_route_step(u16 n);                  /* a frame of it: 0 if it waited
  * timeline carries on. */
 void hx_map_liquid_hold(u16 palette, u16 on);   /* 1: the game has it; 0: its timeline does */
 
-/* The dialogue box, in a zone: 8 rows of BG3 from a small map, over everything,
- * with a border, the opaque font and a colour gradient behind it. It sits on any
- * line and slides, with hx_box_show each frame, between hx_map_frame and
- * hx_map_end. HDMA does it on channels 2-6, so those are the box's while it
- * shows. Colours are BGR555, and it uses BG3's palette 3. */
+/* The dialogue box, in a zone (docs/dialogue.md): 9 rows of BG3 over
+ * everything, the full width, with a border and a colour gradient behind its
+ * text. The text is a canvas of the box's own characters, so a font has as
+ * many glyphs as a language needs, each its own width, and the box types a
+ * few glyphs a frame and scrolls up a pixel at a time to make room for more.
+ * A face is a 48x48 sprite in a cutout on the left or right. hx-text (devkit)
+ * lays a script out for its box, so nothing is measured here.
+ *
+ * At a load, in forced blank, after hx_map_load, with the font (.hxf) loaded
+ * at a bank and the script (.hxt) anywhere:
+ *
+ *    hx_box_init(0x7C00, 0x1000, 0x7FFF, 0x0421);
+ *    hx_box_font(FONT_BANK);
+ *    hx_box_text(TEXT_ADDR);
+ *    hx_box_slots(8);                          (the face's 9 actors: 8-16)
+ *
+ * Then, between hx_map_frame and hx_map_end:
+ *
+ *    face = hx_box_say(TEXT_INN_KEEPER);       (an entry: its face, 0 = none)
+ *    if (face) hx_box_face(that_face's_address);
+ *    ...each frame:
+ *    hx_box_show(y, lines);                    (where, and how open: 64 is all)
+ *    st = hx_box_run(fast ? 4 : 1);            (glyphs this frame)
+ *    if (st == HX_BOX_WAIT && pressed) hx_box_next();
+ *
+ * It takes HDMA channels 2-6 while it shows, sprite palette 3, the 6x6 block
+ * of sprite tiles at row 10, column 10 of bank 1, and 9 actor slots, locked,
+ * for the face: give them the lowest slots so it's in front. BG3's palette 3
+ * is the box's. Colours are BGR555. */
+#define HX_BOX_BUSY    0                        /* typing, scrolling or clearing */
+#define HX_BOX_WAIT    1                        /* at a pause: hx_box_next carries on */
+#define HX_BOX_END     2                        /* all of it shown */
+#define HX_BOX_NONE    0                        /* where an entry's face is */
+#define HX_BOX_LEFT    1
+#define HX_BOX_RIGHT   2
 void hx_box_init(u16 top, u16 bottom, u16 text, u16 shadow);    /* forced blank, after hx_map_load */
-void hx_box_clear(void);                        /* the empty box */
-void hx_box_print(u16 x, u16 row, const char *s);     /* x 0-29, row 0-5 */
+void hx_box_font(u16 bank);                     /* a .hxf, loaded at a 64 KB boundary */
+void hx_box_text(u32 at);                       /* a .hxt, loaded at at */
+void hx_box_slots(u16 first);                   /* the face's actors: first to first + 8. 0 unless told */
+u16  hx_box_say(u16 entry);                     /* a new page with that entry: returns its face, 0 for none */
+const char *hx_box_face_name(u16 face);         /* the face's name in the script, for loading it */
+void hx_box_face(u32 src);                      /* a .face's tiles and colours, at this vblank */
 void hx_box_show(u16 y, u16 lines);             /* its top line, and how many of its 64 show: 0 hides it */
-void hx_box_font(void);                         /* inside hx_box_init */
-void hx_box_setup(void);
-void hx_box_line(u16 line, u16 colour);
+u16  hx_box_run(u16 glyphs);                    /* this frame's typing and scrolling: HX_BOX_* */
+void hx_box_next(void);                         /* past a pause */
+void hx_map_cgram(u16 index, u32 src, u16 len); /* colours to CGRAM at this vblank: one a frame */
 
-u16  hx_map_cell(u16 layer, u16 x, u16 y);      /* a cell, 0 past the edge */
-u16  hx_map_attr(u16 x, u16 y);                 /* both layers' tile attributes, or'd */
+/* A cell is a metatile: everything about it, from what each layer draws to
+ * what it does, is the metatile's. All of these are 0 past the map's edge. */
+u16  hx_map_meta(u16 x, u16 y);                 /* its metatile */
+u16  hx_map_cell(u16 layer, u16 x, u16 y);      /* what a layer draws there: a tilemap entry */
+u16  hx_map_attr(u16 x, u16 y);                 /* its attribute: its tiles' attr bits, or'd */
+u16  hx_map_action(u16 x, u16 y);               /* its action: in an area, an exit's hook */
+u16  hx_map_shape_at(u16 x, u16 y);             /* its collision type, 0 = nothing solid */
 u16  hx_map_size(u16 which);                    /* 0 width, 1 height, in cells */
 
 u16  hx_map_setup(u16 bank, u16 at);                    /* inside hx_map_load */
-void hx_map_seed(u16 layer, u16 l, u16 t);      /* inside hx_map_goto */
+void hx_map_seed(u16 l, u16 t);                 /* inside hx_map_goto */
 
 #endif

@@ -180,26 +180,6 @@ u16 hx_map_bodies_load(const char *path, u16 bank) {
     return HX_OK;
 }
 
-void hx_box_init(u16 top, u16 bottom, u16 text, u16 shadow) {
-    u16 i, r, g, b;
-    hx_box_font();
-    hx_box_setup();
-    for (i = 0; i < 64; i++) {
-        r = (u16) (((top & 31) * (63 - i) + (bottom & 31) * i) / 63);
-        g = (u16) ((((top >> 5) & 31) * (63 - i) + ((bottom >> 5) & 31) * i) / 63);
-        b = (u16) ((((top >> 10) & 31) * (63 - i) + ((bottom >> 10) & 31) * i) / 63);
-        hx_box_line(i, (u16) (r | (g << 5) | (b << 10)));
-    }
-    REG_CGADD = 14;                 /* BG3's palette 3: fill, shadow, text */
-    REG_CGDATA = (u8) shadow;
-    REG_CGDATA = (u8) (shadow >> 8);
-    REG_CGDATA = (u8) text;
-    REG_CGDATA = (u8) (text >> 8);
-    hx_palette[14] = shadow;
-    hx_palette[15] = text;
-    hx_box_clear();
-}
-
 static u16 window(u16 cam, u16 margin, u16 max) {
     cam >>= 4;
     if (cam < margin) return 0;
@@ -208,11 +188,10 @@ static u16 window(u16 cam, u16 margin, u16 max) {
     return cam;
 }
 
+/* one window for all three layers: a metatile is a stack of them */
 void hx_map_goto(u16 x1, u16 y1, u16 x2, u16 y2) {
     u16 mw, mh;
     mw = (u16) (hx_map_size(0) - 32);
     mh = (u16) (hx_map_size(1) - 32);
-    hx_map_seed(0, window(x1, 8, mw), window(y1, 7, mh));
-    hx_map_seed(1, window(x2, 8, mw), window(y2, 7, mh));
-    hx_map_seed(2, window(x2, 8, mw), window(y2, 7, mh));
+    hx_map_seed(window(x2, 8, mw), window(y2, 7, mh));
 }
