@@ -406,6 +406,7 @@ module hx_mix #(
   wire       pass_go = (st == S_IDLE) & tick;
 
   // ---- port B address, the table address and multiplier issues ------------
+  wire signed [17:0] m_sat = sat18((st == S_M3) ? mixr : mixl);   // one saturator for both sides
   always @* begin
     ab    = {v, 5'd0};
     we_b  = 1'b0;
@@ -437,14 +438,16 @@ module hx_mix #(
         endcase
       end
       S_IP0: ab = {v, 5'd7};                // the sends, for the store steps
+      // the history rotates a place each step (rev 0.57), so the sample is
+      // always p0: one source for the multiplier, not four
       S_IP1: begin opa = p0; opb = $signed(rq[15:0]);  tag_i = T_ACC0; end
-      S_IP2: begin opa = p1; opb = $signed(rq[31:16]); tag_i = T_ACC;  ra = 8'd0 - frac[15:8]; end
-      S_IP3: begin opa = p2; opb = tz ? 18'sd0 : $signed(rq[31:16]); tag_i = T_ACC; ra = 8'd0 - frac[15:8]; end
-      S_IP4: begin opa = p3; opb = tz ? 18'sd0 : $signed(rq[15:0]);  tag_i = T_ACC; end
+      S_IP2: begin opa = p0; opb = $signed(rq[31:16]); tag_i = T_ACC;  ra = 8'd0 - frac[15:8]; end
+      S_IP3: begin opa = p0; opb = tz ? 18'sd0 : $signed(rq[31:16]); tag_i = T_ACC; ra = 8'd0 - frac[15:8]; end
+      S_IP4: begin opa = p0; opb = tz ? 18'sd0 : $signed(rq[15:0]);  tag_i = T_ACC; end
       S_GL:  begin opa = vsamp; opb = {9'd0, gl}; tag_i = T_ML; end
       S_GR:  begin opa = vsamp; opb = {9'd0, gr}; tag_i = T_MR; end
-      S_M2:  begin opa = sat18(mixl); opb = {9'd0, master}; tag_i = T_OL; end
-      S_M3:  begin opa = sat18(mixr); opb = {9'd0, master}; tag_i = T_OR; end
+      S_M2:  begin opa = m_sat; opb = {9'd0, master}; tag_i = T_OL; end
+      S_M3:  begin opa = m_sat; opb = {9'd0, master}; tag_i = T_OR; end
       default: ;
     endcase
   end
@@ -688,10 +691,11 @@ module hx_mix #(
 
       // table at t, then its mirror; four products issued back to back
       S_IP0: st <= S_IP1;
-      S_IP1: begin snd <= qb[7:0]; st <= S_IP2; end
-      S_IP2: st <= S_IP3;
-      S_IP3: st <= S_IP4;
-      S_IP4: st <= S_W1;
+      // each step rotates the history; four put it back as it was
+      S_IP1: begin snd <= qb[7:0]; p0 <= p1; p1 <= p2; p2 <= p3; p3 <= p0; st <= S_IP2; end
+      S_IP2: begin p0 <= p1; p1 <= p2; p2 <= p3; p3 <= p0; st <= S_IP3; end
+      S_IP3: begin p0 <= p1; p1 <= p2; p2 <= p3; p3 <= p0; st <= S_IP4; end
+      S_IP4: begin p0 <= p1; p1 <= p2; p2 <= p3; p3 <= p0; st <= S_W1; end
       S_W1:  st <= S_W2;                    // last product lands at the end of W2
       S_W2:  st <= S_GL;
       S_GL:  st <= S_GR;
@@ -762,12 +766,31 @@ module hx_mix #(
   reg [15:0] s_rat = 16'd0;                //   ratio
   reg  [7:0] s_last = 8'd0;                //   $00 made, $FF ignored
   reg  [7:0] dropped = 8'd0, tg_last = 8'hFF;
-  (* ramstyle = "logic" *) reg [7:0] vh [0:15];   // 16 bytes: registers, not an M9K
+  // each voice's handle, written by a play (rev 0.57: two small block RAMs,
+  // not 128 registers and their 16-way read muxes). One is read at a steer's
+  // voice, so the steer's check and its push land the clock after its write;
+  // the other at the control engine's voice, whose LDS of S_VH takes a third
+  // clock for it (hx_mctl.v). The 65816's read-back (+E/+F) is a bring-up
+  // tool, read from the steer's copy.
+  reg  [7:0] vh_s [0:15];
+  reg  [7:0] vh_e [0:15];
+  reg  [7:0] vh_sq = 8'd0, vh_eq = 8'd0;
+  reg        vh_we;
+  reg  [3:0] vh_wa;
+  reg  [7:0] vh_wd;
   reg  [3:0] vh_sel = 4'd0;
-  wire [7:0] vh_q = vh[vh_sel];
+  reg        st_pend = 1'b0;               // a steer was written last clock
+  reg  [3:0] st_vr = 4'd0;                 //   for this voice
+  wire [3:0] vh_sra = st_pend ? st_vr : (BRINGUP != 0) ? vh_sel : din[3:0];
+  always @(posedge clk) begin
+    if (vh_we) begin vh_s[vh_wa] <= vh_wd; vh_e[vh_wa] <= vh_wd; end
+    vh_sq <= vh_s[(fx_wr && addr_q[3:0] == 4'hF) ? din[3:0] : vh_sra];
+    vh_eq <= vh_e[c_sv];
+  end
+  wire [7:0] vh_q = vh_sq;
   reg [15:0] vhv = 16'd0;                  // voices whose vh is a play's (a 65816 key-on forgets it)
   integer vi;
-  initial for (vi = 0; vi < 16; vi = vi + 1) vh[vi] = 8'd0;
+  initial for (vi = 0; vi < 16; vi = vi + 1) begin vh_s[vi] = 8'd0; vh_e[vi] = 8'd0; end
   reg [15:0] resv = 16'd0;                 // taken by a play, until the engine keys it on
 
   wire [15:0] t_busy = active | pend_on | resv;
@@ -778,8 +801,8 @@ module hx_mix #(
     t_pick = 5'h10;
     for (pj = 15; pj >= 0; pj = pj - 1) if (t_free[pj]) t_pick = pj[4:0];
   end
-  wire [3:0] st_v = din[3:0];              // a steer's voice, as it's written
-  wire       st_ok = vhv[st_v] & (vh[st_v] == s_h);
+  wire [3:0] st_v = st_vr;                 // a steer's voice, as it was written
+  wire       st_ok = vhv[st_v] & (vh_sq == s_h);   // the clock after the write
 
   // the queue: 16 requests of two words. Word 0 [31:30] the type (0 play, 1
   // steer, 2 stop), [29:26] the voice, [25:18] the handle, [17:9] the volume,
@@ -788,6 +811,12 @@ module hx_mix #(
   reg [63:0] rq_mem [0:15];
   reg  [3:0] rq_w = 4'd0, rq_r = 4'd0;
   reg  [4:0] rq_n = 5'd0;
+  // the handle RAMs' write: a play that takes a voice (as below)
+  always @* begin
+    vh_we = tg_wr && addr_q[3:0] == 4'h0 && !t_pick[4] && rq_n != 5'd16;
+    vh_wa = t_pick[3:0];
+    vh_wd = din;
+  end
   reg [63:0] rq_q;
   reg        rq_push;
   reg [63:0] rq_d;
@@ -801,7 +830,7 @@ module hx_mix #(
     end else if (tg_wr && addr_q[3:0] == 4'h4 && rq_n != 5'd16) begin
       rq_push = 1'b1;
       rq_d = {32'd0, 2'b10, 4'd0, din, 18'd0};
-    end else if (fx_wr && addr_q[3:0] == 4'hF && st_ok && rq_n != 5'd16) begin
+    end else if (st_pend && st_ok && rq_n != 5'd16) begin
       rq_push = 1'b1;
       rq_d = {3'b110, 5'd0, 8'd0, s_rat, 2'b01, st_v, s_h, s_vol, 1'b1, s_pan};
     end
@@ -825,7 +854,7 @@ module hx_mix #(
       5'd4: c_srd = rq_q[63:32];
       5'd5: c_srd = {16'd0, relq};
       5'd6: c_srd = {16'd0, venv};
-      5'd7: c_srd = {23'd0, vhv[c_sv], vh[c_sv]};
+      5'd7: c_srd = {23'd0, vhv[c_sv], vh_eq};   // the RAM's: LDS takes a third clock for it
       default: c_srd = 32'd0;
     endcase
   end
@@ -877,10 +906,12 @@ module hx_mix #(
         4'hB: s_vol[8] <= din[0];
         4'hC: s_rat[7:0] <= din;
         4'hD: s_rat[15:8] <= din;
-        4'hF: s_last <= (st_ok && rq_n != 5'd16) ? 8'h00 : 8'hFF;
         default: ;
       endcase
     end
+    st_pend <= fx_wr && addr_q[3:0] == 4'hF;
+    if (fx_wr && addr_q[3:0] == 4'hF) st_vr <= din[3:0];
+    if (st_pend) s_last <= (st_ok && rq_n != 5'd16) ? 8'h00 : 8'hFF;
     if (tg_wr) begin
       case (addr_q[3:0])
         4'h0: begin                        // a play: the voice now, the rest by the engine
@@ -890,7 +921,6 @@ module hx_mix #(
             tg_last <= 8'hFF;
           end else begin
             resv[t_pick[3:0]] <= 1'b1;
-            vh[t_pick[3:0]]   <= din;
             vhv[t_pick[3:0]]  <= 1'b1;
             tg_last <= {4'd0, t_pick[3:0]};
           end
@@ -919,7 +949,7 @@ module hx_mix #(
     case (addr_q[3:0])
       4'h0: dout = tg_last;
       4'h7: dout = dropped;
-      4'hF: dout = vh_q;
+      4'hF: dout = (BRINGUP == 0) ? 8'h00 : vh_q;   // a bring-up tool (rev 0.57)
       default: dout = 8'h00;
     endcase
     else if (pg_f && addr_q[3:0] == 4'hF) dout = s_last;   // steering (rev 0.50)

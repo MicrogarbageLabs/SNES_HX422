@@ -219,8 +219,8 @@ Both live in the snescmd BRAM, which the ARM reaches through the stock path. The
   `hx_time_valid` is 0 if the clock has never been set. The ARM bumps a sequence byte before and
   after each update, so a read that catches an update midway is simply retried.
 
-**Tick counter, the stopwatch (T4).** A free-running 64-bit counter in the FPGA, counting
-microseconds.
+**Tick counter, the stopwatch (T4).** A free-running counter in the FPGA, counting microseconds:
+48 bits from core 0.57 (8.9 years before it wraps; the top two bytes read 0), 64 before.
 - **Accuracy:** the FPGA's clock input is the MCU's 8 MHz crystal, sent over on MCO1. The PLL
   multiplies it to 96 MHz, and dividing by 96 gives exact 1 µs ticks, as accurate as that crystal
   (typically tens of ppm).
@@ -229,8 +229,8 @@ microseconds.
   `hx_ticks()` retries if the handler ran in the middle of its read: the handler bumps a generation
   count each time.
 - **Deltas:** `hx_ticks()` returns the low 32 bits, and `hx_ticks() - start` is correct for spans up
-  to 71.6 minutes, wrap included. For longer spans, `hx_ticks64()` reads all 64 bits, which never
-  wrap in practice.
+  to 71.6 minutes, wrap included. For longer spans, `hx_ticks64()` reads the whole count, which
+  doesn't wrap in practice.
 - **Frame timing:** the vblank handler stores the count at every vblank in `hx_vblank_ticks`, so
   frame times and lag can be measured exactly.
 - **Cost, measured at T4:** the whole system block (the counter, the 1 KB ISR block, the intercept
@@ -345,7 +345,7 @@ item.
 - **The game owns the NMI outright.** PVSnesLib is the development base (compiler, assembler,
   linker, helper libraries and asset tools), not the runtime.
 - **Time comes from two sources, with no FPGA RTC logic.** The ARM publishes the wall clock once a
-  second. A 64-bit microsecond counter in the FPGA serves as the stopwatch.
+  second. A 48-bit microsecond counter in the FPGA serves as the stopwatch.
 - **A 2 KB BRAM scratch** at `$3400–$3BFF` is shared by the 65816 and every engine.
 - **File calls block, one release per call.** Loads happen at scene changes, and PSRAM is big
   enough to hold whole areas, so there's no need for asynchronous loads. The screen stays alive

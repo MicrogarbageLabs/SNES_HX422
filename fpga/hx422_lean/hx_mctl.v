@@ -28,7 +28,8 @@
 //  Public domain (CC0). No warranty.
 // ============================================================
 module hx_mctl #(
-  parameter UC_FILE = "hx_mctl_ucode.hex"
+  parameter UC_FILE = "hx_mctl_ucode.hex",
+  parameter [4:0] SLOW_SA = 5'd7          // the special register read from a block RAM: its LDS takes three clocks (rev 0.57, S_VH)
 ) (
   input             clk,
 
@@ -88,6 +89,7 @@ module hx_mctl #(
 
   // ---- X ---------------------------------------------------------------------------
   reg [35:0] Ix = 36'd0;
+  reg        x_slow = 1'b0;             // X holds an LDS of SLOW_SA: decoded in R, off the timing path
   reg        xv = 1'b0;
   reg [31:0] ax = 32'd0, bx = 32'd0;
   wire [4:0] op = Ix[35:31], rd = Ix[30:26];
@@ -196,7 +198,7 @@ module hx_mctl #(
         O_STV:   x_done = va_gnt;
         O_LDH:   begin x_done = (xc == 2'd1); x_res = h_rd; end
         O_LDX:   begin x_done = (xc == 2'd1); x_res = {16'd0, x_rd}; end
-        O_LDS:   begin x_done = (xc == 2'd1); x_res = sq; end   // two clocks: the read registered (timing, rev 0.55)
+        O_LDS:   begin x_done = (xc == (x_slow ? 2'd2 : 2'd1)); x_res = sq; end   // two clocks: the read registered (timing, rev 0.55); SLOW_SA three (rev 0.57)
         O_WAIT:  x_done = jobs;
         default: ;
       endcase
@@ -238,7 +240,7 @@ module hx_mctl #(
       if (xc == 2'd0 && op != O_WAIT) $display("mctl %0t pc %0d op %0d rd %0d a=%h b=%h imm %h", $time, pc_r - 9'd1, op, rd, ax, bx, imm);
 `endif
       if (first & is_mul) begin ma <= ax; mb <= (op == O_MUL) ? bx : pw2; end
-      if (first && op == O_LDS) sq <= s_rd;
+      if (op == O_LDS && (first || x_slow)) sq <= s_rd;   // SLOW_SA: a block RAM's, valid on the second
       if (x_done) xc <= 2'd0;
       else if (!(is_va && !va_gnt)) xc <= xc + 2'd1;   // a voice word waits for its grant
       if (x_done) begin
@@ -252,6 +254,7 @@ module hx_mctl #(
     if (adv) begin
       xv <= rv & ~x_br;                 // X takes R
       Ix <= Ir;
+      x_slow <= (Ir[35:31] == O_LDS) && (Ir[4:0] == SLOW_SA);
       ax <= ra_now; bx <= rb_now;
       xc <= 2'd0;
       rv <= dv & ~x_br;                 // R takes D

@@ -131,7 +131,7 @@ extern u16 hx_pal_bytes;               /* sent each frame by a list: 24, a zone'
 #define HX_MOUSE_LEFT  0x0040
 
 u32  hx_ticks(void);                  /* microseconds: the counter's low 32 bits */
-void hx_ticks64(u32 *hi, u32 *lo);
+void hx_ticks64(u32 *hi, u32 *lo);        /* core 0.57+: 48 bits counted (8.9 years), hi < 65536 */
 extern u32 hx_vblank_ticks;           /* the count at the latest vblank */
 
 /* (The staging copier, F1 -- hx_stage_fetch, hx_stage_setup and

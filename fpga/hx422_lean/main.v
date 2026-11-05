@@ -104,7 +104,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd56;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd57;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -142,6 +142,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd56;   // 0.9 cycle stealing (failed on har
                                             // 0.54 bring-up tools a build option (build-fpga -BringUp, HX_BRINGUP), off by default: the second bus's self-test, SD instruments and checksum, and the SNES clock test; $3C73 bit 0 says they're built
                                             // 0.55 actor engine flags (kept, locked, group pins) and the lean results header in block RAM, not registers: 1,390 LE fewer, same clocks; the mixer engine's LDS takes two clocks (timing)
                                             // 0.56 the SNES address's duplicate filter stages and the read mux's priority chain gone (an AND-OR of the windows); with BRINGUP off, the 65816's lane publish, the write indices' and voice words' read-back: 171 LE fewer
+                                            // 0.57 with BRINGUP off, the mover's instruments (retries, bytes and clocks of the last move, $3C19-$3C1F) read 0 and aren't built; the mixer's history rotates through the interpolation (one multiplier source, not four) and its two output saturators are one; each voice's handle in two small block RAMs, not registers (a steer's check lands a clock later, the engine's LDS of it takes three); the tick counter 48 bits: 531 LE fewer
 
 // the bring-up tools (rev 0.54): off unless build-fpga -BringUp
 `ifdef HX_BRINGUP
@@ -521,7 +522,7 @@ wire [7:0] MV_B2_DATA;
 wire [7:0] mv_dout;
 wire       MV_SLOT = (STATE == ST_IDLE) & ~MCU_RD_PENDr & ~MCU_WR_PENDr;
 
-hx_mover #(.CYCLE_LEN(ROM_CYCLE_LEN)) mover (
+hx_mover #(.CYCLE_LEN(ROM_CYCLE_LEN), .BRINGUP(BRINGUP_ON)) mover (
   .clk(CLK2),
   .addr_q(ADDR_q),
   .wr_end(SNES_WR_end),

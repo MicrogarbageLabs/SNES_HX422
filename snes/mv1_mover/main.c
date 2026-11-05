@@ -134,6 +134,14 @@ int main(void) {
         hx_text_screen_on();
         halt();
     }
+    /* the second bus's checksum (core 0.54) and the mover's clocks and
+       counts (0.57) are bring-up tools: $3C73 bit 0 says they're built */
+    if (!(REG(0x003C73) & 1)) {
+        hx_text_print(1, 3, "NEEDS A -BRINGUP CORE");
+        hx_text_print(1, 4, "(NO CHECKSUM OR MOVE CLOCKS)");
+        hx_text_screen_on();
+        halt();
+    }
     hx_text_screen_on();
 
     /* the pattern, written into PSRAM by the CPU */

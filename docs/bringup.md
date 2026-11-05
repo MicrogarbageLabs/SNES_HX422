@@ -1689,5 +1689,37 @@ fill and `g2b_formats`' loop-position lines show N/A on such a core.
 from build to build, so a cut is judged by fits, not synthesis estimates.)
 
 **Passed on the cart 2026-11-05** (John: "things seem to work"), with
-`build\sd\sd2snespga_hx422.bi3` from this build, `hx422_g4.sfc` and `hx422_g2b.sfc`: audio (handles, music streams, voice lines), FMV with sound, the actors, and the
+`build\sd\sd2snes\fpga_hx422.bi3` from this build, `hx422_g4.sfc` and `hx422_g2b.sfc`: audio (handles, music streams, voice lines), FMV with sound, the actors, and the
 ROMs that read registers. `g2_mix`, `g3_stream` and `g3b_burst` need a `-BringUp` core.
+
+## Running MC57, the mover's instruments, the mixer's datapath, handles in RAM (lean core rev 0.57)
+
+- **The mover's instruments.** With `-BringUp` off, its retries, bytes and clocks of the last move
+  (`$3C19-$3C1F`) read 0 and their counters aren't built; the runtime only starts moves and polls
+  busy. `mv1_mover`, the only reader, now says it needs a `-BringUp` core and stops: it also checks
+  its moves with the second bus's checksum, a bring-up tool since 0.54, so on a shipping core it had
+  been reporting BAD rows. The mover went from 347 LE to 223.
+- **The mixer's interpolation.** The four history samples rotate a place each multiply, so the
+  sample is always `p0`: the multiplier's operand mux loses three of its ten sources, and four
+  rotations put the history back before it is stored. The two output saturators (left, right) are
+  one, fed by the side being multiplied.
+- **Each voice's handle in block RAM** (two 16-byte copies, 2 M9K): 128 registers and two 16-way
+  read muxes gone. A steer's check reads its copy the clock after the write (its push and `$3CEF`'s
+  answer land 10 ns later); the control engine's LDS of `S_VH` takes three clocks, decoded a stage
+  early to keep it off the timing path. `$3C6E-$3C6F`, reading a voice's handle back, is a bring-up
+  tool.
+- **The tick counter is 48 bits** (8.9 years; `$3C0E-$3C0F` read 0).
+
+The benches: all 10 mixer scenes bit-exact (worst pass still 1,531 of 2,048 clocks), the mover's
+and `hx_sys`'s directed tests. The mixer's negative controls were retargeted for the changed lines,
+with new ones for the rotation, the shared saturator, the handle RAMs and the three-clock LDS.
+
+| Core | LE | Setup slack |
+|---|---|---|
+| 0.56 | 9,379 | +0.119 |
+| 0.57 | 8,848 (57%) | +0.108 |
+
+**Passed on the cart 2026-11-05** (John: "all works on the cart"), with
+`build\sd\sd2snes\fpga_hx422.bi3` from this build and `hx422_mv1.sfc`: sound effects (loading them
+uses the mover; plays, stop by handle, steering), music, voice lines, FMV with sound, the stopwatch
+(`hx_ticks`), and `mv1_mover`'s message. The mixer's negative controls: 223 of 223 caught.

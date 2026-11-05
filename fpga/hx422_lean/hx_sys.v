@@ -28,7 +28,8 @@
 //    $3C01     R    bit 0 = a reset (RESET fetch or lost clock) disarmed
 //                   the intercept since it was last armed. Cleared by
 //                   arming. Lets a test see that a reset disarmed it.
-//    $3C08-0F  R    tick counter, microseconds, 64 bit little-endian.
+//    $3C08-0F  R    tick counter, microseconds, 64 bit little-endian (48
+//                   bits counted from rev 0.57, 8.9 years: $3C0E-0F read 0).
 //                   Reading $3C08 latches all eight bytes, so read the low
 //                   byte first and the rest come from the same instant.
 //
@@ -89,12 +90,12 @@ module hx_sys (
 
   // ---- tick counter: 96 MHz / 96 = 1 us ---------------------------------------
   reg  [6:0]  presc = 7'd0;
-  reg  [63:0] ticks = 64'd0;
-  reg  [63:0] snap  = 64'd0;
+  reg  [47:0] ticks = 48'd0;              // 48 bits (rev 0.57): wraps after 8.9 years
+  reg  [47:0] snap  = 48'd0;
   always @(posedge clk) begin
     if (presc == 7'd95) begin
       presc <= 7'd0;
-      ticks <= ticks + 64'd1;
+      ticks <= ticks + 48'd1;
     end else begin
       presc <= presc + 7'd1;
     end
@@ -113,8 +114,8 @@ module hx_sys (
         4'hB:    dout = snap[31:24];
         4'hC:    dout = snap[39:32];
         4'hD:    dout = snap[47:40];
-        4'hE:    dout = snap[55:48];
-        4'hF:    dout = snap[63:56];
+        4'hE:    dout = 8'h00;
+        4'hF:    dout = 8'h00;
         default: dout = 8'h00;
       endcase
     end else begin

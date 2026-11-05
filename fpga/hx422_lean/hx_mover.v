@@ -26,6 +26,8 @@
 //    $3C1A-$3C1B  R    bytes written by the job running or the last one
 //    $3C1C-$3C1F  R    clocks (96 MHz) the last job took, start to its last
 //                      byte written: the rate, measured on the cart
+//    ($3C19-$3C1F are instruments: with BRINGUP = 0, rev 0.57's default,
+//    they read 0 and their counters aren't built. Only mv1_mover reads them.)
 //
 //  Its SRAM writes go through hx_sram2 below the SD/MCU write FIFO and the
 //  mixer, so a stream refill or a sample fetch never waits behind it for
@@ -34,7 +36,8 @@
 //  Public domain (CC0). No warranty.
 // ============================================================
 module hx_mover #(
-  parameter [3:0] CYCLE_LEN = 4'd7
+  parameter [3:0] CYCLE_LEN = 4'd7,
+  parameter       BRINGUP   = 1          // 0: no retries, bytes or clocks read back (rev 0.57)
 ) (
   input             clk,
 
@@ -190,13 +193,13 @@ module hx_mover #(
       4'h6: dout = r_len[7:0];
       4'h7: dout = r_len[15:8];
       4'h8: dout = {7'd0, busy_r};
-      4'h9: dout = retries;
-      4'hA: dout = moved[7:0];
-      4'hB: dout = moved[15:8];
-      4'hC: dout = r_clocks[7:0];
-      4'hD: dout = r_clocks[15:8];
-      4'hE: dout = r_clocks[23:16];
-      default: dout = r_clocks[31:24];
+      4'h9: dout = (BRINGUP == 0) ? 8'h00 : retries;
+      4'hA: dout = (BRINGUP == 0) ? 8'h00 : moved[7:0];
+      4'hB: dout = (BRINGUP == 0) ? 8'h00 : moved[15:8];
+      4'hC: dout = (BRINGUP == 0) ? 8'h00 : r_clocks[7:0];
+      4'hD: dout = (BRINGUP == 0) ? 8'h00 : r_clocks[15:8];
+      4'hE: dout = (BRINGUP == 0) ? 8'h00 : r_clocks[23:16];
+      default: dout = (BRINGUP == 0) ? 8'h00 : r_clocks[31:24];
     endcase
   end
 
