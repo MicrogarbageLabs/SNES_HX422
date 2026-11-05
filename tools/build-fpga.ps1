@@ -21,6 +21,9 @@
 param(
     [ValidateSet("lean", "ref", "mini")] [string] $Core = "lean",
     [switch] $M7,                      # lean: build the mode 7 unit in (off by default)
+    [switch] $Collide,                 # lean: build the actor engine's collider in (off by default, rev 0.52)
+    [switch] $SortModes,               # lean: and its shuffle and direct sorts (off by default)
+    [switch] $BringUp,                 # lean: the bring-up tools: second-bus self-test, SD instruments, checksum, clock test (off by default, rev 0.54)
     [string] $QuartusBin = "C:\altera_lite\25.1std\quartus\bin64"
 )
 $ErrorActionPreference = "Stop"
@@ -54,6 +57,9 @@ New-Item -ItemType Directory -Force $work | Out-Null
 Get-ChildItem $src -File | Where-Object { $_.Extension -notin ".xise", ".ucf" } |
     Copy-Item -Destination $work -Force
 if ($Core -eq "lean") {
+    # the mixer's control engine (rev 0.53): its microcode must match mctl.asm
+    & python (Join-Path $src "mcasm.py") --check
+    if ($LASTEXITCODE -ne 0) { throw "hx_mctl_ucode.hex is stale: run python fpga\hx422_lean\mcasm.py" }
     # the actor engine (T14) lives with its golden model and co-sim in fpga/cores/actor
     $actor = Join-Path $repo "fpga/cores/actor"
     "hx_actor.v", "hx_ae_sweep.v", "hx_ae_ram.v" | ForEach-Object { Copy-Item (Join-Path $actor $_) -Destination $work -Force }
@@ -63,6 +69,18 @@ if ($Core -eq "lean") {
     if ($M7) {
         Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_M7=<None>"'
         Step "mode 7 unit: built in"
+    }
+    if ($Collide) {
+        Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_AE_COLLIDE=<None>"'
+        Step "actor collider: built in"
+    }
+    if ($BringUp) {
+        Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_BRINGUP=<None>"'
+        Step "bring-up tools: built in"
+    }
+    if ($SortModes) {
+        Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_AE_MODES=<None>"'
+        Step "actor shuffle and direct sorts: built in"
     }
 }
 Step "staged $src -> $work"

@@ -60,7 +60,11 @@ reg [2:0] bitcnt_wrap_r;
 always @(posedge clk) bitcnt_wrap_r <= {bitcnt_wrap_r[1:0], bitcnt_msb};
 wire byte_received_sync = (bitcnt_wrap_r[2:1] == 2'b10);
 
-reg [31:0] byte_cnt_r;
+// HX-422 (rev 0.54): 4 bits that stop at 15, not 32. Every use compares the
+// count with 9 or less (the command byte, then parameters 1-9; a burst's
+// data is "anything past"), so a count that sticks at 15 decodes exactly as
+// the full count would, for a transfer of any length.
+reg [3:0] byte_cnt_r;
 
 reg byte_received;  // high when a byte has been received
 reg [7:0] byte_data_received;
@@ -88,7 +92,7 @@ always @(posedge clk) begin
   if(SSEL_inactive)
     byte_cnt_r <= 0;
   else if(byte_received_sync)
-    byte_cnt_r <= byte_cnt_r + 1;
+    byte_cnt_r <= (byte_cnt_r == 4'hF) ? 4'hF : byte_cnt_r + 4'd1;
 end
 
 reg [7:0] byte_data_sent;
@@ -103,10 +107,10 @@ assign cmd_ready = cmd_ready_r;
 assign param_ready = param_ready_r;
 assign cmd_data = cmd_data_r;
 assign param_data = param_data_r;
-assign byte_cnt = byte_cnt_r;
+assign byte_cnt = {28'd0, byte_cnt_r};
 
-always @(posedge clk) cmd_ready_r2 = byte_received_sync && byte_cnt_r == 32'h0;
-always @(posedge clk) param_ready_r2 = byte_received_sync && byte_cnt_r > 32'h0;
+always @(posedge clk) cmd_ready_r2 = byte_received_sync && byte_cnt_r == 4'h0;
+always @(posedge clk) param_ready_r2 = byte_received_sync && byte_cnt_r != 4'h0;
 
 // fill registers
 always @(posedge clk) begin

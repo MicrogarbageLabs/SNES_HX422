@@ -19,6 +19,8 @@
  *  What's on screen: the d-pad moves the ship and the balls bounce. The
  *  lower one is on the screen, the further in front it's drawn. A ball the
  *  ship touches turns red, pixel for pixel. CONTACTS counts the touches.
+ *  The collider is a core build option (build-fpga -Collide, core rev 0.52):
+ *  the default core leaves it out, and the screen says so.
  *
  *  docs\actor-engine.md has the rest: layers, flicker, sort modes, cameras.
  *
@@ -163,6 +165,7 @@ int main(void)
     load_sheet();
     REG_OBSEL = OBSEL_VAL;
     hx_text_print(2, 3, "CONTACTS");
+    if (!(HX_AE_STATUS & HX_AE_HAS_COLLIDE)) hx_text_print(2, 5, "NO COLLIDER IN THIS CORE");
     hx_text_screen_on();
     REG_TM = 0x11;                              /* the text and sprites */
 

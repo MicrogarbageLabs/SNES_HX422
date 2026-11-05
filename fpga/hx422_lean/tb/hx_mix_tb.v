@@ -45,7 +45,10 @@ module hx_mix_tb;
 
   always #5.208 clk = ~clk;          // ~96 MHz
 
-  hx_mix #(.ROM_FILE("../hx_mix_rom.hex"), .EXP_FILE("../hx_mix_exp.hex"), .FX_FILE("../hx_fx_ucode.hex")) dut (
+`ifndef CTL_HEX
+`define CTL_HEX "../hx_mctl_ucode.hex"
+`endif
+  hx_mix #(.ROM_FILE("../hx_mix_rom.hex"), .EXP_FILE("../hx_mix_exp.hex"), .FX_FILE("../hx_fx_ucode.hex"), .CTL_FILE(`CTL_HEX)) dut (
     .clk(clk), .addr_q(addr), .wr_end(wr_end), .din(din),
     .reg_hit(m_hit), .dout(m_dout), .tick(tick), .mix_en(mix_en),
     .out_l(out_l), .out_r(out_r),
@@ -81,6 +84,28 @@ module hx_mix_tb;
 
   reg [1023:0] dir;
   integer frames, f, fails, cf, ef, cfr, cra, cdat, efr, el, er, rc, maxlen;
+
+  // waits with a limit: a broken engine or pass that never finishes is a
+  // failure, not a hang (rev 0.54)
+  integer wn;
+  task wait_ctl;
+    begin
+      wn = 0;
+      while (dut.ctl_busy) begin
+        @(negedge clk); wn = wn + 1;
+        if (wn > 200000) begin $display("FAIL the control engine never went idle (frame %0d)", f); $finish; end
+      end
+    end
+  endtask
+  task wait_pass;
+    begin
+      wn = 0;
+      while (dut.st != 0) begin
+        @(negedge clk); wn = wn + 1;
+        if (wn > 200000) begin $display("FAIL a pass never ended (frame %0d)", f); $finish; end
+      end
+    end
+  endtask
   integer csrc, cdst, clen, k, xu0, xu1, xr0, xr1, xph, xact, xdrop, xlast, xsteer;
   integer fxclk = 0, fxmax = 0;            // the effects' share of a pass (rev 0.49)
   always @(posedge clk) begin
@@ -115,7 +140,7 @@ module hx_mix_tb;
         end else if (ctype == "A") begin       // any address: the handle page (rev 0.41)
           rc = $fscanf(cf, " %h %h\n", cra, cdat);
           wr(cra[23:0], cdat[7:0]);
-          while (dut.tst != 0 || dut.s_pend) @(negedge clk);   // the 65816 waits for the play machine
+          wait_ctl;                              // the 65816 waits for the play machine
         end else if (ctype == "B") begin       // the same, without the wait (rev 0.50)
           rc = $fscanf(cf, " %h %h\n", cra, cdat);
           wr(cra[23:0], cdat[7:0]);
@@ -130,10 +155,10 @@ module hx_mix_tb;
         rc = $fscanf(cf, "%d %c", cfr, ctype);
         pending = (rc == 2);
       end
-      while (dut.tst != 0 || dut.s_pend) @(negedge clk);
+      wait_ctl;
       @(negedge clk); tick = 1;
       @(negedge clk); tick = 0;
-      while (dut.st != 0) @(negedge clk);
+      wait_pass;
       rc = $fscanf(ef, "%d %h %h\n", efr, el, er);
       if (out_l !== el[15:0] || out_r !== er[15:0]) begin
         if (fails < 8) $display("FAIL frame %0d: got %h %h want %h %h", f, out_l, out_r, el[15:0], er[15:0]);
@@ -174,4 +199,11 @@ module hx_mix_tb;
     else            $display("FAIL hx_mix: %0d", fails);
     $finish;
   end
+  // the control engine's envelope job: its longest, from the pass's last voice (rev 0.53)
+  integer ejc = 0, ejmax = 0;
+  always @(posedge clk) begin
+    if (dut.env_req) ejc = ejc + 1;
+    else begin if (ejc > ejmax) ejmax = ejc; ejc = 0; end
+  end
+  final $display("envelope job: longest %0d clocks", ejmax);
 endmodule

@@ -104,7 +104,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd51;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd55;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -137,6 +137,17 @@ localparam [7:0] HX422_REV_MINOR = 8'd51;   // 0.9 cycle stealing (failed on har
                                             // 0.49 effects: an echo (8-tap FIR, feedback, ping-pong) and a Freeverb reverb on the mix, delay lines on the second bus; sends in W7 / H2 ($3CE0)
                                             // 0.50 steering: a playing handle's volume, pan and pitch changed live through the play machine ($3CE8-$3CEF), stale steers ignored
                                             // 0.51 PSRAM window: $3CD0 picks the 2 MB at $E0-$FF, reaching the upper 8 MB
+                                            // 0.52 actor engine trimmed by default: no collision, the depth sort only; both build options (build-fpga -Collide, -SortModes), reported in $3C20 bits 7-6
+                                            // 0.53 the mixer's control engine (hx_mctl.v, mctl.asm): plays, steers, stops and the envelopes in microcode; a play's voice is picked and reserved in the write's clock, and plays queue (16), so none is lost for "busy"
+                                            // 0.54 bring-up tools a build option (build-fpga -BringUp, HX_BRINGUP), off by default: the second bus's self-test, SD instruments and checksum, and the SNES clock test; $3C73 bit 0 says they're built
+                                            // 0.55 actor engine flags (kept, locked, group pins) and the lean results header in block RAM, not registers: 1,390 LE fewer, same clocks; the mixer engine's LDS takes two clocks (timing)
+
+// the bring-up tools (rev 0.54): off unless build-fpga -BringUp
+`ifdef HX_BRINGUP
+localparam BRINGUP_ON = 1;
+`else
+localparam BRINGUP_ON = 0;
+`endif
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -261,7 +272,7 @@ wire [7:0]  MW_DATA;
 wire [7:0]  snescmd_data_out_mcu;
 wire [7:0]  snescmd_data_in_mcu;
 
-mcu_cmd snes_mcu_cmd(
+mcu_cmd #(.CLKTEST(BRINGUP_ON)) snes_mcu_cmd(
   .clk(CLK2),
   .snes_sysclk(SNES_SYSCLK),
   .cmd_ready(spi_cmd_ready),
@@ -561,7 +572,7 @@ wire       FS_B2_REQ, FS_B2_ACK;
 wire [18:0] FS_B2_ADDR;
 wire [7:0] FS_B2_RDATA;
 
-hx_sram2 sram2 (
+hx_sram2 #(.BRINGUP(BRINGUP_ON)) sram2 (
   .clk(CLK2),
   .addr_q(ADDR_q),
   .wr_end(SNES_WR_end),
@@ -604,11 +615,24 @@ assign RAM_DATA = SR2_DRIVE ? SR2_DOUT : 8'bZ;
 
 // ---- the actor engine (T14): depth sort, fair flicker, OAM, collision ---------
 // Table $3400-$3BFF, registers $3C20-$3C2B, OAM image $32:6000, results
-// $32:6800 (hx_ae_if.v); descriptors and masks from the second bus.
+// $32:6800 (hx_ae_if.v); descriptors and masks from the second bus. Two build
+// options (rev 0.52), off unless asked for: HX_AE_COLLIDE (build-fpga -Collide)
+// builds the collider in, HX_AE_MODES (-SortModes) the shuffle and direct
+// sorts. Without them the engine draws only, in depth order. ------------------
 wire       AE_HIT;
 wire [7:0] ae_dout;
+`ifdef HX_AE_COLLIDE
+localparam AE_COLLIDE = 1;
+`else
+localparam AE_COLLIDE = 0;
+`endif
+`ifdef HX_AE_MODES
+localparam AE_MODES = 1;
+`else
+localparam AE_MODES = 0;
+`endif
 
-hx_ae_if actor (
+hx_ae_if #(.COLLIDE(AE_COLLIDE), .MODES(AE_MODES)) actor (
   .clk(CLK2),
   .addr_q(ADDR_q),
   .addr_lo(SNES_ADDR[16:0]),
@@ -628,7 +652,7 @@ hx_ae_if actor (
 wire       FS_HIT, FS_REG_HIT;
 wire [7:0] fs_dout;
 
-hx_fstream fstream (
+hx_fstream #(.BRINGUP(BRINGUP_ON)) fstream (
   .clk(CLK2),
   .addr_q(ADDR_q),
   .rd_start(SNES_RD_start),
@@ -683,7 +707,7 @@ wire       MIX_HIT, MIX_EN, SAMPLE_REQ;
 wire [7:0] mix_dout;
 wire signed [15:0] MIX_L, MIX_R;
 
-hx_mix mix (
+hx_mix #(.BRINGUP(BRINGUP_ON)) mix (
   .clk(CLK2),
   .addr_q(ADDR_q),
   .wr_end(SNES_WR_end),

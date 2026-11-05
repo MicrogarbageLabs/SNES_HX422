@@ -259,7 +259,9 @@ static void data_line(void) {
     else hx_text_print(12, 12, "...  ");
     hx_text_print(18, 12, "COLLIDE");
     hx_text_print(26, 12, collide ? "ON " : "OFF");
-    if (b_done) {
+    if (b_done && !b2_present()) {           /* a core without -BringUp: no checksum */
+        hx_text_print(1, 13, "SUMS N/A: NO CHECKSUM IN CORE");
+    } else if (b_done) {
         hx_text_print(1, 13, sums_ok ? "SUMS OK  " : "SUMS BAD ");
         hx_text_hex16(10, 13, sa1); hx_text_hex16(15, 13, sa2);
         hx_text_hex16(20, 13, sb1); hx_text_hex16(25, 13, sb2);
@@ -306,6 +308,9 @@ int main(void) {
     if (hx_sig_ok) hx_text_shadow_on();
     hx_text_print(1, 1, "A3 COLLIDE");
     hx_text_print(22, 1, HX_BUILD);
+    /* core rev 0.52: the collider is a build option (build-fpga -Collide) */
+    if (hx_sig_ok && hx_core_rev >= 52 && !(HX_AE_STATUS & HX_AE_HAS_COLLIDE))
+        hx_text_print(1, 2, "NEEDS A CORE BUILT WITH -COLLIDE");
 
     if (!hx_sig_ok || hx_core_rev < 39) {
         hx_text_screen_on();

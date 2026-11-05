@@ -37,6 +37,13 @@
 //    8. Collide (hx_ae_sweep.v): rank the colliders by box top, sweep, then
 //       write the results header. The results become the newest complete.
 //
+//  Two parameters leave parts out (rev 0.52). COLLIDE = 0 builds no
+//  collision: no sweep, its stores or the results RAM; a run is steps 1-7,
+//  then the results header alone (frame, no contacts, the flags, actors
+//  drawn), exactly as option bit 2 gives with COLLIDE = 1, and every result
+//  byte past the header reads 0. MODES = 0 builds only the depth sort: the
+//  mode bits are ignored and locked actors still keep their entries.
+//
 //  OAM and results are each double-buffered. The SNES side reads the
 //  buffer chosen at its last latch pulse (vblank for OAM); a run always
 //  writes the other one, and a newest-complete image that a run starts to
@@ -48,7 +55,10 @@
 //
 //  Public domain (CC0). No warranty.
 // ============================================================
-module hx_actor (
+module hx_actor #(
+  parameter COLLIDE = 1,             // 0: no collision, the results header only
+  parameter MODES   = 1              // 0: the depth sort only
+) (
   input             clk,
   input             rst,
 
@@ -138,8 +148,8 @@ assign busy = (state != S_IDLE);
 reg [15:0] cx_l, cy_l;
 reg  [7:0] obsel_l, opts_l;
 wire [2:0] osz = obsel_l[7:5];
-wire       m_shuf = (opts_l[4:3] == 2'b01);
-wire       m_dir  = opts_l[4];
+wire       m_shuf = (MODES != 0) && (opts_l[4:3] == 2'b01);
+wire       m_dir  = (MODES != 0) && opts_l[4];
 
 // ---- the shuffle's numbers: 16-bit xorshift (7, 9, 8) --------------------------------
 localparam [15:0] RNG_SEED = 16'hACE1;
@@ -178,7 +188,7 @@ reg  [6:0]  sw, sh, wc, hc;
 reg         elig;
 reg  [3:0]  sliv;
 wire        t_act = tfl[7];
-wire        t_col = tfl[7] & (tcm != 8'd0) & ~opts_l[2];   // option bit 2: nobody collides
+wire        t_col = (COLLIDE != 0) & tfl[7] & (tcm != 8'd0) & ~opts_l[2];   // option bit 2: nobody collides
 
 // ---- the table: two byte banks so the copy reads 16-bit words --------------------------
 reg  [10:0] ca;                // copy address; word ca-1 is written as word ca is read
@@ -223,8 +233,6 @@ wire [53:0] pf_wd = {by, hc, tfp + 19'd8, d2[3:0], wc, (d2[3:0] == 4'd0)};
 wire [6:0]  pp_ra, pf_ra;
 wire [33:0] pp_q;
 wire [53:0] pf_q;
-hx_ae_sdp #(.W(34), .AW(7)) u_pp (.clk(clk), .we(drw_we), .wa(i), .wd(pp_wd), .ra(pp_ra), .rd(pp_q));
-hx_ae_sdp #(.W(54), .AW(7)) u_pf (.clk(clk), .we(drw_we), .wa(i), .wd(pf_wd), .ra(pf_ra), .rd(pf_q));
 
 // ---- lists: [0..127] eligible {slot, key}, [128..255] colliders {slot, 00, box y} ------
 reg         el_we;
@@ -276,11 +284,6 @@ wire [10:0] sw_res_a;
 wire [7:0]  sw_res_d;
 wire [7:0]  res_qa;
 wire        in_sweep = (state == S_SWW);
-hx_ae_tdp #(.W(8), .AW(12)) u_res (.clk(clk),
-  .we_a(in_sweep ? sw_res_we : hd_we),
-  .a_a({res_wb, in_sweep ? sw_res_a : hd_a}),
-  .d_a(in_sweep ? sw_res_d : hd_d), .q_a(res_qa),
-  .a_b({res_rsel, res_raddr}), .q_b(res_rdata));
 
 // ---- the sweep ------------------------------------------------------------------------
 reg         sw_start;
@@ -289,6 +292,15 @@ wire [8:0]  sw_listed;
 wire        sw_b2_req;
 wire [18:0] sw_b2_addr;
 wire [6:0]  sw_pp_ra, sw_pf_ra;
+
+generate if (COLLIDE != 0) begin : g_col
+hx_ae_sdp #(.W(34), .AW(7)) u_pp (.clk(clk), .we(drw_we), .wa(i), .wd(pp_wd), .ra(pp_ra), .rd(pp_q));
+hx_ae_sdp #(.W(54), .AW(7)) u_pf (.clk(clk), .we(drw_we), .wa(i), .wd(pf_wd), .ra(pf_ra), .rd(pf_q));
+hx_ae_tdp #(.W(8), .AW(12)) u_res (.clk(clk),
+  .we_a(in_sweep ? sw_res_we : hd_we),
+  .a_a({res_wb, in_sweep ? sw_res_a : hd_a}),
+  .d_a(in_sweep ? sw_res_d : hd_d), .q_a(res_qa),
+  .a_b({res_rsel, res_raddr}), .q_b(res_rdata));
 hx_ae_sweep u_sweep (
   .clk(clk), .rst(rst), .start(sw_start), .n_c(n_c), .coarse(opts_l[1]),
 
@@ -298,6 +310,31 @@ hx_ae_sweep u_sweep (
   .res_we(sw_res_we), .res_a(sw_res_a), .res_wd(sw_res_d), .res_rd(res_qa),
   .b2_req(sw_b2_req), .b2_addr(sw_b2_addr), .b2_ack(b2_ack), .b2_rdata(b2_rdata)
 );
+end else begin : g_nocol
+// no collision: the 8-byte header, a buffer each side, in a 16-byte block RAM
+// (rev 0.55; it was 128 registers and a 16-to-1 mux), read with the same one
+// clock of latency; every other result byte is 0
+wire [7:0] hq;
+reg        hz = 1'b1;        // this read is past the header: 0
+always @(posedge clk) hz <= (res_raddr[10:3] != 8'd0);
+hx_ae_sdp #(.W(8), .AW(4)) u_hd (.clk(clk), .we(hd_we), .wa({res_wb, hd_a[2:0]}), .wd(hd_d),
+  .ra({res_rsel, res_raddr[2:0]}), .rd(hq));
+assign res_rdata  = hz ? 8'd0 : hq;
+assign res_qa     = 8'd0;
+assign pp_q       = 34'd0;
+assign pf_q       = 54'd0;
+assign sw_done    = 1'b0;
+assign sw_ovf     = 1'b0;
+assign sw_listed  = 9'd0;
+assign sw_b2_req  = 1'b0;
+assign sw_b2_addr = 19'd0;
+assign sw_co_ra   = 7'd0;
+assign sw_pp_ra   = 7'd0;
+assign sw_pf_ra   = 7'd0;
+assign sw_res_we  = 1'b0;
+assign sw_res_a   = 11'd0;
+assign sw_res_d   = 8'd0;
+end endgenerate
 assign pp_ra = sw_pp_ra;
 assign pf_ra = sw_pf_ra;
 
@@ -307,10 +344,31 @@ assign b2_req  = ld_req | sw_b2_req;
 assign b2_addr = ld_req ? (tfp + {16'd0, k[2:0]}) : sw_b2_addr;
 
 // ---- draw state ------------------------------------------------------------------------
-reg [127:0] kept;
-reg [127:0] lockd;             // locked (every slot in direct mode)
-wire        ob_lk = kept[pos[6:0]] & lockd[pos[6:0]];
-reg [63:0]  gpinned;
+// Per-slot flags in block RAM (rev 0.55), not 192 registers and their 128-to-1
+// read muxes. Every place that asks whether a slot is kept also reads its
+// draw store at that slot on that clock, so {kept, locked} sit in a RAM read
+// at the same address (drw_ra), and arrive with drw_q. The OAM build's first
+// test needs kept-and-locked before it reads the store: a second RAM holds
+// that bit, read a step ahead (kl_ra). The flicker groups' pinned bits are a
+// 64 x 1 RAM read at the slot's group as the scan's second stage has it, so
+// the bit arrives in the third, where the candidate is decided. Cleared
+// during the copy. No clocks added.
+reg         kf_we;
+reg  [6:0]  kf_wa;
+reg  [1:0]  kf_wd;
+wire [1:0]  kf_q;
+hx_ae_sdp #(.W(2), .AW(7)) u_kf (.clk(clk), .we(kf_we), .wa(kf_wa), .wd(kf_wd), .ra(drw_ra), .rd(kf_q));
+wire        q_kept = kf_q[1];
+wire        q_lkd  = kf_q[0];  // locked (every slot in direct mode)
+reg  [6:0]  kl_ra;
+wire        kl_q;
+hx_ae_sdp #(.W(1), .AW(7)) u_kl (.clk(clk), .we(kf_we), .wa(kf_wa), .wd(kf_wd[1] & kf_wd[0]), .ra(kl_ra), .rd(kl_q));
+wire        ob_lk = kl_q;      // the slot at pos is kept and locked
+reg         gp_we;
+reg  [5:0]  gp_wa;
+reg         gp_wd;
+wire        gp_q;
+hx_ae_sdp #(.W(1), .AW(6)) u_gp (.clk(clk), .we(gp_we), .wa(gp_wa), .wd(gp_wd), .ra(q_fg), .rd(gp_q));
 reg [15:0]  drops;
 reg         pinned_over;
 reg  [9:0]  cur_spr;           // running counts on row L (never negative)
@@ -339,7 +397,8 @@ wire [11:0] dsl_out = rmw_sub ? dsl_in - {8'd0, esl} : dsl_in + {8'd0, esl};
 // keep list (slot) order, as the rank sort before it did.
 //   draw (rk_m 0):      el[0] -> od[1] -> od[0], key descending
 //   colliders (rk_m 1): el[1] -> el[0] -> od[1], box y ascending, signed
-reg         rk_m;              // 0: draw order, 1: colliders by box top
+reg         rk_mr;             // 0: draw order, 1: colliders by box top
+wire        rk_m = (COLLIDE != 0) & rk_mr;   // no collider: never, so its sort's paths go
 reg         xp;                // pass: 0 low digit, 1 high
 reg         xs;                // 0 counting, 1 scattering
 reg  [9:0]  xb;                // bucket (clear, prefix)
@@ -377,7 +436,7 @@ reg  [15:0] bage;
 reg  [5:0]  bfg;
 reg         rmode;
 wire [7:0]  sc_ds = L - q_s;
-wire        sc_cand = kept[sslot2] & (sc_ds < {1'b0, q_h}) & ~q_pin & ~((q_fg != 6'd0) & gpinned[q_fg]);
+wire        sc_cand = q_kept & (sc_ds < {1'b0, q_h}) & ~q_pin;   // and its group not pinned: gp_q, a stage on
 
 // OAM build
 reg  [6:0]  ob_slot;
@@ -415,6 +474,8 @@ always @* begin
     default: od_ra = {1'b0, p[6:0]};
   endcase
   dl_ra = (state == S_RMWR) ? rmw_a : L;
+  // the OAM build's next slot: 0 from the stamps, pos + 1 as an entry ends
+  kl_ra = (state == S_ST2) ? 7'd0 : (state == S_OBW) ? pos[6:0] + 7'd1 : pos[6:0];
 end
 
 // ---- the engine ----------------------------------------------------------------------
@@ -427,6 +488,8 @@ always @(posedge clk) begin
   dl_we    <= 1'b0;
   om_we    <= 1'b0;
   hd_we    <= 1'b0;
+  kf_we    <= 1'b0;
+  gp_we    <= 1'b0;
   oam_done <= 1'b0;
   res_done <= 1'b0;
   sw_start <= 1'b0;
@@ -466,7 +529,6 @@ always @(posedge clk) begin
         n_e     <= 8'd0;
         n_c     <= 8'd0;
         ndrop   <= 8'd0;
-        gpinned <= 64'd0;
         pinned_over <= 1'b0;
         ca      <= 11'd0;
         state   <= S_CP;
@@ -474,6 +536,7 @@ always @(posedge clk) begin
     end
     S_CP: begin                      // u_tcp writes word ca-1 this clock
       ca <= ca + 11'd1;
+      if (ca < 11'd64) begin gp_we <= 1'b1; gp_wa <= ca[5:0]; gp_wd <= 1'b0; end   // no group pinned yet
       if (ca == 11'd1024) begin
         taken <= 1'b1;
         state <= S_LT;
@@ -549,15 +612,14 @@ always @(posedge clk) begin
     end
     S_LW1: begin
       drw_we <= 1'b1;                // also the sweep stores, at slot i
-      kept[i]  <= elig;
-      lockd[i] <= tfl[2] | m_dir;
+      kf_we <= 1'b1; kf_wa <= i; kf_wd <= {elig, tfl[2] | m_dir};   // kept, locked
       rng      <= rng_nx;            // every slot, every mode
       if (elig) begin
         el_we <= 1'b1;
         el_wa <= {1'b0, n_e[6:0]};
         el_wd <= {i, tfl[1:0], m_shuf ? rng_nx : (gy ^ 16'h8000)};
         n_e   <= n_e + 8'd1;
-        if (tfl[5] && tb14[6:1] != 6'd0) gpinned[tb14[6:1]] <= 1'b1;
+        if (tfl[5] && tb14[6:1] != 6'd0) begin gp_we <= 1'b1; gp_wa <= tb14[6:1]; gp_wd <= 1'b1; end
       end
       state <= S_LW2;
     end
@@ -572,7 +634,7 @@ always @(posedge clk) begin
     end
     S_LNX: begin
       if (i == 7'd127) begin
-        rk_m  <= 1'b0;
+        rk_mr <= 1'b0;
         xp    <= 1'b0;
         xb    <= 10'd0;
         i     <= 7'd0;
@@ -697,7 +759,7 @@ always @(posedge clk) begin
       scand3 <= sc_cand;
       sage3  <= m_shuf ? skey2 : drops - st_q;   // shuffle: the largest random key goes
       sfg3   <= q_fg;
-      if (sv3 && scand3 && (!bvalid || sage3 >= bage)) begin   // ties: further back
+      if (sv3 && scand3 && !((sfg3 != 6'd0) && gp_q) && (!bvalid || sage3 >= bage)) begin   // ties: further back
         bvalid <= 1'b1; best <= sslot3; bage <= sage3; bfg <= sfg3;
       end
       if (sp == n_e && !sv1 && !sv2 && !sv3) state <= S_SCE;
@@ -719,12 +781,12 @@ always @(posedge clk) begin
     S_RG0: if (gq == n_e) state <= S_DWC;
            else state <= S_RG1;
     S_RG1: begin rk <= el_q[24:18]; state <= S_RG2; end
-    S_RG2: if (kept[rk] && q_fg == bfg) begin
+    S_RG2: if (q_kept && q_fg == bfg) begin
              es <= q_s; eh <= q_h; esl <= q_sl; rmode <= 1'b1;
              state <= S_RDO;
            end else begin gq <= gq + 8'd1; state <= S_RG0; end
     S_RDO: begin
-      kept[rk] <= 1'b0;
+      kf_we <= 1'b1; kf_wa <= rk; kf_wd <= 2'b00;   // not kept (locked no longer matters)
       st_we <= 1'b1; st_wa <= rk; st_wd <= drops;
       drops <= drops + 16'd1;
       ndrop <= ndrop + 8'd1;
@@ -774,10 +836,11 @@ always @(posedge clk) begin
     S_OB0: if (pos[7]) begin
              oam_new  <= oam_wb;
              oam_done <= 1'b1;
-             rk_m     <= 1'b1;
+             rk_mr    <= 1'b1;
              xp       <= 1'b0;
              xb       <= 10'd0;
-             state    <= S_XC;
+             t        <= 3'd0;
+             state    <= (COLLIDE != 0) ? S_XC : S_HD;   // no collision: straight to the header
            end else if (ob_lk) state <= S_OBL;  // a locked actor keeps its slot's entry
            else if (p != n_e) state <= S_OB1;
            else begin
@@ -788,7 +851,7 @@ always @(posedge clk) begin
     S_OB1: begin ob_slot <= od_q[22:16]; ob_lkd <= 1'b0; state <= S_OB2; end
     S_OB2: begin                         // the next in order, unless it's locked (placed already)
       if (!ob_lkd) p <= p + 8'd1;
-      if (ob_lkd || (kept[ob_slot] && !lockd[ob_slot])) begin
+      if (ob_lkd || (q_kept && !q_lkd)) begin
         ob_x <= q_sx[7:0]; ob_y <= q_s - 8'd1; ob_2 <= q_o2; ob_3 <= q_o3;
         hacc <= hacc | ({6'd0, q_lg, q_sx[8]} << {pos[1:0], 1'b0});
         t <= 3'd0; state <= S_OBW;

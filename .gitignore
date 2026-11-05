@@ -21,6 +21,8 @@ fpga/cores/*/tb/vec/
 fpga/cores/*/tb/*_sim
 fpga/cores/*/tb/mut.v
 fpga/cores/*/tb/vcost/
+fpga/cores/*/tb/vlean/
+fpga/cores/*/tb/*_sim_lean
 fpga/cores/*/tb/mutant*/
 
 # Host tools and objects

@@ -225,6 +225,8 @@ void hx_ae_oam(u16 on);                /* 1: vblanks upload the engine's OAM; 0:
 #define HX_AE_TAKEN      0x02
 #define HX_AE_OAM_READY  0x04
 #define HX_AE_RES_READY  0x08
+#define HX_AE_HAS_MODES   0x40   /* core rev 0.52: the shuffle and direct sorts are built in (build-fpga -SortModes) */
+#define HX_AE_HAS_COLLIDE 0x80   /* and the collider (-Collide). Without it, the results are the header alone */
 #define HX_AE_OPT_ONSCREEN_SLIVERS 0x01   /* options: count on-screen slivers only */
 #define HX_AE_OPT_COARSE           0x02   /* collide on 2x2-pixel cells: masks, w, h in cells */
 #define HX_AE_OPT_NO_COLLIDE       0x04   /* core rev 0.39: GO only draws (hx_collide(0)) */

@@ -313,6 +313,9 @@ int main(void) {
     hx_text_init();
     if (hx_sig_ok) hx_text_shadow_on();
     hx_text_print(1, 1, "A2 FLICKER");
+    /* core rev 0.52: shuffle and direct are a build option (-SortModes) */
+    if (hx_sig_ok && hx_core_rev >= 52 && !(HX_AE_STATUS & HX_AE_HAS_MODES))
+        hx_text_print(1, 2, "DEPTH ONLY: NO -SORTMODES IN THIS CORE");
     hx_text_print(22, 1, HX_BUILD);
 
     if (!hx_sig_ok || hx_core_rev < 47) {

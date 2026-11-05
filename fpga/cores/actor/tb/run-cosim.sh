@@ -15,6 +15,9 @@
 #            direct, and a shuffled crowded row (48-51)
 # A case number runs just that case. "build" only builds the vectors and the
 # sim; "cost" runs the doc's three cost scenes and prints their clock counts.
+# "lean" first (run-cosim.sh lean [group...]) builds the lean engine (COLLIDE 0,
+# MODES 0) and runs the scenes against the model with collision off and the
+# depth sort, in vlean/.
 #
 # The vectors and the sim are rebuilt only when a source is newer, so the
 # groups can run as separate commands, or side by side after a "build".
@@ -26,7 +29,10 @@ R=../ref
 C=../../collider/ref
 D=vec
 gen_arg=
+SIM=actor_sim
+DEFS=
 [ "$1" = "cost" ] && { D=vcost; gen_arg=cost; shift; }
+[ "$1" = "lean" ] && { D=vlean; gen_arg=lean; SIM=actor_sim_lean; DEFS=-DLEAN; shift; }
 
 # ---- build, if anything changed --------------------------------------------
 stale() {   # stale TARGET SOURCE...: the target is missing or older than a source
@@ -41,10 +47,10 @@ if stale $D/ncases.txt gen_vectors.exe; then
   rm -rf "$D"; mkdir -p "$D"
   ./gen_vectors.exe $gen_arg
 fi
-if stale actor_sim hx_actor_tb.v ../hx_actor.v ../hx_ae_sweep.v ../hx_ae_ram.v; then
-  iverilog -g2012 -Wall -o actor_sim hx_actor_tb.v ../hx_actor.v ../hx_ae_sweep.v ../hx_ae_ram.v
+if stale $SIM hx_actor_tb.v ../hx_actor.v ../hx_ae_sweep.v ../hx_ae_ram.v; then
+  iverilog -g2012 -Wall $DEFS -o $SIM hx_actor_tb.v ../hx_actor.v ../hx_ae_sweep.v ../hx_ae_ram.v
 fi
-[ "$1" = "build" ] && { echo "built: vectors in $D, actor_sim"; exit 0; }
+[ "$1" = "build" ] && { echo "built: vectors in $D, $SIM"; exit 0; }
 
 # ---- which cases ----------------------------------------------------------------
 ncases=$(cat $D/ncases.txt)
@@ -66,13 +72,13 @@ fi
 
 fail=0
 for c in $cases; do
-  out=$(vvp -n actor_sim +case=$c +dir=$D | grep -E "^(case|FAIL)")
+  out=$(vvp -n $SIM +case=$c +dir=$D | grep -E "^(case|FAIL)")
   echo "$out"
   echo "$out" | grep -q "FAIL" && fail=1
 done
 
 if [ "$fail" -eq 0 ]; then
-  echo "COSIM PASS: $what bit-exact against actor_ref.c"
+  echo "COSIM PASS: $what bit-exact against actor_ref.c${DEFS:+ (lean engine)}"
 else
   echo "COSIM FAIL"
   exit 1

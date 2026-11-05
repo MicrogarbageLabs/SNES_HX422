@@ -9,6 +9,10 @@
  *  The engine is the bus's lowest-priority client, so a sum taken while the
  *  mixer plays or a stream refills is still exact, only slower.
  *
+ *  From core 0.54 the engine is a bring-up tool, built only by
+ *  build-fpga -BringUp. Without it every sum reads 0 at once, so two sums
+ *  always agree: check b2_present() before trusting a comparison.
+ *
  *  Include once, after hx422.h. Public domain (CC0). No warranty.
  * ============================================================ */
 #ifndef B2SUM_H
@@ -27,6 +31,11 @@
 #define B2_CK_S2H  (*(volatile u8 *)0x003CBB)
 
 u16 b2_s1, b2_s2;
+
+/* is the checksum engine built in? ($3C73 bit 0, core 0.54+) */
+static u16 b2_present(void) {
+    return (u16)((*(volatile u8 *)0x003C73) & 1);
+}
 
 /* sum [a, a + n); results in b2_s1 / b2_s2 */
 static void b2_sum(u32 a, u32 n) {

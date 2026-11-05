@@ -17,6 +17,10 @@
 //  Prints the worst load time (GO to taken), draw time (GO to OAM done)
 //  and total, and the bus reads, per case.
 //
+//  Built with -DLEAN, the engine is the lean one (COLLIDE 0, MODES 0) and
+//  the vectors are vlean/: the same scenes, run by the model with collision
+//  off and the depth sort.
+//
 //  Public domain (CC0). No warranty.
 // ============================================================
 module hx_actor_tb;
@@ -44,7 +48,11 @@ wire [18:0] b2_addr;
 reg         b2_ack = 1'b0;
 reg  [7:0]  b2_rdata = 8'd0;
 
+`ifdef LEAN
+hx_actor #(.COLLIDE(0), .MODES(0)) dut (
+`else
 hx_actor dut (
+`endif
   .clk(clk), .rst(rst),
   .tbl_we(tbl_we), .tbl_addr(tbl_addr), .tbl_data(tbl_data),
   .tbl_raddr(11'd0), .tbl_rdata(),
@@ -76,6 +84,7 @@ function integer pcat(input [5:0] s, input rkm);
   else if (s == 6'd45 || s == 6'd46) pcat = 12;  // header
   else                               pcat = 0;
 endfunction
+`ifndef LEAN
 always @(posedge clk) if (prof) begin
   if (go && !busy) for (pk = 0; pk < 18; pk = pk + 1) pc[pk] = 0;
   if (busy) begin
@@ -83,14 +92,15 @@ always @(posedge clk) if (prof) begin
     plast = pk;
     pc[pk] = pc[pk] + 1;
     if (pk == 11) begin
-      if (dut.u_sweep.cst == 3'd1)                        pc[13] = pc[13] + 1;   // clearing
-      else if (dut.u_sweep.f_busy && dut.u_sweep.p_busy) pc[14] = pc[14] + 1;   // both
-      else if (dut.u_sweep.f_busy)                       pc[15] = pc[15] + 1;   // fetch only
-      else if (dut.u_sweep.p_busy)                       pc[16] = pc[16] + 1;   // pairs only
-      else                                               pc[17] = pc[17] + 1;
+      if (dut.g_col.u_sweep.cst == 3'd1)                              pc[13] = pc[13] + 1;   // clearing
+      else if (dut.g_col.u_sweep.f_busy && dut.g_col.u_sweep.p_busy) pc[14] = pc[14] + 1;   // both
+      else if (dut.g_col.u_sweep.f_busy)                             pc[15] = pc[15] + 1;   // fetch only
+      else if (dut.g_col.u_sweep.p_busy)                             pc[16] = pc[16] + 1;   // pairs only
+      else                                                           pc[17] = pc[17] + 1;
     end
   end
 end
+`endif
 task show_prof(input integer cs, input integer f);
   if (prof)
     $display("prof case %0d frame %0d: copy %0d load %0d rank %0d counts %0d walk %0d scan %0d leaveout %0d stamps %0d oam %0d | crank %0d sweep %0d (clear %0d both %0d fetch %0d pairs %0d other %0d) header %0d",

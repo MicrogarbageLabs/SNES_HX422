@@ -28,7 +28,15 @@ module hx_ae_if_tb;
   wire [18:0] ae_addr;
   wire  [7:0] ae_rdata;
 
-  hx_ae_if dut (.clk(clk), .addr_q(addr), .addr_lo(addr[16:0]), .wr_end(wr_end), .din(din),
+  // -DLEAN: the core's default engine (rev 0.52: no collider, depth sort
+  // only), against the vectors in vlean/; the status shows the built-in bits
+`ifdef LEAN
+  localparam [7:0] FEAT = 8'h00;
+  hx_ae_if #(.COLLIDE(0), .MODES(0)) dut (.clk(clk),
+`else
+  localparam [7:0] FEAT = 8'hC0;
+  hx_ae_if dut (.clk(clk),
+`endif .addr_q(addr), .addr_lo(addr[16:0]), .wr_end(wr_end), .din(din),
                 .hit(hit), .dout(dout),
                 .b2_req(ae_req), .b2_addr(ae_addr), .b2_ack(ae_ack), .b2_rdata(ae_rdata));
 
@@ -145,7 +153,11 @@ module hx_ae_if_tb;
 
   initial begin
     if (!$value$plusargs("case=%d", cs)) cs = 0;
+`ifdef LEAN
+    if (!$value$plusargs("dir=%s", dir)) dir = "../../cores/actor/tb/vlean";
+`else
     if (!$value$plusargs("dir=%s", dir)) dir = "../../cores/actor/tb/vec";
+`endif
     for (k = 0; k < 524288; k = k + 1) mem.mem[k] = $urandom;
     fn = $sformatf("%0s/case%02d_mem.hex", dir, cs);
     $readmemh(fn, mem.mem);
@@ -163,7 +175,7 @@ module hx_ae_if_tb;
     check_hit(24'h306000, 0); check_hit(24'hB26800, 1); check_hit(24'h726000, 0);
 
     rd(24'h003C20, st);
-    check("status after reset", st, 8'h02);   // idle, TAKEN
+    check("status after reset", st, 8'h02 | FEAT);   // idle, TAKEN
     wr(24'h003C28, info[1][7:0]); wr(24'h003C29, info[1][15:8]);
     wr(24'h003C20, 8'h02);                    // CLEAR
     guard = 0;
@@ -197,7 +209,7 @@ module hx_ae_if_tb;
       end
       wr(24'h003C20, 8'h01);                  // GO
       rd(24'h003C20, st);
-      check("status just after GO: busy, not taken, not ready", st, 8'h01);
+      check("status just after GO: busy, not taken, not ready", st, 8'h01 | FEAT);
       // poll; once TAKEN shows, write junk into the table like a 65816 already
       // building the next frame (the copy must have it all by then)
       took = 0; guard = 0;

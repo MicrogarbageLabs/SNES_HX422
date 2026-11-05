@@ -18,7 +18,9 @@
 // Additional Comments:
 //
 //////////////////////////////////////////////////////////////////////////////////
-module mcu_cmd(
+module mcu_cmd #(
+  parameter CLKTEST = 1             // 0: no SNES clock measurement, $FE reads 0 (rev 0.54)
+) (
   input clk,
   input cmd_ready,
   input param_ready,
@@ -135,11 +137,15 @@ end
 
 wire [31:0] snes_sysclk_freq;
 
+generate if (CLKTEST != 0) begin : g_clk
 clk_test snes_clk_test (
     .clk(clk),
     .sysclk(snes_sysclk),
     .snes_sysclk_freq(snes_sysclk_freq)
 );
+end else begin : g_noclk
+assign snes_sysclk_freq = 32'd0;      // the menu's system info shows 0 Hz
+end endgenerate
 
 
 reg [2:0] MAPPER_BUF;

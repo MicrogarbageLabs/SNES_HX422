@@ -110,6 +110,7 @@ static void slot(unsigned i, int x, int y, uint32_t fp, uint8_t flags, uint8_t l
 /* ---- output ------------------------------------------------------------------ */
 
 static const char *dir = "vec";
+static int      lean;                                   /* "lean": collision off, depth sort, in vlean/ */
 static int      ncase;
 static int      nframe;
 static HxAeState st;
@@ -126,9 +127,15 @@ static void case_begin(uint16_t drops) {
     max_contacts = 0;
 }
 
-static void run_frame(const HxAeRegs *rg) {
+static void run_frame(const HxAeRegs *rg_in) {
     static uint8_t oam[HX_AE_OAM_BYTES], res[HX_AE_RES_BYTES];
     char fn[64];
+    HxAeRegs lr = *rg_in;
+    const HxAeRegs *rg = rg_in;
+    if (lean) {                                          /* what a lean core does with any options */
+        lr.opts = (uint8_t)((lr.opts | HX_AE_OPT_NO_COLLIDE) & ~HX_AE_OPT_MODE);
+        rg = &lr;
+    }
     hx_ae_run(table, mem2, rg, &st, oam, res, NULL);
     const unsigned nc = res[2] | (res[3] << 8);
     if (nc > max_contacts) max_contacts = nc;
@@ -137,7 +144,7 @@ static void run_frame(const HxAeRegs *rg) {
     if (!f) { perror(fn); exit(1); }
     const uint8_t regs[8] = { (uint8_t)rg->cam_x, (uint8_t)((uint16_t)rg->cam_x >> 8),
                               (uint8_t)rg->cam_y, (uint8_t)((uint16_t)rg->cam_y >> 8),
-                              rg->obsel, rg->opts, 0, 0 };
+                              rg->obsel, rg_in->opts, 0, 0 };   /* lean: the engine sees the game's options */
     for (unsigned k = 0; k < 8; ++k) fprintf(f, "%02x\n", regs[k]);
     for (unsigned k = 0; k < HX_AE_TABLE_BYTES; ++k) fprintf(f, "%02x\n", table[k]);
     for (unsigned k = 0; k < HX_AE_OAM_BYTES; ++k) fprintf(f, "%02x\n", oam[k]);
@@ -424,7 +431,9 @@ static void c_shuffle_row(unsigned F) {
 
 int main(int argc, char **argv) {
     const int cost = argc > 1 && strcmp(argv[1], "cost") == 0;
+    lean = argc > 1 && strcmp(argv[1], "lean") == 0;
     if (cost) dir = "vcost";
+    if (lean) dir = "vlean";
     if (!cost) {
         group = "draw";
         c_sort();

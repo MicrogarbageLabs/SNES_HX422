@@ -25,7 +25,11 @@
 //                bit 3 LATCH RESULTS  likewise the results window
 //           R  status: bit 0 busy, bit 1 TAKEN (the table may be written),
 //                bit 2 OAM READY, bit 3 RESULTS READY (both for the last
-//                GO: cleared when one is taken, set when that half is done)
+//                GO: cleared when one is taken, set when that half is done),
+//                bit 6 the shuffle and direct sorts are built in, bit 7 the
+//                collider is (rev 0.52: build options, both off by default.
+//                Without the collider the results are the header alone, no
+//                contacts; without the modes, options bits 4-3 are ignored)
 //    $3C21  R/W  options: bit 0 count on-screen slivers only, bit 1 collide
 //                on 2x2-pixel cells, bit 2 no collision (rev 0.39: every
 //                collide byte read as 0, so GO only draws; the results
@@ -43,7 +47,10 @@
 //
 //  Public domain (CC0). No warranty.
 // ============================================================
-module hx_ae_if (
+module hx_ae_if #(
+  parameter COLLIDE = 1,
+  parameter MODES   = 1
+) (
   input             clk,
 
   // ---- SNES bus ----
@@ -119,7 +126,7 @@ module hx_ae_if (
     end
   end
 
-  hx_actor eng (
+  hx_actor #(.COLLIDE(COLLIDE), .MODES(MODES)) eng (
     .clk(clk), .rst(rst),
     .tbl_we(wr_end & tbl_hit), .tbl_addr(tbl_wa), .tbl_data(din),
     .tbl_raddr(tbl_ra), .tbl_rdata(tbl_rdata),
@@ -135,7 +142,7 @@ module hx_ae_if (
   always @* begin
     if (reg_hit) begin
       case (addr_q[3:0])
-        4'h0: dout = {4'd0, res_rdy, oam_rdy, taken, busy};
+        4'h0: dout = {COLLIDE != 0, MODES != 0, 2'd0, res_rdy, oam_rdy, taken, busy};
         4'h1: dout = r_opts;
         4'h2: dout = r_obsel;
         4'h4: dout = r_cx[7:0];

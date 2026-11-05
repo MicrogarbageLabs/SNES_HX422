@@ -9,7 +9,9 @@
 #
 # Needs the vectors from run-cosim.sh ("run-cosim.sh build" makes them). The
 # mutants come in sections, which can be run one at a time:
-#   sort placement leaveout stamps buffers collide coarse modes
+#   sort placement leaveout stamps buffers collide coarse modes lean
+# The lean section builds the lean engine (-DLEAN: COLLIDE 0, MODES 0) and runs
+# it on vlean/ ("run-cosim.sh lean build" makes them).
 # e.g. "run-negative.sh sort placement". The argument "check" only checks that
 # every pattern applies; ONLY="name" runs one mutant. Same PowerShell/TMP
 # invocation:
@@ -26,9 +28,9 @@ CHECK=0
 [ "$1" = "check" ] && { CHECK=1; shift; }
 SECTIONS=" $* "                          # empty: every section
 for s in $SECTIONS; do
-  case " sort placement leaveout stamps buffers collide coarse modes " in
+  case " sort placement leaveout stamps buffers collide coarse modes lean " in
     *" $s "*) ;;
-    *) echo "no section \"$s\" (sections: sort placement leaveout stamps buffers collide coarse modes)"; exit 1 ;;
+    *) echo "no section \"$s\" (sections: sort placement leaveout stamps buffers collide coarse modes lean)"; exit 1 ;;
   esac
 done
 M=./mutant.$$                            # per run, so sections can run side by side
@@ -46,12 +48,14 @@ mutant() {
     echo "mutant $name: SED DID NOT CHANGE THE RTL (fix the pattern)"; survivors=1; return
   fi
   [ "$CHECK" = 1 ] && return              # "check": only that every pattern applies
-  if ! iverilog -g2012 -o "$M/sim" hx_actor_tb.v "$M/hx_actor.v" "$M/hx_ae_sweep.v" "$M/hx_ae_ram.v" 2>"$M/log"; then
+  defs=; vd=vec
+  [ "$sec" = lean ] && { defs=-DLEAN; vd=vlean; }
+  if ! iverilog -g2012 $defs -o "$M/sim" hx_actor_tb.v "$M/hx_actor.v" "$M/hx_ae_sweep.v" "$M/hx_ae_ram.v" 2>"$M/log"; then
     echo "mutant $name: DOES NOT BUILD"; sed -n 1,3p "$M/log"; survivors=1; return
   fi
   for c in $order; do
     [ "$c" -lt "$ncases" ] || continue
-    if vvp -n "$M/sim" +case=$c | grep -q "FAIL"; then
+    if vvp -n "$M/sim" +case=$c +dir=$vd | grep -q "FAIL"; then
       echo "mutant $name: caught (case $c)"; return
     fi
   done
@@ -94,9 +98,11 @@ mutant $A "sliver limit 42"                    's/cur_sl > 12.d34/cur_sl > 12'"'
 mutant $A "sprite limit 33"                    's/cur_spr > 10.d32/cur_spr > 10'"'"'d33/'
 mutant $A "ties to the one further in front"   's/sage3 >= bage/sage3 > bage/'
 mutant $A "coarse stamps (no counter step)"    's/drops <= drops + 16.d1;//'
-mutant $A "flicker group not left out together" 's/if (kept\[rk\] \&\& q_fg == bfg) begin/if (kept[rk] \&\& rk == best) begin/'
-mutant $A "a group with a pinned member left out" 's/ \& ~((q_fg != 6.d0) \& gpinned\[q_fg\]);/;/'
-mutant $A "pinned actors left out"             's/ \& ~q_pin \& / \& /'
+mutant $A "flicker group not left out together" 's/if (q_kept \&\& q_fg == bfg) begin/if (q_kept \&\& rk == best) begin/'
+mutant $A "a group with a pinned member left out" 's/ \&\& !((sfg3 != 6.d0) \&\& gp_q)//'
+mutant $A "a left-out actor stays kept"          's/kf_we <= 1.b1; kf_wa <= rk; kf_wd <= 2.b00;//'
+mutant $A "a frame's pinned groups carry over"  's/if (ca < 11.d64) begin gp_we/if (1'"'"'b0) begin gp_we/'
+mutant $A "pinned actors left out"             's/ \& ~q_pin;/;/'
 mutant $A "start entry not undone"             's/S_RA: if (es < 8.d224 \&\& es > L) begin/S_RA: if (1'"'"'b0) begin/'
 mutant $A "end entry not undone"               's/if (esum\[7:0\] < 8.d224 \&\& esum\[7:0\] > L) begin/if (1'"'"'b0) begin/'
 mutant $A "leaving out ignores the row it covers" 's/      if (e_cov) begin/      if (1'"'"'b0) begin/'
@@ -159,17 +165,28 @@ mutant $A "random numbers only for drawn slots" 's/      rng      <= rng_nx;  / 
 mutant $A "xorshift's first shift wrong"       's/rng ^ {rng\[8:0\], 7.d0}/rng ^ {rng[9:0], 6'"'"'d0}/'
 mutant $A "shuffle leaves out by stamps"       's/sage3  <= m_shuf ? skey2 : drops - st_q;/sage3  <= drops - st_q;/'
 mutant $A "shuffle's key a stage early"        's/sage3  <= m_shuf ? skey2 :/sage3  <= m_shuf ? od_q[15:0] :/'
-mutant $A "locked ignored"                     's/lockd\[i\] <= tfl\[2\] | m_dir;/lockd[i] <= m_dir;/'
-mutant $A "direct mode packs the entries"      's/lockd\[i\] <= tfl\[2\] | m_dir;/lockd[i] <= tfl[2];/'
+mutant $A "locked ignored"                     's/kf_wd <= {elig, tfl\[2\] | m_dir};/kf_wd <= {elig, m_dir};/'
+mutant $A "direct mode packs the entries"      's/kf_wd <= {elig, tfl\[2\] | m_dir};/kf_wd <= {elig, tfl[2]};/'
 mutant $A "direct mode sorts and leaves out"   's/state <= m_dir ? S_ST0 : S_XC;/state <= S_XC;/'
-mutant $A "mode 3 not direct"                  's/wire       m_dir  = opts_l\[4\];/wire       m_dir  = (opts_l[4:3] == 2'"'"'b10);/'
-mutant $A "a locked actor not drawn keeps its entry" 's/wire        ob_lk = kept\[pos\[6:0\]\] \& lockd\[pos\[6:0\]\];/wire        ob_lk = lockd[pos[6:0]];/'
-mutant $A "a locked actor placed twice"        's/(kept\[ob_slot\] \&\& !lockd\[ob_slot\])/kept[ob_slot]/'
+mutant $A "mode 3 not direct"                  's/wire       m_dir  = (MODES != 0) \&\& opts_l\[4\];/wire       m_dir  = (MODES != 0) \&\& (opts_l[4:3] == 2'"'"'b10);/'
+mutant $A "a locked actor not drawn keeps its entry" 's/.wd(kf_wd\[1\] \& kf_wd\[0\])/.wd(kf_wd[0])/'
+mutant $A "a locked actor placed twice"        's/(q_kept \&\& !q_lkd)/q_kept/'
+mutant $A "the OAM build looks at the slot it's on" 's/(state == S_OBW) ? pos\[6:0\] + 7.d1 : pos\[6:0\]/pos[6:0]/'
 mutant $A "the order skips past a locked entry" 's/if (!ob_lkd) p <= p + 8.d1;/p <= p + 8'"'"'d1;/'
 # Not here: the shuffle unseeded at CLEAR or at reset (each alone is
 # equivalent: the bench resets then clears before the first GO), and
 # shuffle decoded from bit 3 alone (mode 3 is then shuffle and direct,
 # and direct neither sorts nor leaves out, so it can't show).
+
+# ---- the lean engine (COLLIDE 0, MODES 0), against vlean/ -------------------------
+sec=lean
+[ -f vlean/ncases.txt ] || { [ "$SECTIONS" = "  " ] || case "$SECTIONS" in *" lean "*) echo "run run-cosim.sh lean build first (no vlean vectors)"; exit 1 ;; esac; }
+mutant $A "lean: the shuffle bits obeyed"      's/wire       m_shuf = (MODES != 0) \&\& /wire       m_shuf = /'
+mutant $A "lean: the direct bit obeyed"        's/wire       m_dir  = (MODES != 0) \&\& opts_l\[4\];/wire       m_dir  = opts_l[4];/'
+mutant $A "lean: header read from the run's buffer" 's/.ra({res_rsel, res_raddr\[2:0\]})/.ra({res_wb, res_raddr[2:0]})/'
+mutant $A "lean: bytes past the header not 0"  's/hz <= (res_raddr\[10:3\] != 8.d0);/hz <= 1'"'"'b0;/'
+mutant $A "lean: the header never written"     's/u_hd (.clk(clk), .we(hd_we),/u_hd (.clk(clk), .we(1'"'"'b0),/'
+mutant $A "lean: the header's drawn count"     's/3.d5: hd_d <= n_e - ndrop;/3'"'"'d5: hd_d <= n_e;/'
 
 rm -rf "$M"
 [ "$CHECK" = 1 ] && [ "$survivors" -eq 0 ] && { echo "every mutant pattern applies"; exit 0; }

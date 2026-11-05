@@ -122,7 +122,7 @@ for (;;) {
     /* still vblank: PPU registers, small uploads */
     hx_frame_begin();           /* queued data copies, and last frame's collision results */
     /* the game: read the pads, move things */
-    hx_frame_end();             /* the actor engine sorts, draws OAM and collides */
+    hx_frame_end();             /* the actor engine sorts, draws OAM and collides (a -Collide core) */
 }
 ```
 

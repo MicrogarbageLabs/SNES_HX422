@@ -59,7 +59,7 @@ unzips it into a clean environment and builds from it to check it stands on its 
 |---|---|
 | `minimal` | Text, the pad and a frame loop. Nothing else in the way. |
 | `sprites` | Pictures from PNG files: a scrolling background and two sprites. Start here for anything with graphics. |
-| `actors` | Forty sprites sorted, drawn and pixel-collided by the FPGA. Start here for many resident sprites. |
+| `actors` | Forty sprites sorted, drawn and pixel-collided by the FPGA. Start here for many resident sprites. The collider needs a core built with `-Collide`: the default core sorts and draws only. |
 | `saves` | A save game: the card unlocked just long enough to write it. |
 | `zone` | A town or dungeon: more tiles in the zone layout, water on BG3 to wade through, and a dialogue box that slides in. Everything else as `maps`. |
 | `maps` | An overhead town: two scrolling layers, animated tiles, and a streamed 16x24 hero walking with collision. Start here for an RPG. |

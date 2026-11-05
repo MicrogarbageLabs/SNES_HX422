@@ -324,7 +324,8 @@ int main(void) {
     hx_text_print(1, 10, "SFX");
     hx_text_print(1, 11, "LOAD N    OK    BAD");
     hx_text_print(1, 12, "     MS        UND");
-    hx_text_print(1, 13, "BANK CHK      BAD");
+    if (b2_present()) hx_text_print(1, 13, "BANK CHK      BAD");
+    else hx_text_print(1, 13, "BANK CHK N/A: NO CHECKSUM");   /* a core without -BringUp */
     hx_text_print(1, 16, "START MUSIC  A VOICE  L APU");
     hx_text_print(1, 17, "B SFX  X STORM");
     hx_text_print(1, 18, "Y LOAD  SELECT AUTO LOAD");
@@ -363,7 +364,7 @@ int main(void) {
         if (pl > peak) peak = pl;
         frame++;
 
-        if ((frame & 63) == 0) {            /* the SFX bank, untouched? */
+        if ((frame & 63) == 0 && b2_present()) {   /* the SFX bank, untouched? */
             k = sfx_end - SFX_BASE;
             b2_sum(SFX_BASE, k);
             bank_checks++;
@@ -388,7 +389,7 @@ int main(void) {
             hx_text_hex8(6, 10, MX_ON_HI); hx_text_hex8(8, 10, MX_ON_LO);
             hx_text_hex16(8, 11, loads); hx_text_hex16(14, 11, loads_ok); hx_text_hex16(21, 11, loads_bad);
             hx_text_hex16(8, 12, load_ms); hx_text_hex8(19, 12, load_und);
-            hx_text_hex16(10, 13, bank_checks); hx_text_hex16(19, 13, bank_bad);
+            if (b2_present()) { hx_text_hex16(10, 13, bank_checks); hx_text_hex16(19, 13, bank_bad); }
         }
     }
     return 0;

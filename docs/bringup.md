@@ -1048,7 +1048,7 @@ the sort modes (A) and a locked actor (L): not yet run.**
 ```
 
 Copy `build\sd\hx422\hx422_a2.sfc` to `/hx422/`, with A1's `a1frames.bin` (the same box frame) and
-`build\sd\sd2snespga_hx422.bi3` (rev 0.47).
+`build\sd\sd2snes\fpga_hx422.bi3` (rev 0.47).
 
 Up to 64 numbered 16×16 actors walk inside a narrow band (feet from line 104), so many share
 scanlines; more than 17 of them on a line (34 slivers) can't all show. Three white HUD boxes with
@@ -1346,11 +1346,11 @@ Co-sim: scene 11 (every frame, the ends, a steer racing a play, the ignored case
 with 10 mutants caught.
 
 ```
-.	oolsuild-fpga.ps1
-.\snesuild-rom.ps1 -Project vc1_live
+.\tools\build-fpga.ps1
+.\snes\build-rom.ps1 -Project vc1_live
 ```
 
-Copy `build\sd\sd2snespga_hx422.bi3` (rev 0.50), `build\sd\hx422\hx422_vc1.sfc`, `g2bloop.wav`
+Copy `build\sd\sd2snes\fpga_hx422.bi3` (rev 0.50), `build\sd\hx422\hx422_vc1.sfc`, `g2bloop.wav`
 and `g2bone.wav`.
 
 | Button | Does |
@@ -1566,3 +1566,104 @@ can no longer put BG2 tiles in BG2's own rows 6 and 7, so check `win5` and `win6
 
 **PASSED on the cart 2026-11-03,** with the face sliding with the box: every step above, and the
 other map ROMs as before, `win5` and `win6` ALL OK.
+
+## Running DL2, one-frame clears and two seats (lean core rev 0.51+)
+
+A cleared character is no longer sent: its map entry shows plain fill until a glyph lands on it,
+and then the character and that run of the map go up together. Faces have two seats, left and
+right, and `side=both` shows both. The model of DL1, updated, renders the template's five entries
+correctly, and shows the old text gone on the first frame of the next entry while VRAM still holds
+it.
+
+In `zone`:
+
+1. X: the keeper, left, as before. A at each pause; after the second, the page clears in one frame,
+   not in bands.
+2. A at the end of his entry: the box stays up, his text and face go in one frame, and Ned's face
+   comes in on the right with his text on the left.
+3. A again: the keeper back on the left, with no reload of either face. A again: both faces, the
+   text between them, 136 pixels wide.
+4. A at the end closes it. X then shows the sign, with no face; X again starts the keeper again.
+5. While typing and scrolling, no character shows before its glyph, and no old text flashes back.
+
+## Running AE52, the trimmed actor engine (lean core rev 0.52)
+
+The default core now builds the actor engine without the collider and without the shuffle and
+direct sorts (docs/actor-engine.md, "Build options"); `build-fpga -Collide -SortModes` puts them
+back. Fit: **12,503 of 15,408 LE (81%)**, down from 14,429 (94%) at rev 0.51, so 1,926 LE free up;
+memory bits 42%; setup slack +0.630 ns, hold +0.141 ns.
+
+A settings sweep on the same RTL (2026-11-04), to see what else Quartus gives back:
+
+| Settings | LE | Setup slack |
+|---|---|---|
+| aggressive performance, register duplication (shipped) | 12,503 | +0.630 |
+| balanced | 12,302 | -0.137, fails |
+| aggressive area | 12,115 | +0.171 |
+| aggressive area, the RTL a little smaller | 12,084 | -0.421, fails |
+| aggressive area, no safe state machines | 11,841 | +0.097 |
+
+Area mode gives back about 400-650 LE, but whether it closes timing is placement luck: 31 LE less
+RTL moved the slack by 0.6 ns. The shipped setting keeps its margin; when a design needs the room,
+switch to area mode and sweep fitter seeds for a placement that passes. The lean engine matches the golden model, run with collision
+off and the depth sort, on all 52 co-sim scenes given their original options, and its 6 negative
+controls are caught; the full engine still passes all 52 and its mutants.
+
+On the cart, with `build\sd\sd2snes\fpga_hx422.bi3` from this build:
+
+1. Any test ROM that prints the signature shows rev `0 52`.
+2. `zone`, `crowd` and `win2`-`win6` draw their characters as before: depth order, flicker on a
+   crowded line, the dialogue faces in front.
+3. The `actors` template's ship and balls sort and draw, CONTACTS stays 0, and the screen says
+   NO COLLIDER IN THIS CORE. A3 says it needs a `-Collide` core; A2 says it's depth only.
+
+## Running MC54, the control engine and the shipping trim (lean core rev 0.54)
+
+Rev 0.53 moved the mixer's play machine and envelope engine into a microcoded control engine
+(docs/mix-control.md). Rev 0.54 makes the bring-up tools a build option, `build-fpga -BringUp`,
+off by default: the second bus's self-test, SD instruments and checksum, the SNES clock test, the
+FMV stream port's low-water mark and pop count, and the mixer's pass length and pass count
+(`$3C9D-$3C9F`). `$3C73` bit 0 reads 1 when they're built; `b2_present()` in `hxrt/b2sum.h` asks.
+The SPI byte counter is 4 bits that stop at 15 (every use compares with 9 or less). The overrun
+count and the stream underrun counts stay: the public API reports them.
+
+| Core | LE | Setup slack |
+|---|---|---|
+| 0.52 | 12,503 | +0.630 |
+| 0.53, the control engine | 11,807 | +0.135 |
+| 0.54, the bring-up tools out | 10,770 (70%) | +0.132 |
+
+**Passed on the cart 2026-11-04** (John: "all work all ok"), with `build\sd\sd2snes\fpga_hx422.bi3`
+from this build: the audio ROMs (plays, envelopes, steering, stop by handle, loops and repeats on
+the engine), SD loads and streams over the 4-bit SPI count. `sf1_handles`, `a3_collide` and
+`g4_full` show N/A for their checksum checks on this core. `g0_sram2`, `g1_sdload`, `g2_mix`,
+`g3_stream`, `g3b_burst`, `fs1_stream` and `fs2_engine` need a `-BringUp` core.
+
+The mixer bench's waits now time out (a broken engine that never goes idle fails instead of
+hanging), and scene 12 (every voice with envelopes) runs in `run-tb.sh`.
+
+## Running MC55, the actor engine's flags in RAM (lean core rev 0.55)
+
+Cuts that cost no speed. The actor engine's kept, locked and pinned-group flags, 128 + 128 + 64
+registers, move into block RAM (`u_kf`, `u_kl` read a slot ahead, `u_gp` cleared during the copy),
+and the lean build's results header is a 16-byte RAM. The draw takes the same clocks as before on
+all eight cost scenes. The mixer's control engine takes two clocks for a special-register read
+(LDS), which put timing back above zero.
+
+| Core | LE | Setup slack |
+|---|---|---|
+| 0.54 | 10,770 | +0.132 |
+| the actor flags in RAM | 9,664 | |
+| and the header | 9,559 | -0.009 |
+| 0.55, LDS two clocks | 9,459 (61%) | +0.082 |
+
+**Passed on the cart 2026-11-05** (John: "All seem to work. Audio works. FMV works."), with
+`build\sd\sd2snes\fpga_hx422.bi3` from this build.
+
+The benches: all 12 mixer scenes bit-exact, all 215 mixer negative controls caught, the actor
+co-sim's 52 scenes on the full and lean engines, all 88 actor negative controls. Three mixer
+controls had been missed because no scene showed them, so scenes changed: scene 6's h3 record
+sets the stereo, stream and lane bits a play must drop; scene 12's voice 15 holds h1, whose
+release by time shows (h0's release by the effect moved its gain less than a step); scene 7 adds
+a 16-frame sound at frame 2800 whose stage step reaches 2^32 exactly. The mutant checks compare
+files without CRs: `mctl.asm` was CRLF, sed dropped the CRs, and every pattern looked applied.

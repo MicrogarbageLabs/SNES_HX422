@@ -1079,6 +1079,32 @@ static void scene_writes(int scene, int f) {
         if (f == 1750) keyon(0x0001);
         return;
     }
+    if (scene == 12) {                /* every voice at once, the envelopes' worst case (rev 0.53) */
+        if (f == 0) {
+            reg(0xA, 0x00); reg(0xB, 0x01);
+            /* h0: 16-bit sine, 600 frames, loop 100-300 six more times, vol 12,
+             *     1.5; whole-effect ADSR and a whole-effect sweep: the
+             *     update's longest path (repeats, the ramp, the sweep) */
+            hwrite_e(0, 0x00000 | (1u << 24) | (1u << 26), 600, 12u << 20, 0x18000,
+                     100 | (6u << 24), 300, ENV_V(2, 100, 90, 120, 100), ENV_P(2, 120, -40, 50));
+            /* h1: the same by time, with a release asked part way */
+            hwrite_e(1, 0x00000 | (1u << 24) | (1u << 26), 600, 12u << 20, 0x14000,
+                     100 | (6u << 24), 300, ENV_V(1, 40, 47, 120, 55), ENV_P(1, 53, 32, -64));
+            /* voices 3-15, back to back (no wait: each play's voice is
+             * reserved at its write, so the next takes another). Voice 15
+             * holds h1: its release by time shows inside the scene, where
+             * h0's by the effect moves its gain less than a step */
+            for (int k = 0; k < 13; k++) treg_w(0x0, ~k & 1, 1);   /* h1, h0, ... h1: voice 15 h1 */
+            /* and voices 0-2 by the 65816, no envelopes: the pass at its longest */
+            voice(0, 0x00000, 1, 0, 1, 500, 0, 0x18000, 12, 12);
+            voice(1, 0x00000, 1, 0, 1, 500, 0, 0x14000, 12, 12);
+            voice(2, 0x00000, 1, 0, 1, 500, 0, 0x1C000, 12, 12);
+            keyon(0x0007);
+        }
+        if (f == 300) treg(0x4, 1);       /* h1's releases, voice 15 among them */
+        if (f == 600) treg(0x4, 0);       /* and h0's */
+        return;
+    }
     if (scene == 7) {                 /* envelopes (rev 0.46) */
         if (f == 0) {
             reg(0xA, 0x00); reg(0xB, 0x01);
@@ -1123,6 +1149,13 @@ static void scene_writes(int scene, int f) {
         if (f == 2600) treg(0x0, 0);
         if (f == 2620) treg(0x4, 0);                         /* a release in the attack */
         if (f == 2700) treg(0x0, 6);
+        if (f == 2800) {                                     /* a stage step past 32 bits (rev 0.55): */
+            /* h7: 16 frames, whole mode, every stage code 7 (k = 2^18): an
+             * update a quarter of the effect on (dw $4000) makes k * dw 2^32
+             * exactly, whose low word is 0 */
+            hwrite_e(7, 0x00000 | (1u << 24), 16, 100u << 20, 0x10000, 0, 0, ENV_V(2, 7, 7, 0, 7), 0);
+            treg(0x0, 7);
+        }
         return;
     }
     if (scene == 6) {                 /* handles: a play in one write */
@@ -1136,8 +1169,10 @@ static void scene_writes(int scene, int f) {
             hwrite(1, 0x08000, 3501, 40u << 20, 0x3E666);
             /* h2: 16-bit, the extremes at $18000, 64 frames, vol 90, pan -100 */
             hwrite(2, 0x18000 | (1u << 24), 64, 90u << 20, 0x1C000 | ((uint32_t)(uint8_t)-100 << 20));
-            /* h3: 8-bit unsigned at $1F800, 300 frames, vol 60, pan 127 */
-            hwrite(3, 0x1F800, 300, 60u << 20, 0x0C000 | (127u << 20));
+            /* h3: 8-bit unsigned at $1F800, 300 frames, vol 60, pan 127; the
+             *     record's stereo, stream and lane bits set, which a play
+             *     drops (a resident sound is never a stream; rev 0.55) */
+            hwrite(3, 0x1F800 | (1u << 25) | (1u << 27) | (1u << 28), 300, 60u << 20, 0x0C000 | (127u << 20));
             /* h5: IMA ADPCM, scene 4's A at $1D000 (block align 256), 3000
              *     samples, vol 50, pan -30, 2.5: the align goes to W5 */
             hwrite(5, 0x1D000 | (1u << 29), 3000 | (256u << 19), 50u << 20,
@@ -1331,7 +1366,7 @@ int main(int argc, char **argv) {
     int scene = atoi(argv[2]);
     const char *dir = argv[3];
     int frames = (scene == 1) ? 200 : (scene == 6) ? 1400 : (scene == 7) ? 3000 : (scene == 8) ? 1900 : (scene == 10) ? 19000
-               : (scene == 11) ? 1000 : 420;
+               : (scene == 11) ? 1000 : (scene == 12) ? 900 : 420;
     char p[512];
     fill_audio();
     if (scene == 8) memset(&sram[0x08000], 0, 32768);   /* the reverb's region, known clear */

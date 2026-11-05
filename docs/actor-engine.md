@@ -13,6 +13,19 @@ One engine does three jobs for up to **128 actors**, every frame, with **no rele
 3. **Collision:** actor against actor, from 1-bit masks: pixel-exact, or on 2×2-pixel cells for
    about a third of the time (an option, below).
 
+**Build options (core rev 0.52, John 2026-11-04):** the RPG's engine needs only the depth sort, and
+its map bodies do collision in software, so the default core builds the engine **without the
+collider and without the shuffle and direct sorts**. A core that needs them builds them back in:
+`build-fpga -Collide` and `-SortModes` (the RTL's `COLLIDE` and `MODES` parameters). `$3C20`
+reads bit 7 set when the collider is built in and bit 6 when the modes are (`HX_AE_HAS_COLLIDE`,
+`HX_AE_HAS_MODES`). Without the collider, a GO runs the draw and then writes the results header
+alone: the same bytes as option bit 2 gives with the collider (frame, no contacts, the flags, actors
+drawn), and every result byte past it reads 0. Without the modes, options bits 4–3 are ignored and
+every frame is the depth sort; locked actors still keep their own OAM entries. The lean engine is
+checked against the golden model run with collision off and the depth sort, on all 52 co-sim scenes
+given their original options (`run-cosim.sh lean`), with its own negative controls
+(`run-negative.sh lean`).
+
 The FPGA builds OAM. The programmer still owns tiles, VRAM, palettes and animation: each actor
 carries its own OAM fields and a pointer to its current mask frame, and the engine only decides the
 order and who is left out.
@@ -348,6 +361,14 @@ estimate (3,000–4,500) but over the 18–20 M9K estimate. Where the 26 go:
 
 With the core's 5,356 LE that's about 62% of the part. It fits the Cyclone IV. It doesn't fit the
 Spartan-3 target, so it stays an optional add-on.
+
+**Rev 0.55, in the core (default build: no collider, depth sort only): 1,435 LE, was 2,825.** The
+per-slot flags moved from registers into block RAM: kept and locked (2 x 128) sit in a RAM read
+at the draw store's address, so they arrive with its data wherever the engine asks; the OAM build's
+kept-and-locked test reads a second copy one slot ahead; the flicker groups' pinned bits (64) are
+read at the slot's group in the scan's second stage and used in its third, and cleared during the
+table copy. The lean results header (16 bytes) is a block RAM too. Four more M9K, the same clock
+count on every cost scene, all 52 co-sim scenes byte-exact on both engines.
 
 ## Gate (T14)
 

@@ -220,7 +220,8 @@ static void stats(void) {
 
 static void show_bank(void) {
     if (wiped) hx_text_print(10, 7, "WIPED   ");
-    hx_text_print(19, 7, bank_ok() ? "OK " : "BAD");
+    if (!b2_present()) hx_text_print(19, 7, "N/A");   /* a core without -BringUp: no checksum */
+    else hx_text_print(19, 7, bank_ok() ? "OK " : "BAD");
 }
 
 int main(void) {

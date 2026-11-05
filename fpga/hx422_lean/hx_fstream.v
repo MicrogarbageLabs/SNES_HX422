@@ -49,9 +49,14 @@
 //    $3C56-$3C58  R    bytes popped since configuration (wraps): proves
 //                      exactly one pop per read on the cart
 //
+//  BRINGUP = 0 (rev 0.54, the default; build-fpga -BringUp sets 1) leaves
+//  out the low-water mark and the pop count, bring-up instruments: they
+//  read 0. The underrun flag and count, and the level, stay.
+//
 //  Public domain (CC0). No warranty.
 // ============================================================
 module hx_fstream #(
+  parameter BRINGUP = 1,                  // 0: no low-water mark or pop count (rev 0.54)
   parameter AW = 11                       // FIFO address bits: 2,048 bytes
 ) (
   input             clk,
@@ -234,13 +239,13 @@ module hx_fstream #(
       case (addr_q[3:0])
         4'h0: dout = level[7:0];
         4'h1: dout = {{(15-AW){1'b0}}, level[AW:8]};
-        4'h2: dout = low[7:0];
-        4'h3: dout = {{(15-AW){1'b0}}, low[AW:8]};
+        4'h2: dout = (BRINGUP != 0) ? low[7:0] : 8'h00;
+        4'h3: dout = (BRINGUP != 0) ? {{(15-AW){1'b0}}, low[AW:8]} : 8'h00;
         4'h4: dout = und_n[7:0];
         4'h5: dout = und_n[15:8];
-        4'h6: dout = pops[7:0];
-        4'h7: dout = pops[15:8];
-        4'h8: dout = pops[23:16];
+        4'h6: dout = (BRINGUP != 0) ? pops[7:0] : 8'h00;
+        4'h7: dout = (BRINGUP != 0) ? pops[15:8] : 8'h00;
+        4'h8: dout = (BRINGUP != 0) ? pops[23:16] : 8'h00;
         default: ;
       endcase
     end

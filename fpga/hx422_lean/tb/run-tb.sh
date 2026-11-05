@@ -22,6 +22,7 @@ file_for() {
     fs2)    echo "hx_sram2.v" ;;   # the arbiter, under the stream port's bench
     mv2)    echo "hx_sram2.v" ;;   # the arbiter, under the mover's bench
     mx2)    echo "hx_sram2.v" ;;   # the arbiter, under the mixer's effects (rev 0.49)
+    mctl)   echo "hx_mctl.v" ;;    # the mixer's control engine (rev 0.53), under the mixer's bench
     *)   echo "hx_$1.v" ;;
   esac
 }
@@ -31,7 +32,7 @@ tb_for() {
     ae2)    echo "hx_ae_if_tb.v" ;;
     fs2)    echo "hx_fstream_tb.v" ;;
     mv2)    echo "hx_mover_tb.v" ;;
-    fx|mx2) echo "hx_mix_tb.v" ;;
+    fx|mx2|mctl) echo "hx_mix_tb.v" ;;
     *)      echo "hx_$1_tb.v" ;;
   esac
 }
@@ -41,7 +42,7 @@ srcs_for() {
     sram2)     echo "../hx_sram2.v sram_model.v" ;;
     fstream|fs2) echo "../hx_fstream.v ../hx_sram2.v sram_model.v" ;;
     mover|mv2) echo "../hx_mover.v ../hx_sram2.v sram_model.v" ;;
-    mix|fx|mx2) echo "../hx_mix.v ../hx_fx.v ../hx_sram2.v sram_model.v" ;;
+    mix|fx|mx2|mctl) echo "../hx_mix.v ../hx_fx.v ../hx_mctl.v ../hx_sram2.v sram_model.v" ;;
     mcu)       echo "../mcu_cmd.v ../clk_test.v" ;;
     ae_if|ae2) echo "../hx_ae_if.v $ACTOR/hx_actor.v $ACTOR/hx_ae_sweep.v $ACTOR/hx_ae_ram.v ../hx_sram2.v sram_model.v" ;;
     *)         echo "../hx_$1.v" ;;
@@ -57,6 +58,7 @@ rm -f ../hx_mix_rom.hex.chk
 diff -q --strip-trailing-cr ../hx_mix_exp.hex ../hx_mix_exp.hex.chk > /dev/null || { echo "TB FAIL: hx_mix_exp.hex is stale -- run: mix_ref exp ../hx_mix_exp.hex"; exit 1; }
 rm -f ../hx_mix_exp.hex.chk
 python ../fxasm.py --check || { echo "TB FAIL: hx_fx_ucode.hex is stale -- run: python fxasm.py"; exit 1; }
+python ../mcasm.py --check || { echo "TB FAIL: hx_mctl_ucode.hex is stale -- run: python mcasm.py"; exit 1; }
 mkdir -p mix_s1 mix_s2
 ./mix_ref scene 1 mix_s1
 ./mix_ref scene 2 mix_s2
@@ -74,6 +76,8 @@ mkdir -p mix_s10
 ./mix_ref scene 10 mix_s10
 mkdir -p mix_s11
 ./mix_ref scene 11 mix_s11
+mkdir -p mix_s12
+./mix_ref scene 12 mix_s12
 
 for m in sys sram2 mix dac mcu mul win fstream mover; do
   iverilog -g2012 -Wall -o "hx_${m}_sim" "hx_${m}_tb.v" $(srcs_for $m)
@@ -99,6 +103,11 @@ grep -q "^PASS" mix_s10/run.txt || { echo "TB FAIL: hx_mix scene 10 (the reverb'
 vvp -n hx_mix_sim +dir=mix_s11 +frames=1000 > mix_s11/run.txt
 grep -E "^(PASS|FAIL)" mix_s11/run.txt
 grep -q "^PASS" mix_s11/run.txt || { echo "TB FAIL: hx_mix scene 11 (steering)"; exit 1; }
+# rev 0.53: every voice with envelopes at once, the control engine's worst
+# case: bit-exact, and no pass past its frame
+vvp -n hx_mix_sim +dir=mix_s12 +frames=900 > mix_s12/run.txt
+grep -E "^(PASS|FAIL)|envelope job" mix_s12/run.txt
+grep -q "^PASS" mix_s12/run.txt || { echo "TB FAIL: hx_mix scene 12 (every voice's envelopes)"; exit 1; }
 
 # T14: the actor engine on the SNES bus, replaying the engine's co-sim
 # vectors (sort, pins, chaos with bus wraps, dense collisions, the pile)
@@ -107,6 +116,14 @@ iverilog -g2012 -Wall -o hx_ae_if_sim hx_ae_if_tb.v $(srcs_for ae_if)
 for c in 0 5 10 16 31; do
   vvp -n hx_ae_if_sim +case=$c | grep -E "^(PASS|FAIL)"
   vvp -n hx_ae_if_sim +case=$c | grep -q "^PASS" || { echo "TB FAIL: hx_ae_if case $c"; exit 1; }
+done
+# and the core's default engine (rev 0.52): no collider, the depth sort only,
+# given scenes with collisions and the other sort modes asked for
+sh $ACTOR/tb/run-cosim.sh lean build > /dev/null
+iverilog -g2012 -Wall -DLEAN -o hx_ae_if_lean_sim hx_ae_if_tb.v $(srcs_for ae_if)
+for c in 0 5 10 16 31 49 50; do
+  vvp -n hx_ae_if_lean_sim +case=$c | grep -E "^(PASS|FAIL)"
+  vvp -n hx_ae_if_lean_sim +case=$c | grep -q "^PASS" || { echo "TB FAIL: hx_ae_if lean case $c"; exit 1; }
 done
 
 # mktemp -d gives an MSYS path the native tools cannot open, so keep the
@@ -118,11 +135,34 @@ MARGS=""
 mutant() {
   mod=$1; what=$2; edit=$3; mf=$(file_for "$mod")
   sed "$edit" "../$mf" > "$T/$mf"
-  if [ "$(cksum < "../$mf")" = "$(cksum < "$T/$mf")" ]; then    # MSYS2 has no cmp
+  # (compared without CRs: sed drops a CRLF file's CRs, which once made every
+  # pattern look as if it applied)
+  if [ "$(tr -d '\r' < "../$mf" | cksum)" = "$(tr -d '\r' < "$T/$mf" | cksum)" ]; then    # MSYS2 has no cmp
     echo "MUTANT DID NOT APPLY: $what"; bad=1; return
   fi
   others=$(srcs_for "$mod" | tr ' ' '\n' | grep -v "/$mf" | tr '\n' ' ')
   if ! iverilog -g2012 -o "$T/sim" "$(tb_for $mod)" "$T/$mf" $others 2>"$T/log"; then
+    echo "MUTANT DID NOT BUILD: $what"; sed -n 1,3p "$T/log"; bad=1; return
+  fi
+  if vvp -n "$T/sim" $MARGS | grep -q "^PASS"; then
+    echo "NEGATIVE CONTROL MISSED: $what"; bad=1
+  else
+    echo "negative control caught: $what"
+  fi
+}
+
+# a mutant of the control engine's program (rev 0.53): mctl.asm edited, then
+# assembled into the sim instead of hx_mctl_ucode.hex
+amutant() {
+  what=$1; edit=$2
+  sed "$edit" ../mctl.asm > "$T/mctl.asm"
+  if [ "$(tr -d '\r' < ../mctl.asm | cksum)" = "$(tr -d '\r' < "$T/mctl.asm" | cksum)" ]; then
+    echo "MUTANT DID NOT APPLY: $what"; bad=1; return
+  fi
+  if ! python ../mcasm.py --src "$T/mctl.asm" --out "$T/u.hex" > "$T/log" 2>&1; then
+    echo "MUTANT DID NOT ASSEMBLE: $what"; sed -n 1,3p "$T/log"; bad=1; return
+  fi
+  if ! iverilog -g2012 -DCTL_HEX=\"$T/u.hex\" -o "$T/sim" hx_mix_tb.v $(srcs_for mix) 2>"$T/log"; then
     echo "MUTANT DID NOT BUILD: $what"; sed -n 1,3p "$T/log"; bad=1; return
   fi
   if vvp -n "$T/sim" $MARGS | grep -q "^PASS"; then
@@ -234,24 +274,34 @@ mutant mix "the block address never steps"               "s#if (a_wrap) ablk <= 
 mutant mix "keyon keeps the old decoder state"           "s#pred <= 16'sd0; aidx <= 7'd0; apos <= 13'd0; ablk <= base;##"
 mutant mix "the step/2 term is dropped"                  "s#(nib\[1\] ? {3'd0, stp_q\[14:1\]} : 17'd0)#17'd0#"
 mutant mix "a block is one sample short"                 "s#- 14'd7;#- 14'd8;#"
-# rev 0.41: the handles, a play in one write (scene 6; resident only, rev 0.43)
+# rev 0.41-0.45: the handles, a play in one write (scene 6). Rev 0.53: what the
+# 65816 sees at once is hardware (the voice, the reservation, the queue); the
+# rest is the control engine's program (amutant) and its engine (mctl)
 MARGS="+dir=mix_s6 +frames=1400"
 mutant mix "a play may take voice 2"                     "s#~t_busy \& 16'hFFF8;#~t_busy \& 16'hFFFC;#"
-mutant mix "a play takes a voice already keyed on"       "s#wire \[15:0\] t_busy = active | pend_on;#wire [15:0] t_busy = active;#"
+mutant mix "a play takes a voice already keyed on"       "s#wire \[15:0\] t_busy = active | pend_on | resv;#wire [15:0] t_busy = active | resv;#"
 mutant mix "the highest free voice, not the lowest"      "s#for (pj = 15; pj >= 0; pj = pj - 1)#for (pj = 0; pj <= 15; pj = pj + 1)#"
-mutant mix "a play with no voice free is not counted"    "s#if (dropped != 8'hFF) dropped <= dropped + 8'd1;   // none free##"
-mutant mix "the volume override ignored"                 "s#wire \[8:0\] t_vol = u_vol ? u_volv : h2\[28:20\];#wire [8:0] t_vol = h2[28:20];#"
-mutant mix "the pan override ignored"                    "s#= u_pan ? u_panv : h3\[27:20\];#= h3[27:20];#"
+mutant mix "a play with no voice free is not counted"    "s#if (dropped != 8'hFF) dropped <= dropped + 8'd1;##"
 mutant mix "the overrides stay armed after a play"       "s#volo_on <= 1'b0; pano_on <= 1'b0;##"
-mutant mix "panning left leaves the right side alone"    "s#g_r <= t_pan\[7\] ? t_far\[15:7\] : t_vol;#g_r <= t_vol;#"
-mutant mix "the far side scaled by pan, not 128 - pan"   "s#(7'd0 - t_pan\[6:0\])#t_pan[6:0]#"
-mutant mix "the gains' sides swapped"                    "s#wire \[31:0\] t_w4 = {7'd0, g_r, 7'd0, g_l};#wire [31:0] t_w4 = {7'd0, g_l, 7'd0, g_r};#"
 mutant mix "the record's word pointer doesn't step"      "s#4'hD: begin tw <= tw + 3'd1; if (tw == 3'd7) th <= th + 8'd1; end#4'hD: ;#"
-mutant mix "a resident play is made a stream"            "s#2'd0, h0\[26\], 1'b0, h0\[24\]#2'b01, h0[26], 1'b0, h0[24]#"
-mutant mix "the ADPCM bit dropped"                       "s#{2'd0, h0\[29\], 2'd0,#{2'd0, 1'b0, 2'd0,#"
-mutant mix "the block align not written"                 "s#4'd5: tg_wd = {19'd0, h1\[31:19\]};##"
 mutant mix "a play's key-on never reaches the masks"     "s#: 16'd0) | tg_key;#: 16'd0);#"
-# rev 0.44: loop end, repeat count, loops in records, stop by handle (scene 6)
+mutant mix "a reservation never ends"                    "s#resv   <= resv \& ~tg_key;#resv   <= resv;#"
+mutant mix "the queue's head never moves"                "s#if (c_pop) rq_r <= rq_r + 4'd1;##"
+mutant mix "a request queued with the voice's bits wrong" "s#2'b00, t_pick\[3:0\], din,#2'b00, 4'd3, din,#"
+mutant mix "the volume override's value not queued"      "s#din, volo, volo_on, pano};#din, 9'd0, volo_on, pano};#"
+amutant "the volume override ignored"                    "s#andi r14, r1, 0x100 #andi r14, r0, 0x100 #"
+amutant "the pan override ignored"                       "s#shri r15, r2, 31 #shri r15, r0, 31 #"
+amutant "panning left leaves the right side alone"       "s#shri r24, r25, 7#shri r24, r14, 0#"
+amutant "the far side scaled by pan, not 128 - pan"      "s#sub  r25, r25, r15#mov  r25, r15#"
+amutant "the gains' sides swapped"                       "s#shli r24, r24, 16#shli r24, r24, 15#"
+amutant "a resident play is made a stream"               "s#lui  r19, 0x2500#lui  r19, 0x2D00#"
+amutant "the ADPCM bit dropped"                          "s#lui  r19, 0x2500#lui  r19, 0x0500#"
+amutant "the record's loop bit dropped"                  "s#lui  r19, 0x2500#lui  r19, 0x2100#"
+amutant "the block align not written"                    "s#stv  r4, 5, r19#stv  r4, 5, r0#"
+amutant "the record's loop start not written"            "s#stv  r4, 2, r18#stv  r4, 2, r0#"
+amutant "the record's loop end and repeats not written"  "s#stv  r4, 6, r19#stv  r4, 6, r0#"
+amutant "a play never keys on"                           "s#sts  W_KEYON, r4, r0#nop#"
+# rev 0.44: loop end, repeat count (the pass, in hardware), stop by handle
 mutant mix "the repeats never count down"                "s#if (rrep != 8'd0) rcnt <= rcnt - 8'd1;##"
 mutant mix "the loop end ignored"                        "s#wire \[18:0\] lend   = (rsize == 19'd0) ? len : rsize;#wire [18:0] lend   = len;#"
 mutant mix "a 0 loop end is not the length"              "s#wire \[18:0\] lend   = (rsize == 19'd0) ? len : rsize;#wire [18:0] lend   = rsize;#"
@@ -259,59 +309,80 @@ mutant mix "a spent loop never ends"                     "s#ended = ~stream \& (
 mutant mix "keyon doesn't load the repeats"              "s#rp <= 19'd0; rcnt <= rrep;#rp <= 19'd0;#"
 mutant mix "the repeats left not stored"                 "s#wd_b = {rcnt, 7'd0, ph, frac};#wd_b = {15'd0, ph, frac};#"
 mutant mix "the repeat count not loaded"                 "s#rsize <= qb\[18:0\]; rrep <= qb\[31:24\];#rsize <= qb[18:0]; rrep <= 8'd0;#"
-mutant mix "the record's loop bit dropped"               "s#2'd0, h0\[26\], 1'b0, h0\[24\]#2'd0, 1'b0, 1'b0, h0[24]#"
-mutant mix "the record's loop start not written"         "s#4'd2: tg_wd = {13'd0, h4\[18:0\]};##"
-mutant mix "the record's loop end and repeats not written" "s#4'd6: tg_wd = {h4\[31:24\], 5'd0, h5\[18:0\]};##"
-mutant mix "stop by handle keys off nothing"             "s#4'h4: tg_off <= t_match \& ~venv;##"
-mutant mix "stop by handle ignores the 65816's key-on"   "s#t_match\[mj\] = vhv\[mj\] \& (vh\[mj\] == din);#t_match[mj] = (vh[mj] == din);#"
+mutant mix "a stop is never queued"                      "s#end else if (tg_wr \&\& addr_q\[3:0\] == 4'h4 \&\& rq_n != 5'd16) begin#end else if (1'b0) begin#"
 mutant mix "the stop's key-off never reaches the masks"  "s#: 16'd0) | tg_off;#: 16'd0);#"
+amutant "stop by handle keys off nothing"                "s#st_off: sts  W_KEYOFF, r7, r0#st_off: nop#"
+amutant "stop by handle ignores the 65816's key-on"      "s#ori  r9, r5, 0x100 #andi r8, r8, 0xFF \n        ori  r9, r5, 0 #"
 # rev 0.45: the pitch override (scene 6)
-mutant mix "the pitch override ignored"                  "s#wire \[31:0\] t_w3 = u_pit ? {14'd0, t_step} : {12'd0, h3\[19:0\]};#wire [31:0] t_w3 = {12'd0, h3[19:0]};#"
-mutant mix "the pitch override never disarms"            "s#pano_on <= 1'b0; pito_on <= 1'b0;#pano_on <= 1'b0;#"
 mutant mix "the pitch's low byte dropped"                "s#4'h5: pito\[7:0\] <= din;##"
 mutant mix "the pitch's high write doesn't arm"          "s#pito\[15:8\] <= din; pito_on <= 1'b1;#pito[15:8] <= din;#"
-mutant mix "the pitch not clamped"                       "s#(t_prod\[33:32\] != 2'd0) ? 18'h3FFFF : t_prod\[31:14\]#t_prod[31:14]#"
-mutant mix "the pitch ratio off by a bit"                "s#t_prod\[33:32\] != 2'd0) ? 18'h3FFFF : t_prod\[31:14\]#t_prod[33:31] != 3'd0) ? 18'h3FFFF : t_prod[30:13]#"
+mutant mix "the pitch override never disarms"            "s#pano_on <= 1'b0; pito_on <= 1'b0;#pano_on <= 1'b0;#"
+amutant "the pitch override ignored"                     "s#shri r18, r2, 30 #shri r18, r0, 30 #"
+amutant "the pitch not clamped"                          "s#bnz  p_sclamp #nop #"
+amutant "the pitch ratio off by a bit"                   "/bnz  p_sclamp/{n;s#shri r18, r18, 14#shri r18, r18, 13#}"
+# rev 0.50: steering (scene 11)
+MARGS="+dir=mix_s11 +frames=1000"
+mutant mix "a steer's match ignores the 65816's key-on"  "s#wire       st_ok = vhv\[st_v\] \& (vh\[st_v\] == s_h);#wire       st_ok = (vh[st_v] == s_h);#"
+mutant mix "a steer of another handle is made"           "s#wire       st_ok = vhv\[st_v\] \& (vh\[st_v\] == s_h);#wire       st_ok = vhv[st_v];#"
+mutant mix "a play's handle isn't recorded for steering" "s#            vh\[t_pick\[3:0\]\]   <= din;##"
+amutant "a steer's pitch not written"                    "s#s_ok:   stv  r4, 3, r18#s_ok:   nop#"
+amutant "a steer's gains not written"                    "/s_ok:   stv  r4, 3, r18/{n;s#stv  r4, 4, r16#nop#}"
+amutant "a steer's pitch not clamped"                    "s#bnz  s_clamp#nop#"
 # rev 0.46: envelopes (scene 7)
+# plays back to back, and a stop that reaches voice 15: scene 12 (rev 0.55)
+MARGS="+dir=mix_s12 +frames=900"
+mutant mix "a play takes a voice another play reserved"  "s#wire \[15:0\] t_busy = active | pend_on | resv;#wire [15:0] t_busy = active | pend_on;#"
+amutant "stop by handle stops at voice 15's neighbour"   "s#subi r10, r7, 16#subi r10, r7, 15#"
 MARGS="+dir=mix_s7 +frames=3000"
 mutant mix "an envelope voice's pass takes W3/W4"        "s#(envv\[v\] \& (k == 4'd3)) ? 5'd21 : (envv\[v\] \& (k == 4'd4)) ? 5'd22 : ##"
-mutant mix "the engine updates nothing"                  "s#st <= (active\[ev\] \& envv\[ev\]) ? S_EL : S_EN;#st <= S_EN;#"
-mutant mix "the engine's group ignores the pass"         "s#wire \[3:0\] ev = {passes\[1:0\], ej};#wire [3:0] ev = {2'd0, ej};#"
-mutant mix "a play doesn't write the envelopes"          "s#4'd8: tg_wd = h6; ##"
-mutant mix "a play's W22 isn't silent at the start"      "s#(h6\[31:30\] != 2'd0) ? 32'd0 : t_w4;#t_w4;#"
-mutant mix "a pitch-only play isn't an envelope voice"   "s#envv\[tv\] <= (h6\[31:30\] != 2'd0) | (h7\[31:30\] != 2'd0);#envv[tv] <= (h6[31:30] != 2'd0);#"
 mutant mix "the 65816's key-on keeps the envelope"       "s#      envv <= envv \& ~{din, lat_on};##"
-mutant mix "a stop keys an envelope off at once"         "s#tg_off <= t_match \& ~venv;#tg_off <= t_match;#"
-mutant mix "a release is never asked"                    "s#if (tg_wr \&\& addr_q\[3:0\] == 4'h4) r = r | (t_match \& venv);##"
-mutant mix "a release never ends the voice"              "s#e_lvl <= 20'd0; e_ph <= 2'd3; active\[ev\] <= 1'b0;#e_lvl <= 20'd0; e_ph <= 2'd3;#"
-mutant mix "the attack never turns to decay"             "s#begin e_lvl <= EFULL; e_ph <= 2'd1; end#begin e_lvl <= EFULL; e_ph <= 2'd0; end#"
-mutant mix "the decay ignores the sustain level"         "s#wire \[19:0\] e_sl   = {1'b0, e_h6\[15:8\], 11'd0};#wire [19:0] e_sl   = 20'd0;#"
-mutant mix "the decay steps by the attack's code"        "s#(e_pha == 2'd1) ? e_h6\[22:16\]#(e_pha == 2'd1) ? e_h6[29:23]#"
-mutant mix "the release steps by the decay's code"       "s#e_h6\[22:16\] : e_h6\[6:0\];#e_h6[22:16] : e_h6[22:16];#"
-mutant mix "whole mode steps by time"                    "s#wire \[15:0\] e_d    = e_vm\[1\] ? e_dw : 16'd1;#wire [15:0] e_d    = 16'd1;#"
-mutant mix "no release ramp in whole mode"               "s#(e_vm\[1\] \& ~e_fore) ? em_p\[38:29\]#1'b0 ? em_p[38:29]#"
-mutant mix "the release ramp on a forever loop too"      "s#(e_vm\[1\] \& ~e_fore) ? em_p\[38:29\]#e_vm[1] ? em_p[38:29]#"
-mutant mix "the repeats not in the effect's length"      "s#{9'd0, e_len} + em_p\[27:0\];#{9'd0, e_len};#"
-mutant mix "the passes done not counted"                 "s#{8'd0, e_nf} + em_p\[27:0\] :#{8'd0, e_nf} :#"
-mutant mix "a forever loop's length is the sound's"      "s#e_fore ? {9'd0, e_le} :#e_fore ? {9'd0, e_len} :#"
-mutant mix "the divide a bit short"                      "s#if (e_dc == 4'd15) st <= S_EI;#if (e_dc == 4'd14) st <= S_EI;#"
-mutant mix "the last progress not kept"                  "s#wd_b = {16'd0, e_tau};#wd_b = 32'd0;#"
-mutant mix "the sweep's direction ignored"               "s#(e_neg ? (18'd0 - {1'b0, em_p\[16:0\]}) :#(1'b0 ? (18'd0 - {1'b0, em_p[16:0]}) :#"
-mutant mix "the sweep's end not held"                    "s#(e_nq > {1'b0, EFULL}) ? EFULL : e_nq\[19:0\];#e_nq[19:0];#"
-mutant mix "the pitch table an entry off"                "s#e_idx <= e_x0\[13:6\];#e_idx <= e_x0[13:6] + 8'd1;#"
-mutant mix "the octave shift off by one"                 "s#(3'd5 - e_oct)#(3'd4 - e_oct)#"
-mutant mix "the swept step not clamped"                  "s#(e_stv > 20'h3FFFF) ? 18'h3FFFF : e_stv\[17:0\]#e_stv[17:0]#"
-mutant mix "a pitch-off voice's step not copied"         "s#(e_pm == 2'd0) ? e_w3 :#(e_pm == 2'd0) ? 20'd0 :#"
-mutant mix "a volume-off voice's gains not copied"       "s#(e_vm == 2'd0) ? e_w4 :#(e_vm == 2'd0) ? 18'd0 :#"
-mutant mix "the step's shift taken at its issue"         "s#<< ei_e;#<< ei_r[6:3];#"
-# Not here: a served release's ask never cleared (it only re-asks a release
-# already running, until a play takes the voice and clears it: no change).
-# Not here: the active mask read back without the pending key-ons, a
-# 65816 voice-word write colliding with the machine's, and a play while one
-# runs: the scenes never read the mask back, and writes are never closer
-# than the machine's ~16 clocks (nor are a real 65816's). Nor the handle a
-# voice started with (+F): the bench never reads it.
+mutant mix "the envelope job is never asked"             "s#if (v == {passes\[1:0\], 2'b11}) begin env_req <= 1'b1;#if (1'b0) begin env_req <= 1'b1;#"
+mutant mix "the envelope job's group not latched"        "s#env_grp <= passes\[1:0\]; end#env_grp <= 2'd0; end#"
+mutant mix "a release ending doesn't end the voice"      "s#wire        c_actclr = c_swe \& (c_sa == W_ACTCLR);#wire        c_actclr = 1'b0;#"
+mutant mix "a release asked is never kept"               "s#if (c_swe \&\& c_sa == W_RELSET) r = r | c_bit;##"
+amutant "the fill doesn't store the attack's factor"     "s#stv  r4, 27, r20#stv  r4, 27, r0#"
+amutant "a play's W22 isn't silent at the start"         "s#bnz  p_z22#nop#"
+amutant "a pitch-only play isn't an envelope voice"      "s#or   r22, r19, r21#mov  r22, r19#"
+amutant "a stop keys an envelope off at once"            "s#bz   st_off#b    st_off#"
+amutant "a release is never asked"                       "s#sts  W_RELSET, r7, r0#nop#"
+amutant "the engine updates nothing"                     "s#jal  env_update#nop#"
+amutant "the engine's group ignores the pass"            "s#shli r2, r1, 2 #shli r2, r0, 2 #"
+amutant "a release never ends the voice"                 "s#sts  W_ACTCLR, r2, r0#nop#"
+amutant "the attack never turns to decay"                "/mov  r25, r9/{n;s#ori  r26, r0, 1#ori  r26, r0, 0#}"
+amutant "the decay ignores the sustain level"            "s#shli r20, r20, 11#shli r20, r0, 11#"
+amutant "the decay steps by the attack's code"           "s#shri r20, r12, 16\$#shri r20, r12, 23#"
+amutant "the release steps by the decay's code"          "s#        andi r20, r12, 127#        shri r20, r12, 16\n        andi r20, r20, 127#"
+amutant "whole mode steps by time"                       "/bz   e_d1/{n;s#mov  r24, r20#ori  r24, r0, 1#}"
+amutant "no release ramp in whole mode"                  "s#andi r10, r23, 2 #andi r10, r0, 2 #"
+amutant "the release ramp on a forever loop too"         "s#bnz  e_used#nop#"
+amutant "the repeats not in the effect's length"         "s#add  r26, r22, r26#mov  r26, r22#"
+amutant "the passes done not counted"                    "s#add  r12, r12, r6#add  r12, r12, r0#"
+amutant "a forever loop's length is the sound's"         "s#mov  r26, r24#mov  r26, r22#"
+amutant "the divide a bit short"                         "0,/dstep r18, r16/{/dstep r18, r16/d}"
+amutant "the last progress not kept"                     "s#stv  r2, 20, r19#stv  r2, 20, r0#"
+amutant "the sweep's direction ignored"                  "s#sub  r22, r21, r20#sub  r22, r20, r21#"
+amutant "the sweep's end not held"                       "s#ble  e_qok#b    e_qok#"
+amutant "the pitch table an entry off"                   "s#shri r26, r25, 6#shri r26, r25, 5#"
+amutant "the octave shift off by one"                    "s#ori  r10, r0, 5#ori  r10, r0, 4#"
+amutant "the swept step not clamped"                     "s#bnz  e_stc#nop#"
+amutant "a pitch-off voice's step not copied"            "s#e_nopm: ldv  r10, r2, 3#e_nopm: add  r10, r0, r0#"
+amutant "a volume-off voice's gains not copied"          "s#e_g4:   li   r12, 0x01FF01FF#e_g4:   li   r12, 0#"
+amutant "the stage step's shift off by one"              "s#shri r21, r21, 3#shri r21, r21, 2#"
+amutant "a stage step past 32 bits not clamped"          "s#bnz  ei_cl #nop #"
+# the engine itself (hx_mctl.v), on the same scene
+mutant mctl "the carry inverted"                         "s#if (sets_c) cf <= sum\[32\];#if (sets_c) cf <= ~sum[32];#"
+mutant mctl "a right shift one short"                    "s#wire \[4:0\]  sx   = sright ? (5'd0 - sn) : sn;#wire [4:0]  sx   = sright ? (5'd31 - sn) : sn;#"
+mutant mctl "the divide step ignores its compare"        "s#O_DSTEP: x_res = d_ge ? d_dif\[31:0\] : d_t\[31:0\];#O_DSTEP: x_res = d_dif[31:0];#"
+mutant mctl "a record read a clock early"                "s#O_LDH:   begin x_done = (xc == 2'd1); x_res = h_rd; end#O_LDH:   begin x_done = 1'b1; x_res = h_rd; end#"
+mutant mctl "MFHI reads the low word"                    "s#wire \[31:0\] hi = mp\[63:32\];#wire [31:0] hi = mp[31:0];#"
+mutant mctl "a result not forwarded to the next one"     "s#wire \[31:0\] ra_now = (x_we \& (rd == r_ra)) ? x_res : #wire [31:0] ra_now = #"
+mutant mctl "a result not forwarded two behind"          "s#: (w_we \& (w_a == r_rb)) ? w_v : qb_raw;#: qb_raw;#"
+# Not here: a 65816 voice-word write colliding with the engine's (the engine
+# waits; the scenes never write a voice word while it runs), a full queue (16
+# requests at once), and the handle a voice started with (+F): the bench never
+# reads it.
 MARGS=""
+
 
 # rev 0.49: the effects, against scene 8 (every path: restarts, the fills,
 # ping-pong, freezes, negative feedback, a ringing FIR, saturation, both off)
@@ -337,8 +408,8 @@ mutant fx  "write-enable ignored (no freeze)"            "s#((op == O_SWRE) \& e
 mutant mix "the reverb's send is the echo's"             "s#opb = {10'd0, snd\[7:4\], snd\[7:4\]}; tag_i = T_RV; end#opb = {10'd0, snd[3:0], snd[3:0]}; tag_i = T_RV; end#"
 mutant mix "the reverb send at the echo's shift"         "s#T_RV:   s_rv <= s_rv + mp\[32:9\];#T_RV:   s_rv <= s_rv + mp[31:8];#"
 mutant mix "a voice's sends never read"                  "s#S_IP1: begin snd <= qb\[7:0\]; st <= S_IP2; end#S_IP1: begin snd <= 8'h00; st <= S_IP2; end#"
-mutant mix "a play's sends not written"                  "s#4'd7: tg_wd = {24'd0, u_snd ? u_sndv : h2\[7:0\]};#4'd7: tg_wd = 32'd0;#"
-mutant mix "the send override ignored"                   "s#u_snd ? u_sndv : h2\[7:0\]#h2[7:0]#"
+amutant "a play's sends not written"                     "s#p_dok:  stv  r4, 7, r19#p_dok:  stv  r4, 7, r0#"
+amutant "the send override ignored"                      "s#shri r19, r2, 29 #shri r19, r0, 29 #"
 mutant mix "the sends not cleared between passes"        "s#s_el <= 24'sd0; s_er <= 24'sd0; s_rv <= 24'sd0;##"
 mutant mx2 "a mixer write goes out as a read"            "s#x_we   <= mx_we;#x_we   <= 1'b0;#"
 mutant mx2 "a mixer write's byte not taken"              "s#x_data <= mx_wdata;##"
@@ -349,14 +420,14 @@ mutant fx  "damping's bit 31 kept"                       "s#(pn == 4'd7) ? {3'd0
 # rev 0.50: steering, against scene 11 (every frame, the ends, the races, the
 # ignored: no play on the voice, the wrong handle, a voice the 65816 keyed on)
 MARGS="+dir=mix_s11 +frames=1000 +stopfail"
-mutant mix "a steer skips the handle check"               "s#if (vhv\[s_v\] \&\& vh\[s_v\] == s_h) begin#if (vhv[s_v]) begin#"
-mutant mix "a steer skips the play check"                 "s#if (vhv\[s_v\] \&\& vh\[s_v\] == s_h) begin#if (vh[s_v] == s_h) begin#"
-mutant mix "a steer's ratio ignored (the record's step)"  "s#u_pit <= 1'b1; u_pitv <= s_rat;#u_pit <= 1'b0; u_pitv <= s_rat;#"
-mutant mix "a steer's pan ignored (the record's)"         "s#u_pan <= 1'b1; u_panv <= s_pan;#u_pan <= 1'b0; u_panv <= s_pan;#"
-mutant mix "a steer writes W4 only"                       "s#tk  <= t_st ? 4'd3 : 4'd0;#tk  <= t_st ? 4'd4 : 4'd0;#"
-mutant mix "a steer stops after W3"                       "s#if (tk == 4'd4) begin t_st <= 1'b0;#if (tk == 4'd3) begin t_st <= 1'b0;#"
-mutant mix "a steer during a play is lost"                "s#4'hF: begin s_v <= din\[3:0\]; s_pend <= 1'b1; end#4'hF: begin s_v <= din[3:0]; s_pend <= (tst == T_IDLE); end#"
-mutant mix "an ignored steer not reported"                "s#end else s_last <= 8'hFF;#end#"
+mutant mix "a steer skips the handle check"               "s#wire       st_ok = vhv\[st_v\] \& (vh\[st_v\] == s_h);#wire       st_ok = vhv[st_v];#"
+mutant mix "a steer skips the play check"                 "s#wire       st_ok = vhv\[st_v\] \& (vh\[st_v\] == s_h);#wire       st_ok = (vh[st_v] == s_h);#"
+amutant "a steer's ratio ignored (the record's step)"    "/^steer:/,/^s_ok:/s#andi r21, r2, 0xFFFF#ori  r21, r0, 0x4000#"
+amutant "a steer's pan ignored (centred)"                "/^steer:/,/^s_ok:/s#sext8 r15, r1#add  r15, r0, r0#"
+amutant "a steer writes W4 only"                         "s#^s_ok:   stv  r4, 3, r18#s_ok:   nop#"
+amutant "a steer stops after W3"                         "/^s_ok:/,/b    idle/s#stv  r4, 4, r16#nop#"
+mutant mix "a steer behind a queued play is lost"         "s#end else if (fx_wr \&\& addr_q\[3:0\] == 4'hF \&\& st_ok \&\& rq_n != 5'd16) begin#end else if (fx_wr \&\& addr_q[3:0] == 4'hF \&\& st_ok \&\& rq_n == 5'd0) begin#"
+mutant mix "an ignored steer not reported"                "s#4'hF: s_last <= (st_ok \&\& rq_n != 5'd16) ? 8'h00 : 8'hFF;#4'hF: s_last <= 8'h00;#"
 mutant mix "the steer's volume bit 8 dropped"             "s#4'hB: s_vol\[8\] <= din\[0\];##"
 mutant mix "the steer's ratio high byte to the low"       "s#4'hD: s_rat\[15:8\] <= din;#4'hD: s_rat[7:0] <= din;#"
 MARGS=""
@@ -381,7 +452,7 @@ mutant ae_if "OBSEL register never written"              "s#4'h2: r_obsel      <
 mutant ae_if "OAM latch ignored"                         "s#oam_latch <= cmd_wr \& din\[2\];#oam_latch <= 1'b0;#"
 mutant ae_if "results latch ignored"                     "s#res_latch <= cmd_wr \& din\[3\];#res_latch <= 1'b0;#"
 mutant ae_if "ready flags not cleared at GO"             "s#      oam_rdy <= 1'b0;##"
-mutant ae_if "status TAKEN is not busy"                  "s#{4'd0, res_rdy, oam_rdy, taken, busy}#{4'd0, res_rdy, oam_rdy, ~busy, busy}#"
+mutant ae_if "status TAKEN is not busy"                  "s#2'd0, res_rdy, oam_rdy, taken, busy}#2'd0, res_rdy, oam_rdy, ~busy, busy}#"
 mutant ae_if "CLEAR ignored"                             "s#clear     <= cmd_wr \& din\[1\];#clear     <= 1'b0;#"
 mutant ae2   "actor ack carries a stale byte"            "s#ae_ack <= 1'b1; ae_rdata <= ram_din;#ae_ack <= 1'b1;#"
 mutant ae2   "actor granted over an access in flight"    "s#wire g_ae = ~x_busy \& #wire g_ae = #"

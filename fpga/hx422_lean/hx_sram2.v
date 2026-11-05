@@ -50,7 +50,7 @@
 //        the write pass: checks what something else wrote)
 //    +2  R/W access length in clocks, 3..15, for EVERY client (reset 7, the
 //        GSU core's; G0 measured 4 as the floor, so games set 5)
-//    +3  (was the window page)
+//    +3  R bit 0: the bring-up tools are built (was the window page)
 //    +4..6  R first failing address
 //    +7  R expected byte there, +8 R the byte read
 //    +9..A  R mismatch count, saturating at $FFFF
@@ -74,6 +74,13 @@
 //    +6     W bit 0 = start; R bit 0 = running
 //    +8..9  R s1                 +A..B  R s2
 //
+//  BRINGUP = 0 (rev 0.54, the shipping default; build-fpga -BringUp sets 1)
+//  builds none of the bring-up tools: the self-test, the SD instruments and
+//  the checksum. Their registers read 0, except the access length (+2,
+//  which games set) and +3 bit 0, which reads 1 when they are built.
+//  With them gone a checksum reads s1 = s2 = 0 at once, so two sums always
+//  agree: a ROM that compares sums should check that bit first.
+//
 //  One access of length L, in clocks from the address going out:
 //    write  data driven all L; WE low for clocks 1..L-2
 //    read   OE low, sampled on the edge that ends clock L-1
@@ -81,6 +88,7 @@
 //  Public domain (CC0). No warranty.
 // ============================================================
 module hx_sram2 #(
+  parameter BRINGUP = 1,         // 0: no self-test, SD instruments or checksum (rev 0.54)
   parameter AW = 19              // address bits the self-test walks; benches shrink it
 ) (
   input             clk,
@@ -189,7 +197,7 @@ module hx_sram2 #(
   reg        bi_ack = 1'b0;
   reg  [7:0] bi_rdata;
 
-  wire bi_req = (st != S_IDLE) & ~bi_ack;
+  wire bi_req = (BRINGUP != 0) & (st != S_IDLE) & ~bi_ack;
   wire busy   = (st != S_IDLE);
 
   // The pattern for address a. The address hash changes in at least one bit
@@ -216,10 +224,10 @@ module hx_sram2 #(
   reg [15:0] ck_s1 = 16'd0, ck_s2 = 16'd0;
   reg        ck_run = 1'b0, ck_ack = 1'b0, ck_go = 1'b0;
   reg  [7:0] ck_rdata;
-  wire       ck_req = ck_run & ~ck_ack;
+  wire       ck_req = (BRINGUP != 0) & ck_run & ~ck_ack;
   wire [15:0] ck_s1n = ck_s1 + {8'd0, ck_rdata};
   always @(posedge clk) begin
-    if (reg_wr & pgB) begin
+    if (reg_wr & pgB & (BRINGUP != 0)) begin
       case (addr_q[3:0])
         4'h0: ck_addr[7:0]   <= din;
         4'h1: ck_addr[15:8]  <= din;
@@ -359,7 +367,7 @@ module hx_sram2 #(
   always @(posedge clk) begin
     if (reg_wr & pg7) begin
       case (addr_q[3:0])
-        4'h0: if (din[0]) start_req <= 1'b1;
+        4'h0: if (din[0] && BRINGUP != 0) start_req <= 1'b1;
         4'h1: r_mode <= din[3:0];
         4'h2: r_len  <= (din[3:0] < 4'd3) ? 4'd3 : din[3:0];
         4'hB: r_seed[7:0]  <= din;
@@ -423,7 +431,10 @@ module hx_sram2 #(
 
   // ---- register reads ---------------------------------------------------
   always @* begin
-    if (sd_page) begin
+    if (BRINGUP == 0) begin
+      // only the access length and the build bit
+      dout = (~sd_page & ~pgB & (addr_q[3:0] == 4'h2)) ? {4'd0, r_len} : 8'h00;
+    end else if (sd_page) begin
       case (addr_q[3:0])
         4'h0: dout = sd_bytes[7:0];
         4'h1: dout = sd_bytes[15:8];
@@ -456,7 +467,7 @@ module hx_sram2 #(
       4'h0: dout = {5'd0, f_done, f_fail, busy};
       4'h1: dout = {4'd0, r_mode};
       4'h2: dout = {4'd0, r_len};
-      4'h3: dout = 8'h00;
+      4'h3: dout = 8'h01;                // the bring-up tools are built
       4'h4: dout = fail_addr[7:0];
       4'h5: dout = fail_addr[15:8];
       4'h6: dout = {5'd0, fail_addr[18:16]};
