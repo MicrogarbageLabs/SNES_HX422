@@ -19,8 +19,9 @@
  *  The d-pad walks, and the pond at the middle of the map is water he wades
  *  through, 8 lines deep near the edge and 16 further in: the tiles he's on
  *  say which, and his sprites change to suit. X slides a dialogue box up with
- *  the next entry of the script: A carries on at a pause, held it types faster,
- *  and at the end A or X closes it. Y turns the water red from code, L tints
+ *  the script: A carries on at a pause, held it types faster, and at an
+ *  entry's end goes on to the next of the conversation, the keeper and Ned
+ *  taking turns and then sharing the box; X closes it. X again shows a sign. Y turns the water red from code, L tints
  *  the hero. A with the box closed changes the cell he's on. B held runs
  *  through everything.
  *
@@ -41,9 +42,9 @@
 #define HERO_PSRAM ((u32) (HERO_BANK - 0xC0) << 16)
 #define FONT_BANK  0xF1                 /* the box's font, at a bank */
 #define TEXT_BANK  0xF2                 /* its script, at a bank: no entry crosses one */
-#define FACE_BANK  0xF3                 /* the keeper's face */
+#define FACE_BANK  0xF3                 /* the faces, 2 KB apart */
 #define PSRAM_OF(b) ((u32) ((b) - 0xC0) << 16)
-#define ENTRIES    3
+#define FACE_AT(f) (((u32) FACE_BANK << 16) + ((u32) ((f) - 1) << 11))
 #define FRAMES     12
 #define FRAME_SIZE 192
 #define WALK_RATE  8                    /* vblanks on each frame of a step */
@@ -62,7 +63,7 @@
 #define SLOT_NPC   3
 #define SLOT_LAMP  5
 #define SLOT_GUARD 32                   /* three more showing the NPC: see guards() */
-#define SLOT_FACE  8                    /* the box's face: 9 slots, 8-16 */
+#define SLOT_FACE  8                    /* the box's faces: 18 slots, 8-25 */
 #define GUARDS     3
 #define CHAR_NPC   1
 
@@ -188,19 +189,32 @@ static void tint(void) {
     }
 }
 
-/* X slides the box up from the bottom of the screen with the script's next
- * entry. It types while it opens; A carries on past a pause, held it hurries,
- * and at the end A or X slides it away */
+/* an entry, with any face it wants that its seat doesn't have yet. Faces are
+ * numbered as the script first names them, and were loaded in that order */
+static void say(u16 entry) {
+    u16 f;
+    hx_box_say(entry);
+    f = hx_box_wants(HX_BOX_LEFT);
+    if (f) hx_box_face(HX_BOX_LEFT, f, FACE_AT(f));
+    f = hx_box_wants(HX_BOX_RIGHT);
+    if (f) hx_box_face(HX_BOX_RIGHT, f, FACE_AT(f));
+}
+
+/* X slides the box up from the bottom of the screen. It types while it
+ * opens; A carries on past a pause, held it hurries, and at an entry's end
+ * goes on to the conversation's next: the box clears and the faces swap in
+ * one frame. After the last, or on X, it slides away */
 static void dialogue(void) {
-    u16 face;
     if (!box_open && box_y == 224 && (nw & HX_PAD_X)) {
         box_open = 1;
-        face = hx_box_say(talk);
-        if (face == DIALOGUE_FACE_KEEPER) hx_box_face((u32) FACE_BANK << 16);
-        talk = (u16) (talk + 1 == ENTRIES ? 0 : talk + 1);
+        say(talk);
     } else if (box_open) {
         if (box_st == HX_BOX_WAIT && (nw & HX_PAD_A)) hx_box_next();
-        else if (box_st == HX_BOX_END && (nw & (HX_PAD_A | HX_PAD_X))) box_open = 0;
+        else if (box_st == HX_BOX_END && (nw & HX_PAD_A) && talk + 1 < DIALOGUE_SIGN) say(++talk);
+        else if (box_st == HX_BOX_END && (nw & (HX_PAD_A | HX_PAD_X))) {
+            box_open = 0;
+            talk = talk < DIALOGUE_SIGN ? DIALOGUE_SIGN : DIALOGUE_KEEPER;
+        }
     }
     if (box_open && box_y > BOX_REST) box_y = (u16) (box_y - 4);
     else if (!box_open && box_y < 224) box_y = (u16) (box_y + 4);
@@ -304,7 +318,8 @@ static void load(void) {
     HX_MUST(hx_data_load("objects.frm", 0UL, (u32) FRM_BYTES * FRM_BLOCKS, frames_at), "OBJECTS.FRM");
     load_whole("main.hxf", PSRAM_OF(FONT_BANK), "MAIN.HXF");
     load_whole("dialogue.hxt", PSRAM_OF(TEXT_BANK), "DIALOGUE.HXT");
-    load_whole("keeper.face", PSRAM_OF(FACE_BANK), "KEEPER.FACE");
+    load_whole("keeper.face", FACE_AT(DIALOGUE_FACE_KEEPER) - 0xC00000UL, "KEEPER.FACE");
+    load_whole("ned.face", FACE_AT(DIALOGUE_FACE_NED) - 0xC00000UL, "NED.FACE");
 }
 
 int main(void) {

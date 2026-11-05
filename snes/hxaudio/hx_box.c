@@ -7,6 +7,12 @@
  *  ($FFFD) or the end ($FFFF). Lines go down the box's four, then each new
  *  one scrolls the text up 12 pixels first, a pixel or two a frame.
  *
+ *  A cleared character isn't sent: the box's map shows plain fill there
+ *  until a glyph lands on it, and then the character and its map entry go up
+ *  in the same vblank. So a page clears in one frame, and faces swap in one.
+ *  There are two seats for faces, left and right, each with its own sprites,
+ *  tiles and colours, so two speakers can take turns or share the box.
+ *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
 
@@ -26,6 +32,7 @@ void hx_box_ring(u16 top);
 void hx_box_clear_row(u16 r);
 u16  hx_box_glyph(u16 g, u16 x, u16 y);
 u16  hx_box_send(u16 t, u16 n);
+void hx_box_live(u16 r, u16 c, u16 n);
 void hx_box_place(u16 y, u16 lines);
 
 #define REG(a)        (*(volatile u8 *)(a))
@@ -37,16 +44,22 @@ void hx_box_place(u16 y, u16 lines);
 #define LINE     12         /* a line of text, in pixels */
 #define LINES    4          /* lines the box shows */
 #define BUDGET   60         /* characters sent a frame: 960 bytes */
-#define FACE_PAL 176        /* sprite palette 3 */
-#define FACE_VRAM 0x7AA0    /* sprite tile 426, in bank 1: a 6x6 block of tiles at row 10, column 10 */
+/* the seats: left at sprite tile 426 (bank 1, row 10, column 10) and palette
+ * 3, right at tile 420 (column 4) and palette 2 */
+static const u16 seat_vram[2] = { 0x7AA0, 0x7A40 };
+static const u16 seat_pal[2]  = { 176, 160 };
+static const u8  seat_tile[2] = { 170, 164 };
+static const u8  seat_attr[2] = { 0x37, 0x35 };    /* priority 3, its palette, sprite bank 1 */
+static const u16 seat_x[2]    = { 8, 200 };
 
 /* a 16x16 sprite with its top left on (x, y), and no mask */
 static const u8 face_frm[8] = { 16, 16, 0, 0, 0, 0, 0, 0 };
 
 static u32 text_at, frm_at;
 static const u16 *op;
-static u16 st, pen, line_y, vis, sc, scroll_left, clearing;
+static u16 st, pen, line_y, vis, sc, scroll_left;
 static u16 face_side, face_slot, face_shown, box_y, box_lines, fk;
+static u16 face_in[2], face_want[2];
 
 static u16 rd16(const u8 *p, u16 at) {
     return (u16) (p[at] | ((u16) p[at + 1] << 8));
@@ -60,15 +73,10 @@ static u32 rd32(const u8 *p, u16 at) {
     return v;
 }
 
-static u16 dirty(void) {
-    u16 r;
-    for (r = 0; r < RING; r++) if (hx_box_dmin[r] <= hx_box_dmax[r]) return 1;
-    return 0;
-}
-
-/* what changed in the canvas, up to BUDGET characters, by the queue */
+/* what changed in the canvas, up to BUDGET characters, by the queue, and
+ * the map entries that show them */
 static void upload(void) {
-    u16 r, a, n, t, k, sent;
+    u16 r, a, n, t, k, sent, all;
     sent = 0;
     for (r = 0; r < RING; r++) {
         a = hx_box_dmin[r];
@@ -76,6 +84,7 @@ static void upload(void) {
         n = (u16) (hx_box_dmax[r] - a + 1);
         if (sent + n > BUDGET) return;
         sent += n;
+        all = n;
         t = (u16) (r * 30 + a);
         if (t < SPLIT && t + n > SPLIT) {
             k = (u16) (SPLIT - t);
@@ -84,12 +93,14 @@ static void upload(void) {
             n -= k;
         }
         if (hx_box_send(t, n)) return;      /* the queue's full: next frame */
+        hx_box_live(r, a, all);
         hx_box_dmin[r] = 255;
         hx_box_dmax[r] = 0;
     }
 }
 
-/* every ring row back to fill, the scroll back to the top */
+/* every ring row back to fill, the scroll back to the top: the map shows
+ * plain fill everywhere at the next vblank */
 static void page(void) {
     u16 r;
     for (r = 0; r < RING; r++) hx_box_clear_row(r);
@@ -97,7 +108,6 @@ static void page(void) {
     hx_box_fine = 0;
     vis = 0;
     scroll_left = 0;
-    clearing = 1;
     hx_box_ring(0);
 }
 
@@ -115,19 +125,21 @@ static void step(void) {
     }
 }
 
-/* the face's 9 sprites, moving with the box: a row shows once the box is open
- * past its top line, so sliding up from the screen's bottom brings the face
- * up with it, and nothing ever sits below line 224 to wrap round to the top */
+/* each seat's 9 sprites, moving with the box: a row shows once the box is
+ * open past its top line, so sliding up from the screen's bottom brings the
+ * faces up with it, and nothing ever sits below line 224 to wrap round */
 static void face_place(void) {
-    u16 i, j, x0, y0, on;
+    u16 s, i, j, x0, y0, on, seat;
     if (!face_side && !face_shown) return;
     face_shown = face_side;
-    x0 = face_side == HX_BOX_RIGHT ? 200 : 8;
     y0 = (u16) (box_y + 8);
     fk = face_slot;
-    for (i = 0; i < 3; i++)
+    for (s = 0; s < 2; s++) {
+        seat = (u16) (face_side & (1 << s));
+        x0 = seat_x[s];
+        for (i = 0; i < 3; i++)
         for (j = 0; j < 3; j++) {
-            on = face_side && 8 + (i << 4) < box_lines;
+            on = seat && face_in[s] && 8 + (i << 4) < box_lines;
             hx_act[fk].x = (s16) (x0 + (j << 4));
             hx_act[fk].y = (s16) (y0 + (i << 4));
             hx_act[fk].z = 0;
@@ -136,11 +148,12 @@ static void face_place(void) {
             hx_act[fk].flags = on ? (HX_AE_F_ACTIVE | HX_AE_F_FIXED | HX_AE_F_LOCKED | HX_AE_F_PINNED) : 0;
             hx_act[fk].layer = 0;
             hx_act[fk].mask = 0;
-            hx_act[fk].tile = (u8) (170 + (i << 5) + (j << 1));
-            hx_act[fk].attr = 0x37;         /* priority 3, palette 3, sprite bank 1 */
+            hx_act[fk].tile = (u8) (seat_tile[s] + (i << 5) + (j << 1));
+            hx_act[fk].attr = seat_attr[s];
             hx_act[fk].size = 1;
             fk++;
         }
+    }
 }
 
 void hx_box_init(u16 top, u16 bottom, u16 text, u16 shadow) {
@@ -169,7 +182,10 @@ void hx_box_init(u16 top, u16 bottom, u16 text, u16 shadow) {
     sc = 0;
     vis = 0;
     scroll_left = 0;
-    clearing = 0;
+    face_in[0] = 0;
+    face_in[1] = 0;
+    face_want[0] = 0;
+    face_want[1] = 0;
     hx_box_frame();
     hx_box_ring(0);
     frm_at = hx_data_alloc(8UL);
@@ -193,17 +209,24 @@ void hx_box_slots(u16 first) {
 
 u16 hx_box_say(u16 n) {
     const u8 *h;
-    u16 face;
     h = (const u8 *) text_at;
     op = (const u16 *) (text_at + rd32(h, (u16) (8 + (n << 2))));
     face_side = op[0];
-    face = op[1];
-    op += 2;
+    face_want[0] = op[1];
+    face_want[1] = op[2];
+    op += 3;
     hx_box_side = face_side;
     page();
     st = HX_BOX_BUSY;
     face_place();
-    return face;
+    return (u16) ((hx_box_wants(HX_BOX_LEFT) ? HX_BOX_LEFT : 0) | (hx_box_wants(HX_BOX_RIGHT) ? HX_BOX_RIGHT : 0));
+}
+
+u16 hx_box_wants(u16 seat) {
+    u16 s;
+    s = seat == HX_BOX_RIGHT ? 1 : 0;
+    if (!(face_side & seat) || face_want[s] == face_in[s]) return 0;
+    return face_want[s];
 }
 
 const char *hx_box_face_name(u16 face) {
@@ -212,17 +235,20 @@ const char *hx_box_face_name(u16 face) {
     return (const char *) (text_at + rd32(h, (u16) (8 + ((rd16(h, 4) + face - 1) << 2))));
 }
 
-void hx_box_face(u32 src) {
-    u16 r;
+void hx_box_face(u16 seat, u16 face, u32 src) {
+    u16 r, s;
     const u16 *p;
+    s = seat == HX_BOX_RIGHT ? 1 : 0;
     for (r = 0; r < 6; r++)
-        hx_vq_add((u16) (FACE_VRAM + (r << 8)), src + (u32) (r * 192), 192, HX_VQ_WORDS);
+        hx_vq_add((u16) (seat_vram[s] + (r << 8)), src + (u32) (r * 192), 192, HX_VQ_WORDS);
     if (hx_pal_bytes > 24) {
         p = (const u16 *) (src + 1152UL);
-        for (r = 0; r < 16; r++) hx_palette[FACE_PAL + r] = p[r];
+        for (r = 0; r < 16; r++) hx_palette[seat_pal[s] + r] = p[r];
     } else {
-        hx_map_cgram(FACE_PAL, src + 1152UL, 32);
+        hx_map_cgram(seat_pal[s], src + 1152UL, 32);
     }
+    face_in[s] = face;
+    face_place();
 }
 
 void hx_box_show(u16 y, u16 lines) {
@@ -235,9 +261,7 @@ void hx_box_show(u16 y, u16 lines) {
 u16 hx_box_run(u16 glyphs) {
     u16 w, steps;
     if (st == HX_BOX_BUSY) {
-        if (clearing) {
-            if (!dirty()) clearing = 0;
-        } else if (scroll_left) {
+        if (scroll_left) {
             steps = glyphs >= 4 ? 2 : 1;
             while (steps && scroll_left) {
                 step();

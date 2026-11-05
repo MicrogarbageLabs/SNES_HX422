@@ -1840,15 +1840,23 @@ public class HxFace {
 //   Words, wrapped to the box.             a paragraph: lines until a blank one
 //                                          a blank line: a pause, then the next scrolls in
 //   --                                     a pause, then a new page
+//   == argue side=both left=keeper right=ned   a face in each seat, the text between
 //   == sign align=center wrap=off          no face, each line its own and centred
 //
 // The .hxt: "HXT1", entries (2), faces (2), each entry's offset (4 each), each
 // face's name's offset (4 each), the names, then the entries, none across a
-// 64 KB boundary, so load it at one. An entry is its side (2) and face (2,
-// 0 for none), then words: a glyph, $8000 | x for a line at pixel x of the
-// canvas, $FFFE a pause, $FFFD a new page, $FFFF the end.
+// 64 KB boundary, so load it at one. An entry is the seats it shows (2: bit 0
+// left, bit 1 right) and the face in each (2 each, 0 for none), then words: a
+// glyph, $8000 | x for a line at pixel x of the canvas, $FFFE a pause, $FFFD a
+// new page, $FFFF the end.
 public class HxScript {
-    class Entry { public string Name; public int Side, Face; public bool Center, Keep; public List<int> Ops = new List<int>(); }
+    class Entry { public string Name; public int Side, Left, Right; public bool Center, Keep; public List<int> Ops = new List<int>(); }
+
+    static int FaceOf(List<string> faces, string name) {
+        int fi = faces.IndexOf(name);
+        if (fi < 0) { faces.Add(name); fi = faces.Count - 1; }
+        return fi + 1;
+    }
 
     public static string Build(string txt, string fontDir, string outHxt, string outH) {
         string file = Path.GetFileName(txt);
@@ -1886,23 +1894,30 @@ public class HxScript {
                     if (w.Length == 0) throw new HxMapException(file + " line " + n + ": == and a name");
                     e = new Entry();
                     e.Name = w[0];
-                    string side = null;
+                    string side = null, face = null, left = null, right = null;
                     for (int k = 1; k < w.Length; k++) {
                         string[] kv = w[k].Split('=');
                         if (kv.Length != 2) throw new HxMapException(file + " line " + n + ": " + w[k] + "?");
-                        if (kv[0] == "face") {
-                            int fi = faces.IndexOf(kv[1]);
-                            if (fi < 0) { faces.Add(kv[1]); fi = faces.Count - 1; }
-                            e.Face = fi + 1;
-                        } else if (kv[0] == "side") side = kv[1];
+                        if (kv[0] == "face") face = kv[1];
+                        else if (kv[0] == "left") left = kv[1];
+                        else if (kv[0] == "right") right = kv[1];
+                        else if (kv[0] == "side") side = kv[1];
                         else if (kv[0] == "align" && (kv[1] == "center" || kv[1] == "left")) e.Center = kv[1] == "center";
                         else if (kv[0] == "wrap" && (kv[1] == "on" || kv[1] == "off")) e.Keep = kv[1] == "off";
-                        else throw new HxMapException(file + " line " + n + ": face=, side=left|right|none, align=left|center or wrap=on|off");
+                        else throw new HxMapException(file + " line " + n + ": face=, left=, right=, side=left|right|both|none, align=left|center or wrap=on|off");
                     }
-                    if (side == null) side = e.Face > 0 ? "left" : "none";
-                    if (side == "left") e.Side = 1; else if (side == "right") e.Side = 2; else if (side == "none") e.Side = 0;
-                    else throw new HxMapException(file + " line " + n + ": side=left, right or none");
-                    if (e.Side == 0 && e.Face > 0) throw new HxMapException(file + " line " + n + ": a face needs side=left or right");
+                    if (side == null) side = left != null && right != null ? "both" : left != null || (face != null && right == null) ? "left" : right != null ? "right" : "none";
+                    if (side == "left") e.Side = 1; else if (side == "right") e.Side = 2; else if (side == "both") e.Side = 3; else if (side == "none") e.Side = 0;
+                    else throw new HxMapException(file + " line " + n + ": side=left, right, both or none");
+                    if (face != null && e.Side == 1 && left == null) left = face;
+                    else if (face != null && e.Side == 2 && right == null) right = face;
+                    else if (face != null) throw new HxMapException(file + " line " + n + ": face= is for side=left or right; both takes left= and right=");
+                    if ((e.Side & 1) != 0 && left == null) throw new HxMapException(file + " line " + n + ": the left seat needs a face: face= or left=");
+                    if ((e.Side & 2) != 0 && right == null) throw new HxMapException(file + " line " + n + ": the right seat needs a face: face= or right=");
+                    if ((e.Side & 1) == 0 && left != null) throw new HxMapException(file + " line " + n + ": left= but side isn't left or both");
+                    if ((e.Side & 2) == 0 && right != null) throw new HxMapException(file + " line " + n + ": right= but side isn't right or both");
+                    if (left != null) e.Left = FaceOf(faces, left);
+                    if (right != null) e.Right = FaceOf(faces, right);
                     foreach (Entry o in entries) if (o.Name == e.Name) throw new HxMapException(file + " line " + n + ": " + e.Name + " is there twice");
                     entries.Add(e);
                     pending = 0;
@@ -1936,12 +1951,13 @@ public class HxScript {
         List<byte> body = new List<byte>();
         int[] entAt = new int[entries.Count];
         foreach (Entry x in entries) {
-            int len = 4 + x.Ops.Count * 2;
+            int len = 6 + x.Ops.Count * 2;
             if (len > 0x10000) throw new HxMapException(file + ": " + x.Name + " is more than 64 KB");
             if ((at & 0xFFFF) + len > 0x10000) { int pad = 0x10000 - (at & 0xFFFF); for (int k = 0; k < pad; k++) body.Add(0); at += pad; }
             entAt[entries.IndexOf(x)] = at;
             body.Add((byte) x.Side); body.Add(0);
-            body.Add((byte) x.Face); body.Add((byte) (x.Face >> 8));
+            body.Add((byte) x.Left); body.Add((byte) (x.Left >> 8));
+            body.Add((byte) x.Right); body.Add((byte) (x.Right >> 8));
             foreach (int v in x.Ops) { body.Add((byte) v); body.Add((byte) (v >> 8)); }
             at += len;
         }
@@ -1965,7 +1981,8 @@ public class HxScript {
 
     // a paragraph's lines: word-wrapped to the box beside its face, or none
     static void Layout(HxFont font, Entry e, string text, string file, int line, bool whole) {
-        int x0 = e.Side == 1 ? 52 : 4, width = e.Side == 0 ? 232 : 184;
+        // the canvas is 240 wide: a face takes 48 and a gap 4, the edges 4 each
+        int x0 = (e.Side & 1) != 0 ? 52 : 4, width = e.Side == 0 ? 232 : e.Side == 3 ? 136 : 184;
         string[] words = text.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
         List<int> cur = new List<int>();
         int w = 0;

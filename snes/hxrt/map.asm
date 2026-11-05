@@ -206,11 +206,16 @@ hx_map_c3         dsb 64
 
 .RAMSECTION ".hx_box_cv" BANK $7F SLOT 3
 hx_box_cv         dsb 7*480              ; the text's canvas: 7 rows of 30 2-bpp characters
+hx_box_drawn      dsb 7*30               ; each character: 1 once drawn on since its row was cleared
 .ENDS
+
+.DEFINE HX_BOX_SEAT_L 1                 ; hx_box_side's bits: a face on the left, on the right
+.DEFINE HX_BOX_SEAT_R 2
 
 .RAMSECTION ".hx_box_vars" BANK 0 SLOT 1
 hx_box_fine       dsw 1                  ; the text's fine scroll, 0-7
-hx_box_side       dsw 1                  ; the face: 0 none, 1 left, 2 right
+hx_box_side       dsw 1                  ; the faces showing: HX_BOX_SEAT_L | HX_BOX_SEAT_R
+hx_box_top        dsw 1                  ; the ring's row at the top of the box
 hx_box_fbank      dsw 1                  ; the font's bank
 hx_box_dmin       dsb 8                  ; each ring row's columns to send: dmin > dmax, none
 hx_box_dmax       dsb 8
@@ -3132,7 +3137,10 @@ hx_box_rowoff:
         .dw 2880, 2882, 2884, 2886, 2888, 2890, 2892, 2894
 
 ; ---------------------------------------------------------------
-;  void hx_box_clear_row(u16 r)   ring row r back to fill, and all of it to send
+;  void hx_box_clear_row(u16 r)
+;
+;  Ring row r back to fill in the copy, and its characters not drawn: the map
+;  shows plain fill there until a glyph lands, so a clear sends no characters.
 ;    after php: 5,s r
 ; ---------------------------------------------------------------
 hx_box_clear_row:
@@ -3142,20 +3150,40 @@ hx_box_clear_row:
         tax
         sep #$20
 .accu 8
-        lda #0
+        lda #$FF                         ; nothing of it to send
         sta.l hx_box_dmin,x
-        lda #29
+        lda #0
         sta.l hx_box_dmax,x
         rep #$20
 .accu 16
         txa
+        asl a
+        sta.l hx_box_dp+bg_sh            ; r * 2
+        asl a
+        asl a
+        asl a
+        asl a
+        sec
+        sbc.l hx_box_dp+bg_sh            ; r * 30
+        tax
+        ldy #30
+        sep #$20
+.accu 8
+        lda #0
+-       sta.l hx_box_drawn,x
+        inx
+        dey
+        bne -
+        rep #$20
+.accu 16
+        lda 5,s
         asl a
         asl a
         asl a
         asl a
         asl a
         sta.l hx_box_dp+bg_sh            ; r * 32
-        txa
+        lda 5,s
         xba
         asl a                            ; r * 512
         sec
@@ -3174,8 +3202,10 @@ hx_box_clear_row:
 ; ---------------------------------------------------------------
 ;  void hx_box_ring(u16 top)
 ;
-;  Rows 1-7 of the box's map: ring rows from top down, and the face's cutout,
-;  plain fill behind the sprites (priority 0, so they show over it).
+;  Rows 1-7 of the box's map: ring rows from top down. A character drawn on
+;  shows itself, one not drawn on since its row was cleared shows plain fill,
+;  and the faces' cutouts are plain fill at priority 0, so their sprites show
+;  over it.
 ;    after php, phd: 7,s top
 ; ---------------------------------------------------------------
 hx_box_ring:
@@ -3184,25 +3214,23 @@ hx_box_ring:
         rep #$30
         lda #hx_box_dp
         tcd
-        lda #99                          ; the cutout's columns, or none
-        sta.b bg_c
-        sta.b bg_nc
-        lda.l hx_box_side
-        beq ++
-        cmp #1
-        bne +
-        lda #1
-        sta.b bg_c
-        lda #6
-        sta.b bg_nc
-        bra ++
-+       lda #25
-        sta.b bg_c
-        lda #30
-        sta.b bg_nc
-++      lda 7,s
+        lda 7,s
+        sta.l hx_box_top
         sta.b bg_yy
-        ldx #64+2                        ; row 1, column 1
+        stz.b bg_c                       ; the left cutout's last column, 0 for none
+        lda #31
+        sta.b bg_nc                      ; the right one's first, 31 for none
+        lda.l hx_box_side
+        and #HX_BOX_SEAT_L
+        beq +
+        lda #6
+        sta.b bg_c
++       lda.l hx_box_side
+        and #HX_BOX_SEAT_R
+        beq +
+        lda #25
+        sta.b bg_nc
++       ldx #64+2                        ; row 1, column 1
         lda #7
         sta.b bg_j
 hbr_row:
@@ -3221,10 +3249,18 @@ hbr_row:
 hbr_col:
         lda.b bg_sh
         cmp.b bg_c
-        bcc hbr_text
-        cmp.b bg_nc
         beq hbr_cut
-        bcs hbr_text
+        bcc hbr_cut
+        cmp.b bg_nc
+        bcs hbr_cut
+        phx
+        ldx.b bg_col
+        lda.l hx_box_drawn,x
+        plx
+        and #$00FF
+        bne hbr_text
+        lda #$2C00+420                   ; not drawn on: plain fill, in front
+        bra hbr_put
 hbr_cut:
         lda #$0C00+420
         bra hbr_put
@@ -3259,6 +3295,96 @@ hbr_put:
         bne hbr_row
         lda #1
         sta.l hx_map_dp+hm_bx_dirty
+        pld
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  void hx_box_live(u16 r, u16 c, u16 n)
+;
+;  Ring row r's characters c to c + n - 1 are being sent: their map entries
+;  point at them now, and that run of the map goes in the same vblank, a
+;  small write. hx_box_ring has the row's place in the map.
+;    after php, phd: 7,s r   9,s c   11,s n
+; ---------------------------------------------------------------
+hx_box_live:
+        php
+        phd
+        rep #$30
+        lda #hx_box_dp
+        tcd
+        lda 7,s                          ; t = r * 30 + c
+        asl a
+        sta.b bg_adv
+        asl a
+        asl a
+        asl a
+        asl a
+        sec
+        sbc.b bg_adv
+        clc
+        adc 9,s
+        sta.b bg_col
+        lda 7,s                          ; the map's row for it: 1 + (r - top) mod 7
+        sec
+        sbc.l hx_box_top
+        bcs +
+        adc #7
++       inc a
+        asl a
+        asl a
+        asl a
+        asl a
+        asl a
+        sec                              ; + column c + 1
+        adc 9,s
+        asl a
+        sta.b bg_yy                      ; its byte in the map
+        tax
+        lda 11,s
+        sta.b bg_j
+-       phx
+        ldx.b bg_col
+        sep #$20
+.accu 8
+        lda #1
+        sta.l hx_box_drawn,x
+        rep #$20
+.accu 16
+        plx
+        lda.b bg_col
+        cmp #91
+        bcc +
+        adc #805-1
+        bra ++
++       adc #421
+++      ora #$2C00
+        sta.l hx_box_map,x
+        inx
+        inx
+        inc.b bg_col
+        dec.b bg_j
+        bne -
+        pea $0080                        ; that run of the map
+        lda 13,s
+        asl a
+        pha
+        lda #:hx_box_map
+        pha
+        lda.b bg_yy
+        clc
+        adc #hx_box_map
+        pha
+        lda.b bg_yy
+        lsr a
+        clc
+        adc #$0C00
+        pha
+        jsl hx_vq_add
+        tsc
+        clc
+        adc #10
+        tcs
         pld
         plp
         rtl
@@ -3399,6 +3525,11 @@ hx_box_vram:
         bne -
         sep #$20
 .accu 8
+        ldx #7*30-1                      ; nothing drawn on
+        lda #0
+-       sta.l hx_box_drawn,x
+        dex
+        bpl -
         ldx #7
 -       lda #$FF
         sta.l hx_box_dmin,x

@@ -1,6 +1,7 @@
 # The zone template's dialogue (docs/dialogue.md). hx-text lays each entry out
 # for its box, in the font named first, and main.c says them by number:
-# DIALOGUE_KEEPER, and so on, from dialogue_text.h.
+# DIALOGUE_KEEPER, and so on, from dialogue_text.h. The first four are one
+# conversation: A at the end of each goes on to the next without closing.
 font main
 
 == keeper face=keeper side=left
@@ -10,12 +11,19 @@ along the edge if you're going round to the lamp.
 Rooms are ten gold a night. Breakfast is whatever the cat didn't get to
 first, which some mornings is nothing at all.
 --
-A new page clears the box. Hold A to read faster, and the text scrolls two
-pixels a frame instead of one.
+A new page clears the box in one frame. Hold A to read faster, and the
+text scrolls two pixels a frame instead of one.
 
-== keeper_right face=keeper side=right
-The same face can sit on the right, and the text moves over to make room
-for it. Nothing in the game measured a word: hx-text did, when it built this.
+== ned face=ned side=right
+Ten gold? It was six last week, and the cat had my breakfast then too.
+
+== keeper_back face=keeper side=left
+Last week the roof leaked on you. This week it doesn't. You're paying for
+the roof.
+
+== argue side=both left=keeper right=ned
+Both faces stay loaded, so the box flips between them in a frame, or shows
+the pair of them at once while they talk over each other.
 
 == sign align=center wrap=off
 THE RUSTY ANCHOR

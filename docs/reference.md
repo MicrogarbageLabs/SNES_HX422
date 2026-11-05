@@ -255,9 +255,10 @@ group in the header say how the calls fit together; [api.md](api.md) is the plac
 | `void hx_box_init(u16 top, u16 bottom, u16 text, u16 shadow);` | forced blank, after hx_map_load |
 | `void hx_box_font(u16 bank);` | a .hxf, loaded at a 64 KB boundary |
 | `void hx_box_text(u32 at);` | a .hxt, loaded at at |
-| `void hx_box_slots(u16 first);` | the face's actors: first to first + 8. 0 unless told |
-| `u16  hx_box_say(u16 entry);` | a new page with that entry: returns its face, 0 for none |
-| `void hx_box_face(u32 src);` | a .face's tiles and colours, at this vblank |
+| `void hx_box_slots(u16 first);` | the faces' actors: left first to first + 8, right to + 17. 0 unless told |
+| `u16  hx_box_say(u16 entry);` | a new page with that entry: the seats it wants a face loaded in |
+| `u16  hx_box_wants(u16 seat);` | the face the entry wants in HX_BOX_LEFT or RIGHT, if not there: 0 if none |
+| `void hx_box_face(u16 seat, u16 face, u32 src);` | a .face into a seat, at this vblank; it stays till replaced |
 | `void hx_box_show(u16 y, u16 lines);` | its top line, and how many of its 64 show: 0 hides it |
 | `u16  hx_box_run(u16 glyphs);` | this frame's typing and scrolling: HX_BOX_* |
 | `void hx_box_next(void);` | past a pause |

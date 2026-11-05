@@ -202,8 +202,10 @@ void hx_map_liquid_hold(u16 palette, u16 on);   /* 1: the game has it; 0: its ti
  * text. The text is a canvas of the box's own characters, so a font has as
  * many glyphs as a language needs, each its own width, and the box types a
  * few glyphs a frame and scrolls up a pixel at a time to make room for more.
- * A face is a 48x48 sprite in a cutout on the left or right. hx-text (devkit)
- * lays a script out for its box, so nothing is measured here.
+ * Faces are 48x48 sprites in cutouts: two seats, left and right, so two
+ * speakers can take turns or both show. Clearing text or swapping faces takes
+ * one frame. hx-map -Text (devkit) lays a script out for its box, so nothing
+ * is measured here.
  *
  * At a load, in forced blank, after hx_map_load, with the font (.hxf) loaded
  * at a bank and the script (.hxt) anywhere:
@@ -211,34 +213,38 @@ void hx_map_liquid_hold(u16 palette, u16 on);   /* 1: the game has it; 0: its ti
  *    hx_box_init(0x7C00, 0x1000, 0x7FFF, 0x0421);
  *    hx_box_font(FONT_BANK);
  *    hx_box_text(TEXT_ADDR);
- *    hx_box_slots(8);                          (the face's 9 actors: 8-16)
+ *    hx_box_slots(8);                          (the faces' 18 actors: 8-25)
  *
  * Then, between hx_map_frame and hx_map_end:
  *
- *    face = hx_box_say(TEXT_INN_KEEPER);       (an entry: its face, 0 = none)
- *    if (face) hx_box_face(that_face's_address);
+ *    hx_box_say(DIALOGUE_KEEPER);              (an entry, on a clear box)
+ *    f = hx_box_wants(HX_BOX_LEFT);            (a face it needs there, not loaded: 0 if none)
+ *    if (f) hx_box_face(HX_BOX_LEFT, f, that_face's_address);
+ *    (and the same for HX_BOX_RIGHT)
  *    ...each frame:
  *    hx_box_show(y, lines);                    (where, and how open: 64 is all)
  *    st = hx_box_run(fast ? 4 : 1);            (glyphs this frame)
  *    if (st == HX_BOX_WAIT && pressed) hx_box_next();
  *
- * It takes HDMA channels 2-6 while it shows, sprite palette 3, the 6x6 block
- * of sprite tiles at row 10, column 10 of bank 1, and 9 actor slots, locked,
- * for the face: give them the lowest slots so it's in front. BG3's palette 3
- * is the box's. Colours are BGR555. */
+ * It takes HDMA channels 2-6 while it shows, sprite palettes 2 and 3, the
+ * 6x12 block of sprite tiles at row 10, column 4 of bank 1, and 18 actor
+ * slots, locked, for the faces: give them the lowest slots so they're in
+ * front. BG3's palette 3 is the box's. Colours are BGR555. */
 #define HX_BOX_BUSY    0                        /* typing, scrolling or clearing */
 #define HX_BOX_WAIT    1                        /* at a pause: hx_box_next carries on */
 #define HX_BOX_END     2                        /* all of it shown */
-#define HX_BOX_NONE    0                        /* where an entry's face is */
+#define HX_BOX_NONE    0                        /* the seats an entry shows: bits */
 #define HX_BOX_LEFT    1
 #define HX_BOX_RIGHT   2
+#define HX_BOX_BOTH    3
 void hx_box_init(u16 top, u16 bottom, u16 text, u16 shadow);    /* forced blank, after hx_map_load */
 void hx_box_font(u16 bank);                     /* a .hxf, loaded at a 64 KB boundary */
 void hx_box_text(u32 at);                       /* a .hxt, loaded at at */
-void hx_box_slots(u16 first);                   /* the face's actors: first to first + 8. 0 unless told */
-u16  hx_box_say(u16 entry);                     /* a new page with that entry: returns its face, 0 for none */
+void hx_box_slots(u16 first);                   /* the faces' actors: left first to first + 8, right to + 17. 0 unless told */
+u16  hx_box_say(u16 entry);                     /* a new page with that entry: the seats it wants a face loaded in */
+u16  hx_box_wants(u16 seat);                    /* the face the entry wants in HX_BOX_LEFT or RIGHT, if not there: 0 if none */
 const char *hx_box_face_name(u16 face);         /* the face's name in the script, for loading it */
-void hx_box_face(u32 src);                      /* a .face's tiles and colours, at this vblank */
+void hx_box_face(u16 seat, u16 face, u32 src);  /* a .face into a seat, at this vblank; it stays till replaced */
 void hx_box_show(u16 y, u16 lines);             /* its top line, and how many of its 64 show: 0 hides it */
 u16  hx_box_run(u16 glyphs);                    /* this frame's typing and scrolling: HX_BOX_* */
 void hx_box_next(void);                         /* past a pause */

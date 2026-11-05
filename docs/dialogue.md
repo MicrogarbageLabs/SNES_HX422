@@ -1,7 +1,8 @@
 # The dialogue box
 
 **Built and passed on the cart 2026-11-03.** It replaces the box that printed the 8x8 font into a
-tilemap. The `zone` template uses it, and `hx_map.h` has the calls.
+tilemap. The `zone` template uses it, and `hx_map.h` has the calls. **Refined the same day, waiting
+for a cart test:** a clear takes one frame, and there are two seats for faces.
 
 The box is 9 rows of BG3 across the whole screen, 64 lines tall when open, drawn over everything
 with a border and a colour gradient behind the text. What's new is that its text is a picture:
@@ -11,7 +12,9 @@ with a border and a colour gradient behind the text. What's new is that its text
   each its own width, which is what a language like Japanese needs, and they all live in PSRAM.
 - **Text types in a few glyphs a frame** and, once the box's four lines are full, **scrolls up a
   pixel at a time** to make room for the next line.
-- **A face is a 48x48 sprite** in a cutout on the left or right of the box, or there's none.
+- **Faces are 48x48 sprites** in cutouts, in two seats: left and right. An entry shows one, both,
+  or none, and both stay loaded, so two speakers can take turns or argue side by side.
+- **Clearing the text or swapping faces takes one frame.**
 - **A script tool lays the text out ahead of time**, for the box each entry uses: line breaks,
   each line's starting pixel, centring. The runtime never measures a word.
 
@@ -56,16 +59,24 @@ then scrolls in under the last.
 --                                          # a pause, then a new page
 A new page starts with the box empty.
 
+== ned face=ned side=right                  # the other seat
+Ten gold? It was six last week.
+
+== argue side=both left=keeper right=ned    # both seats, the text between them
+...
+
 == sign align=center wrap=off               # no face; each line its own, centred
 THE RUSTY ANCHOR
 No wading in the lobby.
 ```
 
-- `face=` names a face; the script numbers them in the order they first appear, from 1.
-- `side=` is `left`, `right` or `none`: `left` when there's a face, `none` when there isn't.
+- `face=` names the face for `side=left` or `side=right`; `left=` and `right=` name each seat's for
+  `side=both`. The script numbers faces in the order they first appear, from 1.
+- `side=` is `left`, `right`, `both` or `none`. Left over, it's `left` with a face, `both` with
+  `left=` and `right=`, and `none` with no face.
 - `align=center` centres each line; `wrap=off` keeps each script line as one box line, and it's an
   error if one doesn't fit.
-- The text beside a face is 184 pixels wide, and 232 with none. A character the font lacks, or a
+- The text beside one face is 184 pixels wide, between two 136, and 232 with none. A character the font lacks, or a
   word wider than the box, is an error with its line number.
 
 `<name>_text.h` has a number for each entry and face, `DIALOGUE_KEEPER` and `DIALOGUE_FACE_KEEPER`
@@ -78,18 +89,22 @@ At a load, in forced blank, after `hx_map_load`:
 ```c
 load_whole("main.hxf", PSRAM_OF(FONT_BANK));    /* a font starts a bank */
 load_whole("dialogue.hxt", PSRAM_OF(TEXT_BANK));  /* a script too: no entry crosses one */
-load_whole("keeper.face", PSRAM_OF(FACE_BANK));
+load_whole("keeper.face", FACE_PSRAM(1));     /* each face where the game keeps it */
+load_whole("ned.face", FACE_PSRAM(2));
 hx_box_init(0x7C00, 0x1000, 0x7FFF, 0x0421);    /* gradient top and bottom, text, shadow */
 hx_box_font(FONT_BANK);
 hx_box_text((u32) TEXT_BANK << 16);
-hx_box_slots(8);                                 /* the face's 9 actors: 8-16 */
+hx_box_slots(8);                                 /* the faces' 18 actors: 8-25 */
 ```
 
 Then, between `hx_map_frame` and `hx_map_end`:
 
 ```c
-face = hx_box_say(DIALOGUE_KEEPER);              /* a new page with that entry */
-if (face == DIALOGUE_FACE_KEEPER) hx_box_face(FACE_ADDR);
+hx_box_say(DIALOGUE_KEEPER);                     /* a new page with that entry */
+f = hx_box_wants(HX_BOX_LEFT);                   /* a face it needs in that seat, if it isn't there */
+if (f) hx_box_face(HX_BOX_LEFT, f, FACE_ADDR(f));
+f = hx_box_wants(HX_BOX_RIGHT);
+if (f) hx_box_face(HX_BOX_RIGHT, f, FACE_ADDR(f));
 ...
 hx_box_show(y, lines);                           /* each frame: where, and how open */
 st = hx_box_run(held_a ? 4 : 1);                 /* this frame's glyphs */
@@ -99,8 +114,11 @@ if (st == HX_BOX_END && pressed_a) close_it();
 
 `hx_box_run` returns `HX_BOX_BUSY` while it types, scrolls or clears, `HX_BOX_WAIT` at a pause, and
 `HX_BOX_END` when the entry's all shown. Its argument is the glyphs to draw this frame. At 4 or
-more it also scrolls 2 pixels a frame instead of 1. `hx_box_face_name(face)` gives a face's name
-from the script, so a game with many faces can load each by name.
+more it also scrolls 2 pixels a frame instead of 1. `hx_box_say` can come at any time, the box open
+or not: the old text and faces go in the next frame, which is how a conversation flips from one
+speaker to the next. A face stays in its seat until another replaces it, so `hx_box_wants` asks for
+one only when the seat holds a different face. `hx_box_face_name(face)` gives a face's name from the
+script, so a game with many faces can load each by name.
 
 ## How it works
 
@@ -113,22 +131,28 @@ nothing is shifted a bit at a time and nothing is pre-shifted in PSRAM. A glyph 
 cycles (an estimate).
 
 **What goes to VRAM** is each ring row's changed columns, as one DMA, through the video queue, up to
-60 characters (960 bytes) a frame. A new page clears the whole ring, which takes 4 frames to send,
-and the box waits for it before typing.
+60 characters (960 bytes) a frame, and the same run of the box's map, a few dozen bytes.
+
+**A clear sends no characters.** Each character of the canvas is drawn on or not. One that isn't,
+because its row was cleared and no glyph has landed on it since, has a map entry pointing at plain
+fill, so whatever VRAM still holds for it never shows. Clearing a row or the whole page is a write
+to the copy in WRAM and a new map, 576 bytes in one DMA, so the text is gone in one frame. When a
+glyph lands on a character, the character and its map entry go up in the same vblank.
 
 **Scrolling** is the box's map, not the canvas. The map's rows 1-7 show the ring from its top row
 down, and the BG3 scroll on those lines adds the fine scroll, 0-7. The box's scroll HDMA has three
 parts now: the top border at row 0, the text at the fine scroll, and the bottom border from map row
-8. When the fine scroll passes 7, the ring's top row has left the box: it's cleared, sent, and the
-map's rows are rewritten one row on, all in the same vblank as the scroll.
+8. When the fine scroll passes 7, the ring's top row has left the box: it's cleared, and the map's
+rows are rewritten one row on, all in the same vblank as the scroll.
 
-**The face's cutout** is a different map entry: plain fill at priority 0 in the face's 6 columns.
-The box's lines show only BG3 and sprites, so the face's sprites, at priority 3, draw over the fill,
-and the gradient carries on behind them. The face is 9 16x16 actors, locked and screen-fixed, that move
-with the box: each row of them shows once the box is open past that row's top line, so a box sliding
-up from the bottom of the screen brings its face up with it. A sprite that wanders into the cutout's columns on the
-box's lines would show there too, so give the face the lowest slots: locked actors keep their own
-OAM entry, and lower entries are in front.
+**A face's cutout** is a different map entry: plain fill at priority 0 in its seat's 6 columns. The
+box's lines show only BG3 and sprites, so the face's sprites, at priority 3, draw over the fill, and
+the gradient carries on behind them. Since a cutout is only map entries, it changes in the same
+frame as the text. Each seat is 9 16x16 actors, locked and screen-fixed, that move with the box:
+each row of them shows once the box is open past that row's top line, so a box sliding up from the
+bottom of the screen brings its faces up with it. A sprite that wanders into a cutout's columns on
+the box's lines would show there too, so give the faces the lowest slots: locked actors keep their
+own OAM entry, and lower entries are in front.
 
 ## What it takes
 
@@ -137,9 +161,10 @@ OAM entry, and lower entries are in front.
 | The box's map, 9 rows | VRAM `$0C00-$0D1F` |
 | Plain fill, character 420, and canvas characters 0-90 | VRAM `$0D20-$0FFF`: where the old 8x8 font was |
 | Canvas characters 91-209 | VRAM `$1C00-$1FB7`: BG2's own tile rows 6 and 7, which `hx-map` no longer uses in a zone |
-| The face's tiles | sprite tiles 426-479's 6x6 block, rows 10-15 and columns 10-15 of sprite bank 1 (`$7AA0` on) |
-| The face's colours | sprite palette 3 |
-| The canvas's copy | 3,360 bytes of WRAM `$7F` |
+| The faces' tiles | rows 10-15 of sprite bank 1: the left seat columns 10-15 (`$7AA0` on), the right columns 4-9 (`$7A40` on) |
+| The faces' colours | sprite palette 3 for the left seat, 2 for the right |
+| The faces' actors | 18 slots from `hx_box_slots`'s: the left seat's 9, then the right's |
+| The canvas's copy | 3,360 bytes of WRAM `$7F`, and 210 more saying which characters are drawn on |
 | HDMA | channels 2-6 while the box shows |
 
 Taking BG2's rows 6 and 7 leaves a zone 47 tiles of BG2's own, less 8 for each row of 16 that BG3's
@@ -153,3 +178,4 @@ shared slots, as before.
 - **Text filled in at run time,** like a name or a number: those spans will be laid out by the
   runtime, which means measuring them there.
 - **A prompt** at a pause, and faces that talk.
+- **Showing who's speaking** in a `both` entry, for example by dimming the other face.
