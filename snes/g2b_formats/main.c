@@ -82,6 +82,12 @@ u32 loop_step;
 u32 f_at[4], f_n[4], f_step[4], f_ba[4];
 u16 f_fmt[4];
 
+/* are the bring-up tools built in? ($3C73 bit 0, core 0.54+). From core
+ * 0.56, voice words read back only then. */
+static u16 tools_present(void) {
+    return (u16)((*(volatile u8 *)0x003C73) & 1);
+}
+
 static void blanked_print(u16 x, u16 y, const char *t) {
     REG_INIDISP = 0x8F; hx_text_print(x, y, t); REG_INIDISP = 0x0F;
 }
@@ -245,11 +251,16 @@ int main(void) {
             blanked_hex8(12, 15, MX_OVERRUNS);
             blanked_hex8(12, 16, MX_ON_HI);
             blanked_hex8(14, 16, MX_ON_LO);
-            MX_VA = 0x19;                   /* voice 1, word 9: its sample index */
-            blanked_hex8(12, 17, MX_D2);
-            blanked_hex16(14, 17, (u16)MX_D0 | ((u16)MX_D1 << 8));
-            MX_VA = 0x1E;                   /* word 14: {place in block, block address} */
-            blanked_hex16(12, 18, (u16)((MX_D2 >> 3) | ((u16)MX_D3 << 5)));
+            if (tools_present()) {
+                MX_VA = 0x19;               /* voice 1, word 9: its sample index */
+                blanked_hex8(12, 17, MX_D2);
+                blanked_hex16(14, 17, (u16)MX_D0 | ((u16)MX_D1 << 8));
+                MX_VA = 0x1E;               /* word 14: {place in block, block address} */
+                blanked_hex16(12, 18, (u16)((MX_D2 >> 3) | ((u16)MX_D3 << 5)));
+            } else {
+                blanked_print(12, 17, "N/A   ");
+                blanked_print(12, 18, "N/A ");
+            }
         }
     }
     return 0;

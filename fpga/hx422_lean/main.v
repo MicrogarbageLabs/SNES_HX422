@@ -104,7 +104,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd55;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd56;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -141,6 +141,7 @@ localparam [7:0] HX422_REV_MINOR = 8'd55;   // 0.9 cycle stealing (failed on har
                                             // 0.53 the mixer's control engine (hx_mctl.v, mctl.asm): plays, steers, stops and the envelopes in microcode; a play's voice is picked and reserved in the write's clock, and plays queue (16), so none is lost for "busy"
                                             // 0.54 bring-up tools a build option (build-fpga -BringUp, HX_BRINGUP), off by default: the second bus's self-test, SD instruments and checksum, and the SNES clock test; $3C73 bit 0 says they're built
                                             // 0.55 actor engine flags (kept, locked, group pins) and the lean results header in block RAM, not registers: 1,390 LE fewer, same clocks; the mixer engine's LDS takes two clocks (timing)
+                                            // 0.56 the SNES address's duplicate filter stages and the read mux's priority chain gone (an AND-OR of the windows); with BRINGUP off, the 65816's lane publish, the write indices' and voice words' read-back: 171 LE fewer
 
 // the bring-up tools (rev 0.54): off unless build-fpga -BringUp
 `ifdef HX_BRINGUP
@@ -164,25 +165,26 @@ reg [6:0]  SNES_READr    = 7'b1111111;
 reg [6:0]  SNES_WRITEr   = 7'b1111111;
 reg [6:0]  SNES_CPU_CLKr = 7'b0000000;
 reg [5:0]  SNES_ROMSELr  = 6'b111111;
-reg [23:0] SNES_ADDRr [5:0];
+reg [23:0] SNES_ADDRr [3:0];
 
 always @(posedge CLK2) begin
   SNES_READr    <= {SNES_READr[5:0],    SNES_READ_IN};
   SNES_WRITEr   <= {SNES_WRITEr[5:0],   SNES_WRITE_IN};
   SNES_CPU_CLKr <= {SNES_CPU_CLKr[5:0], SNES_CPU_CLK_IN};
   SNES_ROMSELr  <= {SNES_ROMSELr[4:0],  SNES_ROMSEL_IN};
-  SNES_ADDRr[5] <= SNES_ADDRr[4];
-  SNES_ADDRr[4] <= SNES_ADDRr[3];
   SNES_ADDRr[3] <= SNES_ADDRr[2];
   SNES_ADDRr[2] <= SNES_ADDRr[1];
   SNES_ADDRr[1] <= SNES_ADDRr[0];
   SNES_ADDRr[0] <= SNES_ADDR_IN;
 end
 
-wire [23:0] SNES_ADDR = SNES_ADDRr[5] & SNES_ADDRr[4];
 reg  [23:0] SNES_ADDR_early; always @(posedge CLK2) SNES_ADDR_early <= SNES_ADDRr[3] & SNES_ADDRr[2];
 // stock address.v decodes from one more register stage; keep that timing
 reg  [23:0] ADDR_q;          always @(posedge CLK2) ADDR_q <= SNES_ADDR_early;
+// Stock also filters the address as stages 5 & 4 of the chain; that is ADDR_q
+// on every clock (both are the inputs of four and five clocks ago, ANDed), so
+// rev 0.56 uses ADDR_q and drops those two stages
+wire [23:0] SNES_ADDR = ADDR_q;
 
 wire SNES_WR_end      = (SNES_WRITEr[6:1] == 6'b000001);
 wire SNES_RD_start    = (SNES_READr[6:1]  == 6'b111110);
@@ -745,20 +747,24 @@ hx_dac dac (
 
 // ---- SNES data bus ---------------------------------------------------------
 // VEC_HIT wins over PSRAM: an armed vector fetch reads BRAM even while the
-// SD DMA owns PSRAM.
-assign SNES_DATA = ~SNES_READ ? (SIG_HIT ? SIG_DATA
-                               : CMD_HIT ? snescmd_dout
-                               : (SYS_HIT | VEC_HIT) ? sys_dout
-                               : MV_REG_HIT ? mv_dout
-                               : SR2_REG_HIT ? sr2_dout
-                               : MIX_HIT ? mix_dout
-                               : AE_HIT ? ae_dout
-                               : MUL_HIT ? mul_dout
-                               : M7_HIT ? m7_dout
-                               : WIN_HIT ? win_dout
-                               : (FS_HIT | FS_REG_HIT) ? fs_dout
-                               : (ROM_ADDR0 ? ROM_DATA[7:0] : ROM_DATA[15:8]))
-                              : 8'bZ;
+// SD DMA owns PSRAM. The windows don't overlap, so the read is an AND-OR of
+// them, not a priority chain (rev 0.56), with one exception kept: a built-in
+// mode 7 unit's $3CC0-$3CDF covers the window register at $3CD0, and wins.
+wire       ANY_HIT = SIG_HIT | CMD_HIT | SYS_HIT | VEC_HIT | MV_REG_HIT | SR2_REG_HIT | MIX_HIT
+                   | AE_HIT | MUL_HIT | M7_HIT | WIN_HIT | FS_HIT | FS_REG_HIT;
+wire [7:0] RD_DATA = ({8{SIG_HIT}}               & SIG_DATA)
+                   | ({8{CMD_HIT}}               & snescmd_dout)
+                   | ({8{SYS_HIT | VEC_HIT}}     & sys_dout)
+                   | ({8{MV_REG_HIT}}            & mv_dout)
+                   | ({8{SR2_REG_HIT}}           & sr2_dout)
+                   | ({8{MIX_HIT}}               & mix_dout)
+                   | ({8{AE_HIT}}                & ae_dout)
+                   | ({8{MUL_HIT}}               & mul_dout)
+                   | ({8{M7_HIT}}                & m7_dout)
+                   | ({8{WIN_HIT & ~M7_HIT}}     & win_dout)
+                   | ({8{FS_HIT | FS_REG_HIT}}   & fs_dout)
+                   | ({8{~ANY_HIT}}              & (ROM_ADDR0 ? ROM_DATA[7:0] : ROM_DATA[15:8]));
+assign SNES_DATA = ~SNES_READ ? RD_DATA : 8'bZ;
 
 // transceiver enable (active low): on for cartridge accesses and our
 // register windows, off otherwise so we never fight WRAM or the PPU

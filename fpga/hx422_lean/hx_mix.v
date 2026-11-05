@@ -21,7 +21,9 @@
 //  Registers, $3C90-$3C9F:
 //    +0     R/W voice word address: {voice[3:0], word[3:0]}
 //    +1..3  W data bytes 0..2; +4 W byte 3, which writes the word and steps
-//           the address. R +1..4 read the word at the address.
+//           the address. R +1..4 read the word at the address (with
+//           BRINGUP = 0, rev 0.56's default, they read 0: only test ROMs
+//           read voice words back).
 //    +5/+6  W keyon mask, low then high (the high write applies it, at the
 //           next pass, so a stereo pair starts in the same frame);
 //           R the active mask
@@ -48,7 +50,9 @@
 //
 //  Stream lanes (G3), $3CA0-$3CAF, lane 0 at +0, lane 1 at +8:
 //    +0/+1  W the write index's low bytes, latched; +2 W bits 19:16, which
-//           publishes it. R +0..2 the write index.
+//           publishes it. R +0..2 the write index. (Both with BRINGUP only,
+//           rev 0.56: games have the ARM publish, below; without it the
+//           writes are ignored and +0..2 read 0.)
 //    +3..5  R the read index (where the lane's voice has got to)
 //    +6     R underruns (saturating): fetches the guard refused
 //  The ARM publishes the same write index over SPI (mcu_wr_*), and reads
@@ -254,7 +258,7 @@ module hx_mix #(
   reg [15:0] wlat0 = 16'd0, wlat1 = 16'd0;
   reg  [7:0] und0 = 8'd0, und1 = 8'd0;
   always @(posedge clk) begin
-    if (str_wr) begin
+    if (BRINGUP != 0 && str_wr) begin   // the 65816 publishing a lane: g3_stream's (-BringUp)
       case (addr_q[3:0])
         4'h0: wlat0[7:0]  <= din;
         4'h1: wlat0[15:8] <= din;
@@ -921,16 +925,16 @@ module hx_mix #(
     else if (pg_f && addr_q[3:0] == 4'hF) dout = s_last;   // steering (rev 0.50)
     else if (pg_s)
     case (addr_q[3:0])
-      4'h0: dout = wr0[7:0];
-      4'h1: dout = wr0[15:8];
-      4'h2: dout = {4'd0, wr0[19:16]};
+      4'h0: dout = (BRINGUP == 0) ? 8'h00 : wr0[7:0];
+      4'h1: dout = (BRINGUP == 0) ? 8'h00 : wr0[15:8];
+      4'h2: dout = (BRINGUP == 0) ? 8'h00 : {4'd0, wr0[19:16]};
       4'h3: dout = rd0[7:0];
       4'h4: dout = rd0[15:8];
       4'h5: dout = {4'd0, rd0[19:16]};
       4'h6: dout = und0;
-      4'h8: dout = wr1[7:0];
-      4'h9: dout = wr1[15:8];
-      4'hA: dout = {4'd0, wr1[19:16]};
+      4'h8: dout = (BRINGUP == 0) ? 8'h00 : wr1[7:0];
+      4'h9: dout = (BRINGUP == 0) ? 8'h00 : wr1[15:8];
+      4'hA: dout = (BRINGUP == 0) ? 8'h00 : {4'd0, wr1[19:16]};
       4'hB: dout = rd1[7:0];
       4'hC: dout = rd1[15:8];
       4'hD: dout = {4'd0, rd1[19:16]};
@@ -940,10 +944,10 @@ module hx_mix #(
     else
     case (addr_q[3:0])
       4'h0: dout = r_va;
-      4'h1: dout = qa[7:0];
-      4'h2: dout = qa[15:8];
-      4'h3: dout = qa[23:16];
-      4'h4: dout = qa[31:24];
+      4'h1: dout = (BRINGUP == 0) ? 8'h00 : qa[7:0];     // voice words read back: test ROMs (-BringUp)
+      4'h2: dout = (BRINGUP == 0) ? 8'h00 : qa[15:8];
+      4'h3: dout = (BRINGUP == 0) ? 8'h00 : qa[23:16];
+      4'h4: dout = (BRINGUP == 0) ? 8'h00 : qa[31:24];
       4'h5: dout = active[7:0] | pend_on[7:0] | resv[7:0];   // with the key-ons not applied yet
       4'h6: dout = active[15:8] | pend_on[15:8] | resv[15:8];
       4'h9: dout = {6'd0, (st != S_IDLE), r_en};

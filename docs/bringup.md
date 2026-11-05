@@ -1667,3 +1667,27 @@ sets the stereo, stream and lane bits a play must drop; scene 12's voice 15 hold
 release by time shows (h0's release by the effect moved its gain less than a step); scene 7 adds
 a 16-frame sound at frame 2800 whose stage step reaches 2^32 exactly. The mutant checks compare
 files without CRs: `mctl.asm` was CRLF, sed dropped the CRs, and every pattern looked applied.
+
+## Running MC56, the top level's duplicates and the mixer's test read-backs (lean core rev 0.56)
+
+No feature changes for games. The SNES address was filtered twice, stages 5 & 4 of the input chain
+and the registered `ADDR_q` four clocks on; the two are the same value on every clock, so
+`SNES_ADDR` is `ADDR_q` and the chain is four stages. The SNES read mux was a 12-deep priority
+chain over windows that never overlap; it is an AND-OR of them, keeping the one overlap's order (a
+built-in mode 7 unit's `$3CC0-$3CDF` over the window register at `$3CD0`). With `-BringUp` off,
+three 65816 paths only test ROMs used are left out: publishing a lane's write index from the SNES
+(`$3CA0-$3CA2`, `$3CA8-$3CAA`; games have the ARM publish over SPI), reading the write indices
+back, and reading voice words back (`$3C91-$3C94`; writing them stays). `g4_full`'s music-buffer
+fill and `g2b_formats`' loop-position lines show N/A on such a core.
+
+| Core | LE | Setup slack |
+|---|---|---|
+| 0.55 | 9,459 | +0.082 |
+| 0.56 | 9,379 (61%) | +0.119 |
+
+(A scratch fit of the same logic gave 9,288: at this size the fitter's packing moves about 100 LE
+from build to build, so a cut is judged by fits, not synthesis estimates.)
+
+**Passed on the cart 2026-11-05** (John: "things seem to work"), with
+`build\sd\sd2snespga_hx422.bi3` from this build, `hx422_g4.sfc` and `hx422_g2b.sfc`: audio (handles, music streams, voice lines), FMV with sound, the actors, and the
+ROMs that read registers. `g2_mix`, `g3_stream` and `g3b_burst` need a `-BringUp` core.

@@ -377,7 +377,8 @@ int main(void) {
             hx_text_hex16(6, 5, pl);
             hx_text_hex16(16, 5, peak);
             hx_text_hex8(25, 5, MX_OVERRUNS);
-            hx_text_hex16(9, 6, (u16)((wr - rd) & 0xFFFFUL));
+            if (b2_present()) hx_text_hex16(9, 6, (u16)((wr - rd) & 0xFFFFUL));
+            else hx_text_print(9, 6, "N/A ");   /* core 0.56: the write index reads back with -BringUp only */
             hx_text_hex8(19, 6, LN0_UND);
             hx_text_hex16(26, 6, (u16)get32(0x70));
             hx_text_hex8(9, 7, (u16)(vpos >> 16)); hx_text_hex16(11, 7, (u16)vpos);
