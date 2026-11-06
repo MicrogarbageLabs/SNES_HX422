@@ -112,7 +112,13 @@ field, not wired into the core):
 | Music head (first track only), `$00000` | 80 KB | 464 ms, as long as the ring |
 | Music ring, lane 0, `$14000` | 80 KB | 464 ms |
 | Voice ring, lane 1, `$28000` | 20 KB | 464 ms of 22 kHz mono |
-| SFX bank, `$2D000` | 332 KB | about 83 s of 8 kHz mono IMA ADPCM, 30 s at 22 kHz, or 7.7 s of 22 kHz 16-bit |
+| SFX bank, `$2D000` | 324 KB | about 81 s of 8 kHz mono IMA ADPCM, 29 s at 22 kHz, or 7.5 s of 22 kHz 16-bit |
+| Sound records, `$7E000` | 8 KB | 256 handles x 32 bytes, the mixer's (core rev 0.59) |
+
+The sound records are the one fixed region: the core reads and writes them at `$7E000`, above
+the FMV rings (they end by `$7C600`) and the bank (`HX_BANK_END`). The 65816 writes them through
+`$3C68-$3C6D` as before. They are not cleared at power-up: a handle the game hasn't set holds
+whatever the SRAM held (it held a zero record when the records were block RAM).
 
 The head is as long as the ring (John, 2026-10-09). A cold start needs the head to last through
 the open, the seek and the ring's pre-fill, a few tens of ms plus ~55 ms to read 80 KB on a

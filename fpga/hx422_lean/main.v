@@ -104,7 +104,7 @@ module main(
 );
 
 localparam [7:0] HX422_REV_MAJOR = 8'd0;
-localparam [7:0] HX422_REV_MINOR = 8'd57;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
+localparam [7:0] HX422_REV_MINOR = 8'd60;   // 0.9 cycle stealing (failed on hardware); 0.10 release-gated + SD DMA retry
                                             // 0.20 lean-audio line (branched at 0.10): Bus 2 window + self-test (G0)
                                             // 0.21 SD DMA target 3 -> Bus 2 (G1)
                                             // 0.22 serial mixer + lean DAC; Bus 2 shared by SD, mixer, self-test (G2)
@@ -143,6 +143,9 @@ localparam [7:0] HX422_REV_MINOR = 8'd57;   // 0.9 cycle stealing (failed on har
                                             // 0.55 actor engine flags (kept, locked, group pins) and the lean results header in block RAM, not registers: 1,390 LE fewer, same clocks; the mixer engine's LDS takes two clocks (timing)
                                             // 0.56 the SNES address's duplicate filter stages and the read mux's priority chain gone (an AND-OR of the windows); with BRINGUP off, the 65816's lane publish, the write indices' and voice words' read-back: 171 LE fewer
                                             // 0.57 with BRINGUP off, the mover's instruments (retries, bytes and clocks of the last move, $3C19-$3C1F) read 0 and aren't built; the mixer's history rotates through the interpolation (one multiplier source, not four) and its two output saturators are one; each voice's handle in two small block RAMs, not registers (a steer's check lands a clock later, the engine's LDS of it takes three); the tick counter 48 bits: 531 LE fewer
+                                            // 0.58 an ADPCM voice's loop-start decoder state kept in its voice RAM, not registers (the loop jump reads it back in two clocks); the control engine's product one register, not two; the MCU's unused read-backs ($F2-$F4, $F9, $FF) gone; with BRINGUP off, the stream port's settings, started count and level read 0; the dead-SNES timer counts the DAC's tick; fitter seed 2: 257 LE fewer
+                                            // 0.59 the sound records (256 x 32 bytes) on the second bus at $7E000, not in 8 M9K: a record word's byte 3 queues its four bytes, which go out ahead of the mixer's next accesses; an LDH waits for its word, read while the mixer leaves the port idle. The data region ends at $7E000. 38 of 56 M9K
+                                            // 0.60 no delay chain in a block RAM of its own (AUTO_SHIFT_REGISTER_RECOGNITION off): the DAC's 48-bit MCLK delay is registers. 37 of 56 M9K
 
 // the bring-up tools (rev 0.54): off unless build-fpga -BringUp
 `ifdef HX_BRINGUP
@@ -374,7 +377,7 @@ parameter ST_MCU_RD_END  = 5'b00100;
 parameter ST_MCU_WR_ADDR = 5'b01000;
 parameter ST_MCU_WR_END  = 5'b10000;
 
-parameter SNES_DEAD_TIMEOUT = 17'd96000; // 1 ms
+parameter SNES_DEAD_TICKS = 6'd47;      // 1 ms of the DAC's tick
 parameter ROM_CYCLE_LEN = 4'd7;
 
 reg [4:0]  STATE = ST_IDLE;
@@ -415,15 +418,18 @@ end
 wire free_slot = (SNES_cycle_end | free_strobe) & ~SD_DMA_TO_ROM;
 
 // SNES "dead" (held in reset, no CPU clock): let the MCU use every slot
-reg [17:0] SNES_DEAD_CNTr = 0;
+// rev 0.58: counts the DAC's frame tick (46.875 kHz), not clocks: 47 ticks
+// is 1.0 ms, give or take a tick
+wire       SAMPLE_REQ;
+reg  [5:0] SNES_DEAD_CNTr = 0;
 reg        SNES_DEADr = 1;
 always @(posedge CLK2) begin
-  if (~SNES_CPU_CLKr[1]) SNES_DEAD_CNTr <= SNES_DEAD_CNTr + 1;
-  else                   SNES_DEAD_CNTr <= 18'h0;
+  if (SNES_CPU_CLKr[1]) SNES_DEAD_CNTr <= 6'd0;
+  else if (SAMPLE_REQ & ~&SNES_DEAD_CNTr) SNES_DEAD_CNTr <= SNES_DEAD_CNTr + 6'd1;
 end
 always @(posedge CLK2) begin
   if (SNES_CPU_CLKr[1]) SNES_DEADr <= 1'b0;
-  else if (SNES_DEAD_CNTr > SNES_DEAD_TIMEOUT) SNES_DEADr <= 1'b1;
+  else if (SNES_DEAD_CNTr >= SNES_DEAD_TICKS) SNES_DEADr <= 1'b1;
 end
 
 always @(posedge CLK2) begin
@@ -706,7 +712,7 @@ assign m7_dout = 8'h80;
 `endif
 
 // ---- the serial mixer and the DAC stage (G2) ----------------------------------
-wire       MIX_HIT, MIX_EN, SAMPLE_REQ;
+wire       MIX_HIT, MIX_EN;
 wire [7:0] mix_dout;
 wire signed [15:0] MIX_L, MIX_R;
 
@@ -725,7 +731,7 @@ hx_mix #(.BRINGUP(BRINGUP_ON)) mix (
   .mx_addr(MX_ADDR),
   .mx_we(MX_WE),
   .mx_wdata(MX_WDATA),
-  .mx_ack(MX_ACK),
+  .mx_ack_in(MX_ACK),
   .mx_rdata(MX_RDATA),
   .mcu_wr_we(STR_WR_WE),
   .mcu_wr_lane(STR_WR_LANE),

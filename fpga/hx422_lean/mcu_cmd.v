@@ -532,26 +532,8 @@ always @(posedge clk) begin
         1'b0: // control status (2nd byte)
           MCU_DATA_IN_BUF <= {1'b0, MSU_STATUSr[6:0]};
       endcase
-    else if (cmd_data[7:0] == 8'hF2)
-      case (spi_byte_cnt)
-        32'h1:
-          MCU_DATA_IN_BUF <= msu_addressrq[31:24];
-        32'h2:
-          MCU_DATA_IN_BUF <= msu_addressrq[23:16];
-        32'h3:
-          MCU_DATA_IN_BUF <= msu_addressrq[15:8];
-        32'h4:
-          MCU_DATA_IN_BUF <= msu_addressrq[7:0];
-      endcase
-    else if (cmd_data[7:0] == 8'hF3)
-      case (spi_byte_cnt)
-        32'h1:
-          MCU_DATA_IN_BUF <= msu_trackrq[15:8];
-        32'h2:
-          MCU_DATA_IN_BUF <= msu_trackrq[7:0];
-      endcase
-    else if (cmd_data[7:0] == 8'hF4)
-      MCU_DATA_IN_BUF <= msu_volumerq;
+    // (rev 0.58: $F2-$F4, $F9 and $FF are gone, so they return the last byte;
+    // the HX-422 firmware never sends them to this core: docs/bringup.md MC58)
     else if (cmd_data[7:0] == 8'hFE)
       case (spi_byte_cnt)
         32'h1:
@@ -565,8 +547,6 @@ always @(posedge clk) begin
         32'h5:
           MCU_DATA_IN_BUF <= SNES_SYSCLK_FREQ_BUF[7:0];
       endcase
-    else if (cmd_data[7:0] == 8'hFF)
-      MCU_DATA_IN_BUF <= param_data;
     else if (cmd_data[7:1] == 7'b1100_100)  // $C8/$C9: a lane's read index
       case (spi_byte_cnt)
         32'h1: begin
@@ -580,22 +560,6 @@ always @(posedge clk) begin
       endcase
     else if (cmd_data[7:0] == 8'hD1)
       MCU_DATA_IN_BUF <= snescmd_data_in;
-    else if (cmd_data[7:0] == 8'hF9)
-      case (spi_byte_cnt)
-        32'h2: begin
-          group_read_buf <= param_data;
-        end
-        32'h3: begin
-          index_read_buf <= param_data;
-        end
-        32'h4: begin
-          //if (group_read_buf == 8'h01) MCU_DATA_IN_BUF <= trc_config_data_in;
-          //else
-            MCU_DATA_IN_BUF <= 0;
-        end
-      endcase
-    else if (cmd_data[7:0] == 8'hF0)
-      MCU_DATA_IN_BUF <= 8'hA5;
   end
 end
 

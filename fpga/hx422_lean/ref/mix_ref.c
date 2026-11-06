@@ -223,6 +223,7 @@
 
 #define NV 16
 #define SRAM_SIZE 0x80000
+#define HT_BASE   0x7E000           /* the sound records (rev 0.59) */
 #define SCENE_SPAN 0x20000      /* the part of SRAM2 a scene uses and dumps */
 
 static int16_t rom_w0[256], rom_w1[256];
@@ -692,8 +693,14 @@ static void treg_w(int a, int d, int nowait) {
     case 0x7: dropped = 0; break;
     case 0x8: tg_h = d; break;
     case 0x9: tg_w = d & 7; break;
-    case 0xA: case 0xB: case 0xC: tg_lat[a - 0xA] = (uint32_t)d; break;
+    /* rev 0.59: the records live on the second bus at $7E000, {handle, word,
+       byte}; each byte the 65816 writes lands there, so the SRAM sees it */
+    case 0xA: case 0xB: case 0xC:
+        tg_lat[a - 0xA] = (uint32_t)d;
+        sram[HT_BASE + tg_h * 32 + tg_w * 4 + (a - 0xA)] = (uint8_t)d;
+        break;
     case 0xD:
+        sram[HT_BASE + tg_h * 32 + tg_w * 4 + 3] = (uint8_t)d;
         htab[tg_h][tg_w] = tg_lat[0] | (tg_lat[1] << 8) | (tg_lat[2] << 16) | ((uint32_t)d << 24);
         if (++tg_w == 8) { tg_w = 0; tg_h = (tg_h + 1) & 0xFF; }
         break;

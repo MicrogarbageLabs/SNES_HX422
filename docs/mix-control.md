@@ -62,7 +62,9 @@ A small processor clocked with the mixer, one instruction a clock when nothing w
   logic elements are not.
 - **Branches** on the flags, and a loop counter.
 - **Memory:** voice words through the voice RAM's port A (a 65816 write in the same clock goes
-  first, and the engine waits), the sound records (read), the `2^(i/256)` table (read), and a
+  first, and the engine waits), the sound records (read; since rev 0.59 on the second bus, so an
+  LDH waits for its word's four bytes, fetched while the mixer leaves the port idle), the
+  `2^(i/256)` table (read), and a
   small page of special registers: the masks' bits by voice, the requests, `dropped`.
 - **The program** in one block RAM, assembled by a script like `fxasm.py`.
 

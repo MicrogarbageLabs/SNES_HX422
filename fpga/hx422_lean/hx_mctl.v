@@ -17,7 +17,7 @@
 //  from the clock after (a read on the write's own edge sees the old value).
 //  While X waits, R reads its own registers again each clock, so it keeps no
 //  copies. A taken branch, JAL or JR costs two clocks; multiplies and shifts
-//  hold the pipeline for three more, a voice-word, record or special-register read for one.
+//  hold the pipeline for two more, a voice-word, record or special-register read for one.
 //  Shifts are multiplies: x << n is x * 2^n, x >> n the high word of
 //  x * 2^(32 - n), on the FPGA's multipliers, which the core has to spare.
 //
@@ -41,9 +41,12 @@ module hx_mctl #(
   input             va_gnt,           // the access happens this clock
   input      [31:0] va_rd,            // read data, the clock after the grant
 
-  // ---- the sound records (read only), one clock ----
+  // ---- the sound records (read only; rev 0.59: on the second bus, so an
+  //      LDH holds h_rq until h_ok, with the word in h_rd) ----
   output     [10:0] h_addr,
   input      [31:0] h_rd,
+  output            h_rq,
+  input             h_ok,
 
   // ---- the 2^(i/256) table, one clock ----
   output      [7:0] x_addr,
@@ -97,13 +100,11 @@ module hx_mctl #(
   reg  [1:0] xc = 2'd0;                 // a multi-clock op's clocks so far
   wire       first = xv & (xc == 2'd0);
 
-  // the multiplier: 32 x 32 -> 64, factors and product registered twice
+  // the multiplier: 32 x 32 -> 64, factors and product registered once each
+  // (rev 0.58: the product's second register went)
   reg [31:0] ma = 32'd0, mb = 32'd0;
-  reg [63:0] mp0 = 64'd0, mp = 64'd0;
-  always @(posedge clk) begin
-    mp0 <= ma * mb;
-    mp  <= mp0;
-  end
+  reg [63:0] mp = 64'd0;
+  always @(posedge clk) mp <= ma * mb;
   // the high word is the product's, which holds until the next multiply; the
   // quotient is 16 bits (the program's one divide is 16 steps)
   wire [31:0] hi = mp[63:32];
@@ -171,6 +172,7 @@ module hx_mctl #(
   assign va_addr = {ax[3:0], imm[4:0]};
   assign va_wd   = bx;
   assign h_addr  = {ax[7:0], imm[2:0]};
+  assign h_rq    = xv & (op == O_LDH);
   assign x_addr  = ax[7:0];
   assign s_addr  = imm[4:0];
   assign s_voice = ax[3:0];
@@ -189,14 +191,14 @@ module hx_mctl #(
     x_tgt  = imm[8:0];
     if (xv) begin
       case (op)
-        O_MUL, O_SHLI, O_SHRI, O_SHLV, O_SHRV: begin x_done = (xc == 2'd3); x_res = mres; end
+        O_MUL, O_SHLI, O_SHRI, O_SHLV, O_SHRV: begin x_done = (xc == 2'd2); x_res = mres; end
         O_DSTEP: x_res = d_ge ? d_dif[31:0] : d_t[31:0];
         O_B:     x_br = cond;
         O_JAL:   begin x_br = 1'b1; x_res = {23'd0, pc_r}; end   // R holds the next one
         O_JR:    begin x_br = 1'b1; x_tgt = ax[8:0]; end
         O_LDV:   begin x_done = (xc == 2'd1); x_res = va_rd; end
         O_STV:   x_done = va_gnt;
-        O_LDH:   begin x_done = (xc == 2'd1); x_res = h_rd; end
+        O_LDH:   begin x_done = h_ok; x_res = h_rd; end   // the second bus (rev 0.59)
         O_LDX:   begin x_done = (xc == 2'd1); x_res = {16'd0, x_rd}; end
         O_LDS:   begin x_done = (xc == (x_slow ? 2'd2 : 2'd1)); x_res = sq; end   // two clocks: the read registered (timing, rev 0.55); SLOW_SA three (rev 0.57)
         O_WAIT:  x_done = jobs;

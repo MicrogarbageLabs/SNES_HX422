@@ -108,6 +108,15 @@ grep -q "^PASS" mix_s11/run.txt || { echo "TB FAIL: hx_mix scene 11 (steering)";
 vvp -n hx_mix_sim +dir=mix_s12 +frames=900 > mix_s12/run.txt
 grep -E "^(PASS|FAIL)|envelope job" mix_s12/run.txt
 grep -q "^PASS" mix_s12/run.txt || { echo "TB FAIL: hx_mix scene 12 (every voice's envelopes)"; exit 1; }
+# rev 0.59: the same, and the effects (scene 8), with record words written at
+# the 65816's fastest all through every pass: the records share the mixer's
+# second-bus port, so this is their writes against its fetches
+for sc in "12 900" "8 1900"; do
+  set -- $sc
+  vvp -n hx_mix_sim +dir=mix_s$1 +frames=$2 +hstress > mix_s$1/stress.txt
+  grep -E "^(PASS|FAIL)" mix_s$1/stress.txt | sed "s/^/(record stress) /"
+  grep -q "^PASS" mix_s$1/stress.txt || { echo "TB FAIL: hx_mix scene $1 under record writes"; exit 1; }
+done
 
 # T14: the actor engine on the SNES bus, replaying the engine's co-sim
 # vectors (sort, pins, chaos with bus wraps, dense collisions, the pile)
@@ -265,8 +274,9 @@ MARGS="+dir=mix_s4 +frames=420"
 mutant mix "8-bit samples read as signed"                "s#{mx_rdata ^ 8'h80, 8'd0}#{mx_rdata, 8'd0}#"
 mutant mix "a header's index is not clamped"             "s#(mx_rdata > 8'd88) ? 7'd88 : mx_rdata\[6:0\]#mx_rdata[6:0]#"
 mutant mix "nibbles taken high one first"                "s#a_j\[0\] ? mx_rdata\[7:4\] : mx_rdata\[3:0\]#a_j[0] ? mx_rdata[3:0] : mx_rdata[7:4]#"
-mutant mix "the loop jump keeps the decoder state"       "s#pred <= spred; aidx <= sidx; apos <= spos; ablk <= sblk;##"
-mutant mix "the loop start is never remembered"          "s#spred <= pred; sidx <= aidx; spos <= apos; sblk <= ablk;##"
+mutant mix "the loop jump keeps the decoder state"       "s#st <= (~stream \& adpcm \& loop \& (nf >= {1'b0, lend}) \& rep_ok) ? S_RS1 : S_FB;#st <= S_FB;#"
+mutant mix "the loop start is never remembered"          "s#\& adpcm \& loop \& (nf == {1'b0, lstart});#\& 1'b0;#"
+mutant mix "the loop start's position not remembered"    "s#S_FLO: if (snap) begin ab = {v, 5'd15}; we_b = 1'b1;#S_FLO: if (snap) begin ab = {v, 5'd15}; we_b = 1'b0;#"
 mutant mix "the step index never clamps at 0"            "s#a_idx_sum\[7\] ? 7'd0 :#1'b0 ? 7'd0 :#"
 mutant mix "the step index never clamps at 88"           "s#(a_idx_sum > 8'd88) ? 7'd88 :#1'b0 ? 7'd88 :#"
 mutant mix "the predictor wraps instead of clamping"     "s#(a_sum > 18'sd32767) ? 16'sh7FFF#1'b0 ? 16'sh7FFF#"
@@ -284,6 +294,11 @@ mutant mix "the highest free voice, not the lowest"      "s#for (pj = 15; pj >= 
 mutant mix "a play with no voice free is not counted"    "s#if (dropped != 8'hFF) dropped <= dropped + 8'd1;##"
 mutant mix "the overrides stay armed after a play"       "s#volo_on <= 1'b0; pano_on <= 1'b0;##"
 mutant mix "the record's word pointer doesn't step"      "s#4'hD: begin tw <= tw + 3'd1; if (tw == 3'd7) th <= th + 8'd1; end#4'hD: ;#"
+# rev 0.59: the records on the second bus
+mutant mix "a record's bytes read in the wrong order"     "s#hq   <= {mx_rdata, hq\[31:8\]};#hq   <= {hq[23:0], mx_rdata};#"
+mutant mix "a record word written over word 0"         "s#hb_a <= {th, tw};#hb_a <= {th, 3'd0};#"
+mutant mix "a record word's byte 3 not written"         "s#if (hb_k == 2'd3) hw_p <= 1'b0;#if (hb_k == 2'd2) hw_p <= 1'b0;#"
+mutant mix "a record word read from its byte 1"        "s#hr_k <= 2'd0; hr_a <= h_ra;#hr_k <= 2'd1; hr_a <= h_ra;#"
 mutant mix "a play's key-on never reaches the masks"     "s#: 16'd0) | tg_key;#: 16'd0);#"
 mutant mix "a reservation never ends"                    "s#resv   <= resv \& ~tg_key;#resv   <= resv;#"
 mutant mix "the queue's head never moves"                "s#if (c_pop) rq_r <= rq_r + 4'd1;##"
@@ -328,10 +343,21 @@ mutant mix "a play's handle isn't recorded for steering" "s#if (vh_we) begin vh_
 amutant "a steer's pitch not written"                    "s#s_ok:   stv  r4, 3, r18#s_ok:   nop#"
 amutant "a steer's gains not written"                    "/s_ok:   stv  r4, 3, r18/{n;s#stv  r4, 4, r16#nop#}"
 amutant "a steer's pitch not clamped"                    "s#bnz  s_clamp#nop#"
+# rev 0.59: record words written all through every pass (+hstress)
+MARGS="+dir=mix_s12 +frames=900 +hstress"
+mutant mix "the mixer sees the records' acks"            "s#wire       mx_ack  = mx_ack_in \& ~ho;#wire       mx_ack  = mx_ack_in;#"
+# Not here: a record write that waits for the port to go idle instead of
+# taking it at the mixer's next ack. Even the effects leave the port idle often
+# enough that a word drains in the four writes before the next (no overrun at
+# s8 or s12 under +hstress without it); on the cart SD DMA stretches every
+# access, and the ack rule is what bounds the wait.
+MARGS="+dir=mix_s8 +frames=1900"
+mutant mix "a record write drops the mixer's byte"       "s#assign mx_wdata = ho ? hb\[7:0\] : fx_wdata;#assign mx_wdata = hb[7:0];#"
 # rev 0.46: envelopes (scene 7)
 # plays back to back, and a stop that reaches voice 15: scene 12 (rev 0.55)
 MARGS="+dir=mix_s12 +frames=900"
 mutant mctl "a handle read a clock early (its RAM's)"     "s#x_done = (xc == (x_slow ? 2'd2 : 2'd1));#x_done = (xc == 2'd1);#"
+mutant mctl "a product taken a clock early"               "s#O_MUL, O_SHLI, O_SHRI, O_SHLV, O_SHRV: begin x_done = (xc == 2'd2);#O_MUL, O_SHLI, O_SHRI, O_SHLV, O_SHRV: begin x_done = (xc == 2'd1);#"
 mutant mix "a play's handle not written"                 "s#if (vh_we) begin vh_s\[vh_wa\] <= vh_wd; vh_e\[vh_wa\] <= vh_wd; end#if (vh_we) vh_s[vh_wa] <= vh_wd;#"
 mutant mix "a play takes a voice another play reserved"  "s#wire \[15:0\] t_busy = active | pend_on | resv;#wire [15:0] t_busy = active | pend_on;#"
 amutant "stop by handle stops at voice 15's neighbour"   "s#subi r10, r7, 16#subi r10, r7, 15#"
@@ -375,7 +401,7 @@ amutant "a stage step past 32 bits not clamped"          "s#bnz  ei_cl #nop #"
 mutant mctl "the carry inverted"                         "s#if (sets_c) cf <= sum\[32\];#if (sets_c) cf <= ~sum[32];#"
 mutant mctl "a right shift one short"                    "s#wire \[4:0\]  sx   = sright ? (5'd0 - sn) : sn;#wire [4:0]  sx   = sright ? (5'd31 - sn) : sn;#"
 mutant mctl "the divide step ignores its compare"        "s#O_DSTEP: x_res = d_ge ? d_dif\[31:0\] : d_t\[31:0\];#O_DSTEP: x_res = d_dif[31:0];#"
-mutant mctl "a record read a clock early"                "s#O_LDH:   begin x_done = (xc == 2'd1); x_res = h_rd; end#O_LDH:   begin x_done = 1'b1; x_res = h_rd; end#"
+mutant mctl "an LDH doesn't wait for its word"          "s#O_LDH:   begin x_done = h_ok;#O_LDH:   begin x_done = 1'b1;#"
 mutant mctl "MFHI reads the low word"                    "s#wire \[31:0\] hi = mp\[63:32\];#wire [31:0] hi = mp[31:0];#"
 mutant mctl "a result not forwarded to the next one"     "s#wire \[31:0\] ra_now = (x_we \& (rd == r_ra)) ? x_res : #wire [31:0] ra_now = #"
 mutant mctl "a result not forwarded two behind"          "s#: (w_we \& (w_a == r_rb)) ? w_v : qb_raw;#: qb_raw;#"

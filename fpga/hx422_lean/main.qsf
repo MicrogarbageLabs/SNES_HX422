@@ -498,6 +498,12 @@ set_global_assignment -name MUX_RESTRUCTURE AUTO
 set_global_assignment -name SAFE_STATE_MACHINE ON
 set_global_assignment -name PRE_MAPPING_RESYNTHESIS ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION ON
+# rev 0.58: fitter seed 2. Seed 1 missed by 0.127 ns on the control engine's ALU
+# into its register file; seed 2 closed at +0.134 ns (docs/bringup.md MC58)
+set_global_assignment -name SEED 2
+# rev 0.60: a delay chain stays in registers, not a block RAM of its own (the DAC's MCLK
+# delay took 1 M9K for 48 bits)
+set_global_assignment -name AUTO_SHIFT_REGISTER_RECOGNITION OFF
 set_global_assignment -name VERILOG_SHOW_LMF_MAPPING_MESSAGES OFF
 set_location_assignment PIN_T5 -to PT5_in
 set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to PT5_in

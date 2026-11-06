@@ -130,7 +130,7 @@ module hx_mix #(
   output     [18:0] mx_addr,
   output            mx_we,         // rev 0.49: the effects write their delay lines
   output      [7:0] mx_wdata,
-  input             mx_ack,
+  input             mx_ack_in,     // rev 0.59: the records share the port (mx_ack below)
   input       [7:0] mx_rdata,
 
   // ---- stream lanes: the ARM's side (SPI) ----
@@ -156,9 +156,21 @@ module hx_mix #(
   reg [18:0] mr_addr = 19'd0;
   wire       fx_req, fx_we;
   wire [18:0] fx_addr;
-  assign mx_req   = mr_req | fx_req;
-  assign mx_addr  = fx_req ? fx_addr : mr_addr;
-  assign mx_we    = fx_req & fx_we;
+  wire  [7:0] fx_wdata;
+  wire       mf_req = mr_req | fx_req;
+  // rev 0.59: the sound records' accesses (below) take the port between
+  // them: ho, for one byte. The mixer and the effects see only their acks.
+  reg        ho = 1'b0, ho_we = 1'b0;
+  reg [31:0] hb = 32'd0;                 // the word to write, its next byte low
+  reg [10:0] hb_a = 11'd0;               //   at {handle, word},
+  reg  [1:0] hb_k = 2'd0;                //   that byte
+  reg [10:0] hr_a = 11'd0;               // the word being read, and its byte
+  reg  [1:0] hr_k = 2'd0;
+  wire       mx_ack  = mx_ack_in & ~ho;
+  assign mx_req   = mf_req | ho;
+  assign mx_addr  = ho ? {6'b111111, ho_we ? {hb_a, hb_k} : {hr_a, hr_k}} : fx_req ? fx_addr : mr_addr;
+  assign mx_we    = ho ? ho_we : (fx_req & fx_we);
+  assign mx_wdata = ho ? hb[7:0] : fx_wdata;
 
   // ---- voice RAM: port A the 65816, port B the sequencer -------------------
   reg [31:0] vram [0:511];                // 32 words a voice (rev 0.46); the 65816 sees 0-15
@@ -279,11 +291,13 @@ module hx_mix #(
   reg [18:0] base, len, lstart, rbase, rsize, rp;
   reg        w16, st2, loop, stream, lane, ph, is_head, adpcm;
   // IMA ADPCM: the decoder (W13 {index, predictor}, W14 {position in the
-  // block, block address}) and its copy at the loop start (W12, W15)
-  reg signed [15:0] pred, spred;
-  reg  [6:0] aidx, sidx;
-  reg [12:0] apos, spos;
-  reg [18:0] ablk, sblk;
+  // block, block address}). Its copy at the loop start lives only in the
+  // voice RAM (W12, W15, rev 0.58): written there when the loop start is
+  // reached, read back at the jump.
+  reg signed [15:0] pred;
+  reg  [6:0] aidx;
+  reg [12:0] apos;
+  reg [18:0] ablk;
   reg  [3:0] nib;
   reg        und = 1'b0;                 // set only by a refused fetch; X here skips an advance
   reg  [7:0] rrep, rcnt;                 // a loop's repeats (W6), and those left (W8)
@@ -367,6 +381,9 @@ module hx_mix #(
   wire        a_hdr    = adpcm & (apos == 13'd0);
   wire        two_b    = w16 | a_hdr;                 // two bytes: 16-bit, or a header's predictor
   wire        starve = (gdist == 20'd0) | (gdist > {1'b0, rsize});
+  // a fetch at the loop start of an ADPCM loop: the decoder state is copied
+  // to W12 (in S_FB) and W15 (in S_FLO); nothing it reads changes between
+  wire        snap = ~(stream & ~is_head) & ~(~stream & past_end) & adpcm & loop & (nf == {1'b0, lstart});
 
   localparam S_IDLE = 5'd0,  S_VCHK = 5'd1,  S_LD = 5'd2,   S_PH = 5'd3,
              S_FA = 5'd4,    S_FB = 5'd5,    S_FLO = 5'd6,  S_FHI = 5'd7,
@@ -375,7 +392,7 @@ module hx_mix #(
              S_W2 = 5'd16,   S_GL = 5'd17,   S_GR = 5'd18,  S_ST = 5'd19,
              S_NEXT = 5'd20, S_M0 = 5'd21,   S_M1 = 5'd22,  S_M2 = 5'd23,
              S_M3 = 5'd24,   S_M4 = 5'd25,   S_M5 = 5'd26,  S_FIX = 5'd27,
-             S_AD = 5'd28,   S_AD2 = 5'd29;
+             S_AD = 5'd28,   S_AD2 = 5'd29, S_RS1 = 5'd30, S_RS2 = 5'd31;
   localparam S_FX0 = 7'd64, S_FX1 = 7'd65;          // the effects (rev 0.49)
   reg  [6:0] st = S_IDLE;
   reg  [8:0] master = 9'd0;
@@ -417,8 +434,12 @@ module hx_mix #(
     tag_i = T_NONE;
     case (st)
       S_LD:  ab = {v, (envv[v] & (k == 4'd3)) ? 5'd21 : (envv[v] & (k == 4'd4)) ? 5'd22 : {1'b0, ld_word(k)}};
+      S_FA:  ab = {v, 5'd12};               // a jump's copy, for S_RS1
+      S_RS1: ab = {v, 5'd15};
+      S_FB:  if (snap) begin ab = {v, 5'd12}; we_b = 1'b1; wd_b = {9'd0, aidx, pred}; end
+      S_FLO: if (snap) begin ab = {v, 5'd15}; we_b = 1'b1; wd_b = {apos, ablk}; end
       S_ST: begin
-        we_b = 1'b1;
+        we_b = (k[2:0] != 3'd7) & ((k[2:0] != 3'd4) | stream);   // W12 a stream's, W15 never
         case (k[2:0])                       // the sends' products, under the stores
           3'd2: begin opa = cl_q; opb = {10'd0, snd[3:0], snd[3:0]}; tag_i = T_EL; end
           3'd3: begin opa = cr_q; opb = {10'd0, snd[3:0], snd[3:0]}; tag_i = T_ER; end
@@ -431,10 +452,10 @@ module hx_mix #(
           3'd1: begin ab = {v, 5'd9};  wd_b = {12'd0, nf}; end
           3'd2: begin ab = {v, 5'd10}; wd_b = {p1, p0}; end
           3'd3: begin ab = {v, 5'd11}; wd_b = {p3, p2}; end
-          3'd4: begin ab = {v, 5'd12}; wd_b = stream ? {13'd0, rp} : {9'd0, sidx, spred}; end
+          3'd4: begin ab = {v, 5'd12}; wd_b = {13'd0, rp}; end
           3'd5: begin ab = {v, 5'd13}; wd_b = {9'd0, aidx, pred}; end
           3'd6: begin ab = {v, 5'd14}; wd_b = {apos, ablk}; end
-          default: begin ab = {v, 5'd15}; wd_b = {spos, sblk}; end
+          default: ab = {v, 5'd15};
         endcase
       end
       S_IP0: ab = {v, 5'd7};                // the sends, for the store steps
@@ -486,7 +507,7 @@ module hx_mix #(
     .start(st == S_FX0), .done(fx_done),
     .e_l(s_el), .e_r(s_er), .e_rv(s_rv),
     .add_v(fx_add), .add_side(fx_side), .add_d(fx_d),
-    .m_req(fx_req), .m_addr(fx_addr), .m_we(fx_we), .m_wdata(mx_wdata),
+    .m_req(fx_req), .m_addr(fx_addr), .m_we(fx_we), .m_wdata(fx_wdata),
     .m_ack(mx_ack), .m_rdata(mx_rdata));
 
   // ---- the sequencer ------------------------------------------------------
@@ -557,10 +578,9 @@ module hx_mix #(
           4'd9: nf     <= qb[19:0];
           4'd10: begin p0 <= qb[15:0]; p1 <= qb[31:16]; end
           4'd11: begin p2 <= qb[15:0]; p3 <= qb[31:16]; end
-          4'd12: begin rp <= qb[18:0]; spred <= qb[15:0]; sidx <= qb[22:16]; end
+          4'd12: rp <= qb[18:0];
           4'd13: begin pred <= qb[15:0]; aidx <= qb[22:16]; end
-          4'd14: begin ablk <= qb[18:0]; apos <= qb[31:19]; end
-          4'd15: begin sblk <= qb[18:0]; spos <= qb[31:19]; st <= S_PH; end
+          4'd14: begin ablk <= qb[18:0]; apos <= qb[31:19]; st <= S_PH; end   // W15 isn't loaded
           default: ;
         endcase
       end
@@ -587,12 +607,12 @@ module hx_mix #(
         end else if (loop & (nf >= {1'b0, lend}) & rep_ok) begin
           nf <= {1'b0, lstart};
           if (rrep != 8'd0) rcnt <= rcnt - 8'd1;
-          if (adpcm) begin                  // back to the loop start's decoder state
-            pred <= spred; aidx <= sidx; apos <= spos; ablk <= sblk;
-          end
         end
-        st <= S_FB;
+        // ADPCM: back to the loop start's decoder state, from W12 and W15
+        st <= (~stream & adpcm & loop & (nf >= {1'b0, lend}) & rep_ok) ? S_RS1 : S_FB;
       end
+      S_RS1: begin pred <= qb[15:0]; aidx <= qb[22:16]; st <= S_RS2; end
+      S_RS2: begin ablk <= qb[18:0]; apos <= qb[31:19]; st <= S_FB; end
 
       S_FB: begin
         if (stream & ~is_head) begin
@@ -611,9 +631,6 @@ module hx_mix #(
           p0 <= p1; p1 <= p2; p2 <= p3; p3 <= 16'sd0;
           st <= S_FSH;
         end else begin
-          if (adpcm & loop & (nf == {1'b0, lstart})) begin   // remember the loop start
-            spred <= pred; sidx <= aidx; spos <= apos; sblk <= ablk;
-          end
           mr_addr <= ~adpcm ? fetch_addr
                    : a_hdr  ? ablk
                    : ablk + 19'd4 + {7'd0, a_j[12:1]};
@@ -743,15 +760,45 @@ module hx_mix #(
   // (hx_mctl.v, mctl.asm) takes in order; what the 65816 must see at once is
   // done here: a play's voice is picked and reserved, and tg_last answers, in
   // the write's clock; a steer's match is decided, and s_last answers.
-  reg [31:0] htab [0:2047];                // {handle, word}: 8 words a handle
+  // The records (rev 0.59): 8 KB of the second bus, $7E000-$7FFFF, at
+  // {handle, word, byte}, not 8 M9K. Above the FMV rings (they end by
+  // $7C600) and the data region (it ends at $7E000), so nothing else
+  // writes there. The 65816 stages a word's bytes 0-2 ($3C6A-$3C6C) and its
+  // byte 3 ($3C6D) moves the word to hb, whose four bytes go out ahead of
+  // the mixer's next accesses: the next word's byte 3 is four writes, over
+  // 100 clocks, later, and the mixer gives up a byte's access each. The
+  // engine's LDH reads its word's four bytes only while the mixer leaves the
+  // port idle, so a play never lengthens a pass; a pending write goes first,
+  // so a record written and then played is read as written.
   reg  [7:0] th = 8'd0;                    // the write pointer: handle, word
   reg  [2:0] tw = 3'd0;
-  reg  [7:0] td0 = 8'd0, td1 = 8'd0, td2 = 8'd0;
   wire [10:0] h_ra;                        // the engine reads them
-  reg [31:0] hq;
+  wire       h_rq;                         // an LDH in the engine's X
+  reg [31:0] hq = 32'd0;
+  reg        h_ok = 1'b0;                  // hq holds the word: the LDH finishes
+  reg        hr_on = 1'b0, hw_p = 1'b0;    // a word to read, a word to write
+  reg  [7:0] td0 = 8'd0, td1 = 8'd0, td2 = 8'd0;
+  wire       hw_cap = tg_wr & (addr_q[3:0] == 4'hD);
   always @(posedge clk) begin
-    if (tg_wr && addr_q[3:0] == 4'hD) htab[{th, tw}] <= {din, td2, td1, td0};
-    hq <= htab[h_ra];
+    h_ok <= 1'b0;
+    if (h_rq & ~hr_on & ~h_ok) begin hr_on <= 1'b1; hr_k <= 2'd0; hr_a <= h_ra; end
+    if (~ho) begin
+      if (hw_p & (~mf_req | mx_ack_in)) begin ho <= 1'b1; ho_we <= 1'b1; end
+      else if (hr_on & ~hw_p & ~mf_req) begin ho <= 1'b1; ho_we <= 1'b0; end
+    end else if (mx_ack_in) begin
+      ho <= 1'b0;
+      if (ho_we) begin
+        hb   <= {8'd0, hb[31:8]};
+        hb_k <= hb_k + 2'd1;
+        if (hb_k == 2'd3) hw_p <= 1'b0;
+      end
+      else begin
+        hq   <= {mx_rdata, hq[31:8]};
+        hr_k <= hr_k + 2'd1;
+        if (hr_k == 2'd3) begin hr_on <= 1'b0; h_ok <= 1'b1; end
+      end
+    end
+    if (hw_cap) begin hw_p <= 1'b1; hb <= {din, td2, td1, td0}; hb_a <= {th, tw}; hb_k <= 2'd0; end
   end
 
   reg  [8:0] volo = 9'd0;
@@ -861,7 +908,7 @@ module hx_mix #(
   hx_mctl #(.UC_FILE(CTL_FILE)) ctl (
     .clk(clk),
     .va_req(c_req), .va_we(c_we), .va_addr(c_addr), .va_wd(c_wd), .va_gnt(c_gnt), .va_rd(qa_raw),
-    .h_addr(h_ra), .h_rd(hq),
+    .h_addr(h_ra), .h_rd(hq), .h_rq(h_rq), .h_ok(h_ok),
     .x_addr(cx_addr), .x_rd(cx_rd),
     .s_addr(c_sa), .s_voice(c_sv), .s_wd(c_swd), .s_we(c_swe), .s_rd(c_srd),
     .jobs(env_req | (rq_n != 5'd0)), .idle(c_idle));

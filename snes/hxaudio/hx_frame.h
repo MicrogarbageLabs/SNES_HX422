@@ -14,7 +14,8 @@
  *    hx_frame_end();            GO: the engine sorts and draws OAM, then
  *                               collides (if on), alongside the vblank wait
  *
- *  The data region ($2D000-$7FFFF of the cart SRAM) is the game's: every
+ *  The data region ($2D000-$7DFFF of the cart SRAM; core rev 0.59 keeps the
+ *  sound records in $7E000-$7FFFF) is the game's: every
  *  load says where it goes, and nothing here allocates on its own. The
  *  stack (hx_data_alloc / mark / release) is an optional helper, the same
  *  one the SFX bank uses.

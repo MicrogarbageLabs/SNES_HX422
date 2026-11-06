@@ -53,7 +53,7 @@ module hx_mix_tb;
     .reg_hit(m_hit), .dout(m_dout), .tick(tick), .mix_en(mix_en),
     .out_l(out_l), .out_r(out_r),
     .mx_req(mx_req), .mx_addr(mx_addr), .mx_we(mx_we), .mx_wdata(mx_wdata),
-    .mx_ack(mx_ack), .mx_rdata(mx_rdata),
+    .mx_ack_in(mx_ack), .mx_rdata(mx_rdata),
     .mcu_wr_we(mcu_we), .mcu_wr_lane(mcu_lane), .mcu_wr_val(mcu_val),
     .rd0(rd0), .rd1(rd1));
 
@@ -81,6 +81,18 @@ module hx_mix_tb;
       @(negedge clk);
     end
   endtask
+  // the handle page at the 65816's fastest: a bus cycle, 279 ns, a write
+  // (rev 0.59: a record word drains to the second bus in the four writes
+  // before the next word's byte 3)
+  task wr_snes(input [23:0] a, input [7:0] d);
+    begin
+      wr(a, d);
+      repeat (23) @(negedge clk);
+    end
+  endtask
+  integer hs_h, hs_w, hs_n = 0;             // +hstress
+  integer h_over = 0;                      // a word's byte 3 while the last still drains
+  always @(posedge clk) if (dut.hw_cap & dut.hw_p) h_over = h_over + 1;
 
   reg [1023:0] dir;
   integer frames, f, fails, cf, ef, cfr, cra, cdat, efr, el, er, rc, maxlen;
@@ -139,11 +151,11 @@ module hx_mix_tb;
           wr(24'h003C90 + cra, cdat[7:0]);
         end else if (ctype == "A") begin       // any address: the handle page (rev 0.41)
           rc = $fscanf(cf, " %h %h\n", cra, cdat);
-          wr(cra[23:0], cdat[7:0]);
+          wr_snes(cra[23:0], cdat[7:0]);
           wait_ctl;                              // the 65816 waits for the play machine
         end else if (ctype == "B") begin       // the same, without the wait (rev 0.50)
           rc = $fscanf(cf, " %h %h\n", cra, cdat);
-          wr(cra[23:0], cdat[7:0]);
+          wr_snes(cra[23:0], cdat[7:0]);
         end else if (ctype == "C") begin       // the SD DMA refilling a ring
           rc = $fscanf(cf, " %h %h %h\n", csrc, cdst, clen);
           for (k = 0; k < clen; k = k + 1) mem.mem[cdst + k] = mem.mem[csrc + k];
@@ -158,6 +170,20 @@ module hx_mix_tb;
       wait_ctl;
       @(negedge clk); tick = 1;
       @(negedge clk); tick = 0;
+      // +hstress (rev 0.59): record words for handle 255 at the 65816's
+      // fastest all through the pass, so the records' writes contend with the
+      // mixer's and the effects' accesses; the output must not change
+      if ($test$plusargs("hstress")) begin
+        hs_h = dut.th; hs_w = dut.tw; wn = 0;
+        wr_snes(24'h003C68, 8'hFF);
+        while (dut.st != 0) begin
+          wr_snes(24'h003C69, 8'd0);
+          for (k = 0; k < 4; k = k + 1) wr_snes(24'h003C6A + k, hs_n + k);
+          hs_n = hs_n + 4; wn = wn + 1;
+          if (wn > 2000) begin $display("FAIL a pass never ended (frame %0d)", f); $finish; end
+        end
+        wr(24'h003C68, hs_h[7:0]); wr(24'h003C69, hs_w[7:0]);
+      end
       wait_pass;
       rc = $fscanf(ef, "%d %h %h\n", efr, el, er);
       if (out_l !== el[15:0] || out_r !== er[15:0]) begin
@@ -195,6 +221,7 @@ module hx_mix_tb;
     end
     if (mem.violations != 0) begin $display("FAIL %0d SRAM timing violations", mem.violations); fails = fails + 1; end
     if (dut.overruns != 0)   begin $display("FAIL %0d overruns", dut.overruns); fails = fails + 1; end
+    if (h_over != 0) begin $display("FAIL %0d record words overran the write buffer", h_over); fails = fails + 1; end
     if (fails == 0) $display("PASS hx_mix: %0d frames bit-exact to mix_ref.c, longest pass %0d of 2048 clocks (effects %0d)", frames, maxlen, fxmax);
     else            $display("FAIL hx_mix: %0d", fails);
     $finish;

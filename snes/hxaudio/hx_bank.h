@@ -41,7 +41,9 @@
 #define HX_VRING_BASE   0x28000UL
 #define HX_VRING_BYTES  20480UL
 #define HX_BANK_BASE    0x2D000UL
-#define HX_BANK_END     0x80000UL
+#define HX_BANK_END     0x7E000UL       /* core rev 0.59: the sound records are above */
+#define HX_RECS_BASE    0x7E000UL       /* 256 handles x 32 bytes, the mixer's; the 65816
+                                          writes them through $3C68-$3C6D, never here */
 
 void hx_bank_reset(void);                   /* empty: everything goes */
 u32  hx_bank_mark(void);                    /* the top, to release back to */

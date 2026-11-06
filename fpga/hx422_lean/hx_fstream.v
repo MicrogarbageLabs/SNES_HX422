@@ -51,7 +51,9 @@
 //
 //  BRINGUP = 0 (rev 0.54, the default; build-fpga -BringUp sets 1) leaves
 //  out the low-water mark and the pop count, bring-up instruments: they
-//  read 0. The underrun flag and count, and the level, stay.
+//  read 0. Rev 0.58 also leaves out the read-back of $3C40-$3C4D and the
+//  level ($3C4F-$3C51), which only fs1_stream reads: they read 0. The
+//  status ($3C4E) and the underrun count stay.
 //
 //  Public domain (CC0). No warranty.
 // ============================================================
@@ -215,7 +217,8 @@ module hx_fstream #(
   always @* begin
     dout = 8'h00;
     if (data_hit) dout = head_v ? head : 8'h00;
-    else if (pg4) begin
+    else if (pg4 & (addr_q[3:0] == 4'hE)) dout = {5'd0, left != 16'd0, seek_pend, und_f};
+    else if ((BRINGUP != 0) & pg4) begin
       case (addr_q[3:0])
         4'h0: dout = r_base[7:0];
         4'h1: dout = r_base[15:8];
@@ -231,14 +234,13 @@ module hx_fstream #(
         4'hB: dout = r_seek[15:8];
         4'hC: dout = {5'd0, r_seek[18:16]};
         4'hD: dout = started;
-        4'hE: dout = {5'd0, left != 16'd0, seek_pend, und_f};
         4'hF: dout = level[AW:3];
         default: ;
       endcase
     end else if (pg5) begin
       case (addr_q[3:0])
-        4'h0: dout = level[7:0];
-        4'h1: dout = {{(15-AW){1'b0}}, level[AW:8]};
+        4'h0: dout = (BRINGUP != 0) ? level[7:0] : 8'h00;
+        4'h1: dout = (BRINGUP != 0) ? {{(15-AW){1'b0}}, level[AW:8]} : 8'h00;
         4'h2: dout = (BRINGUP != 0) ? low[7:0] : 8'h00;
         4'h3: dout = (BRINGUP != 0) ? {{(15-AW){1'b0}}, low[AW:8]} : 8'h00;
         4'h4: dout = und_n[7:0];

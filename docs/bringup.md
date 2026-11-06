@@ -1723,3 +1723,103 @@ with new ones for the rotation, the shared saturator, the handle RAMs and the th
 `build\sd\sd2snes\fpga_hx422.bi3` from this build and `hx422_mv1.sfc`: sound effects (loading them
 uses the mover; plays, stop by handle, steering), music, voice lines, FMV with sound, the stopwatch
 (`hx_ticks`), and `mv1_mover`'s message. The mixer's negative controls: 223 of 223 caught.
+
+## Running MC58, ADPCM loop state in RAM, the MCU's and stream port's read-backs (lean core rev 0.58)
+
+- **An ADPCM voice's loop start in its voice RAM.** When a looping ADPCM voice passes its loop
+  start, its decoder state (predictor and step index into word 12, position and block into word 15)
+  is written into its own voice RAM words, not four registers per voice. The loop jump reads them
+  back in two extra clocks (`S_RS1`, `S_RS2`), only on the pass that jumps; word 15 is no longer
+  loaded on every pass, so the others save a clock. The worst pass fell from 1,531 clocks to 1,515.
+- **The control engine's product in one register.** The multiplier's result is registered once,
+  not twice: a multiply or shift finishes a clock sooner.
+- **The MCU's unused read-backs.** `$F2-$F4` (MSU address, track, volume), `$F9` (config) and
+  `$FF` (echo) are gone, with a second, unreachable `$F0`. The firmware sends them only in its MSU
+  loop or from USB tools, never to this core; they now return the last byte. `mcu_cmd` went from
+  404 LE to 341.
+- **The stream port's read-backs.** With `-BringUp` off, `$3C40-$3C4D` (the ring's settings, the
+  seek, the started count) and the level (`$3C4F-$3C51`) read 0. Only `fs1_stream` reads them, and it
+  already needed a `-BringUp` core. The status (`$3C4E`, read by `hx_fmv2.c` while a seek lands) and
+  the underrun count (`$3C54-$3C55`, `ex_fmv`) stay. The port went from 369 LE to 295.
+- **The dead-SNES timer** counts the DAC's free-running frame tick (46.875 kHz), 47 of them for
+  1.0 ms give or take a tick, in a 6-bit counter, not 96,000 clocks in 18 bits.
+- **Fitter seed 2** (`main.qsf`). With seed 1 this build missed by 0.127 ns, on the control
+  engine's ALU into its register file, the path that has set the slack since 0.53 and that none of
+  these changes touch. Seeds 2 and 3 closed at +0.134 and +0.110 ns, and the cart build (seed 2,
+  with the revision byte changed) at +0.097 ns: any change moves the placement. If a later change
+  pushes this path negative on every seed, register the ALU's write.
+
+The benches: all 10 mixer scenes bit-exact (worst pass 1,515 of 2,048 clocks, scene 10's effects
+541), `hx_mcu` and `hx_fstream` (its bench reads the port's instruments, so it runs with BRINGUP
+on, as `run-tb.sh` has it). New negative controls: the loop start's position not remembered, and a
+product taken a clock early; the two loop-snapshot controls were retargeted. All caught.
+
+| Core | LE | Setup slack |
+|---|---|---|
+| 0.57 | 8,848 | +0.108 |
+| 0.58, the loop state, the product, the MCU (seed 1) | 8,708 | +0.114 |
+| 0.58, + the stream port and the timer (seed 2, a trial fit) | 8,487 | +0.134 |
+| 0.58, the cart build (`build-fpga`, seed 2) | 8,591 (56%) | +0.097 |
+
+**Passed on the cart 2026-11-06** (John: "it works"), with `build\sd\sd2snes\fpga_hx422.bi3`
+from this build.
+
+## Running MC59, the sound records on the second bus (lean core rev 0.59)
+
+The first block-RAM cut. The sound records, 256 handles of 8 words, were 8 M9K in the mixer; they
+are now 8 KB of the second bus at `$7E000-$7FFFF`, `{handle, word, byte}`, and the core uses 38 of
+56 M9K (46 before).
+
+- **Where.** Above the FMV rings (they end by `$7C600`) and the data region, which now ends at
+  `$7E000` (`HX_BANK_END`, `HX_DATA_END`): the bank is 324 KB, not 332. Nothing else writes there
+  except a test that loads the whole bus (`g1_sdload`). The records aren't cleared at power-up: an
+  unset handle holds whatever the SRAM held (it was a zero record in block RAM). The runtime only
+  plays handles it set.
+- **Writes.** The 65816 still writes `$3C68-$3C6D`. Bytes 0-2 are staged; byte 3 moves the word
+  into a 4-byte buffer, which drains ahead of the mixer's next accesses (it takes the port at the
+  mixer's next ack). The 65816's next word's byte 3 is four writes later, at least 108 clocks; the
+  bench fails if a word ever arrives while the last still drains.
+- **Reads.** The control engine's LDH waits for its word's four bytes, fetched only while the mixer
+  leaves the port idle, so a play never lengthens a pass. A play's 8 words are about 160 clocks of
+  bus; 16 plays at once, about 27 us, up to ~0.1 ms with SD DMA running. A write waiting goes first,
+  so a record written and then played is read as written.
+- **The port.** The records share the mixer's second-bus port (`ho` owns it for one byte); the
+  arbiter (`hx_sram2`) is unchanged.
+
+The benches: all 10 mixer scenes bit-exact (the reference now mirrors each record byte into its
+SRAM at `$7E000`); the bench writes the handle page at the 65816's fastest, a write per 279 ns. New:
+`+hstress` writes record words all through every pass. Scenes 12 and 8 stay bit-exact under it, with
+the worst pass 1,710 of 2,048 clocks (1,515 without). New negative controls: the bytes' order, the
+word address, byte 3 not written, a read from byte 1, the mixer seeing the records' acks, the
+effects' write data replaced, an LDH that doesn't wait: all caught. The write's priority over the
+mixer can't be reached by the bench (noted in `run-tb.sh`).
+
+| Core | LE | M9K | Setup slack |
+|---|---|---|---|
+| 0.58 | 8,591 | 46 | +0.097 |
+| 0.59, trial fit (seed 2) | 8,699 | 38 | +0.131 |
+| 0.59, the cart build (`build-fpga`, seed 2) | 8,776 (57%) | 38 | +0.109 |
+
+**Passed on the cart 2026-11-06** (John: "things seem to work"), with `build\sd\sd2snespga_hx422.bi3`
+from this build and every menu ROM rebuilt with the bank ending at `$7E000`.
+
+## Running MC60, no shift registers in block RAM (lean core rev 0.60)
+
+Quartus had put the DAC's MCLK delay, 48 bits, into an M9K of its own (`altshift_taps`).
+`AUTO_SHIFT_REGISTER_RECOGNITION` is now off for the whole design (`main.qsf`), so delay chains
+stay in registers: 37 of 56 M9K. No RTL changed.
+
+Tried and dropped: the mixer's state decoding, which Quartus makes a 128 x 15 ROM (`WideOr14`,
+1 M9K), can't be kept in logic. `AUTO_ROM_RECOGNITION` off for the mixer also turned the weights,
+`2^(i/256)` and both microcode ROMs into logic (+2,566 LE, timing failed), `romstyle = "M9K"` on
+those tables didn't override it, and `romstyle = "logic"` on the state register crashed Quartus
+25.1 (internal error, VRFX).
+
+| Core | LE | M9K | Setup slack |
+|---|---|---|---|
+| 0.59, the cart build | 8,776 | 38 | +0.109 |
+| 0.60, trial fit (seed 2) | 8,615 | 37 | +0.119 |
+| 0.60, the cart build (`build-fpga`, seed 2) | 8,773 (57%) | 37 | +0.034 |
+
+Committed before its cart test (John, 2026-11-06: "build 0.60 and commit"). The slack is the
+smallest yet; the control engine's ALU into its register file is still the path.
