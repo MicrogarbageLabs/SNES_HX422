@@ -140,15 +140,55 @@ SNES: the 65816 sets up DMAs, flips, and runs the game; most of its time is the 
 | Terrain window and LOD copies, the airship mesh | ~170 KB |
 | Free | ~80 KB |
 
-## VRAM (64 KB)
+## VRAM (64 KB): one tilemap, the flip moves the char bases
 
-| | Bytes |
-|---|---|
-| CHR, 1 2/3 buffers: five slots of a third (240 tiles), one shared and written in the flip vblank, as FMV 200 mode does | 57,600 |
-| The tilemaps, one a parity (BG3 reads BG1's) | 4,096 |
-| Free | ~3,800 |
+While frame N is shown, every one of its slots is in use; the only time any of them can be
+written is the flip window, when nothing is shown. So the slots the two frames share don't have
+to be the old frame's bottom and the new frame's top: any of the old frame's slots can take any
+of the new frame's tiles, as long as all of them fit in that one window. That freedom lets both
+parities number the screen the same way:
 
-While the menu is up the renderer is paused and the menu has VRAM to itself.
+| | Slots | Tile number | BG1 base (BG12NBA) | BG3 base (BG34NBA) |
+|---|---|---|---|---|
+| Even frames | 0-719 | the slot | `$0000` (nibble 0) | `$A000` (nibble 5) |
+| Odd frames | 512-1231 | the slot - 512 | `$4000` (nibble 2) | `$C000` (nibble 6) |
+
+The 512-tile offset moves BG1's base by 16 KB (512 x 32 B) and BG3's by 8 KB (512 x 16 B), both
+legal 8 KB steps; that's why it is 512 and not the 256 a BG1-only layout could use. In both
+parities, screen tile p is tile number p, so **one static tilemap serves both layers and both
+parities**: entry p = p, written once. The flip is two register writes, `$210B` and `$210C`, in
+the flip window.
+
+| VRAM | Bytes | Holds |
+|---|---|---|
+| `$0000-$99FF` | 39,424 | BG1 CHR, 1,232 slots |
+| `$9A00-$9FFF` | 1,536 | free |
+| `$A000-$ECFF` | 19,712 | BG3 CHR, 1,232 slots |
+| `$ED00-$EFFF` | 768 | free |
+| `$F000-$F7FF` | 2,048 | the tilemap (BG1SC = BG3SC = `$78`); rows 24-31 never shown (512 B free) |
+| `$F800-$FFFF` | 2,048 | free |
+
+61,184 B used, 4,352 free (and the tilemap's last eight rows).
+
+**A frame's delivery** (frame N even, N+1 odd; the other way round is the mirror image):
+
+| Part of N+1 | Tiles | Bytes | When |
+|---|---|---|---|
+| Slots 720-1231 (not N's) | 512 | 24,576 | TV frames 1 and 2's windows, and the siphon in all three |
+| Slots 512-719 (N's too) | 208 | 9,984 | TV frame 3's window: after N's last line, before N+1's first; then the two base writes |
+
+The shared part fits the window with ~1.5 KB to spare, the rest fits two windows and three
+siphons (36.7 KB) with ~12 KB to spare. Without the siphon the rest gets 24.4 KB: 210 B short.
+The frame record is laid out in this order for its parity (the shared slots last), as BG1 runs
+and BG3 runs, so each burst is one or two contiguous VRAM runs; the siphon carries on the current
+run. Checked by `tools/vram3d.py`.
+
+**The rest of the PPU setup:** both layers take the tilemap entry's palette bits, so the whole
+picture uses one: palette 2 puts BG1 at colours 32-47 and BG3 at 8-11, clear of each other. The
+picture is 240 of the 256 pixels wide: the PPU's window hides BG1 and BG3 outside x = 8-247 (no
+blank tile needed). Vertically the map's row 0 is the first line under the top letterbox (with
+the usual BGnVOFS -1). While the menu is up the renderer is paused and the menu has VRAM to
+itself.
 
 ## The menu
 
@@ -167,10 +207,6 @@ same way with the 2D core.
 
 ## Open items
 
-- **BG1 and BG3 tile numbers across the flip.** One tilemap feeds both layers, so a slot's tile
-  number must address its BG1 and BG3 halves in both parities, but the char bases move in 8 KB
-  steps: 256 BG1 tiles, 512 BG3 tiles. The FMV 200 mode and the earlier dogcat layout solved
-  neighbours of this; it needs its own layout pass before anything is built.
 - **The colour-math palette:** 16 materials x 4 light levels that read well added together, and
   how dithering looks on it (the reference model's viewer can show both).
 - LOD seams between rings (skirts), and how fast the window can be refilled at the airship's top
