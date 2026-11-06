@@ -1000,7 +1000,11 @@ static void scene_writes(int scene, int f) {
         /* a play and a steer right behind it: the values first, then the
          * play and the voice back to back, so the steer arrives while the
          * play machine is still busy and must wait for it */
-        if (f == 500) { steer_vals(4, 90, -60, 0x6000); treg_w(0x0, 4, 1); freg_w(0xF, 7, 1); }    /* h4: voice 7 */
+        /* (rev 0.59: the bench writes this page at the 65816's pace, and the
+         * engine takes a play from the queue before the next write lands, so
+         * a stop of a handle nothing plays goes between: the steer then waits
+         * behind it in the queue, as it would behind a second play) */
+        if (f == 500) { steer_vals(4, 90, -60, 0x6000); treg_w(0x0, 4, 1); treg_w(0x4, 199, 1); freg_w(0xF, 7, 1); }    /* h4: voice 7 */
         if (f == 520) { steer_vals(4, 200, 100, 0x5000); treg_w(0x0, 4, 1); freg_w(0xF, 8, 1); }   /* voice 8 */
         if (f == 600) treg(0x4, 1);                             /* nothing plays h1 now */
         if (f == 610) { steer_vals(1, 150, 50, 0x3000); treg_w(0x0, 1, 1); freg_w(0xF, 9, 1); }    /* h1 again: voice 9 */

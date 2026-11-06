@@ -209,8 +209,7 @@ same way with the 2D core.
 
 - **The colour-math palette:** 16 materials x 4 light levels that read well added together, and
   how dithering looks on it (the reference model's viewer can show both).
-- LOD seams between rings (skirts), and how fast the window can be refilled at the airship's top
-  speed.
+- How fast the terrain window can be refilled at the airship's top speed.
 
 ## Build order
 
@@ -234,10 +233,29 @@ same way with the 2D core.
    through the unclipped triangle, 0.8% of 8.9 M covered pixels differing (edge rounding);
    `-noclip`, the old drop, differs on all of them and fails. At airship heights the near plane
    is never in view (the flight's frames came out byte-identical); it matters for the airship
-   model and for low passes over ground. Still to do: the rings' T-junction cracks (a few sky
-   pixels), the airship model, and a palette pass.
+   model and for low passes over ground.
+   **The rings' cracks** (2026-11-06): a ring's outer band, two quads wide, is built of 2 x 2
+   blocks fanned from their centre vertex; a block side on the ring's outer edge skips its middle
+   vertex, so it is the coarser ring's edge exactly (the same two vertices, the same integers out
+   of the same transform). With the top-left rule that is watertight by construction. Each frame
+   now counts its holes (sky with ground both sides and ground above it in its column; a one-pixel
+   notch in the skyline has only sky above): the 16-frame flight went from 344 crack pixels to 0.
+   Still to do: the airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.
+   **Built 2026-11-06, awaiting the cart.** No new engine: the 192hq player (`hxrt/fmv2.asm`)
+   is driven by its header's run table, so the 3D layout goes in as data. `tools/r3d_hxv.c`
+   packs a `r3d_ref fly` directory into `r3d.hxv`: S0/S1 siphon passes carry BG3's unshared
+   slots (4,096 B each), V1/V2 BG1's (8,192 each), V0 the shared slots and CGRAM (10,240), then
+   the BG12NBA/BG34NBA flip ($00/$05 even, $02/$06 odd). The player writes its static map at
+   word `$7C00` (byte `$F800`), so the one tilemap sits there rather than at `$F000`; both are
+   free. The packer replays the file by its own header through a VRAM model: every flip's picture
+   equals its record and no S0-V2 write touches the frame on screen; three planted faults (an
+   odd VMADD on the shared slots, the odd BG34NBA, CGRAM one colour off) each fail it.
+   ROM `snes/r3d_play` (`hx422_r3d.sfc`) loops the 30 s flight and shows the player's counters.
+   **The sky is colour 15, not the backdrop:** the siphon takes every HDMA channel, so there is
+   none for a backdrop gradient. The model fills uncovered pixels with BG1 colour 15 and a
+   dithered BG3 light rising down the screen; colour 0 stays black for the masked side columns.
 3. **The RTL, stage by stage, bit-exact to the model**: transform, bin, raster and Z, shade and
    dither, encode, output. Each with its bench and negative controls, as the mixer has.
 4. **The 3D core build** and the swap at a zone change.

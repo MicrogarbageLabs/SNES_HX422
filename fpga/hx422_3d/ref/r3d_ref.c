@@ -24,7 +24,8 @@
  *        x, z, alt in cells; yaw, pitch in 1024ths of a turn (pitch down +)
  *    r3d_ref [opts] fly <dir> <frames>
  *        a circling flight: <dir>/fNNN.png and .rec, the even and odd
- *        parities in turn, and a summary
+ *        parities in turn, <dir>/cgram.bin, and a summary
+ *        (tools/r3d_hxv.c packs it into a clip the 192hq player plays)
  *    r3d_ref [opts] test
  *        clipping against a ray-cast ground truth (-noclip must fail it)
  *  opts: -seed N   the terrain        -nodither  rounded light levels
@@ -77,12 +78,12 @@ static const uint8_t BAYER[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11,
 
 /* ---- the palette (5-bit RGB): BG1 materials, BG3 light, by adding ---- */
 static const uint8_t PAL1[16][3] = {
-    { 0, 0, 0 },                                  /* 0: transparent, the sky */
+    { 0, 0, 0 },                                  /* 0: transparent, never drawn (the backdrop) */
     { 2, 5, 14 }, { 3, 10, 18 }, { 22, 20, 12 },   /* deep water, shallow, sand */
     { 12, 19, 6 }, { 8, 15, 5 }, { 5, 11, 4 },     /* light grass, grass, dark grass */
     { 3, 9, 4 }, { 2, 6, 3 }, { 14, 10, 6 },       /* forest, dark forest, dirt */
     { 12, 11, 10 }, { 8, 8, 8 }, { 23, 24, 26 },   /* rock, dark rock, snow */
-    { 16, 14, 10 }, { 18, 9, 7 }, { 31, 0, 31 },   /* road, town, spare */
+    { 16, 14, 10 }, { 18, 9, 7 }, { 8, 14, 26 },   /* road, town, the sky */
 };
 static const uint8_t ADD3[4][3] = { { 0, 0, 0 }, { 2, 2, 3 }, { 5, 5, 6 }, { 9, 9, 10 } };
 
@@ -225,7 +226,7 @@ static vtx cut(const vtx *a, const vtx *b) {
 }
 
 /* ---- stats for one frame ---- */
-typedef struct { long gen, near, clipped, back, off, drawn, bins, tested, inside, written; } stats;
+typedef struct { long gen, near, clipped, back, off, drawn, bins, tested, inside, written, holes; } stats;
 
 #define MAXTRI 65536
 static tri tris[MAXTRI];
@@ -308,8 +309,49 @@ static void triangle(const vtx *a, const vtx *b, const vtx *c, int m, int s, sta
 }
 
 /* the terrain: LOD rings around the camera, all centred on a multiple of
- * the coarsest step so they tile with no gaps or overlaps (the T-junction
- * cracks at the ring edges are open: docs/3d-core.md) */
+ * the coarsest step so they tile with no gaps or overlaps. A ring's outer
+ * band, two quads wide, is built of 2 x 2 blocks fanned from their centre;
+ * a block side on the ring's outer edge skips its middle vertex, so it is
+ * the coarser ring's edge exactly (the same two vertices, the same
+ * integers): no T-junctions, no cracks. */
+
+/* a triangle by grid corners, turned to face up (the xz winding of
+ * (a, c, b) in a quad), its material and light from the s-cell holding
+ * its centroid */
+static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, int qz, int s, stats *st) {
+    int t, mx, mz, x0, z0;
+    i64 cr = (i64)(bx - ax) * (qz - az) - (i64)(bz - az) * (qx - ax);
+    vtx va, vb, vq;
+    if (cr > 0) { t = bx; bx = qx; qx = t; t = bz; bz = qz; qz = t; }
+    mx = ax + bx + qx; mz = az + bz + qz;                 /* 3 x the centroid */
+    x0 = (mx >= 0 ? mx / 3 : -((-mx + 2) / 3)) & ~(s - 1);   /* floor, then to the s grid */
+    z0 = (mz >= 0 ? mz / 3 : -((-mz + 2) / 3)) & ~(s - 1);
+    va = transform(c, ax, az, CELL(hgt, ax, az));
+    vb = transform(c, bx, bz, CELL(hgt, bx, bz));
+    vq = transform(c, qx, qz, CELL(hgt, qx, qz));
+    triangle(&va, &vb, &vq, CELL(mat, x0, z0), CELL(shd, x0, z0), st);
+}
+
+/* a 2s x 2s block at (x0, z0), fanned from its centre; a side whose flag
+ * is set (on the coarser ring's edge) skips its middle vertex */
+static void block(const camera *c, int x0, int z0, int s, int south, int east, int north, int west, stats *st) {
+    int px[8], pz[8], keep[8], i, j, n = 0, cx = x0 + s, cz = z0 + s;
+    int qx[8], qz[8];
+    /* the perimeter, corners and mid-sides, in order */
+    px[0] = x0;         pz[0] = z0;         keep[0] = 1;
+    px[1] = x0 + s;     pz[1] = z0;         keep[1] = !south;
+    px[2] = x0 + 2 * s; pz[2] = z0;         keep[2] = 1;
+    px[3] = x0 + 2 * s; pz[3] = z0 + s;     keep[3] = !east;
+    px[4] = x0 + 2 * s; pz[4] = z0 + 2 * s; keep[4] = 1;
+    px[5] = x0 + s;     pz[5] = z0 + 2 * s; keep[5] = !north;
+    px[6] = x0;         pz[6] = z0 + 2 * s; keep[6] = 1;
+    px[7] = x0;         pz[7] = z0 + s;     keep[7] = !west;
+    for (i = 0; i < 8; i++) if (keep[i]) { qx[n] = px[i]; qz[n] = pz[i]; n++; }
+    for (i = 0; i < n; i++) {
+        j = (i + 1) % n;
+        grid_tri(c, qx[i], qz[i], qx[j], qz[j], cx, cz, s, st);
+    }
+}
 static const int RING_IN[3] = { 0, 20, 56 }, RING_OUT[3] = { 20, 56, 128 };
 
 static void gather(const camera *c, stats *st) {
@@ -317,8 +359,11 @@ static void gather(const camera *c, stats *st) {
     int r, x, z;
     for (r = 0; r < 3; r++) {
         int s = 1 << r, ri = RING_IN[r], ro = RING_OUT[r];
-        for (z = cz - ro; z < cz + ro; z += s)
-            for (x = cx - ro; x < cx + ro; x += s) {
+        int band = r < 2 ? 2 * s : 0;                     /* the outermost ring has no coarser one */
+        int x0 = cx - ro, x1 = cx + ro, z0 = cz - ro, z1 = cz + ro;
+        /* the inside of the ring: plain quads */
+        for (z = z0 + band; z < z1 - band; z += s)
+            for (x = x0 + band; x < x1 - band; x += s) {
                 vtx a, b, cc, d;
                 if (x >= cx - ri && x < cx + ri && z >= cz - ri && z < cz + ri) continue;
                 a  = transform(c, x,     z,     CELL(hgt, x,     z));
@@ -327,6 +372,13 @@ static void gather(const camera *c, stats *st) {
                 d  = transform(c, x + s, z + s, CELL(hgt, x + s, z + s));
                 triangle(&a, &cc, &b, CELL(mat, x, z), CELL(shd, x, z), st);
                 triangle(&b, &cc, &d, CELL(mat, x, z), CELL(shd, x, z), st);
+            }
+        if (!band) continue;
+        /* the outer band: 2s x 2s blocks, their outer sides the coarser ring's */
+        for (z = z0; z < z1; z += 2 * s)
+            for (x = x0; x < x1; x += 2 * s) {
+                int south = z == z0, north = z + 2 * s == z1, west = x == x0, east = x + 2 * s == x1;
+                if (south || north || west || east) block(c, x, z, s, south, east, north, west, st);
             }
     }
 }
@@ -339,6 +391,21 @@ static int level_of(int s, int x, int y) {
     if (!opt_dither) { l = (s + 8) >> 4; return l > 3 ? 3 : l; }
     l = (s >> 4) + ((s & 15) > BAYER[y & 3][x & 3]);
     return l > 3 ? 3 : l;
+}
+
+/* The sky: what no triangle covers, colour 15 with the light rising toward
+ * the bottom of the screen, dithered like the ground. A colour of its own,
+ * not the backdrop: the siphon takes every HDMA channel, so there's none
+ * for a backdrop gradient, and colour 0 stays black for the side columns
+ * the window masks. */
+#define SKY     15
+static void sky_fill(void) {
+    int x, y;
+    for (y = 0; y < SH; y++) {
+        int s = y * 48 / 120;
+        for (x = 0; x < SW; x++)
+            if (!fb_m[y][x]) { fb_m[y][x] = SKY; fb_l[y][x] = (uint8_t)level_of(s > 47 ? 47 : s, x, y); }
+    }
 }
 
 /* E(P) for the edge a->b, and whether the edge is top or left (pixels on it are in) */
@@ -469,13 +536,34 @@ static int preview(int parity, uint8_t *rgb) {
             int k, o;
             uint8_t col[3];
             if (m != fb_m[y][x] || l != fb_l[y][x]) bad++;
-            if (m == 0) {                                  /* the sky: a backdrop gradient (HDMA) */
-                col[0] = (uint8_t)(8 + y * 12 / SH); col[1] = (uint8_t)(14 + y * 10 / SH); col[2] = (uint8_t)(26 + y * 4 / SH);
-            } else
+            if (m == 0) col[0] = col[1] = col[2] = 0;      /* the backdrop, black */
+            else
                 for (k = 0; k < 3; k++) { o = PAL1[m][k] + ADD3[l][k]; col[k] = (uint8_t)(o > 31 ? 31 : o); }
             for (k = 0; k < 3; k++) rgb[(y * SW + x) * 3 + k] = (uint8_t)(col[k] * 255 / 31);
         }
     return bad;
+}
+
+/* CGRAM as the SNES loads it (256 B, colours 0-127, BGR555): colour 0 black
+ * (the backdrop and the masked side columns), BG3's palette 2 the light
+ * (colours 8-11, 8 transparent), BG1's palette 2 the materials (32-47) */
+static void write_cgram(const char *path) {
+    uint8_t cg[256];
+    int i;
+    FILE *f;
+    memset(cg, 0, sizeof cg);
+    for (i = 1; i < 4; i++) {
+        int v = ADD3[i][0] | ADD3[i][1] << 5 | ADD3[i][2] << 10;
+        cg[2 * (PAL * 4 + i)] = (uint8_t)v; cg[2 * (PAL * 4 + i) + 1] = (uint8_t)(v >> 8);
+    }
+    for (i = 1; i < 16; i++) {
+        int v = PAL1[i][0] | PAL1[i][1] << 5 | PAL1[i][2] << 10;
+        cg[2 * (PAL * 16 + i)] = (uint8_t)v; cg[2 * (PAL * 16 + i) + 1] = (uint8_t)(v >> 8);
+    }
+    f = fopen(path, "wb");
+    if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
+    fwrite(cg, 1, sizeof cg, f);
+    fclose(f);
 }
 
 /* ============================================================ PNG, stored blocks */
@@ -545,6 +633,17 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
     for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
     gather(c, &st);
     raster(&st);
+    {   /* holes, a crack's signature: sky with ground both sides and ground above
+           it in its column (a one-pixel notch in the skyline has only sky above) */
+        int x, y, k, ground_above;
+        for (y = 1; y < SH - 1; y++)
+            for (x = 1; x < SW - 1; x++)
+                if (!fb_m[y][x] && ((fb_m[y][x - 1] && fb_m[y][x + 1]) || (fb_m[y - 1][x] && fb_m[y + 1][x]))) {
+                    for (k = 0, ground_above = 0; k < y; k++) ground_above |= fb_m[k][x] != 0;
+                    st.holes += ground_above;
+                }
+    }
+    sky_fill();
     encode();
     n = record(parity, rec, prev_parity);
     bad = preview(parity, rgb);
@@ -567,9 +666,9 @@ static long clocks(const stats *s) { return 16 * s->drawn + s->tested + 5 * 3 * 
 static void report(const char *what, const stats *s) {
     long c = clocks(s);
     printf("%s: %ld triangles, %ld drawn (%ld clipped; %ld behind, %ld back, %ld off), %ld bin entries, "
-           "%ld pixels tested, %ld inside, %ld written (%.2fx overdraw); ~%ld clocks, %.2f ms at 96 MHz\n",
+           "%ld pixels tested, %ld inside, %ld written (%.2fx overdraw), %ld holes; ~%ld clocks, %.2f ms at 96 MHz\n",
            what, s->gen, s->drawn, s->clipped, s->near, s->back, s->off, s->bins, s->tested, s->inside, s->written,
-           (double)s->written / (SW * SH), c, c / 96000.0);
+           (double)s->written / (SW * SH), s->holes, c, c / 96000.0);
 }
 
 static void init(void) {
@@ -699,7 +798,10 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(argv[a], "fly") && argc - a == 3) {
         int n = atoi(argv[a + 2]), f;
-        long cmax = 0, csum = 0;
+        long cmax = 0, csum = 0, holes = 0;
+        char cgp[512];
+        snprintf(cgp, sizeof cgp, "%s/cgram.bin", argv[a + 1]);
+        write_cgram(cgp);
         for (f = 0; f < n; f++) {
             camera c;
             stats s;
@@ -721,9 +823,10 @@ int main(int argc, char **argv) {
             report(what, &s);
             if (clocks(&s) > cmax) cmax = clocks(&s);
             csum += clocks(&s);
+            holes += s.holes;
         }
-        if (n > 0) printf("fly: %d frames, layout round trip OK every frame; clocks avg %.2f ms, worst %.2f ms of 50\n",
-                          n, csum / (double)n / 96000.0, cmax / 96000.0);
+        if (n > 0) printf("fly: %d frames, layout round trip OK every frame; clocks avg %.2f ms, worst %.2f ms of 50; %ld holes\n",
+                          n, csum / (double)n / 96000.0, cmax / 96000.0, holes);
         return 0;
     }
     return usage();
