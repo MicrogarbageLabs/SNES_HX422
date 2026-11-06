@@ -225,9 +225,17 @@ same way with the 2D core.
    The preview is decoded back out of a simulated VRAM through the one tilemap and the parity's
    bases and must match the render pixel for pixel. First flight (16 frames, a 256 x 256 grid,
    three LOD rings): 2,000-2,800 triangles drawn, about 5.0 ms a frame (worst 5.3) by the clock
-   estimate, the layout round trip clean every frame. Still to do in it: near-plane clipping
-   (triangles crossing it are dropped), the rings' T-junction cracks (a few sky pixels), the
-   airship model, and a palette pass.
+   estimate, the layout round trip clean every frame.
+   **Near-plane clipping** (2026-11-06): in camera space before projection, at z = one cell; a
+   triangle across it is cut to the 3 or 4 corners in front (the winding kept) and set up as one
+   or two triangles, the cut point by the same `recip30` and a multiply. One cell also gives the
+   16-bit Z its whole range (2^30/z >> 6), and the guard band is +/-16,384 pixels. `r3d_ref test`
+   checks it: 2,000 random triangles across the near plane against a floating-point ray cast
+   through the unclipped triangle, 0.8% of 8.9 M covered pixels differing (edge rounding);
+   `-noclip`, the old drop, differs on all of them and fails. At airship heights the near plane
+   is never in view (the flight's frames came out byte-identical); it matters for the airship
+   model and for low passes over ground. Still to do: the rings' T-junction cracks (a few sky
+   pixels), the airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.
 3. **The RTL, stage by stage, bit-exact to the model**: transform, bin, raster and Z, shade and

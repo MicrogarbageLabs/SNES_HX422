@@ -15,13 +15,20 @@
  *  tilemap and the parity's char bases, as the PPU would read it, and
  *  compared pixel for pixel with what was rendered: the layout's round trip.
  *
+ *  Near-plane clipping is in camera space, before projection: a triangle
+ *  across z = ZNEAR (one cell) is cut to the corners in front, one or two
+ *  triangles, the cut points by the same reciprocal unit.
+ *
  *    r3d_ref [opts] shot <prefix> <x> <z> <alt> <yaw> <pitch>
  *        one frame: <prefix>.png (the preview), <prefix>.rec (the record)
  *        x, z, alt in cells; yaw, pitch in 1024ths of a turn (pitch down +)
  *    r3d_ref [opts] fly <dir> <frames>
  *        a circling flight: <dir>/fNNN.png and .rec, the even and odd
  *        parities in turn, and a summary
+ *    r3d_ref [opts] test
+ *        clipping against a ray-cast ground truth (-noclip must fail it)
  *  opts: -seed N   the terrain        -nodither  rounded light levels
+ *        -noclip   drop triangles across the near plane, the old way
  *        -curv K   curvature (6)      -haze K    haze with distance (13)
  *        -focal F  pixels (170)       -scale S   preview scale (3)
  *
@@ -60,6 +67,7 @@ static uint8_t hgt[GN * GN], mat[GN * GN], shd[GN * GN];
 #define CELL(a, x, z) a[(((z) & (GN - 1)) * GN) + ((x) & (GN - 1))]
 
 /* ---- parameters ---- */
+static int opt_clip = 1;
 static int opt_seed = 1, opt_dither = 1, opt_curv = 6, opt_haze = 13, opt_focal = 170, opt_scale = 3;
 
 /* ---- tables the core holds ---- */
@@ -161,7 +169,7 @@ static i64 recip30(i64 z) {
     return (10 - k) >= 0 ? (t << (10 - k)) : (t >> (k - 10));
 }
 
-typedef struct { i64 x, y; int iz, z2, ok; } vtx;
+typedef struct { i64 cx, cy, cz; i64 x, y; int iz; } vtx;   /* camera space, then Q4 screen */
 typedef struct {
     i64 x[3], y[3];                     /* Q4 screen */
     int iz0;
@@ -171,34 +179,53 @@ typedef struct {
 } tri;
 
 typedef struct { i64 x, y, z; int yaw, pitch; } camera;
-#define ZNEAR   64
+#define ZNEAR   256                     /* one cell: 2^30/z >> 6 fills 16 bits there */
+#define GUARD   (16384 * 16)            /* the guard band, Q4 */
 #define CX16    (120 * 16)
 #define CY16    (96 * 16)
 
+/* into camera space: x right, y up, z ahead */
 static vtx transform(const camera *c, int xw, int zw, int h) {
     vtx v;
     i64 dx = (i64)xw * 256 - c->x, dz = (i64)zw * 256 - c->z, dy = (i64)h * HS - c->y;
     i64 sy = SIN[c->yaw & 1023], cy = SIN[(c->yaw + 256) & 1023];
     i64 sp = SIN[c->pitch & 1023], cp = SIN[(c->pitch + 256) & 1023];
-    i64 x1, z1, y2, z2, r, f16 = (i64)opt_focal * 16;
+    i64 x1, z1;
     dy -= ((dx * dx + dz * dz) * opt_curv) >> 24;            /* the world's curve */
     x1 = (dx * cy - dz * sy) >> 14;
     z1 = (dx * sy + dz * cy) >> 14;
-    y2 = (dy * cp + z1 * sp) >> 14;
-    z2 = (z1 * cp - dy * sp) >> 14;
-    v.ok = z2 >= ZNEAR;
-    v.z2 = (int)z2;
-    if (!v.ok) { v.x = v.y = 0; v.iz = 0; return v; }
-    r = recip30(z2);
-    v.x = CX16 + ((x1 * f16 * r) >> 30);
-    v.y = CY16 - ((y2 * f16 * r) >> 30);
-    r >>= 8;
-    v.iz = (int)(r < 1 ? 1 : r > 65535 ? 65535 : r);
+    v.cx = x1;
+    v.cy = (dy * cp + z1 * sp) >> 14;
+    v.cz = (z1 * cp - dy * sp) >> 14;
+    v.x = v.y = 0; v.iz = 0;
     return v;
 }
 
+/* onto the screen: one reciprocal for x, y and Z (cz >= ZNEAR) */
+static void project(vtx *v) {
+    i64 r = recip30(v->cz), f16 = (i64)opt_focal * 16;
+    v->x = CX16 + ((v->cx * f16 * r) >> 30);
+    v->y = CY16 - ((v->cy * f16 * r) >> 30);
+    r >>= 6;
+    v->iz = (int)(r < 1 ? 1 : r > 65535 ? 65535 : r);
+}
+
+/* where the edge a (in front) -> b (behind) crosses z = ZNEAR: the
+ * fraction t = (a.cz - ZNEAR) / (a.cz - b.cz) by the same reciprocal unit,
+ * Q16, then x and y moved that far along the edge */
+static vtx cut(const vtx *a, const vtx *b) {
+    vtx p;
+    i64 t16 = ((a->cz - ZNEAR) * recip30(a->cz - b->cz)) >> 14;
+    if (t16 > 65536) t16 = 65536;
+    p.cx = a->cx + (((b->cx - a->cx) * t16) >> 16);
+    p.cy = a->cy + (((b->cy - a->cy) * t16) >> 16);
+    p.cz = ZNEAR;
+    project(&p);
+    return p;
+}
+
 /* ---- stats for one frame ---- */
-typedef struct { long gen, near, back, off, drawn, bins, tested, inside, written; } stats;
+typedef struct { long gen, near, clipped, back, off, drawn, bins, tested, inside, written; } stats;
 
 #define MAXTRI 65536
 static tri tris[MAXTRI];
@@ -213,19 +240,17 @@ static void bin_add(int b, int t) {
     bin[b][nbin[b]++] = t;
 }
 
-static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, stats *st) {
+static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, stats *st) {   /* projected */
     tri *t;
     i64 D, mnx, mxx, mny, mxy, na, nb, rD;
     int haze, tx, ty, i;
-    st->gen++;
-    if (!v0->ok || !v1->ok || !v2->ok) { st->near++; return; }
     D = (v1->x - v0->x) * (v2->y - v0->y) - (v2->x - v0->x) * (v1->y - v0->y);
     if (D < 16) { st->back++; return; }                       /* facing away, or a sliver */
     mnx = v0->x; if (v1->x < mnx) mnx = v1->x; if (v2->x < mnx) mnx = v2->x;
     mxx = v0->x; if (v1->x > mxx) mxx = v1->x; if (v2->x > mxx) mxx = v2->x;
     mny = v0->y; if (v1->y < mny) mny = v1->y; if (v2->y < mny) mny = v2->y;
     mxy = v0->y; if (v1->y > mxy) mxy = v1->y; if (v2->y > mxy) mxy = v2->y;
-    if (mnx < -32768 || mxx > 32768 || mny < -32768 || mxy > 32768) { st->off++; return; }  /* the guard band */
+    if (mnx < -GUARD || mxx > GUARD || mny < -GUARD || mxy > GUARD) { st->off++; return; }  /* the guard band */
     if (ntri == MAXTRI) { st->off++; return; }
     t = &tris[ntri];
     t->px0 = (int)((mnx - 8 + 15) >> 4); t->px1 = (int)((mxx - 8) >> 4);   /* pixel centres inside */
@@ -243,7 +268,7 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
     rD = recip30(D);
     t->a16 = (na * rD) >> 14;
     t->b16 = (nb * rD) >> 14;
-    haze = (int)(((((i64)v0->z2 + v1->z2 + v2->z2) >> 8) * opt_haze) >> 8);
+    haze = (int)((((v0->cz + v1->cz + v2->cz) >> 8) * opt_haze) >> 8);
     s += haze;
     t->s = (uint8_t)(s > 48 ? 48 : s);
     t->m = (uint8_t)m;
@@ -252,6 +277,34 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
     i = ntri++;
     (void)i;
     st->drawn++;
+}
+
+/* a triangle in camera space: all in front, set up; all behind, gone;
+ * across the near plane, cut into the 3 or 4 corners in front (in order, so
+ * the winding holds) and set up as one or two triangles */
+static void triangle(const vtx *a, const vtx *b, const vtx *c, int m, int s, stats *st) {
+    const vtx *v[3];
+    vtx p[4];
+    int i, n = 0, in = 0;
+    v[0] = a; v[1] = b; v[2] = c;
+    st->gen++;
+    for (i = 0; i < 3; i++) in += v[i]->cz >= ZNEAR;
+    if (in == 0 || (in < 3 && !opt_clip)) { st->near++; return; }
+    if (in == 3) {
+        for (i = 0; i < 3; i++) { p[i] = *v[i]; project(&p[i]); }
+        setup(&p[0], &p[1], &p[2], m, s, st);
+        return;
+    }
+    st->clipped++;
+    for (i = 0; i < 3; i++) {
+        const vtx *u = v[i], *w = v[(i + 1) % 3];
+        int ui = u->cz >= ZNEAR, wi = w->cz >= ZNEAR;
+        if (ui) { p[n] = *u; project(&p[n]); n++; }
+        if (ui && !wi) p[n++] = cut(u, w);
+        if (!ui && wi) p[n++] = cut(w, u);
+    }
+    setup(&p[0], &p[1], &p[2], m, s, st);
+    if (n == 4) setup(&p[0], &p[2], &p[3], m, s, st);
 }
 
 /* the terrain: LOD rings around the camera, all centred on a multiple of
@@ -272,8 +325,8 @@ static void gather(const camera *c, stats *st) {
                 b  = transform(c, x + s, z,     CELL(hgt, x + s, z));
                 cc = transform(c, x,     z + s, CELL(hgt, x,     z + s));
                 d  = transform(c, x + s, z + s, CELL(hgt, x + s, z + s));
-                setup(&a, &cc, &b, CELL(mat, x, z), CELL(shd, x, z), st);
-                setup(&b, &cc, &d, CELL(mat, x, z), CELL(shd, x, z), st);
+                triangle(&a, &cc, &b, CELL(mat, x, z), CELL(shd, x, z), st);
+                triangle(&b, &cc, &d, CELL(mat, x, z), CELL(shd, x, z), st);
             }
     }
 }
@@ -513,9 +566,9 @@ static long clocks(const stats *s) { return 16 * s->drawn + s->tested + 5 * 3 * 
 
 static void report(const char *what, const stats *s) {
     long c = clocks(s);
-    printf("%s: %ld triangles, %ld drawn (%ld near, %ld back, %ld off), %ld bin entries, "
+    printf("%s: %ld triangles, %ld drawn (%ld clipped; %ld behind, %ld back, %ld off), %ld bin entries, "
            "%ld pixels tested, %ld inside, %ld written (%.2fx overdraw); ~%ld clocks, %.2f ms at 96 MHz\n",
-           what, s->gen, s->drawn, s->near, s->back, s->off, s->bins, s->tested, s->inside, s->written,
+           what, s->gen, s->drawn, s->clipped, s->near, s->back, s->off, s->bins, s->tested, s->inside, s->written,
            (double)s->written / (SW * SH), c, c / 96000.0);
 }
 
@@ -529,10 +582,85 @@ static void init(void) {
     tilemap();
 }
 
+/* ---- test: clipping against a ray-cast ground truth ----
+ * Random triangles in camera space, each across the near plane, through
+ * the model's clip, setup and raster into a mask; and, per pixel, a ray in
+ * doubles through the unclipped triangle, covered if it hits at z >= ZNEAR.
+ * The masks may differ only by edge rounding. Both windings are tried
+ * (one is culled), so facing doesn't matter. */
+static int ray_hit(const vtx *a, const vtx *b, const vtx *c, double dx, double dy) {
+    double e1[3] = { (double)(b->cx - a->cx), (double)(b->cy - a->cy), (double)(b->cz - a->cz) };
+    double e2[3] = { (double)(c->cx - a->cx), (double)(c->cy - a->cy), (double)(c->cz - a->cz) };
+    double d[3] = { dx, dy, 1.0 }, o[3] = { -(double)a->cx, -(double)a->cy, -(double)a->cz };
+    double pv[3], qv[3], det, u, v, t;
+    pv[0] = d[1] * e2[2] - d[2] * e2[1]; pv[1] = d[2] * e2[0] - d[0] * e2[2]; pv[2] = d[0] * e2[1] - d[1] * e2[0];
+    det = e1[0] * pv[0] + e1[1] * pv[1] + e1[2] * pv[2];
+    if (fabs(det) < 1e-9) return 0;
+    u = (o[0] * pv[0] + o[1] * pv[1] + o[2] * pv[2]) / det;
+    if (u < 0 || u > 1) return 0;
+    qv[0] = o[1] * e1[2] - o[2] * e1[1]; qv[1] = o[2] * e1[0] - o[0] * e1[2]; qv[2] = o[0] * e1[1] - o[1] * e1[0];
+    v = (d[0] * qv[0] + d[1] * qv[1] + d[2] * qv[2]) / det;
+    if (v < 0 || u + v > 1) return 0;
+    t = (e2[0] * qv[0] + e2[1] * qv[1] + e2[2] * qv[2]) / det;
+    return t >= ZNEAR;                                   /* the hit's z is t: d has z = 1 */
+}
+
+static int test_clip(int n) {
+    static uint8_t got[SH][SW];
+    long ref_px = 0, diff = 0, worst = 0, k;
+    uint32_t r = 12345;
+    stats st;
+    int i, x, y, w;
+#define RND(lo, hi) ((r = r * 1103515245u + 12345u), (lo) + (int)((r >> 8) % (uint32_t)((hi) - (lo) + 1)))
+    for (i = 0; i < n; i++) {
+        vtx v[3];
+        long tri_diff = 0, tri_ref = 0;
+        int in;
+        do {
+            for (k = 0; k < 3; k++) {
+                v[k].cz = RND(-600, 2400);
+                v[k].cx = (i64)RND(-1000, 1000) * (v[k].cz > 300 ? v[k].cz : 300) / 900;
+                v[k].cy = (i64)RND(-800, 800) * (v[k].cz > 300 ? v[k].cz : 300) / 900;
+            }
+            in = (v[0].cz >= ZNEAR) + (v[1].cz >= ZNEAR) + (v[2].cz >= ZNEAR);
+        } while (in == 0 || in == 3);
+        memset(got, 0, sizeof got);
+        memset(&st, 0, sizeof st);
+        for (w = 0; w < 2; w++) {
+            int t0 = ntri, t;
+            if (w == 0) triangle(&v[0], &v[1], &v[2], 1, 0, &st);
+            else        triangle(&v[0], &v[2], &v[1], 1, 0, &st);
+            for (t = t0; t < ntri; t++)
+                for (y = tris[t].py0; y <= tris[t].py1; y++)
+                    for (x = tris[t].px0; x <= tris[t].px1; x++)
+                        if (inside(&tris[t], (i64)x * 16 + 8, (i64)y * 16 + 8)) got[y][x] = 1;
+            ntri = t0;                                   /* the bins aren't used here */
+        }
+        for (y = 0; y < SH; y++)
+            for (x = 0; x < SW; x++) {
+                double dx = (x + 0.5 - 120) / opt_focal, dy = (96 - (y + 0.5)) / opt_focal;
+                int ref = ray_hit(&v[0], &v[1], &v[2], dx, dy);
+                tri_ref += ref;
+                tri_diff += ref != got[y][x];
+            }
+        ref_px += tri_ref;
+        diff += tri_diff;
+        if (tri_diff > worst) worst = tri_diff;
+    }
+#undef RND
+    for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
+    printf("test clip: %d triangles across the near plane, %ld pixels covered by the ray cast, "
+           "%ld differ (%.2f%%), worst triangle %ld\n", n, ref_px, diff, ref_px ? 100.0 * diff / ref_px : 0.0, worst);
+    if (ref_px == 0 || diff * 100 > ref_px * 2) { printf("FAIL clipping: more than 2%% of the covered pixels differ\n"); return 1; }
+    printf("PASS clipping\n");
+    return 0;
+}
+
 static int usage(void) {
     fprintf(stderr, "usage: r3d_ref [opts] shot <prefix> <x> <z> <alt> <yaw> <pitch>\n"
                     "       r3d_ref [opts] fly <dir> <frames>\n"
-                    "opts: -seed N -nodither -curv K -haze K -focal F -scale S\n");
+                    "       r3d_ref [opts] test       (clipping against a ray cast)\n"
+                    "opts: -seed N -nodither -noclip -curv K -haze K -focal F -scale S\n");
     return 2;
 }
 
@@ -540,6 +668,7 @@ int main(int argc, char **argv) {
     int a = 1;
     while (a < argc && argv[a][0] == '-') {
         if (!strcmp(argv[a], "-nodither")) { opt_dither = 0; a++; continue; }
+        if (!strcmp(argv[a], "-noclip")) { opt_clip = 0; a++; continue; }
         if (a + 1 >= argc) return usage();
         if (!strcmp(argv[a], "-seed")) opt_seed = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-curv")) opt_curv = atoi(argv[a + 1]);
@@ -551,11 +680,18 @@ int main(int argc, char **argv) {
     }
     if (a >= argc) return usage();
     init();
+    if (!strcmp(argv[a], "test")) return test_clip(2000);
     if (!strcmp(argv[a], "shot") && argc - a == 7) {
         camera c;
         stats s;
         c.x = (i64)(atof(argv[a + 2]) * 256); c.z = (i64)(atof(argv[a + 3]) * 256);
         c.y = (i64)(atof(argv[a + 4]) * 256);
+        if (argv[a + 4][0] == '+') {                       /* +N: N cells above the ground there */
+            int gx = (int)(c.x >> 8), gz = (int)(c.z >> 8), top = 0, i, j;
+            for (j = -1; j <= 1; j++)
+                for (i = -1; i <= 1; i++) if (CELL(hgt, gx + i, gz + j) > top) top = CELL(hgt, gx + i, gz + j);
+            c.y += (i64)top * HS;
+        }
         c.yaw = atoi(argv[a + 5]); c.pitch = atoi(argv[a + 6]);
         s = frame(&c, 0, -1, argv[a + 1]);
         report(argv[a + 1], &s);
