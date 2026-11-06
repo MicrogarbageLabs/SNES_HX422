@@ -217,6 +217,17 @@ same way with the 2D core.
 1. **A C reference model** (like `ref/mix_ref.c` for the mixer): terrain and camera in, frame
    records out, dithering included, and a PC viewer to see them. It fixes every format before
    any RTL.
+   **Started 2026-11-06: `fpga/hx422_3d/ref/r3d_ref.c`** (`shot` one frame, `fly` a circling
+   flight; PNG previews and `.rec` records). Integer throughout except the terrain bake: the Q14
+   transform, curvature, `recip30` (normalise, a 512-entry table of 2^20/m, shift), edge functions
+   with a top-left rule, 16-bit inverse-depth Z as a screen plane (one `recip30` of the area a
+   triangle), the 4 x 4 Bayer dither, the planar encode and the record in its parity's DMA order.
+   The preview is decoded back out of a simulated VRAM through the one tilemap and the parity's
+   bases and must match the render pixel for pixel. First flight (16 frames, a 256 x 256 grid,
+   three LOD rings): 2,000-2,800 triangles drawn, about 5.0 ms a frame (worst 5.3) by the clock
+   estimate, the layout round trip clean every frame. Still to do in it: near-plane clipping
+   (triangles crossing it are dropped), the rings' T-junction cracks (a few sky pixels), the
+   airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.
 3. **The RTL, stage by stage, bit-exact to the model**: transform, bin, raster and Z, shade and
