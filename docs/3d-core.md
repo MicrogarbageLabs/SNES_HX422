@@ -1,0 +1,189 @@
+# The 3D core: an experimental tile renderer for the overworld
+
+A second FPGA core, swapped in at the zone change into the 3D world map and out again to the 2D
+zones. It renders a heightmap terrain (LOD rings for the airship's zoom-out, a slight world
+curvature) and the airship as a 3D model, at a locked 20 fps, and hands the frames to the SNES
+through the FMV stream port. Status: design (2026-11-06); nothing built yet.
+
+## Decisions (John, 2026-11-06)
+
+| | |
+|---|---|
+| Picture | **240 x 192**, 30 x 24 = 720 tiles, letterboxed 16/16 |
+| Rate | **locked to 20 fps**: every frame delivered in three TV frames, whatever it shows |
+| Colour | 6 bits a pixel: BG1 4bpp the material (16 colours), BG3 2bpp one of 4 grey light levels over it by colour math |
+| Shading | optionally **dithered** between the 4 light levels (below) |
+| Tiles | every tile has a fixed slot and is sent every frame: no solid-tile redirection, no tile packing, no per-frame tilemap (both tilemaps resident, flipped like the FMV's) |
+| Sprites | none: the airship is a 3D model in the picture |
+| Menu | **by fade**, not an overlay: the 3D picture fades out, the renderer pauses, the menu has VRAM; on the way back the renderer draws a fresh frame before the fade-in (not the old one resent: no chance of a stutter) |
+| Cores | a 2D core (actor engine, canopy masking) and this one, swapped by `hx_core_swap`: ~500 ms measured, SRAM and PSRAM kept (docs/bringup.md, SW1) |
+
+## Why this shape
+
+The FPGA is not the limit; getting CHR into VRAM is (as the HX-421 TBDR work found). A frame is
+720 tiles x 48 bytes (32 for BG1, 16 for BG3) = **34,560 B**, every frame, and the SNES takes it
+only in force-blanked time:
+
+| Per TV frame | Bytes |
+|---|---|
+| The blanked window: vblank + the 16/16 letterbox, ~70 lines at ~165 B/line (62 lines measured 10,135 B on the cart) | ~11,450 |
+| The HDMA siphon, 24 B/line over the 192 shown lines (hs_d6, cart-proven) | ~4,600 |
+| **Usable** | **~16,000** |
+
+Three TV frames give ~48 KB against the 34.6 KB a frame needs: 20 fps with ~13 KB spare. **Without
+the siphon it is ~360 B short** (three windows, ~34.2 KB), so at 240 wide the siphon is part of
+the design. No OAM goes up (no sprites) and no tilemap does. Because the rate is locked and every
+tile is sent, a frame costs the same whatever is in it: detail, dithering and motion never cost
+frames.
+
+## The core
+
+Swapped in, so it carries only what the 3D world needs:
+
+| Kept | Why |
+|---|---|
+| Mixer, effects, control engine | music, sound effects and voice in the 3D world |
+| Stream port | the frames' path to the SNES |
+| Mover, SD DMA, second-bus arbiter | loading terrain into SRAM |
+| System block, command block, multiplier | the runtime |
+
+Dropped: the actor engine and whatever else only the 2D zones use. That leaves roughly **8,000 LE,
+33 M9K (about 33 KB) and 90 of the 112 multipliers** for the renderer (estimates from 0.60's fit).
+
+## The pipeline
+
+1. **Terrain in SRAM.** A heightmap grid: each vertex is a height and a material byte, its x and z
+   implicit from its place in the grid. A 256 x 256 window and its coarser LOD copies (1/2, 1/4)
+   fit in about 170 KB. The mover (PSRAM) or SD loads refill the edges as the airship moves (the
+   window wraps). The airship model is a small mesh beside it.
+2. **The camera.** The SNES writes position, heading, pitch and the airship's pose once a frame.
+3. **Transform.** The visible grid cells, by LOD ring (full resolution near the airship, coarser
+   outwards, sized so a triangle stays a few pixels across), through the view matrix on the
+   multipliers. **Curvature** is one multiply-add a vertex: y -= k(dx^2 + dz^2). Perspective is
+   1/z from a table and one refining step. Triangles behind the near plane are clipped.
+4. **Bin.** Each triangle goes into the lists of the 32 x 32 render tiles it touches
+   (8 x 6 = 48 of them; the last column is half a tile). Transformed vertices and the bins stay in
+   block RAM, so SRAM isn't read again for every tile.
+5. **Raster, with Z on-chip.** One 32 x 32 tile at a time: every triangle in its bin, one pixel a
+   clock, a 16-bit Z test. The Z buffer is the tile's own, in block RAM (2 M9K). A full-screen Z
+   in SRAM would need ~14 MB/s at 2.5x overdraw, most of the second bus.
+6. **Shade.** A triangle's material gives the 4-bit BG1 index. Its light (the sun on the face,
+   haze with distance) is a fraction from 0 to 3 in steps finer than one level; it becomes the
+   2-bit BG3 level, dithered or not (below).
+7. **Encode.** The finished tile's 16 CHR tiles into the SNES's planar formats, into their fixed
+   slots in the frame record in SRAM, laid out in the order the SNES DMAs them (as the FMV
+   encoder lays out its records).
+8. **Deliver.** The stream port feeds the record to the vblank DMA and the siphon. The 65816
+   triggers, flips the CHR bases and tilemaps after the third burst, and runs the game.
+
+## Dithered shading (a feature, optional)
+
+BG3 gives four light levels. Dithering between neighbouring levels makes the steps in between:
+where the light is 1.25, a quarter of the pixels get level 2 and the rest level 1, in a fixed
+pattern. With a 4 x 4 ordered (Bayer) pattern that's 16 steps a level, 3 x 16 + 1 = 49 shades
+from four, so a slope fading into shadow, the haze towards the horizon or the curve of the airship
+reads as a gradient instead of four bands.
+
+- **How:** the light's fraction is compared against a threshold from the pixel's screen position
+  (its x and y low two bits index a 16-entry table): above it, round up a level; below, down. One
+  comparator and a 16-entry table, a few dozen LE.
+- **Screen-fixed, not temporal.** The pattern stays put on the screen; changing it frame to frame
+  would shimmer at 20 fps.
+- **Per material and global.** A material flag says whether its light dithers (water and flat
+  ground might, a cliff face or the airship's hull might not), and a register turns it all off.
+- **The pattern** is a register-loaded table, so a 2 x 2 (5 steps a level, coarser and calmer) or
+  a different 4 x 4 can be tried on the cart without a rebuild.
+- **Material blends** could use the same mechanism on BG1 (dithering between two materials where
+  grass meets sand, say). Not planned; the hardware wouldn't need much more.
+- **Cost on the SNES side:** none. Every tile is sent every frame anyway.
+
+## Estimates
+
+FPGA, a frame of ~5,000 visible triangles at 240 x 192:
+
+| Stage | Clocks |
+|---|---|
+| Setup, ~16 a triangle (pipelined on the multipliers) | ~80k |
+| Raster, a pixel a clock, ~4x overdraw (dithering is in the same clock) | ~185k |
+| Vertex and height fetch from SRAM | ~30k |
+| CHR into SRAM, 34.6 KB at 5 clocks a byte | ~175k |
+| **Total** | **~470k, about 5 ms** of the 50 ms a frame has |
+
+The renderer could run at well over 100 fps; at 20 it idles most of the time, so it can afford
+the simplest structures: one raster unit, no caches beyond the bins. As in the 2D zones, only the
+FPGA reads the second bus.
+
+Logic: roughly 4,000-4,500 LE (setup and transform ~1,500, raster and Z ~800, binning ~400, shade
+and dither ~100, encode ~400, the output and DMA list ~300, registers and control ~500), against
+~8,000 free.
+
+Block RAM, of ~33 M9K free:
+
+| | M9K |
+|---|---|
+| Z, one 32 x 32 tile, 16 bit | 2 |
+| Colour, two tiles (one being rastered, one encoded) | 2 |
+| Transformed vertices, ~2,000 | ~11 |
+| Bins, ~8,500 entries | ~12 |
+| 1/z table, the materials, the dither table | ~2 |
+| **Total** | **~29** |
+
+SNES: the 65816 sets up DMAs, flips, and runs the game; most of its time is the game's.
+
+## SRAM in the 3D world
+
+| | Size |
+|---|---|
+| Music head, ring; voice ring (as in 2D) | ~180 KB |
+| Sound records, `$7E000` | 8 KB |
+| Frame records, two (one rendering, one being sent) | ~70 KB |
+| Terrain window and LOD copies, the airship mesh | ~170 KB |
+| Free | ~80 KB |
+
+## VRAM (64 KB)
+
+| | Bytes |
+|---|---|
+| CHR, 1 2/3 buffers: five slots of a third (240 tiles), one shared and written in the flip vblank, as FMV 200 mode does | 57,600 |
+| The tilemaps, one a parity (BG3 reads BG1's) | 4,096 |
+| Free | ~3,800 |
+
+While the menu is up the renderer is paused and the menu has VRAM to itself.
+
+## The menu
+
+Open: fade the picture out (brightness), pause the renderer, load the menu into VRAM, fade it in.
+Close: fade the menu out, have the renderer draw a fresh frame from the current camera, send it
+in the usual three bursts while the screen is still black, then fade in. A frame is ~5 ms of
+rendering and three TV frames of sending, well inside a fade. The menu needs no core swap: it is
+the 65816's BG and DMA work.
+
+## The swap
+
+Into the 3D world: fade the music, `hx_core_swap("fpga_hx422_3d.bi3")` (about half a second),
+set the engines up again (the mixer's voices and master, the SRAM access length, the streams) and
+fade back in. The terrain can be loaded into SRAM before the swap: a swap keeps it. Back out the
+same way with the 2D core.
+
+## Open items
+
+- **BG1 and BG3 tile numbers across the flip.** One tilemap feeds both layers, so a slot's tile
+  number must address its BG1 and BG3 halves in both parities, but the char bases move in 8 KB
+  steps: 256 BG1 tiles, 512 BG3 tiles. The FMV 200 mode and the earlier dogcat layout solved
+  neighbours of this; it needs its own layout pass before anything is built.
+- **The colour-math palette:** 16 materials x 4 light levels that read well added together, and
+  how dithering looks on it (the reference model's viewer can show both).
+- LOD seams between rings (skirts), and how fast the window can be refilled at the airship's top
+  speed.
+
+## Build order
+
+1. **A C reference model** (like `ref/mix_ref.c` for the mixer): terrain and camera in, frame
+   records out, dithering included, and a PC viewer to see them. It fixes every format before
+   any RTL.
+2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
+   192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.
+3. **The RTL, stage by stage, bit-exact to the model**: transform, bin, raster and Z, shade and
+   dither, encode, output. Each with its bench and negative controls, as the mixer has.
+4. **The 3D core build** and the swap at a zone change.
+5. **Terrain streaming** and LOD.
