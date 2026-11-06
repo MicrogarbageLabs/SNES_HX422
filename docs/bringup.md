@@ -1823,3 +1823,41 @@ those tables didn't override it, and `romstyle = "logic"` on the state register 
 
 Committed before its cart test (John, 2026-11-06: "build 0.60 and commit"). The slack is the
 smallest yet; the control engine's ALU into its register file is still the path.
+
+## Running SW1, a core swap mid-game (firmware op 20, core 0.60, a -BringUp core)
+
+The question behind it: can a game change cores at a zone change (a 2D core with the actor
+engine, a 3D core with a renderer), and how long does it take? Firmware op 20 (`HX_OP_CORE`)
+reloads the FPGA from a core file inside a release: an empty name reloads the game's own core,
+`/sd2snes/fpga_hx422.bi3`; any other resolves in the game's folder. A missing file is refused
+(`$05`) before `fpga_pgm`, which would return without reconfiguring. The reply's +6..7 is the time
+`fpga_pgm` took, in the STM32's 10 ms ticks. The ARM forgets the old core's sequence number after
+it, as it does when the menu reconfigures.
+
+The runtime's `hx_core_swap(name, &ms)` turns NMI and HDMA off first (the vblank handler and the
+vectors are in the FPGA, and an NMI while it configures would fetch vectors from a bus nothing
+drives), waits in WRAM like any release, then runs `hx_init` again: the signature, the release
+stub, the ISR, NMI. The engines (the mixer, the actors, the windows, the SRAM's access length) are
+the game's to set up again. SRAM and PSRAM aren't the FPGA's; SW1 checks that they keep their
+contents.
+
+Build: the core with `-BringUp` (SW1 checks the SRAM with the second bus's checksum engine), the
+firmware, `hx422_sw1.sfc`; `g1data.bin` beside it (from the G1 build). The shipping 0.60 core is
+kept at `build\corespga_hx422_060.bi3`: copy it back over `fpga_hx422.bi3` afterwards.
+
+Rows: LOAD SRAM 512K, SUM BEFORE, SWAP 1-3 (the status, the ms each took), TICKS AFTER (the tick
+counter just after the third: it restarts at 0 when the FPGA configures, so a small value proves a
+reload), SUM AFTER (the same 512 KB sums), PSRAM AFTER (16 KB at `$D0:0000`), PING AFTER (the
+command window on the new core), MISSING CORE (`$05`) and PING AFTER THAT. Pass: every row OK,
+ALL OK.
+
+**Passed on the cart 2026-11-06** (John: "ALL OK"), core 0.60 `-BringUp`: each swap took **about
+500 ms** (the ARM's `fpga_pgm`), the tick counter read 13.5 ms just after the third (a real
+reload), all eight 64 KB checksums of the second bus matched (SRAM keeps its contents through a
+reconfigure: no stray writes while the pins float), and PSRAM kept its pattern. The first run
+summed all 512 KB at once and read 0: `g1data.bin`'s whole-bus sums are 0 mod 65,536, so it now
+sums 64 KB chunks.
+
+What that means for a 2D core and a 3D core: about half a second at a zone change, with the
+second bus's data (meshes, records, delay lines) still there. The mixer stops for the swap and
+starts empty, so a game fades the music out and back in around it.

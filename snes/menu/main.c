@@ -53,6 +53,7 @@ static const test_t tests[] = {
     { "hx422_t4.sfc", "T4 VBLANK AND TICKS", "RESET ONCE: AT RESET 01", "RESET AGAIN: BACK TO THE MENU", 3 },
     { "hx422_ps1.sfc", "PS1 PSRAM PLACEMENT", "EVERY LINE OK", "ALL OK AT THE BOTTOM", 1 },
     { "hx422_mv1.sfc", "MV1 PSRAM TO SRAM MOVER", "EVERY ROW OK", "ALL OK AT THE BOTTOM", 1 },
+    { "hx422_sw1.sfc", "SW1 CORE SWAP", "EVERY ROW OK, MS EACH SWAP", "NEEDS A -BRINGUP CORE", 1 },
     { "hx422_m1.sfc", "M1 HARDWARE MULTIPLIER", "EDGES FAIL 0000", "RANDOM FAIL 0000, OK COUNTS UP", 1 },
     /* the second bus and the streams */
     { "hx422_g0.sfc", "G0 SECOND BUS SRAM", "GREEN BACKDROP", "G0 PASS", 1 },

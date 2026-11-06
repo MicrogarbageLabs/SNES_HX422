@@ -12,7 +12,7 @@
  #define FPGA_SDD1 ((const uint8_t*)"/sd2snes/fpga_sdd1." FPGA_CONF_EXT)
 --- a/src/main.c
 +++ b/src/main.c
-@@ -54,6 +54,1345 @@
+@@ -54,6 +54,1381 @@
  extern snes_romprops_t romprops;
  extern volatile int reset_changed;
  
@@ -63,6 +63,7 @@
 +#define HX_OP_SOPENTK 17   /* SOPEN of another soundtrack in the file: +28..31 its offset */
 +#define HX_OP_FMVBG   18   /* the FMV ring filled in the background: no release (op 16's fields) */
 +#define HX_OP_SDLOCK  19   /* +20: 1 unlocks the card for writing, 0 locks it again */
++#define HX_OP_CORE    20   /* reload the FPGA from a core file, in a release (+6..7 the ms it took) */
 +
 +#define HX_B_OFF       (HX_CMD_BLOCK + 4)
 +#define HX_B_ADDR      (HX_CMD_BLOCK + 8)
@@ -1198,6 +1199,38 @@
 +  }
 +}
 +
++/* CORE: reconfigure the FPGA mid-game from a core file, inside a release
++ * (the 65816 waits in WRAM; the cart bus is down while the FPGA
++ * configures, and the 65816 has turned NMI off: its handler and vectors
++ * are in the FPGA). An empty name reloads the game's own core,
++ * /sd2snes/fpga_hx422.bi3; any other resolves in the game's folder like a
++ * file op's. A missing file is refused first: fpga_pgm would return without
++ * reconfiguring. SRAM and PSRAM aren't the FPGA's and keep their contents;
++ * everything in the FPGA starts over, the command block included, so the
++ * reply is written after, and the sequence is forgotten (hx_init restarts
++ * it). +6..7: the ms fpga_pgm took, in 10 ms ticks. */
++static uint8_t hx_op_core(void) {
++  FIL f;
++  const uint8_t *path;
++  tick_t t0;
++  uint32_t ms;
++
++  if (snescmd_readbyte(HX_B_PATH) == 0) path = FPGA_HX422;
++  else {
++    if (!hx_resolve()) return HX_ST_BADPATH;
++    path = (const uint8_t *)hx_path;
++  }
++  if (f_open(&f, (const TCHAR *)path, FA_READ) != FR_OK) return HX_ST_BADPATH;
++  f_close(&f);
++  printf("hx422 core %s\n", path);
++  t0 = getticks();
++  fpga_pgm((uint8_t *)path);
++  ms = (uint32_t)(getticks() - t0) * (1000 / HZ);
++  snescmd_writeshort((uint16_t)(ms > 0xFFFF ? 0xFFFF : ms), HX_CMD_BLOCK + 6);
++  hx_seq_valid = 0;
++  return HX_ST_OK;
++}
++
 +static void hx422_service(void) {
 +  uint8_t seq, op, status, by_seq;
 +  uint16_t payload, reply;
@@ -1313,6 +1346,9 @@
 +      case HX_OP_SDLOCK:
 +        status = hx_op_sdlock();
 +        break;
++      case HX_OP_CORE:
++        status = hx_op_core();
++        break;
 +      default:
 +        status = HX_ST_BADOP;
 +        break;
@@ -1358,7 +1394,7 @@
  extern volatile cfg_t CFG;
  extern volatile mcu_status_t STM;
  extern volatile snes_status_t STS;
-@@ -481,12 +1820,20 @@
+@@ -481,12 +1856,20 @@
  // uint8_t snes_res;
      while(fpga_test() == FPGA_TEST_TOKEN) {
        cli_entrycheck();

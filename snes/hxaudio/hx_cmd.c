@@ -63,6 +63,19 @@ u16 hx_cmd_status_of(u16 op) {
     return hx_cmd_op_status[op & 15];
 }
 
+u16  hx_core_run(void);         /* release.asm */
+void hx_init(void);            /* hxrt.asm */
+
+u16 hx_core_swap(const char *name, u16 *ms) {
+    u16 s;
+    hx_cmd_wait();
+    hx_cmd_path(name);
+    s = hx_core_run();
+    *ms = (u16)HX_BLK(6) | ((u16)HX_BLK(7) << 8);
+    hx_init();                          /* even if refused: NMI went off */
+    return s;
+}
+
 void hx_cmd_path(const char *path) {
     u16 i;
     for (i = 0; i < 31 && path[i]; i++) HX_BLK(32 + i) = (u8)path[i];

@@ -56,6 +56,15 @@ typedef struct {
 
 u16  hx_wav_info(const char *path, hx_wav *w);          /* blocks */
 
+/* A core swap (firmware op 20): the ARM reloads the FPGA from a core file,
+ * the game's folder's ("" reloads its own, /sd2snes/fpga_hx422.bi3), while
+ * the 65816 waits in WRAM. Everything in the FPGA starts over; SRAM and
+ * PSRAM keep their contents. hx_init runs after it (the signature, the
+ * release stub, the ISR, NMI); the engines (the mixer, the actors, the
+ * windows, the SRAM's access length) are the game's to set up again.
+ * *ms gets how long the reload took, in 10 ms steps. Blocks. */
+u16  hx_core_swap(const char *name, u16 *ms);
+
 /* ---- assets into PSRAM: a release (the 65816 parks in WRAM), with the
  *      ARM topping up the stream rings every 32 KB, so music and voice
  *      lines keep playing through it ---- */

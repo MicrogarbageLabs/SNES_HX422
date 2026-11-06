@@ -45,6 +45,7 @@
 .DEFINE HX_OP_CLOSE   7
 .DEFINE HX_OP_HOLD    8
 .DEFINE HX_OP_SDLOCK  19
+.DEFINE HX_OP_CORE    20
 
 .DEFINE COL_PARKED    $5000
 .DEFINE COL_BACK      $0000
@@ -252,6 +253,34 @@ hx_release_test:
         rep #$10
 .index 16
         lda #HX_OP_RELEASE
+        jsr hx_release_run
+        rep #$30
+.accu 16
+        and #$00FF
+        sta.b tcc__r0
+        plp
+        rtl
+
+; ---------------------------------------------------------------
+;  u16 hx_core_run(void)
+;
+;  Firmware op 20: the ARM reloads the FPGA from the core file named in
+;  the block, inside a release. NMI and HDMA go off first and stay off:
+;  the vblank handler and the vectors are in the FPGA, which is about to
+;  start over (an NMI while it configures would fetch vectors from a bus
+;  nothing drives). hx_core_swap (hx_cmd.c) wraps it and runs hx_init.
+; ---------------------------------------------------------------
+hx_core_run:
+        php
+        sep #$20
+.accu 8
+        rep #$10
+.index 16
+        lda #0
+        sta.l $004200                    ; NMI off: its handler is in the FPGA
+        sta.l $00420C                    ; HDMA off
+        sta.l hx_nmitimen                ; and the shadow says so
+        lda #HX_OP_CORE
         jsr hx_release_run
         rep #$30
 .accu 16
