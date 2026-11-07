@@ -110,7 +110,8 @@ static const uint8_t ADD3_DAY[4][3] = { { 0, 0, 0 }, { 2, 2, 3 }, { 5, 5, 6 }, {
 #define WORLD_C 2048
 static int opt_sun = 0, opt_time = 0, opt_tilt = 70;   /* time: 1024ths of a day, 0 = noon at x = 0; tilt ~25 deg */
 static int opt_days = 1;                                /* fly -sun: days over the flight */
-static int sun_tod, day_k = 256, haze_k;                 /* this frame's time, daylight at the camera (0..256), haze */
+static int sun_tod, day_k = 256, haze_k, sun_gain = 256;    /* this frame's time, daylight at the camera (0..256), haze, exposure (Q8) */
+static int opt_expose = 1;
 static uint16_t NRM[1024];                              /* Q14 1/sqrt(1 + i/16) */
 #define AMB     4                                       /* moonlight, 16ths of a level */
 
@@ -231,6 +232,66 @@ static void lod_maps(void) {
  * material two of them share, else the first's; the light their mean
  * (x 171 >> 9, a divide by 3 the RTL can do). -notri: the old way, the
  * cell under the centroid, passed in (cx, cz). */
+/* ---- shadows: a sweep along the sun ----
+ * Lines of the grid are walked away from the sun, one cell of the major
+ * axis a step (the minor axis moving by the fraction the sun's heading
+ * needs, its height read between two vertices). A running shadow line
+ * falls by the sun's slope each step and is pushed up by every height
+ * passed; a vertex under it is in shadow, by how far under (soft over
+ * opt_soft height units), 0..16. The world wraps, so each line walks a
+ * lap first to pick up what casts across the seam, then records the
+ * second. Two laps of 256 steps for 256 lines: ~131k steps, each a lerp,
+ * a subtract, a max and a compare, so ~1.4 ms at a step a clock; the sun
+ * moves slowly, so the core can spread it over frames. One sun for the
+ * window (the camera's). Each level averages it over its s x s cells, as
+ * the light, so a ring stepping doesn't pop it. */
+static uint8_t shad[GN * GN], shL[3][GN * GN];
+static int opt_shadow = 1, opt_soft = 8, opt_shadowbreak = 0;
+
+static void shadow_sweep(i64 cam_x) {
+    int H = (sun_tod + (int)((cam_x >> 8) >> 1)) & 1023, l, i, r, x, z;
+    i64 ct = SIN[(opt_tilt + 256) & 1023], st = SIN[opt_tilt & 1023];
+    i64 sx = -(((i64)SIN[H] * ct) >> 14), sy = ((i64)SIN[(H + 256) & 1023] * ct) >> 14, sz = -st;
+    memset(shad, 0, sizeof shad);
+    if (sy <= 0) memset(shad, 16, sizeof shad);          /* the sun is down: all of it */
+    else {
+        int alongx = (sx < 0 ? -sx : sx) >= (sz < 0 ? -sz : sz);
+        i64 maj = alongx ? sx : sz, mnr = alongx ? sz : sx, am = maj < 0 ? -maj : maj;
+        int dir = maj > 0 ? -1 : 1;                      /* away from the sun */
+        i64 k16 = -mnr * 65536 / am;                     /* the minor axis a step, Q16 */
+        i64 drop8 = (sy * 256 * 256 / (am * HS)) << opt_shadowbreak;   /* the shadow line's fall a step, height x 256 */
+        for (l = 0; l < GN; l++) {
+            i64 S8 = -(1 << 30);
+            for (i = 0; i < 2 * GN; i++) {
+                int a = (dir * i) & (GN - 1);
+                i64 m16 = (i64)l * 65536 + i * k16;
+                int m0 = (int)(m16 >> 16), f = (int)(m16 & 0xFFFF), mv = (int)((m16 + 32768) >> 16);
+                int h0 = alongx ? CELL(hgt, a, m0) : CELL(hgt, m0, a), h1 = alongx ? CELL(hgt, a, m0 + 1) : CELL(hgt, m0 + 1, a);
+                int hv = alongx ? CELL(hgt, a, mv) : CELL(hgt, mv, a);
+                i64 h8 = ((i64)h0 * (65536 - f) + (i64)h1 * f) >> 8;
+                S8 -= drop8;
+                if (i >= GN) {
+                    i64 under = S8 - (i64)hv * 256;
+                    int amt = under <= 0 ? 0 : under >= (i64)opt_soft * 256 ? 16 : (int)(under * 16 / ((i64)opt_soft * 256));
+                    if (alongx) CELL(shad, a, mv) = (uint8_t)amt; else CELL(shad, mv, a) = (uint8_t)amt;
+                }
+                if (h8 > S8) S8 = h8;
+            }
+        }
+    }
+    memcpy(shL[0], shad, sizeof shad);
+    for (r = 1; r < 3; r++) {
+        int sz2 = 1 << r, j, ii;
+        for (z = 0; z < GN; z++)
+            for (x = 0; x < GN; x++) {
+                int sum = 0;
+                for (j = -sz2 / 2; j < sz2 - sz2 / 2; j++)
+                    for (ii = -sz2 / 2; ii < sz2 - sz2 / 2; ii++) sum += CELL(shad, x + ii, z + j);
+                CELL(shL[r], x, z) = (uint8_t)((sum + sz2 * sz2 / 2) / (sz2 * sz2));
+            }
+    }
+}
+
 /* a vertex's light in the sun, 16ths of a level (0..48): kind 0 the
  * ground (its slope over its level's step, 2s cells), 1 flat ground (the
  * coast's sand), 2 the sea (flat, darker) */
@@ -247,6 +308,9 @@ static int vlight(int r, int x, int z, int kind) {
     dot = -gx * sx + 256 * sy - gz * sz;                 /* Q22 */
     b = (dot * NRM[g2 > 1023 ? 1023 : g2]) >> 22;        /* Q14, the cosine */
     if (b < 0) b = 0;
+    b = (b * sun_gain) >> 8;                             /* exposure: a low sun lights as much, the palette dims */
+    if (b > 18000) b = 18000;
+    if (opt_shadow) b = (b * (16 - CELL(shL[r], x, z))) >> 4;   /* the shadow takes the sun, not the moonlight */
     return AMB + (int)((b * (kind == 2 ? 29 : 40)) >> 14);
 }
 
@@ -271,6 +335,8 @@ static void set_palette(i64 cam_x) {
     d = (e + 1638) * 256 / 8000; d = d < 0 ? 0 : d > 256 ? 256 : d;
     w = 256 - abs(e - 1638) * 256 / 4000; w = w < 0 ? 0 : w;
     day_k = d;
+    /* exposure: 0.55 / sin(elevation), 1x to 4x (Q8); off: 1x */
+    sun_gain = !opt_expose || e >= 9011 ? 256 : e <= 2253 ? 1024 : (int)((i64)9011 * 256 / e);
     haze_k = opt_haze * (32 + d * 224 / 256) / 256;
     for (i = 1; i < 16; i++)
         for (k = 0; k < 3; k++) {
@@ -481,6 +547,24 @@ static void triangle(const vtx *a, const vtx *b, const vtx *c, int m, int s, sta
  * (a, c, b) in a quad), its material and light from the s-cell holding
  * its centroid */
 static int opt_morph;
+static int vl(int r, int x, int z, int kind);
+
+/* a packed material (m | m2 << 4 | f << 8) made all ground (water -> sand)
+ * or all sea (land -> shallow water) */
+static int remap(int m, int land) {
+    int m1 = m & 15, m2 = (m >> 4) & 15, f = m >> 8;
+    if (land) { if (m1 <= 2) m1 = 3; if (m2 <= 2) m2 = 3; }
+    else      { if (m1 > 2) m1 = 2;  if (m2 > 2) m2 = 2; }
+    if (!f || m1 == m2) return m1;
+    return m1 | m2 << 4 | f << 8;
+}
+static int sandify(int m) { return opt_water ? remap(m, 1) : m; }
+static int waterify(int m) { return remap(m, 0); }
+
+/* a triangle's light: its corners' mean at level r, as ground (0), sand (1) or sea (2) */
+static int tri_l(int r, int ax, int az, int bx, int bz, int qx, int qz, int kind) {
+    return ((vl(r, ax, az, kind) + vl(r, bx, bz, kind) + vl(r, qx, qz, kind)) * 171) >> 9;
+}
 static int RING_IN[3] = { 0, 20, 56 }, RING_OUT[3] = { 20, 56, 128 };
 static int morph_k(const camera *c, int r, int x, int z);
 static void morph_v(const uint8_t *ha, int r, int x, int z, int k, int kind, int *h8, int *l);
@@ -492,48 +576,38 @@ static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, in
     mx = ax + bx + qx; mz = az + bz + qz;                 /* 3 x the centroid */
     x0 = (mx >= 0 ? mx / 3 : -((-mx + 2) / 3)) & ~(s - 1);   /* floor, then to the s grid */
     z0 = (mz >= 0 ? mz / 3 : -((-mz + 2) / 3)) & ~(s - 1);
+    /* One rule for the colours at every level and in the slide, so a coast
+     * looks the same whichever level draws it: LM, the level's material (the
+     * vertices' at the finest, the quad's two-material mix coarser, the next
+     * level's past halfway in the slide); ground above the sea takes LM with
+     * water turned to sand, the sea takes LM with land turned to shallow
+     * water. The ground's light is the sand's (flat) when LM is mostly water,
+     * else the slope's. */
     tri_ml(r, ax, az, bx, bz, qx, qz, x0, z0, &m, &l);
+    if (opt_mix && r) m = CELL(qmix[r], x0, z0);
     if (opt_morph && r < 2) {
         int ka = morph_k(c, r, ax, az), kb = morph_k(c, r, bx, bz), kq = morph_k(c, r, qx, qz);
         if (ka | kb | kq) {
             /* in the slide: the true ground (below the sea too) slides, and the
              * flat sea goes over wherever it dips under, as the coarse level
              * draws its coasts; so the shoreline slides with the rest */
-            int ha, hb, hq, la, lb, lq, sea8 = SEA * 256, lo, ground = 0;
-            int coarse = opt_mix && ka + kb + kq >= 3 * 128;
-            if (opt_mix && r) m = CELL(qmix[r], x0, z0);    /* as a coarse triangle outside the slide */
-            morph_v(hraw, r, ax, az, ka, 0, &ha, &la);
-            morph_v(hraw, r, bx, bz, kb, 0, &hb, &lb);
-            morph_v(hraw, r, qx, qz, kq, 0, &hq, &lq);
-            lo = ha < hb ? ha : hb; lo = lo < hq ? lo : hq;
+            int ha, hb, hq, la, lb, lq, sea8 = SEA * 256, lo, hi, kind;
             /* past halfway the triangle takes the coarse level's colours (its quad's
              * mix there): a triangle at a time, as the camera moves, not a strip at once */
-            if (coarse) m = CELL(qmix[r + 1], x0 & ~(2 * s - 1), z0 & ~(2 * s - 1));
-            if (!opt_water || lo >= sea8) {                  /* all above the sea: land */
-                if ((m & 15) <= 2) m = 3;                    /* (the slid ground came up out of the sea: sand) */
-                l = ((la + lb + lq) * 171) >> 9;
+            if (opt_mix && ka + kb + kq >= 3 * 128) m = CELL(qmix[r + 1], x0 & ~(2 * s - 1), z0 & ~(2 * s - 1));
+            kind = (m & 15) <= 2 ? 1 : 0;
+            morph_v(hraw, r, ax, az, ka, kind, &ha, &la);
+            morph_v(hraw, r, bx, bz, kb, kind, &hb, &lb);
+            morph_v(hraw, r, qx, qz, kq, kind, &hq, &lq);
+            lo = ha < hb ? ha : hb; lo = lo < hq ? lo : hq;
+            hi = ha > hb ? ha : hb; hi = hi > hq ? hi : hq;
+            if (!opt_water || hi >= sea8) {
                 va = transform8(c, ax, az, ha); vb = transform8(c, bx, bz, hb); vq = transform8(c, qx, qz, hq);
-                triangle(&va, &vb, &vq, m, l, st);
-                return;
+                triangle(&va, &vb, &vq, sandify(m), ((la + lb + lq) * 171) >> 9, st);
             }
-            if (ha >= sea8 || hb >= sea8 || hq >= sea8) {    /* the coast: the ground, sand where the sea was */
-                int ls = 30;
-                if (opt_sun) {
-                    int t8, l1, l2, l3;
-                    morph_v(hraw, r, ax, az, ka, 1, &t8, &l1);
-                    morph_v(hraw, r, bx, bz, kb, 1, &t8, &l2);
-                    morph_v(hraw, r, qx, qz, kq, 1, &t8, &l3);
-                    ls = ((l1 + l2 + l3) * 171) >> 9;
-                }
-                va = transform8(c, ax, az, ha); vb = transform8(c, bx, bz, hb); vq = transform8(c, qx, qz, hq);
-                triangle(&va, &vb, &vq, (m & 15) <= 2 ? 3 : m & 15, (m & 15) <= 2 ? ls : ((la + lb + lq) * 171) >> 9, st);
-                ground = 1;
-            }
-            {   /* the sea: shallow at a coast (as the coast draws it), else the triangle's own water */
-                int lsea = 22;
-                if (opt_sun) lsea = ((vlight(r, ax, az, 2) + vlight(r, bx, bz, 2) + vlight(r, qx, qz, 2)) * 171) >> 9;
+            if (opt_water && lo < sea8) {
                 va = transform(c, ax, az, SEA); vb = transform(c, bx, bz, SEA); vq = transform(c, qx, qz, SEA);
-                triangle(&va, &vb, &vq, ground || (m & 15) > 2 ? 2 : m, lsea, st);
+                triangle(&va, &vb, &vq, waterify(m), tri_l(r, ax, az, bx, bz, qx, qz, 2), st);
             }
             return;
         }
@@ -544,27 +618,20 @@ static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, in
          * the sea, along the triangle, not along the grid */
         int below = (CELL(hraw, ax, az) < SEA) + (CELL(hraw, bx, bz) < SEA) + (CELL(hraw, qx, qz) < SEA);
         if (opt_water && below && below < 3) {
-            int lsand = 30, lsea = 22;
-            if (opt_sun) {
-                lsand = ((vlight(r, ax, az, 1) + vlight(r, bx, bz, 1) + vlight(r, qx, qz, 1)) * 171) >> 9;
-                lsea = ((vlight(r, ax, az, 2) + vlight(r, bx, bz, 2) + vlight(r, qx, qz, 2)) * 171) >> 9;
-            }
             va = transform(c, ax, az, CELL(hraw, ax, az));
             vb = transform(c, bx, bz, CELL(hraw, bx, bz));
             vq = transform(c, qx, qz, CELL(hraw, qx, qz));
-            triangle(&va, &vb, &vq, m <= 2 ? 3 : m, m <= 2 ? lsand : l, st);
+            triangle(&va, &vb, &vq, sandify(m), tri_l(r, ax, az, bx, bz, qx, qz, (m & 15) <= 2 ? 1 : 0), st);
             va = transform(c, ax, az, SEA);
             vb = transform(c, bx, bz, SEA);
             vq = transform(c, qx, qz, SEA);
-            triangle(&va, &vb, &vq, 2, lsea, st);
+            triangle(&va, &vb, &vq, waterify(m), tri_l(r, ax, az, bx, bz, qx, qz, 2), st);
             return;
         }
+        if (opt_water && below == 3) m = waterify(m), l = tri_l(r, ax, az, bx, bz, qx, qz, 2);
+        else if (opt_water) { l = tri_l(r, ax, az, bx, bz, qx, qz, (m & 15) <= 2 ? 1 : 0); m = sandify(m); }
     }
-    if (opt_mix && r)   /* a coarse triangle: its quad's two commonest materials, mixed as the fine cells are */
-    {
-        m = CELL(qmix[r], x0, z0);
-        if (opt_qlight) l = CELL(qshd[r], x0, z0);
-    }
+    if (opt_qlight && opt_mix && r) l = CELL(qshd[r], x0, z0);
     va = transform(c, ax, az, CELL(hgt, ax, az));
     vb = transform(c, bx, bz, CELL(hgt, bx, bz));
     vq = transform(c, qx, qz, CELL(hgt, qx, qz));
@@ -601,7 +668,10 @@ static int morph_k(const camera *c, int r, int x, int z) {   /* 0..256 */
     return (int)((d - start) * 256 / (full - start));
 }
 
-static int vl(int r, int x, int z, int kind) { return opt_sun ? vlight(r, x, z, kind) : CELL(shdL[r], x, z); }
+static int vl(int r, int x, int z, int kind) {
+    if (opt_sun) return vlight(r, x, z, kind);
+    return kind == 1 ? 30 : kind == 2 ? 22 : CELL(shdL[r], x, z);   /* baked: sand and sea flat, as the bake */
+}
 
 /* a vertex at level r slid k/256 of the way to level r + 1: its height x 256 and light */
 static void morph_v(const uint8_t *ha, int r, int x, int z, int k, int kind, int *h8, int *l) {
@@ -705,6 +775,7 @@ static void gather(const camera *c, stats *st) {
     int cx = (int)((c->x >> 8) & ~(i64)3) + opt_snap, cz = (int)((c->z >> 8) & ~(i64)3) + opt_snap;
     int r, x, z;
     set_palette(c->x);
+    if (opt_sun && opt_shadow) shadow_sweep(c->x);   /* (the core: spread over frames, the sun moves slowly) */
     for (r = 0; r < 3; r++) {
         int s = 1 << r, ri = RING_IN[r], ro = RING_OUT[r];
         int band = r < 2 ? 2 * s : 0;                     /* the outermost ring has no coarser one */
@@ -1159,6 +1230,9 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-cullbreak")) { opt_cullbreak = 1; a++; continue; }
         if (!strcmp(argv[a], "-sun")) { opt_sun = 1; a++; continue; }
         if (!strcmp(argv[a], "-nomorph")) { opt_morph = 0; a++; continue; }
+        if (!strcmp(argv[a], "-noshadow")) { opt_shadow = 0; a++; continue; }
+        if (!strcmp(argv[a], "-noexpose")) { opt_expose = 0; a++; continue; }
+        if (!strcmp(argv[a], "-shadowbreak")) { opt_shadowbreak = 1; a++; continue; }
         if (a + 1 >= argc) return usage();
         if (!strcmp(argv[a], "-seed")) opt_seed = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-curv")) opt_curv = atoi(argv[a + 1]);
@@ -1171,6 +1245,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "-tilt")) opt_tilt = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-fall")) opt_fall = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-fallr")) FALL_R0 = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-soft")) opt_soft = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-rings")) {   /* -rings A,B: step 1 to A cells, step 2 to B, step 4 to 128 */
             if (sscanf(argv[a + 1], "%d,%d", &RING_OUT[0], &RING_OUT[1]) != 2) return usage();
             RING_IN[1] = RING_OUT[0]; RING_IN[2] = RING_OUT[1];
@@ -1181,6 +1256,53 @@ int main(int argc, char **argv) {
     if (a >= argc) return usage();
     init();
     if (!strcmp(argv[a], "test")) return test_clip(2000);
+    if (!strcmp(argv[a], "shadows") && argc - a == 1) {
+        /* the sweep against a ray march in doubles: from random vertices
+         * toward the sun, in 1/8-cell steps over two laps of the wrapped
+         * world, bilinear heights; in shadow if any is above the ray. The
+         * sweep's vertex counts as shadowed at 8/16 or more. Several times
+         * of day; -shadowbreak (the shadow line falling twice as fast) must fail */
+        static const int times[] = { 949, 60, 120, 160, 180, 800, 740 };
+        int ti, bad_t = 0;
+        uint32_t rs = 4242;
+        for (ti = 0; ti < (int)(sizeof times / sizeof times[0]); ti++) {
+            int H, k, agree = 0, shadowed = 0, n = 3000, edge = 0;
+            double sx, sy, sz, hl, tanE, ux, uz;
+            sun_tod = times[ti];
+            shadow_sweep(128 * 256);
+            H = (sun_tod + 64) & 1023;
+            sx = -sin(H * 2 * M_PI / 1024) * cos(opt_tilt * 2 * M_PI / 1024);
+            sy = cos(H * 2 * M_PI / 1024) * cos(opt_tilt * 2 * M_PI / 1024);
+            sz = -sin(opt_tilt * 2 * M_PI / 1024);
+            if (sy <= 0.02) continue;
+            hl = sqrt(sx * sx + sz * sz); tanE = sy / hl; ux = sx / hl; uz = sz / hl;
+            for (k = 0; k < n; k++) {
+                int x = (int)((rs = rs * 1103515245u + 12345u) >> 8) & (GN - 1);
+                int z = (int)((rs = rs * 1103515245u + 12345u) >> 8) & (GN - 1);
+                double h0 = CELL(hgt, x, z), d;
+                int truth, got = CELL(shad, x, z) >= 8;
+                double maxgap = -1e9;
+                for (d = 0.5; d < 2 * GN; d += 0.125) {
+                    double px = x + ux * d, pz = z + uz * d, fx = floor(px), fz = floor(pz), ax = px - fx, az = pz - fz;
+                    int ix = (int)fx, iz = (int)fz;
+                    double hh = (1 - ax) * (1 - az) * CELL(hgt, ix, iz) + ax * (1 - az) * CELL(hgt, ix + 1, iz)
+                              + (1 - ax) * az * CELL(hgt, ix, iz + 1) + ax * az * CELL(hgt, ix + 1, iz + 1);
+                    double ray = h0 + d * tanE * 256.0 / HS, gap = hh - ray;
+                    if (gap > maxgap) maxgap = gap;
+                    if (ray > 300) break;                /* above every height */
+                }
+                truth = maxgap > opt_soft / 2.0;                 /* the sweep's 8/16: half the soft edge under */
+                if (fabs(maxgap - opt_soft / 2.0) < 2) { edge++; continue; }   /* within 2 height units of that: either answer is fair */
+                agree += truth == got; shadowed += truth;
+            }
+            printf("shadows at time %4d (sun %2.0f deg up): %d clear-cut vertices, %.1f%% in shadow, sweep agrees on %.1f%% (%d grazing skipped)\n",
+                   times[ti], asin(sy) * 180 / M_PI, n - edge, 100.0 * shadowed / (n - edge), 100.0 * agree / (n - edge), edge);
+            if (edge * 2 > n || agree * 100 < (n - edge) * 97) bad_t++;   /* too few clear cases is a failure too */
+        }
+        if (bad_t) { printf("FAIL shadows: the sweep disagrees with the ray march at %d times\n", bad_t); return 1; }
+        printf("PASS shadows\n");
+        return 0;
+    }
     if (!strcmp(argv[a], "cull") && argc - a == 2) {
         /* random cameras (low and high, level and steep, any heading):
          * each rendered with block culling and without; the pictures must
@@ -1233,7 +1355,7 @@ int main(int argc, char **argv) {
          * pixels whose colour changes are the pop */
         static uint8_t m0[SH][SW], l0[SH][SW];
         int n = atoi(argv[a + 1]), f, x, y;
-        long diff = 0, dist = 0, bpop = 0;
+        long diff = 0, dist = 0, bpop = 0, bcoast = 0;
         double bsum = 0;
         for (f = 0; f < n; f++) {
             camera c;
@@ -1280,7 +1402,12 @@ int main(int argc, char **argv) {
                                     }
                             for (k = 0; k < 3; k++) d += labs(s0[k] - s1[k]);
                             bsum += d / 64.0;
-                            if (d >= 3 * 64) bpop++;
+                            if (d >= 3 * 64) {
+                                int wat = 0, lnd = 0;   /* coastal: water and land both in the area */
+                                for (yy = by * 8; yy < by * 8 + 8; yy++)
+                                    for (xx = bx * 8; xx < bx * 8 + 8; xx++) { int mm = m0[yy][xx]; wat |= mm == 1 || mm == 2; lnd |= mm > 2 && mm != 15; }
+                                bpop++; bcoast += wat && lnd;
+                            }
                         }
                 }
                 for (y = 0; y < SH; y++)
@@ -1301,7 +1428,8 @@ int main(int argc, char **argv) {
         opt_snap = 0;
         printf("pops: %d cameras, %.2f%% of pixels change when the rings step, mean change %.2f (sum of 5-bit RGB) where they do, %.3f per pixel\n",
                n, 100.0 * diff / ((double)n * SW * SH), diff ? (double)dist / diff : 0.0, (double)dist / ((double)n * SW * SH));
-        printf("pops: 8x8 areas whose mean colour moves 3+ (sum of RGB): %.2f a frame of 720; mean move %.3f\n", (double)bpop / n, bsum / ((double)n * 720));
+        printf("pops: 8x8 areas whose mean colour moves 3+ (sum of RGB): %.2f a frame of 720 (%.2f coastal); mean move %.3f\n",
+               (double)bpop / n, (double)bcoast / n, bsum / ((double)n * 720));
         return 0;
     }
     if (!strcmp(argv[a], "shot") && argc - a == 7) {

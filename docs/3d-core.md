@@ -277,6 +277,26 @@ same way with the 2D core.
    everything is below the horizon, and distant mountains rise over it as on a planet. Pop areas
    6.75 -> 1.58 a frame (sunset 1.44); culling identical (500 of 500), no new cracks (3 hole
    pixels in the 600-frame flight, was 5), 4.81 ms a frame.
+   **Terrain shadows** (2026-11-07, with `-sun`; `-noshadow`, `-soft H`): a sweep along the
+   sun. Grid lines are walked away from the sun a major-axis cell a step (the minor axis by the
+   heading's fraction, the height read between two vertices); a running shadow line falls by
+   the sun's slope a step and is pushed up by each height passed; a vertex under it is in
+   shadow by how far (0-16, soft over 8 height units). Two laps a line for the wrapped world:
+   ~131k steps, ~1.4 ms at a step a clock, to be spread over frames as the sun moves slowly.
+   Each level averages it over its s x s cells, as the light. The shadow takes the sun's part
+   of a vertex's light, not the moonlight. `r3d_ref shadows`: against a ray march in doubles
+   from 3,000 random vertices at seven sun heights, 99.9-100% agree away from grazing rays;
+   `-shadowbreak` (the line falling twice as fast) fails 4 of 7. On this gentle terrain
+   shadows cover ~0% of the ground at midday, 6% at 23 degrees, 26% at 10, 67% at 4.
+   **Exposure:** a low sun's light is scaled up (0.55 / sin elevation, 1x to 4x; `-noexpose`)
+   so lit slopes at sunset glow against shaded ones while the palette carries the dimming.
+   **One colour rule for coasts** (2026-11-07, after the cart showed the last pops were mostly at
+   coasts, 1.20 of 1.58 areas a frame): every level and the slide take the level's material
+   (the vertices' at the finest, the quad's two-material mix coarser, the next level's past
+   halfway in the slide); ground above the sea gets it with water turned to sand, the sea with
+   land turned to shallow water; the ground's light is the sand's when that material is mostly
+   water. A coast then looks the same whichever level draws it: pops 1.58 -> 0.09 areas a frame
+   (0.05 coastal), mean move 0.037 -> 0.017; culling, clipping and shadows still pass.
    Still to do: the airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.
