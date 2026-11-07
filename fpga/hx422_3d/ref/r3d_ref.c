@@ -113,10 +113,15 @@ static const uint8_t ADD3_DAY[4][3] = { { 0, 0, 0 }, { 2, 2, 3 }, { 5, 5, 6 }, {
  * and a 1/sqrt table. The mood (night's dark, sunset's warmth, the sky) is
  * the palette, sent with every frame anyway. Off: the baked light, the
  * day's palette, as before. */
-#define WORLD_C 2048
+static int opt_worldc = 8192;                             /* -worldc C: the world's circumference, cells (pole to pole C / 2); the world data's, from the globe tool */
 static int opt_sun = 0, opt_time = 0, opt_tilt = 70;   /* time: 1024ths of a day, 0 = noon at x = 0; tilt ~25 deg */
 static int opt_days = 1;                                /* fly -sun: days over the flight */
 static int sun_tod, day_k = 256, haze_k, sun_gain = 256;    /* this frame's time, daylight at the camera (0..256), haze, exposure (Q8) */
+/* the time register is 16 bits, 1/65536 of a day: sun_tod the 1024ths, sun_frac the 64ths of one, so a
+ * 20-30 minute day moves the sun a little every frame (with only the 1024ths a step came every ~1.5 s and
+ * flipped every triangle near a dither threshold at once); the sine table is interpolated by the fraction */
+static int sun_frac = 0;
+static int sinq(int i, int frac64) { int a = SIN[i & 1023], b = SIN[(i + 1) & 1023]; return a + (((b - a) * frac64) >> 6); }
 static int opt_expose = 1, opt_expmax = 1024;
 static uint16_t NRM[1024];                              /* Q14 1/sqrt(1 + i/16) */
 #define AMB     4                                       /* moonlight, 16ths of a level */
@@ -258,9 +263,34 @@ static int opt_shadow = 1, opt_soft = 8, opt_shadowbreak = 0;
  * not rounded to the 2-cell step a vertex uses: rounded, the exposure, the palette and the shadows
  * all jumped a step every 2 cells the camera moved, -dither2 showing it as whole areas flipping;
  * the core: the sine table interpolated) */
-static double cam_hour(i64 cam_x) { return sun_tod + cam_x / 512.0; }
+static double cam_hour(i64 cam_x) { return sun_tod + sun_frac / 64.0 + cam_x * 4.0 / opt_worldc; }   /* (2048: cam_x / 512) */
+/* -globe: latitude (option 1: world z runs pole to pole, 1,024 cells, half the 2,048-cell way round;
+ * it doesn't wrap: the poles' ice is the edge). Latitude = (z - opt_zeq) / 2 1024ths of a turn, so
+ * 2 cells a 1024th, clamped at the poles. The sun at hour angle H, latitude phi, declination delta
+ * (opt_tilt, the season), as east, up and -north (+z is south): up = sin phi sin delta + cos phi cos delta
+ * cos H, east = -cos delta sin H, north = cos phi sin delta - sin phi cos delta cos H. At the equator
+ * it is the flat world's sun exactly. */
+static int opt_globe = 1, opt_zeq = 128, opt_globebreak = 0;   /* -noglobe: the flat world's sun */
+static i64 cam_zq = 128 * 256;                           /* the camera's z (Q8), for the camera's sun */
+static void sun_at(double hour, double zcells, double *sv) {
+    double phi = opt_globe ? (zcells - opt_zeq) * 1024.0 / opt_worldc * (opt_globebreak ? -1 : 1) : 0, a = hour * 2 * M_PI / 1024, d = opt_tilt * 2 * M_PI / 1024;
+    double up, east, north;
+    if (phi > 256) phi = 256;
+    if (phi < -256) phi = -256;
+    phi = -phi * 2 * M_PI / 1024;                        /* +z is south: z above the equator's is south latitude */
+    up = sin(phi) * sin(d) + cos(phi) * cos(d) * cos(a);
+    east = -cos(d) * sin(a);
+    north = cos(phi) * sin(d) - sin(phi) * cos(d) * cos(a);
+    sv[0] = east; sv[1] = up; sv[2] = -north;
+}
 static void sun_cam(i64 cam_x, i64 *sx, i64 *sy, i64 *sz) {   /* Q14 */
     double a = cam_hour(cam_x) * 2 * M_PI / 1024, t = opt_tilt * 2 * M_PI / 1024;
+    if (opt_globe) {
+        double sv[3];
+        sun_at(cam_hour(cam_x), cam_zq / 256.0, sv);
+        *sx = (i64)lrint(sv[0] * 16384); *sy = (i64)lrint(sv[1] * 16384); *sz = (i64)lrint(sv[2] * 16384);
+        return;
+    }
     *sx = (i64)lrint(-sin(a) * cos(t) * 16384); *sy = (i64)lrint(cos(a) * cos(t) * 16384); *sz = (i64)lrint(-sin(t) * 16384);
 }
 
@@ -380,9 +410,18 @@ static int plight(i64 xq, i64 zq, i64 h8) {
  * ground (its slope over its level's step, 2s cells), 1 flat ground (the
  * coast's sand), 2 the sea (flat, darker) */
 static int vlight(int r, int x, int z, int kind) {
-    int s = 1 << r, H = (sun_tod + (x >> 1)) & 1023;   /* x >> 1: 1024 a turn of WORLD_C = 2048 cells */
-    i64 ct = SIN[(opt_tilt + 256) & 1023], st = SIN[opt_tilt & 1023];
-    i64 sx = -(((i64)SIN[H] * ct) >> 14), sy = ((i64)SIN[(H + 256) & 1023] * ct) >> 14, sz = -st;
+    int s = 1 << r, H = (sun_tod + (x >> 1)) & 1023, hf = sun_frac;   /* x >> 1: 1024 a turn of a 2,048-cell world */
+    i64 ct = SIN[(opt_tilt + 256) & 1023], st = SIN[opt_tilt & 1023], sx, sy, sz;
+    if (opt_worldc != 2048) {                            /* another size: the longitude's share of a turn, in 64ths of a 1024th */
+        i64 t64 = (i64)sun_tod * 64 + sun_frac + (i64)x * 65536 / opt_worldc;
+        H = (int)((t64 >> 6) & 1023); hf = (int)(t64 & 63);
+    }
+    sx = -(((i64)sinq(H, hf) * ct) >> 14); sy = ((i64)sinq(H + 256, hf) * ct) >> 14; sz = -st;
+    if (opt_globe) {                                     /* the sun at this vertex's latitude too */
+        double sv[3];
+        sun_at(sun_tod + sun_frac / 64.0 + (opt_worldc == 2048 ? (x >> 1) : x * 1024.0 / opt_worldc), z, sv);
+        sx = (i64)lrint(sv[0] * 16384); sy = (i64)lrint(sv[1] * 16384); sz = (i64)lrint(sv[2] * 16384);
+    }
     i64 gx = 0, gz = 0, g2, dot, b;
     if (kind == 0 && CELL(hraw, x, z) >= SEA) {          /* Q8 cells a cell: dh x HS / 256 / 2s x 256 */
         gx = ((i64)(CELL(hgt, x + s, z) - CELL(hgt, x - s, z)) * (HS / 2)) >> r;
@@ -407,12 +446,23 @@ static int vlight(int r, int x, int z, int kind) {
  * and turns blue at night, orange at sunset; the sky goes navy, orange,
  * blue. 256 B of CGRAM a frame, sent with the frame. */
 static int clamp31(int v) { return v < 0 ? 0 : v > 31 ? 31 : v; }
+/* -sky: colour 13 is the sun's (the road's slot; the town's walls go to sand): warm white by day,
+ * deep orange at sunset (w, the warmth), so the disc stays bright whatever the palette does to the
+ * ground (the snow it first used went grey at dusk) */
+static int opt_sky, sky_cam_ok;
+static void sun_colour(int w) {
+    static const uint8_t DAY[3] = { 31, 30, 24 }, SET[3] = { 31, 15, 4 };
+    int k;
+    if (!opt_sky) return;
+    for (k = 0; k < 3; k++) PAL1[13][k] = (uint8_t)((DAY[k] * (256 - w) + SET[k] * w) >> 8);
+}
 static void set_palette(i64 cam_x) {
     static const uint8_t SKY_N[3] = { 1, 2, 6 }, SKY_S[3] = { 24, 12, 9 }, TOWN_N[3] = { 24, 18, 6 };
     int e, d, w, i, k;
     if (!opt_sun) {
         memcpy(PAL1, PAL1_DAY, sizeof PAL1); memcpy(ADD3, ADD3_DAY, sizeof ADD3);
         day_k = 256; haze_k = opt_haze;
+        sun_colour(0);
         return;
     }
     {
@@ -445,6 +495,7 @@ static void set_palette(i64 cam_x) {
             v = k == 0 ? v + ((w * (v + 2)) >> 9) : k == 2 ? v - ((w * v) >> 9) : v;
             ADD3[i][k] = (uint8_t)clamp31(v);
         }
+    sun_colour(w);
 }
 
 static void tri_ml(int r, int ax, int az, int bx, int bz, int qx, int qz, int cx, int cz, int *m, int *l) {
@@ -1095,6 +1146,7 @@ static int box_out(const camera *c, int X0, int X1, int Z0, int Z1, int lo, int 
 static void sun_q14(i64 cam_x, double *sv) {
     if (opt_sun) {
         double H = cam_hour(cam_x);
+        if (opt_globe) { sun_at(H, cam_zq / 256.0, sv); return; }
         double ct = cos(opt_tilt * 2 * M_PI / 1024), st = sin(opt_tilt * 2 * M_PI / 1024);
         sv[0] = -sin(H * 2 * M_PI / 1024) * ct; sv[1] = cos(H * 2 * M_PI / 1024) * ct; sv[2] = -st;
     } else {
@@ -1331,11 +1383,11 @@ static void build_meshes(void) {
     mesh *m;
     /* 0: a town, super-deformed: houses with red roofs round a tower, ~5 cells across */
     m = &meshes[nmesh++]; memset(m, 0, sizeof *m);
-    mesh_box(m, -0.5, 0.5, 0, 2.2, -0.5, 0.5, 13, 1.0, 14);              /* the tower */
-    mesh_box(m, 1.0, 2.2, 0, 0.9, -0.6, 0.6, 13, 0.7, 14);
-    mesh_box(m, -2.3, -1.0, 0, 0.9, -0.4, 0.7, 13, 0.7, 14);
-    mesh_box(m, -0.6, 0.6, 0, 0.8, 1.1, 2.2, 13, 0.6, 14);
-    mesh_box(m, -0.5, 0.7, 0, 0.8, -2.3, -1.1, 13, 0.6, 14);
+    mesh_box(m, -0.5, 0.5, 0, 2.2, -0.5, 0.5, opt_sky ? 3 : 13, 1.0, 14);   /* the tower (walls: 13 is the sun's with -sky) */
+    mesh_box(m, 1.0, 2.2, 0, 0.9, -0.6, 0.6, opt_sky ? 3 : 13, 0.7, 14);
+    mesh_box(m, -2.3, -1.0, 0, 0.9, -0.4, 0.7, opt_sky ? 3 : 13, 0.7, 14);
+    mesh_box(m, -0.6, 0.6, 0, 0.8, 1.1, 2.2, opt_sky ? 3 : 13, 0.6, 14);
+    mesh_box(m, -0.5, 0.7, 0, 0.8, -2.3, -1.1, opt_sky ? 3 : 13, 0.6, 14);
     mesh_radius(m);
     /* 1: a walker, super-deformed: big head, body, legs (~1.4 cells tall) */
     m = &meshes[nmesh++]; memset(m, 0, sizeof *m);
@@ -1830,10 +1882,14 @@ static void near_ring(const camera *c, stats *st) {
         }
 }
 
+static int opt_sky, sky_cam_ok;                           /* (the sky's bodies: defined with the sky fill) */
+static camera sky_camv;
 #define VISN 48
 static void gather(const camera *c, stats *st) {
     int cx = (int)((c->x >> 8) & ~(i64)3) + opt_snap, cz = (int)((c->z >> 8) & ~(i64)3) + opt_snap;
     int r, x, z;
+    cam_zq = c->z;
+    sky_camv = *c; sky_cam_ok = 1;                         /* (the sky's bodies are drawn with the sky, after the raster) */
     set_palette(c->x);
     if (opt_sun && opt_shadow) shadow_sweep(c->x);   /* (the core: spread over frames, the sun moves slowly) */
     if (opt_near) { near_ring(c, st); cur_fine = 0; }    /* half-cell detail in ring 0's hole */
@@ -1916,13 +1972,113 @@ static int level_of(int s, int x, int y) {
  * for a backdrop gradient, and colour 0 stays black for the side columns
  * the window masks. */
 #define SKY     15
+/* -sky: the sun, the moon and the stars, drawn in the sky's pixels only (so terrain, clouds and mist
+ * hide them). A body's direction is projected as a point at infinity through the camera's rotation.
+ * The sun: a disc of SUN_R pixels, the snow colour at full light (white at noon; the palette warms
+ * it at sunset), the sky round it a level brighter out to SUN_GLOW. The moon: a paler disc, the sun's
+ * hour + MOON_LAG. The stars: a fixed catalogue on the celestial sphere (right ascension, declination,
+ * brightness 1-3), turned by the local hour and tilted by the latitude like the sun (so each hemisphere
+ * has its own sky and it wheels through the night), one pixel each, fading in as the daylight goes.
+ * Per frame: ~400 rotations and the plots. Procedural: no skybox to store or send. */
+static int opt_sky = 1, sky_cam_ok = 0;                   /* -nosky: no sun, moon or stars */
+static camera sky_camv;
+#define SUN_R    5
+#define SUN_GLOW 12
+#define MOON_R   3
+#define MOON_LAG 549                                     /* 1024ths: a little short of opposite */
+#define NSTARS   400
+static double star_ra[NSTARS], star_dec[NSTARS];
+static int star_lv[NSTARS], stars_made = 0;
+
+/* -skyk K: the stars answer the observer's travel at K of the true rate (their longitude and latitude
+ * both), as if their sphere were a planet 1/K the size: steady as you walk, still turning over a
+ * journey, each hemisphere's sky still its own (K x 180 degrees apart pole to pole). The sun and moon
+ * keep the true rate: the sun's direction is the lighting's. After a lap the stars are turned (1 - K)
+ * of a turn: nothing to see, as there is nothing to check them against. */
+static double opt_skyk = 0.125, sky_k = 1.0;            /* -skyk K; the core's star-rate register, 256ths (32) */
+static double star_hour(i64 cam_x) { return sun_tod + sun_frac / 64.0 + opt_skyk * cam_x * 4.0 / opt_worldc; }
+static void sky_dir(double hour, double dec1024, double *sv) {   /* a body at this hour angle and declination */
+    double phi = opt_globe ? sky_k * (cam_zq / 256.0 - opt_zeq) * 1024.0 / opt_worldc * (opt_globebreak ? -1 : 1) : 0, a = hour * 2 * M_PI / 1024, d = dec1024 * 2 * M_PI / 1024;
+    if (phi > 256) phi = 256;
+    if (phi < -256) phi = -256;
+    phi = -phi * 2 * M_PI / 1024;
+    sv[1] = sin(phi) * sin(d) + cos(phi) * cos(d) * cos(a);
+    sv[0] = -cos(d) * sin(a);
+    sv[2] = -(cos(phi) * sin(d) - sin(phi) * cos(d) * cos(a));
+}
+static int sky_project(const double *w, double *sx, double *sy) {   /* a world direction to the screen; 0 if behind */
+    const camera *c = &sky_camv;
+    double syw = SIN[c->yaw & 1023] / 16384.0, cyw = SIN[(c->yaw + 256) & 1023] / 16384.0;
+    double sp = SIN[c->pitch & 1023] / 16384.0, cp = SIN[(c->pitch + 256) & 1023] / 16384.0;
+    double x1 = w[0] * cyw - w[2] * syw, z1 = w[0] * syw + w[2] * cyw;
+    double cyv = w[1] * cp + z1 * sp, czv = z1 * cp - w[1] * sp;
+    if (czv <= 1e-6) return 0;
+    *sx = 120 + opt_focal * x1 / czv; *sy = 96 - opt_focal * cyv / czv;
+    return 1;
+}
+static void sky_bodies(uint8_t sky[SH][SW]) {
+    double hour = cam_hour(sky_camv.x), sv[3], px, py;
+    int i, x, y;
+    if (!stars_made) {
+        for (i = 0; i < NSTARS; i++) {
+            uint32_t h1 = hash2(i * 7 + 31337, 17), h2 = hash2(i * 13 + 4242, 29), h3 = hash2(i * 3 + 999, 7);
+            star_ra[i] = (h1 & 0xFFFF) / 65536.0 * 1024;
+            star_dec[i] = asin(2 * ((h2 & 0xFFFF) / 65536.0) - 1) * 1024 / (2 * M_PI);   /* even over the sphere */
+            star_lv[i] = (h3 & 255) < 13 ? 3 : (h3 & 255) < 77 ? 2 : 1;
+        }
+        stars_made = 1;
+    }
+    /* the stars, as the daylight goes: the brightest first */
+    for (i = 0; i < NSTARS; i++) {
+        int lv = star_lv[i] - (day_k > 32 ? (day_k - 32) / 21 : 0);
+        if (lv <= 0) continue;
+        sky_k = opt_skyk;
+        sky_dir(star_hour(sky_camv.x) - star_ra[i], star_dec[i], sv);
+        sky_k = 1.0;
+        if (sv[1] <= 0 || !sky_project(sv, &px, &py)) continue;
+        x = (int)floor(px); y = (int)floor(py);
+        if (x < 0 || x >= SW || y < 0 || y >= SH || !sky[y][x]) continue;
+        fb_m[y][x] = 13; fb_l[y][x] = (uint8_t)(lv > 3 ? 3 : lv);   /* the sun's colour: white at night (the snow went dim) */
+    }
+    /* the moon */
+    sky_dir(hour + MOON_LAG, opt_tilt * 0.5, sv);
+    if (sv[1] > -0.05 && sky_project(sv, &px, &py))
+        for (y = (int)py - MOON_R; y <= (int)py + MOON_R; y++)
+            for (x = (int)px - MOON_R; x <= (int)px + MOON_R; x++)
+                if (x >= 0 && x < SW && y >= 0 && y < SH && sky[y][x] && (x - px) * (x - px) + (y - py) * (y - py) <= MOON_R * MOON_R) {
+                    fb_m[y][x] = 13; fb_l[y][x] = 1;
+                }
+    /* the sun and its glow */
+    sky_dir(hour, opt_tilt, sv);
+    if (getenv("SKYDBG")) {
+        double mv[3], mx = -1, my = -1, sx = -1, sy2 = -1;
+        int sp = sky_project(sv, &sx, &sy2), mp;
+        sky_dir(hour + MOON_LAG, opt_tilt * 0.5, mv);
+        mp = sky_project(mv, &mx, &my);
+        fprintf(stderr, "sky: sun dir (%.2f, %.2f, %.2f) yaw to face it %d, on screen %d (%.0f, %.0f); moon up %.2f on screen %d (%.0f, %.0f); daylight %d\n",
+                sv[0], sv[1], sv[2], (int)lrint(atan2(sv[0], sv[2]) * 512 / M_PI) & 1023, sp, sx, sy2, mv[1], mp, mx, my, day_k);
+    }
+    if (sv[1] > -0.05 && sky_project(sv, &px, &py))
+        for (y = (int)py - SUN_GLOW; y <= (int)py + SUN_GLOW; y++)
+            for (x = (int)px - SUN_GLOW; x <= (int)px + SUN_GLOW; x++) {
+                double d2 = (x - px) * (x - px) + (y - py) * (y - py);
+                if (x < 0 || x >= SW || y < 0 || y >= SH || !sky[y][x] || d2 > SUN_GLOW * SUN_GLOW) continue;
+                if (d2 <= SUN_R * SUN_R) { fb_m[y][x] = 13; fb_l[y][x] = 3; }
+                else if (fb_m[y][x] == SKY && fb_l[y][x] < 3) fb_l[y][x]++;
+            }
+}
+
 static void sky_fill(void) {
+    static uint8_t sky[SH][SW];
     int x, y;
     for (y = 0; y < SH; y++) {
         int s = y * 48 / 120;
-        for (x = 0; x < SW; x++)
+        for (x = 0; x < SW; x++) {
+            sky[y][x] = !fb_m[y][x];
             if (!fb_m[y][x]) { fb_m[y][x] = SKY; fb_l[y][x] = (uint8_t)level_of(s > 47 ? 47 : s, x, y); }
+        }
     }
+    if (opt_sky && sky_cam_ok) sky_bodies(sky);
 }
 
 /* E(P) for the edge a->b, and whether the edge is top or left (pixels on it are in) */
@@ -2440,6 +2596,11 @@ static int usage(void) {
                     "      -dither2q (the light in 2 x 2 quarters, 13 shades) -gouraud (the light per vertex, a plane)\n"
                     "      -nowater4 (under -dither2, the water too in 2 x 2; by default it keeps the 4 x 4)\n"
                     "      -near R (half-cell detail R cells round a walking camera) -nearfine (its ground's light 4 x 4)\n"
+                    "      -globe (latitude: z pole to pole) -zeq Z (the equator's z) -sky (sun, moon and stars)\n"
+                    "      -noglobe -nosky (both on by default) -worldc C (the world's circumference in cells, 8192; pole to pole C / 2)\n"
+                    "      -skyk K (the stars turn at K of the true rate as you travel, 0.125; 1 a true planet)\n"
+                    "       r3d_ref [opts] skywalk dir n pace heading (a straight walk under the night sky; the stars' drift)\n"
+                    "       r3d_ref [opts] globecheck (the globe's sun and stars against the sky's rules; -globebreak fails it)\n"
                     "       (pops/mpops/kpops/fly: POPALT=cells puts the camera that high over the ground: walking)\n"
                     "       (mpops/kpops: WATERDIR=dir pictures of the water's light-only changes)\n"
                     "       r3d_ref [opts] kpops <n>  (the slide moved 1/8 cell, the camera still: switches; POPDIR=dir pictures)\n"
@@ -2473,6 +2634,11 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-nodither2")) { opt_dither2 = 0; a++; continue; }
         if (!strcmp(argv[a], "-nomatblend")) { opt_matblend = 0; a++; continue; }
         if (!strcmp(argv[a], "-nearfine")) { opt_nearfine = 1; a++; continue; }
+        if (!strcmp(argv[a], "-globe")) { opt_globe = 1; a++; continue; }
+        if (!strcmp(argv[a], "-sky")) { opt_sky = 1; a++; continue; }
+        if (!strcmp(argv[a], "-noglobe")) { opt_globe = 0; a++; continue; }
+        if (!strcmp(argv[a], "-nosky")) { opt_sky = 0; a++; continue; }
+        if (!strcmp(argv[a], "-globebreak")) { opt_globebreak = 1; a++; continue; }
         if (!strcmp(argv[a], "-gouraud")) { opt_gouraud = 1; a++; continue; }
         if (!strcmp(argv[a], "-mbswitch")) { opt_mbswitch = 1; a++; continue; }
         if (!strcmp(argv[a], "-noshadow")) { opt_shadow = 0; a++; continue; }
@@ -2506,6 +2672,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "-fogbreak")) opt_fogbreak = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-seabias")) opt_seabias = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-expmax")) opt_expmax = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-zeq")) opt_zeq = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-worldc")) opt_worldc = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-skyk")) opt_skyk = atof(argv[a + 1]);
         else if (!strcmp(argv[a], "-near")) { opt_near = atoi(argv[a + 1]) & ~3; RING_IN[0] = opt_near; }   /* (a multiple of 4: the rings' step) */
         else if (!strcmp(argv[a], "-fpitch")) opt_fpitch = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-rings")) {   /* -rings A,B: step 1 to A cells, step 2 to B, step 4 to 128 */
@@ -2518,6 +2687,97 @@ int main(int argc, char **argv) {
     if (a >= argc) return usage();
     init();
     if (!strcmp(argv[a], "test")) return test_clip(2000);
+    if (!strcmp(argv[a], "skywalk") && argc - a == 5) {
+        /* a walk under the night sky: the camera at walking height goes straight along a heading at a
+           pace (cells a second, 20 frames a second), looking up, never turning, the clock held (-time);
+           frames as `fly` writes them, and how far the stars move on the screen a frame against the
+           prediction (a sky turning 360 degrees a circumference: focal x 2 pi / C pixels a cell walked) */
+        const char *dir = argv[a + 1];
+        int n = atoi(argv[a + 2]), heading = atoi(argv[a + 4]) & 1023, f, i;
+        double pace = atof(argv[a + 3]) / 20.0, prevx[NSTARS], prevy[NSTARS], move = 0;
+        int prevok[NSTARS] = { 0 }, nmove = 0;
+        char cgp[512];
+        opt_sky = 1; opt_globe = 1; opt_sun = 1;
+        snprintf(cgp, sizeof cgp, "%s/cgram.bin", dir);
+        write_cgram(cgp);
+        for (f = 0; f < n; f++) {
+            camera c;
+            stats s;
+            char pre[512], cgf[520];
+            double dist = f * pace;
+            c.x = (i64)((128 + dist * sin(heading * 2 * M_PI / 1024)) * 256);
+            c.z = (i64)((128 + dist * cos(heading * 2 * M_PI / 1024)) * 256);
+            c.y = ground8(c.x, c.z) * HS / 256 + 384;    /* 1.5 cells over the ground */
+            c.yaw = heading; c.pitch = (-90) & 1023;     /* looking up 32 degrees */
+            snprintf(pre, sizeof pre, "%s/f%03d", dir, f);
+            s = frame(&c, f & 1, f ? (f - 1) & 1 : -1, pre);
+            snprintf(cgf, sizeof cgf, "%s.cg", pre);
+            write_cgram(cgf);
+            (void)s;
+            {   /* the stars' motion on the screen since the last frame */
+                double sv[3], px, py;
+                for (i = 0; i < NSTARS; i++) {
+                    int ok = 0;
+                    sky_k = opt_skyk;
+                    sky_dir(star_hour(c.x) - star_ra[i], star_dec[i], sv);
+                    sky_k = 1.0;
+                    if (sv[1] > 0 && sky_project(sv, &px, &py) && px >= 0 && px < SW && py >= 0 && py < SH) ok = 1;
+                    if (ok && prevok[i]) { move += hypot(px - prevx[i], py - prevy[i]); nmove++; }
+                    prevok[i] = ok; prevx[i] = px; prevy[i] = py;
+                }
+            }
+        }
+        printf("skywalk: %d frames at %.1f cells a second (heading %d), world %d cells round: the stars move %.3f px a frame "
+               "(%.2f px a second); predicted %.3f px a frame at the equator going east\n",
+               n, pace * 20, heading, opt_worldc, nmove ? move / nmove : 0.0, nmove ? move / nmove * 20 : 0.0,
+               opt_focal * 2 * M_PI / opt_worldc * pace);
+        return 0;
+    }
+    if (!strcmp(argv[a], "globecheck")) {
+        /* the globe's sun against the sky's rules: at the equator the flat world's sun; at the north
+           pole a constant height, the declination; at noon 90 - |latitude - declination| up; and the
+           sun due south at noon north of the declination (in -z... +z is south). -globebreak: the
+           latitude's sign flipped, must fail */
+        int fails = 0, h, la;
+        double d = opt_tilt * 360.0 / 1024, worst = 0;
+        opt_globe = 1;
+        for (h = 0; h < 1024; h += 8) {                  /* the equator */
+            double sv[3], a = h * 2 * M_PI / 1024, t = opt_tilt * 2 * M_PI / 1024;
+            sun_at(h, opt_zeq, sv);
+            worst = fmax(worst, fabs(sv[0] + sin(a) * cos(t)) + fabs(sv[1] - cos(a) * cos(t)) + fabs(sv[2] + sin(t)));
+        }
+        printf("globe: the equator's sun differs from the flat world's by %.2g at most\n", worst);
+        if (worst > 1e-9) fails++;
+        worst = 0;
+        for (h = 0; h < 1024; h += 8) {                  /* the north pole: -z is north, latitude +90 at z = zeq - 512 */
+            double sv[3];
+            sun_at(h, opt_zeq - opt_worldc / 4.0, sv);
+            worst = fmax(worst, fabs(asin(sv[1]) * 180 / M_PI - d));
+        }
+        printf("globe: at the north pole the sun's height is the declination (%.1f deg) within %.2g deg all day\n", d, worst);
+        if (worst > 1e-6) fails++;
+        worst = 0;
+        for (la = -80; la <= 80; la += 10) {             /* noon: 90 - |latitude - declination| */
+            double sv[3], z = opt_zeq - la * (opt_worldc / 4.0) / 90;
+            sun_at(0, z, sv);
+            worst = fmax(worst, fabs(asin(sv[1]) * 180 / M_PI - (90 - fabs(la - d))));
+        }
+        printf("globe: the noon sun's height is 90 - |latitude - declination| within %.2g deg, 80 S to 80 N\n", worst);
+        if (worst > 1e-6) fails++;
+        worst = 0;
+        for (la = -80; la <= 80; la += 20)               /* the stars: the celestial pole stands at the latitude, all night */
+            for (h = 0; h < 1024; h += 64) {
+                double sv[3];
+                cam_zq = (i64)((opt_zeq - la * (opt_worldc / 4.0) / 90) * 256);
+                sky_dir(h, 256, sv);                     /* declination +90: the north celestial pole */
+                worst = fmax(worst, fabs(asin(sv[1]) * 180 / M_PI - la));
+                if (la > 0) worst = fmax(worst, fabs(sv[0]) + (sv[2] > 1e-9 ? 1 : 0));   /* and due north (-z) */
+            }
+        printf("globe: the stars' north pole stands at the latitude, due north, at every hour, within %.2g\n", worst);
+        if (worst > 0.01) fails++;                       /* (the camera's z in Q8: ~0.0007 deg of latitude) */
+        printf(fails ? "FAIL globe\n" : "PASS globe\n");
+        return fails ? 1 : 0;
+    }
     if (!strcmp(argv[a], "world")) return world_test();
     if (!strcmp(argv[a], "fogcheck")) return fog_test();
     if (!strcmp(argv[a], "wfly") && argc - a == 3) return world_fly(argv[a + 1], atoi(argv[a + 2]));
@@ -2633,13 +2893,13 @@ int main(int argc, char **argv) {
         int ti, bad_t = 0;
         uint32_t rs = 4242;
         for (ti = 0; ti < (int)(sizeof times / sizeof times[0]); ti++) {
-            int H, k, agree = 0, shadowed = 0, n = 3000, edge = 0;
-            double sx, sy, sz, hl, tanE, ux, uz;
+            int k, agree = 0, shadowed = 0, n = 3000, edge = 0;
+            double sx, sy, sz, hl, tanE, ux, uz, hr;
             sun_tod = times[ti];
             shadow_sweep(128 * 256);
-            H = (sun_tod + 64) & 1023;
-            sx = -sin(H * 2 * M_PI / 1024) * cos(opt_tilt * 2 * M_PI / 1024);
-            sy = cos(H * 2 * M_PI / 1024) * cos(opt_tilt * 2 * M_PI / 1024);
+            hr = cam_hour(128 * 256) * 2 * M_PI / 1024;  /* the hour at the sweep's longitude (any world size) */
+            sx = -sin(hr) * cos(opt_tilt * 2 * M_PI / 1024);
+            sy = cos(hr) * cos(opt_tilt * 2 * M_PI / 1024);
             sz = -sin(opt_tilt * 2 * M_PI / 1024);
             if (sy <= 0.02) continue;
             hl = sqrt(sx * sx + sz * sz); tanE = sy / hl; ux = sx / hl; uz = sz / hl;

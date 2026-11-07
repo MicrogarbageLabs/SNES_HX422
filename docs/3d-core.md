@@ -279,13 +279,18 @@ so it follows the day and the night with the palette.
 | `$3C20` | W | bit 0 FRAME DONE (the game's 60 Hz logic is consistent: the core may snapshot), bit 1 CLEAR (every slot off, results cleared) |
 | `$3C20` | R | bit 0 TAKEN (a snapshot since the last FRAME DONE), bit 1 LATE (the renderer used an older snapshot), bit 2 RESULTS READY |
 | `$3C21` | R/W | feature switches: bit 0 sun, 1 shadows, 2 clouds, 3 mist, 4 model shadows, 5 dither, 6 haze, 7 morphing |
-| `$3C22-$3C23` | R/W | time of day, 1024ths (bits 0-9); the core doesn't advance it |
+| `$3C22-$3C23` | R/W | time of day, 1/65536 of a day (16 bits: the top 10 the 1024ths, the low 6 a fraction of one, so a slow day moves the sun a little every frame); the core doesn't advance it. A day/night switch is one write: the time that puts the sun over (or opposite) the player's longitude |
 | `$3C24` | R/W | camera mode: 0 free (the registers below), 1 follow `$3C25` |
 | `$3C25` | R/W | followed slot |
 | `$3C26-$3C2E` | R/W | free: x, z (Q8 cells, 3 B each), y (Q8 cells, 3 B); follow: back, up (Q8 cells, 2 B each), height offset |
 | `$3C30-$3C33` | R/W | yaw, pitch (1024ths); follow: added to the sprite's |
 | `$3C34-$3C35` | R/W | the pad word, as `$4218` reads it |
 | `$3C36` | R/W | the pad's slot (with PAD in its flags) |
+| `$3C37` | R/W | star rate, 256ths: how fast the stars turn as the camera travels, against a true planet's (32 = 1/8, the default; 0 a sky that ignores travel, 256 a true planet). Only the stars: the sun and moon keep the true rate, as the sun's direction is the lighting's. Writable any frame (an area or a cutscene may want a stiller or livelier sky) |
+
+**The world data** carries the world's circumference in cells (2 B; pole to pole is half of it),
+written by the globe tool from its radius (2 pi r, rounded). The sun's longitude, latitude, the
+stars and how fast the sky turns as you travel all scale from it; the core reads it at load.
 
 **The results** (per slot 4 B, then the contacts): status (bit 0 BUMPED: a move was blocked and
 slid, 1 ON GROUND, 2 CAN LAND: in a landing zone, flat, slow, 3 BLOCKED: no move possible),
@@ -585,6 +590,43 @@ a constant slot into one `sta.l`; a pointer costs about six instructions), as `h
    527 / 132; the exposure capped at 2x (`-expmax 512`) 639 / 103; both 459 / 101; with `-gouraud`
    420 / 106. The game's day will be 20-30 minutes, and the time register goes to 16 bits so the sun
    moves a little every frame (next).
+   **The globe and the sky** (2026-11-07, John: a 20-30 minute orbiting sun; flying round the world
+   outruns it; stars that differ by where you are; a later day/night switch is one write to the
+   time register). *The time register is 16 bits* (1/65536 of a day; the sine table interpolated by
+   the fraction): at a slow day's pace the light's quarter-level jumps go from batches (7 frames,
+   ~9 areas each) to single triangles now and then (48 frames, 1-2 each). *Latitude* (`-globe`,
+   option 1: world z runs pole to pole, 1,024 cells, and does not wrap; the polar ice is the edge;
+   `-zeq` the equator's z): the sun from hour angle, latitude and declination (`opt_tilt`, the
+   season); at the equator exactly the flat world's. `r3d_ref globecheck`: the equator's sun equals
+   the flat world's; at the north pole the sun circles at the declination's height; the noon sun
+   stands 90 - |latitude - declination| up from 80 S to 80 N; the stars' north pole stands at the
+   latitude, due north, at every hour; `-globebreak` (latitude's sign flipped) fails all of these.
+   The midnight sun falls out of it (75 N at the summer declination: lilac twilight at midnight;
+   75 S: polar night). *The sky's bodies* (`-sky`, drawn in the sky's pixels after the raster, so
+   terrain, clouds and mist hide them): the sun a 5-pixel disc in colour 13 (the road's slot,
+   turned the sun's: warm white by day, orange setting; the town walls go to sand) with a glow a
+   level brighter out to 12 pixels; the moon a paler disc; 400 stars from a fixed catalogue (right
+   ascension, declination, brightness) on the celestial sphere turned by the local hour and tilted
+   by the latitude, each hemisphere its own sky, fading in as the daylight goes, one white pixel
+   each. ~400 rotations a frame; nothing stored or sent but the catalogue.
+   **The world's size sets how fast the sky turns as you travel:** the stars are fixed to the
+   planet, so flying east turns the sky by the change of local time and flying north tilts it by the
+   change of latitude. At 2,048 cells round (the placeholder) the airship's 15-30 cells a second turns
+   the sky 2.6-5.3 degrees a second, which on the cart read as stars sliding the wrong way as it flew
+   forward (the demo's fast clock added ~5 degrees a second more). `-worldc C` sets the circumference
+   (latitude scales with it, pole to pole C / 2): 8,192 cells gives 0.66-1.3 degrees a second and a
+   4.5-9 minute lap. `globecheck` passes at both sizes. (`wfly`: WFSTART the flight's start time,
+   1024ths.) John: the size will come from the globe tool's radius (big enough not to repeat, no
+   wasted space). Even at 8,192 the stars still visibly rose on a walk (0.69 px a second), so
+   **the star rate** (`-skyk K`, the core's `$3C37`): the stars answer travel at K of the true rate,
+   as if their sphere were a planet 1/K the size; the sun and moon keep the true rate. `skywalk`
+   measures it (a straight walk, the clock held, looking up): 8,192 cells walking 4.7 cells a second
+   gives 0.69 px a second at K = 1, 0.17 at 1/4, 0.08 at 1/8 (predicted 0.62 x K: the screen's edges
+   move a little more). John chose 1/8 after cart clips of the walk and the airship. The hemispheres'
+   skies still differ, by K x 180 degrees pole to pole.
+   **Defaults since 2026-11-07:** `-globe`, `-sky`, 8,192 cells round, star rate 1/8 (`-noglobe
+   -nosky -worldc 2048` gives the earlier pictures byte for byte). The `shadows` check's ray march
+   had the 2,048-cell world's longitude built in; it now takes the hour from the world's size.
    Still to do: the airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.

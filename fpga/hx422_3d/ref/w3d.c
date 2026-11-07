@@ -777,6 +777,12 @@ static uint16_t pad_auto(int ship, const i64 *from, const i64 *wpt, int careful)
 
 static i64 wpts[8][3];
 static int nwpt;
+/* the flight's clock, in 1/65536 of a day from 100/1024 (WFCOARSE: whole 1024ths, the old register) */
+static void wf_time(int f, int n, int span) {
+    i64 t = (getenv("WFSTART") ? atoi(getenv("WFSTART")) : 100) * 64 + (i64)f * span * 64 / (n > 1 ? n : 1);   /* WFSTART: the start, 1024ths */
+    if (getenv("WFCOARSE") && *getenv("WFCOARSE")) t &= ~(i64)63;
+    sun_tod = (int)((t >> 6) & 1023); sun_frac = (int)(t & 63);
+}
 static int world_fly(const char *dir, int n) {
     int wfspan = getenv("WFSPAN") ? atoi(getenv("WFSPAN")) : 330;   /* the flight's time, 1024ths of a day from 100 (330: afternoon to night) */
     char cgp[512];
@@ -874,7 +880,7 @@ static int world_fly(const char *dir, int n) {
             bumps += (wres[ship].status & WR_BUMPED) != 0;
             zone_seen[wres[ship].zone & 63] = 1;
         }
-        sun_tod = (100 + f * wfspan / (n > 1 ? n : 1)) & 1023;   /* afternoon to night */
+        wf_time(f, n, wfspan);                           /* afternoon to night (WFSPAN: how much of it) */
         if (!lights_on && f > n / 2) {                   /* the game lights the lanterns at dusk */
             for (i = 0; i < 8; i++) wlt[i].flags |= 1;
             lights_on = 1;
@@ -902,7 +908,7 @@ static int world_fly(const char *dir, int n) {
             camera c2 = c;
             for (pass = 0; pass < 2; pass++) {
                 stats s2;
-                if (pass && getenv("WJTIME")) sun_tod = (100 + (f + 1) * wfspan / (n > 1 ? n : 1)) & 1023;   /* the next frame's time, same camera */
+                if (pass && getenv("WJTIME")) wf_time(f + 1, n, wfspan);   /* the next frame's time, same camera */
                 else if (pass) { c2.x += (192 * (i64)SIN[c2.yaw & 1023]) >> 14; c2.z += (192 * (i64)SIN[(c2.yaw + 256) & 1023]) >> 14; }   /* a frame's travel, 0.75 cells */
                 memset(&s2, 0, sizeof s2);
                 ntri = 0;
@@ -912,7 +918,7 @@ static int world_fly(const char *dir, int n) {
                 sky_fill();
                 if (!pass) { memcpy(m0, fb_m, sizeof m0); memcpy(l0, fb_l, sizeof l0); }
             }
-            sun_tod = (100 + f * wfspan / (n > 1 ? n : 1)) & 1023;   /* (back to this frame's) */
+            wf_time(f, n, wfspan);                       /* (back to this frame's) */
             for (y = 0; y < SH / 8; y++)
                 for (x = 0; x < SW / 8; x++) {
                     int nw0 = 0, nw1 = 0, s0 = 0, s1 = 0, yy, xx;
