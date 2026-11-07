@@ -557,6 +557,34 @@ a constant slot into one `sta.l`; a pointer costs about six instructions), as `h
    records of before, byte for byte. With the defaults every check passes (clipping, shadows,
    model shadows, culling with sprites and clouds, fog, the world) and every planted fault fails;
    pops 0.09 areas a frame, the slide's material changes 13.3 pixels an eighth of a cell.
+   **The near ring, for walking** (2026-11-07, `-near R`, off by default: the game would turn it on
+   by altitude): inside ring 0's hole each cell is 8 triangles fanned from its centre through its
+   edges' midpoints (on the edges: no neighbour cracks); the centre is the mean of its corners plus
+   baked detail noise (+/-4 height units, land only). Toward the ring's edge it slides by the
+   vertex's distance from the camera to ring 0 exactly (the noise fades, the centre goes onto the
+   cell's diagonal, so the fan is then the cell's two triangles); the outermost cells skip their
+   outer midpoints. Light: ring 0's for the triangle each lies in (camera-independent) plus the
+   bumps' shading (the face's sun light less the flat surface's), which fades with the noise.
+   Material pair and shares are ring 0's triangle's, at the half points. Ground at its true height,
+   the open sea flat at SEA (the first try averaged clamped heights for land and true ones for
+   coasts: a centre at two heights, 208 crack pixels in 120 frames; now 2, the baseline). At walking
+   height (POPALT=1.5 for pops, kpops, mpops and fly): pops 0.02 areas a frame with or without it;
+   the slide moved an eighth of a cell (kpops now moves the near ring's slide too) jumps 0.62 areas
+   a frame, the fading bumps flipping whole near triangles across the 2 x 2's half-level steps;
+   `-nearfine` keeps the near ring's ground on the 4 x 4 light dither (as the water): 0.02. Open:
+   whether the near ring's 4 x 4 texture passing to ring 0's 2 x 2 as the rings step reads as a pop
+   on the TV. Culling stays identical with it; a walking frame ~5.0 ms (4.8 without).
+   **Coast triangles popping near the first cape** (2026-11-07, ~5 s into the cart flight): not
+   the coast's geometry. A sea depth bias (`-seabias N`) barely moved the water/ground flips of a
+   1/64-cell step (27 -> 21 pixels a frame, thin lines at the horizon); the slide and the ring steps
+   change nothing there. `wfly` with WJUMP/WJTIME/WJALL found it: advancing the clock one frame
+   flipped whole flat-lit triangles at once, land and water. The demo puts a third of a day into
+   24 s and the clock moves in 1/1024-day steps, each at sunset a visible change (up to 4x by the
+   exposure), so every triangle near a 2 x 2 threshold flips on the same frame. Measured over the
+   flight (areas a quarter level+ in one frame): 743 land / 248 water; a slower demo clock (WFSPAN=120)
+   527 / 132; the exposure capped at 2x (`-expmax 512`) 639 / 103; both 459 / 101; with `-gouraud`
+   420 / 106. The game's day will be 20-30 minutes, and the time register goes to 16 bits so the sun
+   moves a little every frame (next).
    Still to do: the airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.

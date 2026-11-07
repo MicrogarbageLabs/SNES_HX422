@@ -778,6 +778,7 @@ static uint16_t pad_auto(int ship, const i64 *from, const i64 *wpt, int careful)
 static i64 wpts[8][3];
 static int nwpt;
 static int world_fly(const char *dir, int n) {
+    int wfspan = getenv("WFSPAN") ? atoi(getenv("WFSPAN")) : 330;   /* the flight's time, 1024ths of a day from 100 (330: afternoon to night) */
     char cgp[512];
     int f, k, i, slot = 0, ship, ntown = 0, bumps = 0, lights_on = 0, cur = 0, pass_leg = -9;
     long csum = 0, cmax = 0;
@@ -873,7 +874,7 @@ static int world_fly(const char *dir, int n) {
             bumps += (wres[ship].status & WR_BUMPED) != 0;
             zone_seen[wres[ship].zone & 63] = 1;
         }
-        sun_tod = (100 + f * 330 / (n > 1 ? n : 1)) & 1023;   /* afternoon to night */
+        sun_tod = (100 + f * wfspan / (n > 1 ? n : 1)) & 1023;   /* afternoon to night */
         if (!lights_on && f > n / 2) {                   /* the game lights the lanterns at dusk */
             for (i = 0; i < 8; i++) wlt[i].flags |= 1;
             lights_on = 1;
@@ -897,11 +898,11 @@ static int world_fly(const char *dir, int n) {
             /* (diagnosis) this frame's camera and the same an eighth of a cell on: water areas whose
                light jumps a quarter level, counted, and pictured (cyan) where there are any */
             static uint8_t m0[SH][SW], l0[SH][SW], rgb[SW * SH * 3];
-            int pass, x, y, jumps = 0, kk;
+            int pass, x, y, jumps = 0, ljumps = 0, kk;
             camera c2 = c;
             for (pass = 0; pass < 2; pass++) {
                 stats s2;
-                if (pass && getenv("WJTIME")) sun_tod = (100 + (f + 1) * 330 / (n > 1 ? n : 1)) & 1023;   /* the next frame's time, same camera */
+                if (pass && getenv("WJTIME")) sun_tod = (100 + (f + 1) * wfspan / (n > 1 ? n : 1)) & 1023;   /* the next frame's time, same camera */
                 else if (pass) { c2.x += (192 * (i64)SIN[c2.yaw & 1023]) >> 14; c2.z += (192 * (i64)SIN[(c2.yaw + 256) & 1023]) >> 14; }   /* a frame's travel, 0.75 cells */
                 memset(&s2, 0, sizeof s2);
                 ntri = 0;
@@ -911,7 +912,7 @@ static int world_fly(const char *dir, int n) {
                 sky_fill();
                 if (!pass) { memcpy(m0, fb_m, sizeof m0); memcpy(l0, fb_l, sizeof l0); }
             }
-            sun_tod = (100 + f * 330 / (n > 1 ? n : 1)) & 1023;   /* (back to this frame's) */
+            sun_tod = (100 + f * wfspan / (n > 1 ? n : 1)) & 1023;   /* (back to this frame's) */
             for (y = 0; y < SH / 8; y++)
                 for (x = 0; x < SW / 8; x++) {
                     int nw0 = 0, nw1 = 0, s0 = 0, s1 = 0, yy, xx;
@@ -921,14 +922,25 @@ static int world_fly(const char *dir, int n) {
                             if (fb_m[yy][xx] == 1 || fb_m[yy][xx] == 2) { nw1++; s1 += fb_l[yy][xx]; }
                         }
                     if (nw0 >= 48 && nw1 >= 48 && fabs((double)s0 / nw0 - (double)s1 / nw1) >= 0.25) jumps++;
+                    {   /* and the land: areas of 48+ ground pixels both times whose mean light jumps a quarter level */
+                        int ng0 = 0, ng1 = 0, g0 = 0, g1 = 0;
+                        for (yy = y * 8; yy < y * 8 + 8; yy++)
+                            for (xx = x * 8; xx < x * 8 + 8; xx++) {
+                                int a0 = m0[yy][xx], a1 = fb_m[yy][xx];
+                                if (a0 > 2 && a0 != 12 && a0 != 15) { ng0++; g0 += l0[yy][xx]; }
+                                if (a1 > 2 && a1 != 12 && a1 != 15) { ng1++; g1 += fb_l[yy][xx]; }
+                            }
+                        if (ng0 >= 48 && ng1 >= 48 && fabs((double)g0 / ng0 - (double)g1 / ng1) >= 0.25) ljumps++;
+                    }
                 }
-            if (jumps) {
+            if (ljumps) fprintf(stderr, "  f%03d: %d land areas jump\n", f, ljumps);
+            if (jumps || (getenv("WJALL") && ljumps)) {
                 char pth[512];
                 for (y = 0; y < SH; y++)
                     for (x = 0; x < SW; x++)
                         for (kk = 0; kk < 3; kk++) {
                             int o = PAL1[m0[y][x]][kk] + ADD3[l0[y][x]][kk];
-                            int ch = (m0[y][x] == 1 || m0[y][x] == 2) && m0[y][x] == fb_m[y][x] && l0[y][x] != fb_l[y][x];
+                            int ch = (getenv("WJALL") || m0[y][x] == 1 || m0[y][x] == 2) && m0[y][x] == fb_m[y][x] && l0[y][x] != fb_l[y][x];
                             rgb[(y * SW + x) * 3 + kk] = ch ? (kk == 0 ? 0 : 255) : (uint8_t)((o > 31 ? 31 : o) * 255 / 31);
                         }
                 snprintf(pth, sizeof pth, "%s/wj%03d_%d.png", dir, f, jumps);
