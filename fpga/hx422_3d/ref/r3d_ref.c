@@ -329,14 +329,30 @@ typedef struct { i64 x, y, z; int yaw, pitch; } camera;
 #define CX16    (120 * 16)
 #define CY16    (96 * 16)
 
+/* The world's curve, k d^2, and past FALL_R0 cells a much steeper fall
+ * (-fall K, 0 off): by the ring's edge everything, the highest peak seen
+ * from the highest flight, is below the horizon, so the edge stepping as
+ * the rings move is never seen; distant mountains rise over the horizon
+ * as on a planet. d2 is (cells x 256)^2; one more multiply-add and a
+ * clamp a vertex. Monotonic in d2, so the culling's box bounds hold. */
+static int opt_fall = 1800;
+static int FALL_R0 = 112;   /* -fallr R */
+static i64 curve_drop(i64 d2) {
+    i64 t = d2 - (i64)FALL_R0 * FALL_R0 * 65536, drop = (d2 * opt_curv) >> 24;
+    if (t > 0) drop += (t * opt_fall) >> 24;
+    return drop;
+}
+
 /* into camera space: x right, y up, z ahead */
-static vtx transform(const camera *c, int xw, int zw, int h) {
+static vtx transform8(const camera *c, int xw, int zw, int h8);
+static vtx transform(const camera *c, int xw, int zw, int h) { return transform8(c, xw, zw, h << 8); }
+static vtx transform8(const camera *c, int xw, int zw, int h8) {   /* h8: the height x 256 (a morphed vertex's) */
     vtx v;
-    i64 dx = (i64)xw * 256 - c->x, dz = (i64)zw * 256 - c->z, dy = (i64)h * HS - c->y;
+    i64 dx = (i64)xw * 256 - c->x, dz = (i64)zw * 256 - c->z, dy = (((i64)h8 * HS) >> 8) - c->y;
     i64 sy = SIN[c->yaw & 1023], cy = SIN[(c->yaw + 256) & 1023];
     i64 sp = SIN[c->pitch & 1023], cp = SIN[(c->pitch + 256) & 1023];
     i64 x1, z1;
-    dy -= ((dx * dx + dz * dz) * opt_curv) >> 24;            /* the world's curve */
+    dy -= curve_drop(dx * dx + dz * dz);                      /* the world's curve, and its fall past the horizon */
     x1 = (dx * cy - dz * sy) >> 14;
     z1 = (dx * sy + dz * cy) >> 14;
     v.cx = x1;
@@ -464,6 +480,10 @@ static void triangle(const vtx *a, const vtx *b, const vtx *c, int m, int s, sta
 /* a triangle by grid corners, turned to face up (the xz winding of
  * (a, c, b) in a quad), its material and light from the s-cell holding
  * its centroid */
+static int opt_morph;
+static int RING_IN[3] = { 0, 20, 56 }, RING_OUT[3] = { 20, 56, 128 };
+static int morph_k(const camera *c, int r, int x, int z);
+static void morph_v(const uint8_t *ha, int r, int x, int z, int k, int kind, int *h8, int *l);
 static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, int qz, int s, stats *st) {
     int t, mx, mz, x0, z0, m, l, r = s == 1 ? 0 : s == 2 ? 1 : 2;
     i64 cr = (i64)(bx - ax) * (qz - az) - (i64)(bz - az) * (qx - ax);
@@ -473,6 +493,51 @@ static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, in
     x0 = (mx >= 0 ? mx / 3 : -((-mx + 2) / 3)) & ~(s - 1);   /* floor, then to the s grid */
     z0 = (mz >= 0 ? mz / 3 : -((-mz + 2) / 3)) & ~(s - 1);
     tri_ml(r, ax, az, bx, bz, qx, qz, x0, z0, &m, &l);
+    if (opt_morph && r < 2) {
+        int ka = morph_k(c, r, ax, az), kb = morph_k(c, r, bx, bz), kq = morph_k(c, r, qx, qz);
+        if (ka | kb | kq) {
+            /* in the slide: the true ground (below the sea too) slides, and the
+             * flat sea goes over wherever it dips under, as the coarse level
+             * draws its coasts; so the shoreline slides with the rest */
+            int ha, hb, hq, la, lb, lq, sea8 = SEA * 256, lo, ground = 0;
+            int coarse = opt_mix && ka + kb + kq >= 3 * 128;
+            if (opt_mix && r) m = CELL(qmix[r], x0, z0);    /* as a coarse triangle outside the slide */
+            morph_v(hraw, r, ax, az, ka, 0, &ha, &la);
+            morph_v(hraw, r, bx, bz, kb, 0, &hb, &lb);
+            morph_v(hraw, r, qx, qz, kq, 0, &hq, &lq);
+            lo = ha < hb ? ha : hb; lo = lo < hq ? lo : hq;
+            /* past halfway the triangle takes the coarse level's colours (its quad's
+             * mix there): a triangle at a time, as the camera moves, not a strip at once */
+            if (coarse) m = CELL(qmix[r + 1], x0 & ~(2 * s - 1), z0 & ~(2 * s - 1));
+            if (!opt_water || lo >= sea8) {                  /* all above the sea: land */
+                if ((m & 15) <= 2) m = 3;                    /* (the slid ground came up out of the sea: sand) */
+                l = ((la + lb + lq) * 171) >> 9;
+                va = transform8(c, ax, az, ha); vb = transform8(c, bx, bz, hb); vq = transform8(c, qx, qz, hq);
+                triangle(&va, &vb, &vq, m, l, st);
+                return;
+            }
+            if (ha >= sea8 || hb >= sea8 || hq >= sea8) {    /* the coast: the ground, sand where the sea was */
+                int ls = 30;
+                if (opt_sun) {
+                    int t8, l1, l2, l3;
+                    morph_v(hraw, r, ax, az, ka, 1, &t8, &l1);
+                    morph_v(hraw, r, bx, bz, kb, 1, &t8, &l2);
+                    morph_v(hraw, r, qx, qz, kq, 1, &t8, &l3);
+                    ls = ((l1 + l2 + l3) * 171) >> 9;
+                }
+                va = transform8(c, ax, az, ha); vb = transform8(c, bx, bz, hb); vq = transform8(c, qx, qz, hq);
+                triangle(&va, &vb, &vq, (m & 15) <= 2 ? 3 : m & 15, (m & 15) <= 2 ? ls : ((la + lb + lq) * 171) >> 9, st);
+                ground = 1;
+            }
+            {   /* the sea: shallow at a coast (as the coast draws it), else the triangle's own water */
+                int lsea = 22;
+                if (opt_sun) lsea = ((vlight(r, ax, az, 2) + vlight(r, bx, bz, 2) + vlight(r, qx, qz, 2)) * 171) >> 9;
+                va = transform(c, ax, az, SEA); vb = transform(c, bx, bz, SEA); vq = transform(c, qx, qz, SEA);
+                triangle(&va, &vb, &vq, ground || (m & 15) > 2 ? 2 : m, lsea, st);
+            }
+            return;
+        }
+    }
     {   /* the coast: a triangle with corners both sides of the sea is drawn
          * twice, the ground at its true heights (as land) and the sea flat
          * over it; the Z test cuts the shoreline where the ground crosses
@@ -506,6 +571,55 @@ static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, in
     triangle(&va, &vb, &vq, m, l, st);
 }
 
+/* ---- geomorphing ----
+ * A ring's quads change to the next ring's when the rings step: shape,
+ * light and colour all at once, a strip at a time. Instead, toward a ring's
+ * outer edge each vertex slides (by its distance from the camera itself,
+ * not the snapped ring centre, so it moves smoothly) to where the coarser
+ * level puts it: a vertex on the coarse grid stays; one on a coarse side
+ * goes to the mean of that side's two ends; one at a coarse quad's centre
+ * to the mean of the ends of the diagonal that quad is split along. Full
+ * before the edge's last 4 + 2s cells (the 4 the ring jumps, the 2s of its
+ * band), so when it steps, nothing on the screen moves. Per vertex: a
+ * distance, two extra heights, a multiply. */
+static int opt_morph = 1;
+static int MORPH_W[2] = { 10, 24 };                      /* the slide's width, cells (rings 0, 1) */
+
+static int diag_ad(int r, int x, int z, int s) {         /* the quad at (x, z), step s, split a-d? (gather's rule) */
+    return opt_tri && CELL(matL[r], x, z) == CELL(matL[r], x + s, z + s) && CELL(matL[r], x + s, z) != CELL(matL[r], x, z + s);
+}
+
+static int morph_k(const camera *c, int r, int x, int z) {   /* 0..256 */
+    int s = 1 << r;
+    i64 dx = (i64)x * 256 - c->x, dz = (i64)z * 256 - c->z, d;
+    i64 full = (i64)(RING_OUT[r] - 4 - 2 * s) * 256, start = full - (i64)MORPH_W[r] * 256;
+    if (dx < 0) dx = -dx;
+    if (dz < 0) dz = -dz;
+    d = dx > dz ? dx : dz;
+    if (d <= start) return 0;
+    if (d >= full) return 256;
+    return (int)((d - start) * 256 / (full - start));
+}
+
+static int vl(int r, int x, int z, int kind) { return opt_sun ? vlight(r, x, z, kind) : CELL(shdL[r], x, z); }
+
+/* a vertex at level r slid k/256 of the way to level r + 1: its height x 256 and light */
+static void morph_v(const uint8_t *ha, int r, int x, int z, int k, int kind, int *h8, int *l) {
+    int s = 1 << r, S = 2 * s, ox = (x & (S - 1)) != 0, oz = (z & (S - 1)) != 0;
+    int x1 = x, z1 = z, x2 = x, z2 = z, h = CELL(ha, x, z), lf = vl(r, x, z, kind), hc8, lc;
+    if (ox && !oz) { x1 = x - s; x2 = x + s; }
+    else if (!ox && oz) { z1 = z - s; z2 = z + s; }
+    else if (ox && oz) {
+        int X = x - s, Z = z - s;
+        if (diag_ad(r + 1, X, Z, S)) { x1 = X; z1 = Z; x2 = X + S; z2 = Z + S; }
+        else { x1 = X + S; z1 = Z; x2 = X; z2 = Z + S; }
+    }
+    hc8 = (CELL(ha, x1, z1) + CELL(ha, x2, z2)) * 128;
+    lc = (ox || oz) ? (vl(r + 1, x1, z1, kind) + vl(r + 1, x2, z2, kind) + 1) >> 1 : vl(r + 1, x, z, kind);
+    *h8 = h * 256 + (((hc8 - h * 256) * k) >> 8);
+    *l = lf + (((lc - lf) * k + 128) >> 8);
+}
+
 /* a 2s x 2s block at (x0, z0), fanned from its centre; a side whose flag
  * is set (on the coarser ring's edge) skips its middle vertex */
 static void block(const camera *c, int x0, int z0, int s, int south, int east, int north, int west, stats *st) {
@@ -526,7 +640,7 @@ static void block(const camera *c, int x0, int z0, int s, int south, int east, i
         grid_tri(c, qx[i], qz[i], qx[j], qz[j], cx, cz, s, st);
     }
 }
-static int RING_IN[3] = { 0, 20, 56 }, RING_OUT[3] = { 20, 56, 128 };
+/* (the rings: declared with the morph, above) */
 
 /* ---- block culling ----
  * Each level's grid is cut into blocks of 8 x 8 quads (8s cells a side),
@@ -560,7 +674,6 @@ static void cull_maps(void) {
     }
 }
 
-static i64 curve_drop(i64 d2) { return (d2 * opt_curv) >> 24; }
 
 /* the box [X0, X1] x [Z0, Z1] cells, heights lo..hi: 1 if it is surely off the screen */
 static int box_out(const camera *c, int X0, int X1, int Z0, int Z1, int lo, int hi) {
@@ -1027,7 +1140,8 @@ static int usage(void) {
                     "opts: -seed N -nodither -noclip -nolodmat -notri -nowater -nomix -nocull -cullbreak\n"
                     "      -rings A,B -snap N -curv K -haze K -focal F -scale S\n"
                     "      -sun (light by the sun, a palette by the time of day) -time T (1024ths of a day,\n"
-                    "      0 = noon at x = 0) -days D (fly: days over the flight, 1) -tilt T (the sun off the zenith at noon)\n");
+                    "      0 = noon at x = 0) -days D (fly: days over the flight, 1) -tilt T (the sun off the zenith at noon)\n"
+                    "      -nomorph (no geomorphing) -fall K -fallr R (the fall past the horizon from R cells; K 0: off)\n");
     return 2;
 }
 
@@ -1044,6 +1158,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-nocull")) { opt_cull = 0; a++; continue; }
         if (!strcmp(argv[a], "-cullbreak")) { opt_cullbreak = 1; a++; continue; }
         if (!strcmp(argv[a], "-sun")) { opt_sun = 1; a++; continue; }
+        if (!strcmp(argv[a], "-nomorph")) { opt_morph = 0; a++; continue; }
         if (a + 1 >= argc) return usage();
         if (!strcmp(argv[a], "-seed")) opt_seed = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-curv")) opt_curv = atoi(argv[a + 1]);
@@ -1054,6 +1169,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "-time")) { opt_time = atoi(argv[a + 1]) & 1023; opt_sun = 1; }
         else if (!strcmp(argv[a], "-days")) { opt_days = atoi(argv[a + 1]); opt_sun = 1; }
         else if (!strcmp(argv[a], "-tilt")) opt_tilt = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-fall")) opt_fall = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-fallr")) FALL_R0 = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-rings")) {   /* -rings A,B: step 1 to A cells, step 2 to B, step 4 to 128 */
             if (sscanf(argv[a + 1], "%d,%d", &RING_OUT[0], &RING_OUT[1]) != 2) return usage();
             RING_IN[1] = RING_OUT[0]; RING_IN[2] = RING_OUT[1];
@@ -1137,6 +1254,19 @@ int main(int argc, char **argv) {
                 raster(&s);
                 sky_fill();
                 if (!pass) { memcpy(m0, fb_m, sizeof m0); memcpy(l0, fb_l, sizeof l0); continue; }
+                if (getenv("POPDIR") && f % (n / 8 > 0 ? n / 8 : 1) == 0) {   /* POPDIR=dir: pictures, the changed pixels in magenta */
+                    static uint8_t rgb[SW * SH * 3];
+                    char p[512];
+                    int k;
+                    for (y = 0; y < SH; y++)
+                        for (x = 0; x < SW; x++)
+                            for (k = 0; k < 3; k++) {
+                                int o = PAL1[m0[y][x]][k] + ADD3[l0[y][x]][k], ch = m0[y][x] != fb_m[y][x] || l0[y][x] != fb_l[y][x];
+                                rgb[(y * SW + x) * 3 + k] = ch ? (k == 1 ? 0 : 255) : (uint8_t)((o > 31 ? 31 : o) * 255 / 31);
+                            }
+                    snprintf(p, sizeof p, "%s/pop%02d.png", getenv("POPDIR"), f);
+                    write_png(p, rgb, SW, SH, 2);
+                }
                 {   /* what the eye calls a pop: an 8 x 8 area whose mean colour moves */
                     int bx, by, k, xx, yy;
                     for (by = 0; by < SH / 8; by++)

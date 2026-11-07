@@ -265,6 +265,18 @@ same way with the 2D core.
    and the sky likewise) and sent as the frame's CGRAM (`fly` writes `fNNN.cg`; `r3d_hxv` takes
    it per frame and checks it). Haze fades by night. Pops unchanged (5.7-7.2 areas a frame by
    the time); culling still identical. Without `-sun` the records are byte-identical to before.
+   **Geomorphing and the fall past the horizon** (2026-11-07, after the cart showed distant
+   polygons still changing): toward rings 0 and 1's outer edges each vertex slides, by its
+   distance from the camera itself (not the snapped ring centre), to where the next level puts
+   it (on the coarse grid it stays; on a coarse side, the mean of its ends; at a coarse quad's
+   centre, the mean of that quad's diagonal), with its light likewise, fully coarse before the
+   last 4 + 2s cells; past halfway a triangle takes the coarse quad's material mix. In the
+   slide the true ground (hraw) slides and the flat sea goes over wherever it dips under, so
+   coastlines slide too. The outermost ring's own edge (whole hills appearing on the skyline as
+   it steps) is hidden by a steeper fall past 112 cells (`-fall 1800 -fallr 112`): by the edge
+   everything is below the horizon, and distant mountains rise over it as on a planet. Pop areas
+   6.75 -> 1.58 a frame (sunset 1.44); culling identical (500 of 500), no new cracks (3 hole
+   pixels in the 600-frame flight, was 5), 4.81 ms a frame.
    Still to do: the airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.
