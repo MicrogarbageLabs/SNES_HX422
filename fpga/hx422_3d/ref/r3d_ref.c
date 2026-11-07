@@ -304,6 +304,7 @@ static int opt_fpitch = 56;                               /* fly: the camera's p
 static i64 wind_x, wind_z;
 #define CLOUD_Y   330                   /* the puffs' centres, height units (~31 cells) */
 #define MIST_Y    430                   /* the mist sheet (~40 cells) */
+#define CSHADE_MAX 13                   /* a cloud's shadow takes up to 13/16 of the sun */
 
 static void cloud_map(void) {
     int x, z, seed = opt_seed;
@@ -323,7 +324,7 @@ static int cover_at(i64 xq, i64 zq) {   /* Q8 cells */
     return CELL(cov, (int)((xq - wind_x) >> 8), (int)((zq - wind_z) >> 8));
 }
 
-/* the clouds' shadow on a ground vertex, 0..10 of 16: the cover where the
+/* the clouds' shadow on a ground vertex, 0..CSHADE_MAX of 16: the cover where the
  * sun's ray from it meets the puffs' height (sx, sy, sz the sun, Q14) */
 static int cloud_shade(int x, int z, int h, i64 sx, i64 sy, i64 sz) {
     i64 up, ox, oz;
@@ -333,8 +334,8 @@ static int cloud_shade(int x, int z, int h, i64 sx, i64 sy, i64 sz) {
     if (up < 0) return 0;
     ox = up * sx / sy; oz = up * sz / sy;
     cv = cover_at((i64)x * 256 + ox, (i64)z * 256 + oz);
-    cv = cv < 140 ? 0 : (cv - 140) * 10 / 115;
-    return cv > 10 ? 10 : cv;
+    cv = cv < 100 ? 0 : (cv - 100) * CSHADE_MAX / 50;     /* from just under where the puffs start (110), full by 150 */
+    return cv > CSHADE_MAX ? CSHADE_MAX : cv;
 }
 
 /* a vertex's light in the sun, 16ths of a level (0..48): kind 0 the
@@ -1405,6 +1406,7 @@ static void gather(const camera *c, stats *st) {
 static uint8_t fb_m[SH][SW], fb_l[SH][SW], fb_cov[SH][SW];   /* fb_cov: inside a terrain triangle (the holes check) */
 static uint8_t fb_sm[SH][SW], fb_tw[SH][SW];                  /* for the checks: a model's shadow marked; a terrain triangle won */
 static uint16_t fb_z[SH][SW];                                 /* and the depth */
+static long tile_tested[RTX * RTY];                           /* the raster's work a tile (pixels tested), for `sched` */
 
 static int level_of(int s, int x, int y) {
     int l;
@@ -1444,6 +1446,7 @@ static int inside(const tri *t, i64 px, i64 py) {
 static void raster(stats *st) {
     static uint8_t fs[RT][RT], smask[RT][RT];          /* the tile's light (16ths, before the dither) and shadow marks */
     static uint16_t zb[RT * RT];
+    memset(tile_tested, 0, sizeof tile_tested);
     int tx, ty, k;
     for (ty = 0; ty < RTY; ty++)
         for (tx = 0; tx < RTX; tx++) {
@@ -1465,7 +1468,7 @@ static void raster(stats *st) {
                     for (x = xa; x <= xb; x++) {
                         i64 px = (i64)x * 16 + 8, py = (i64)y * 16 + 8, iz;
                         uint16_t *z = &zb[(y - y0) * RT + (x - x0)];
-                        st->tested++;
+                        st->tested++; tile_tested[b]++;
                         if (!inside(t, px, py)) continue;
                         if (t->terr) fb_cov[y][x] = 1;
                         /* see-through: drawn on a/16 of the pixels, by the pattern turned and shifted by the cloud's offset */
@@ -1499,7 +1502,7 @@ static void raster(stats *st) {
                 for (y = ya; y <= yb; y++)
                     for (x = xa; x <= xb; x++) {
                         i64 px = (i64)x * 16 + 8, py = (i64)y * 16 + 8, iz, zp = zb[(y - y0) * RT + (x - x0)];
-                        st->tested++;
+                        st->tested++; tile_tested[b]++;
                         if (!zp || !inside(t, px, py)) continue;
                         iz = t->iz0 + ((t->a16 * (px - t->x[0]) + t->b16 * (py - t->y[0])) >> 16);
                         if (zp <= iz + (iz >> opt_swf) + 2 && zp >= iz - (iz >> opt_swb) - 2) smask[y - y0][x - x0] = 1;
@@ -1723,6 +1726,59 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
  * triangle, a pixel tested a clock, 3 bytes a vertex fetched at 5 clocks,
  * the record written at 5 clocks a byte */
 static long clocks(const stats *s) { return 16 * s->drawn + s->tested + 5 * 3 * (s->gen / 2 + s->gen / 4) + 5L * REC_BYTES + 12 * s->blocks; }
+
+/* ---- when the frame is needed: the delivery's timeline ----
+ * In lines from the first shown line of the cycle's first TV frame (63.56
+ * us a line, 262 a TV frame: 192 shown, then the ~70-line blanked window).
+ * The runs, in order: S0 (siphon, frame 1's shown lines, 24 B a line), V1
+ * (the window after, ~165 B a line), S1, V2, S2 (empty), V0 (the window
+ * after frame 3: the shared slots, BG1 then BG3), the flip at line 786. A
+ * render tile (4 x 4 SNES tiles) is needed when the first byte of any of
+ * its SNES tiles is read, less MARGIN_LINES (the port reads ahead). How
+ * long before line 0 the camera must be in, for two orders of work:
+ *   whole: transform and bin, every tile, then the frame is ready;
+ *   ordered: transform and bin, then the tiles in the order they're needed.
+ * The work: transform, setup and the blocks first (geometry), then a tile
+ * is its pixels tested and its 16 SNES tiles encoded (48 B at 5 clocks). */
+#define LINE_US 63.556
+#define MARGIN_LINES 4
+static void sched(const stats *s, int parity, double *lead_whole, double *lead_ordered) {
+    double need[RTX * RTY], cost[RTX * RTY], geo, total, t, clk_line = LINE_US * 96.0, mn = 1e9, worst = -1e9;
+    int n, i, j, ord[RTX * RTY];
+    for (i = 0; i < RTX * RTY; i++) need[i] = 1e9;
+    for (n = 0; n < NTILE; n++) {
+        int shared = parity ? n < NSHARE : n >= 512, b = ((n / TCOL) / 4) * RTX + (n % TCOL) / 4;
+        double l1, l3, l;
+        if (shared) {
+            int k = parity ? n : n - 512;
+            l1 = 716 + k * 32 / 165.0;
+            l3 = 716 + NSHARE * 32 / 165.0 + k * 16 / 165.0;
+        } else {
+            int k = parity ? n - NSHARE : n;
+            if (k < 256) { l3 = k * 16 / 24.0; l1 = 192 + k * 32 / 165.0; }
+            else { l3 = 262 + (k - 256) * 16 / 24.0; l1 = 454 + (k - 256) * 32 / 165.0; }
+        }
+        l = (l1 < l3 ? l1 : l3) - MARGIN_LINES;
+        if (l < need[b]) need[b] = l;
+    }
+    geo = 16.0 * s->drawn + 15.0 * (s->gen / 2 + s->gen / 4) + 12.0 * s->blocks;
+    total = geo;
+    for (i = 0; i < RTX * RTY; i++) {
+        cost[i] = tile_tested[i] + (i % RTX == RTX - 1 ? 8 : 16) * 48 * 5.0;   /* the last column is half a tile */
+        total += cost[i];
+        if (need[i] < mn) mn = need[i];
+        ord[i] = i;
+    }
+    *lead_whole = total / clk_line - mn;
+    for (i = 1; i < RTX * RTY; i++)                       /* by need */
+        for (j = i; j > 0 && need[ord[j]] < need[ord[j - 1]]; j--) { int x = ord[j]; ord[j] = ord[j - 1]; ord[j - 1] = x; }
+    t = geo;
+    for (i = 0; i < RTX * RTY; i++) {
+        t += cost[ord[i]];
+        if (t / clk_line - need[ord[i]] > worst) worst = t / clk_line - need[ord[i]];
+    }
+    *lead_ordered = worst;
+}
 /* (a block's test: 2 bytes fetched, 8 corners through the pipelined rotation, the compares: ~12) */
 
 static void report(const char *what, const stats *s) {
@@ -2200,6 +2256,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[a], "fly") && argc - a == 3) {
         int n = atoi(argv[a + 2]), f;
         long cmax = 0, csum = 0, holes = 0;
+        double lw_sum = 0, lo_sum = 0, lw_max = -1e9, lo_max = -1e9;
         char cgp[512];
         snprintf(cgp, sizeof cgp, "%s/cgram.bin", argv[a + 1]);
         write_cgram(cgp);
@@ -2236,9 +2293,19 @@ int main(int argc, char **argv) {
             if (clocks(&s) > cmax) cmax = clocks(&s);
             csum += clocks(&s);
             holes += s.holes;
+            {
+                double lw, lo;
+                sched(&s, f & 1, &lw, &lo);
+                lw_sum += lw; lo_sum += lo;
+                if (lw > lw_max) lw_max = lw;
+                if (lo > lo_max) lo_max = lo;
+            }
         }
         if (n > 0) printf("fly: %d frames, layout round trip OK every frame; clocks avg %.2f ms, worst %.2f ms of 50; %ld holes\n",
                           n, csum / (double)n / 96000.0, cmax / 96000.0, holes);
+        if (n > 0) printf("fly: the camera needed before the first shown line: whole frame first %.1f lines avg, %.1f worst (%.2f ms); "
+                          "tiles in the order they're sent %.1f avg, %.1f worst (%.2f ms)\n",
+                          lw_sum / n, lw_max, lw_max * LINE_US / 1000, lo_sum / n, lo_max, lo_max * LINE_US / 1000);
         return 0;
     }
     return usage();

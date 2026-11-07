@@ -338,6 +338,19 @@ same way with the 2D core.
    all outside one edge (three edge tests at 4 corners a tile), not its whole bounding box;
    pictures identical, and a long sliver no longer costs every tile under its box. The day
    flight with sprites and clouds: 5.10 ms a frame (worst 5.68).
+   **Cloud shadows** now start under the puffs (cover 100, full by 150) and take up to 13/16 of
+   the sun.
+   **When the camera must be in** (2026-11-07, `fly` reports it): the delivery's timeline in lines
+   from the cycle's first shown line (S0 at 24 B a shown line, V1/V2/V0 at ~165 B a window line,
+   the flip at line 786), each render tile needed when the stream port first reads one of its
+   SNES tiles, less 4 lines. Rendering takes ~5 ms of the 50, so the camera need only arrive a
+   few ms before line 0, not a cycle early (the earlier "two cycles of delay" assumed rendering
+   took a cycle; it doesn't). For the day flight with sprites and clouds: **whole frame first,
+   84 lines avg, 93 worst (5.9 ms) before line 0; tiles in the order they are sent, 38 avg, 47
+   worst (3.0 ms).** Input to display is then ~54-56 ms either way (the camera's lead plus 786
+   lines), the order saving ~3 ms (and ~6 ms in the worst frames, e.g. inside a cloud). The
+   order is fixed per parity (it depends on the layout, not the picture): a 48-entry table, plus
+   a late flag where the stream port overtakes the renderer. Cheap, so the design takes it.
    Still to do: the airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.
