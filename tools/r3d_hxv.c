@@ -32,6 +32,19 @@
  *  nothing in S2, at most 4 runs a vblank. V1/V2 at 8,192 and V0 at 10,240
  *  are under what the 192hq clips already carry (9,648 and 10,880).
  *
+ *  The moon (when the flight's directory has moonart.bin, from r3d_ref
+ *  -bg2): BG2, 32 x 32, with its own map. The player's layout leaves
+ *  $F000-$F7FF free, so BG2 gets a whole map there (word $7800), every
+ *  entry the blank tile ($7F7F: tile 895, $EFE0, zero) but the moon's 16;
+ *  its 12 tiles at $ED00 (tiles 872-883 from BG2's base $8000, BG12NBA's
+ *  high nibble 4). BG2 is masked outside window 1 (the picture) or outside
+ *  window 2 (the moon's columns), so it needs no band: each record carries
+ *  6 bytes after V2's runs (WH2, WH3, BG2HOFS, BG2VOFS, read by the player
+ *  at V2 and written at the flip with the picture), and the static block
+ *  the entries (32 B) and tiles (384 B) after its track table. The core's
+ *  own layout has no free 2 KB; there the band does it (docs/3d-core.md).
+ *  Header: +218 = 6 (the bytes after V2), +219 = 1 (the moon).
+ *
  *  Check: the file is replayed through a VRAM and CGRAM model by its own
  *  header (offsets, phases, VMADDs, the flip bytes, the static map), and
  *  after every flip the picture the PPU would show (tilemap -> tile ->
@@ -39,7 +52,9 @@
  *  no siphon or V1/V2 write may touch a word the frame on screen reads.
  *  Nothing is written unless every frame checks. -break K plants a fault
  *  (1: S0's odd VMADD on the shared slots, 2: the odd BG34NBA, 3: V0's
- *  CGRAM run one colour on); each must fail.
+ *  CGRAM run one colour on); each must fail. With the moon, BG2 is also
+ *  read back through its map, scroll and window 2 every frame against the
+ *  art, and no run may write its map or tiles; -break 4 shifts BG2VOFS.
  *
  *  Build: gcc -std=c11 -Wall -O2 tools/r3d_hxv.c -o build/r3d_hxv.exe
  *  Usage: r3d_hxv [-wav in.wav] [-break K] <flydir> <frames> <out.hxv>
@@ -64,6 +79,10 @@
 #define SPF      (RATE / 20)
 #define MAPW     0x7C00u                   /* the player's static map, words */
 #define BG2W     0x7B00u                   /* and its BG2 rows (unused: no subtitles) */
+#define MOONMAP  0x7800u                   /* the moon: BG2's own map (words, byte $F000) */
+#define MOONTIL  0x7680u                   /* its 12 tiles (byte $ED00: tiles 872-883 from $8000) */
+#define MOONBLK  0x7F7Fu                   /* every other entry: tile 895 ($EFE0, zero), transparent */
+#define MOONB    6u                        /* bytes after V2's runs: WH2, WH3, HOFS, VOFS */
 #define NRUN     7
 
 static void die(const char *m) { fprintf(stderr, "r3d_hxv: %s\n", m); exit(1); }
@@ -161,7 +180,7 @@ int main(int argc, char **argv) {
         a += 2;
     }
     if (argc - a != 3) {
-        fprintf(stderr, "usage: r3d_hxv [-wav in.wav] [-break K] <flydir> <frames> <out.hxv>\n");
+        fprintf(stderr, "usage: r3d_hxv [-wav in.wav] [-break K] <flydir> <frames> <out.hxv>   (K 1-3, 4 with the moon)\n");
         return 2;
     }
     const char *dir = argv[a];
@@ -170,9 +189,19 @@ int main(int argc, char **argv) {
     if (nframes < 2 || nframes > 65000) die("frames: 2 to 65,000");
     if (brk == 1) run[0].vm[1] = 0x6000;
     if (brk == 3) run[6].vm[0] = run[6].vm[1] = 1;
-
     char path[1024];
     long n;
+    uint8_t art[1024];
+    int moon = 0;
+    {
+        long an;
+        uint8_t *ab;
+        snprintf(path, sizeof path, "%s/moonart.bin", dir);
+        ab = readall(path, &an);
+        if (ab) { if (an != 1024) die("moonart.bin isn't 1,024 B"); memcpy(art, ab, 1024); free(ab); moon = 1; }
+    }
+    const uint32_t boxn = moon ? MOONB : 0;
+
     snprintf(path, sizeof path, "%s/cgram.bin", dir);
     uint8_t *cg = readall(path, &n);
     if (!cg || n != 256) die("no cgram.bin (256 B) in the flight's directory");
@@ -200,13 +229,13 @@ int main(int argc, char **argv) {
     }
 
     /* layout, as hx422_fmv2l_pack.c: RIFF 12, "fmt " 24, "hxfv" 8, header 256, static block */
-    const uint32_t hdr_off = 44, st_off = hdr_off + 256, stlen = 1824;
+    const uint32_t hdr_off = 44, st_off = hdr_off + 256, stlen = moon ? 1824 + 32 + 384 : 1824;
     const uint32_t rec_off = (st_off + stlen + SECTOR - 1) / SECTOR * SECTOR;   /* 2,560 */
     const uint32_t hxfv_len = rec_off + nframes * REC - hdr_off;
     const uint32_t data_off = hdr_off + hxfv_len;
     const uint32_t riff_len = data_off + 8 + alen - 8;
 
-    uint8_t hd[256], st[1824];
+    uint8_t hd[256], st[1824 + 32 + 384];
     memset(hd, 0, sizeof hd); memset(st, 0, sizeof st);
     memcpy(hd, "HXFV", 4);
     put16(hd + 4, 4); put16(hd + 6, 256);
@@ -216,7 +245,9 @@ int main(int argc, char **argv) {
     {   /* +48: per phase S0 V1 S1 V2 S2 V0, offset and bytes in the record */
         uint32_t at = 0, ph, k;
         for (ph = 0; ph < 6; ph++) {
-            uint32_t o = at, len = 0;
+            uint32_t o, len = 0;
+            if (ph == 4) at += boxn;               /* the moon's bytes, between V2 and V0 */
+            o = at;
             for (k = 0; k < NRUN; k++) if (run[k].phase == ph) len += run[k].len;
             put16(hd + 48 + ph * 4, o); put16(hd + 50 + ph * 4, len);
             at += len;
@@ -225,17 +256,19 @@ int main(int argc, char **argv) {
         at = 0;
         for (k = 0; k < NRUN; k++) {
             uint8_t *e = hd + 74 + k * 12;
+            if (run[k].phase > 3 && (k == 0 || run[k - 1].phase <= 3)) at += boxn;
             put16(e, at); put16(e + 2, run[k].len);
             e[4] = (uint8_t)run[k].phase; e[5] = (uint8_t)run[k].target;
             put16(e + 6, run[k].vm[0]); put16(e + 8, run[k].vm[1]);
             at += run[k].len;
         }
     }
-    hd[218] = 0;                           /* no subtitle box */
+    hd[218] = (uint8_t)boxn;               /* no subtitle box; the moon's bytes */
+    hd[219] = (uint8_t)moon;
     hd[224] = 1; hd[225] = 1;              /* one (empty) subtitle track, one soundtrack */
     put16(hd + 226, REC / SECTOR);
     put32(hd + 228, REC);
-    hd[240] = NBA12[0]; hd[241] = NBA12[1];
+    hd[240] = (uint8_t)(NBA12[0] | (moon ? 0x40 : 0)); hd[241] = (uint8_t)(NBA12[1] | (moon ? 0x40 : 0));   /* BG2's base $8000 */
     hd[242] = NBA34[0]; hd[243] = (uint8_t)(brk == 2 ? 0x05 : NBA34[1]);
     hd[244] = (uint8_t)(MAPW >> 8);        /* BG1SC = BG2SC = $7C */
     hd[245] = (uint8_t)(MAPW >> 8);        /* BG3SC: the same map */
@@ -245,6 +278,31 @@ int main(int argc, char **argv) {
     /* the static block: the map (screen tile p = tile p, palette 2), BG2's rows (zero), the track table */
     for (int p = 0; p < NTILE; p++) put16(st + 2 * ((p / TCOL) * 32 + p % TCOL), (uint32_t)p | 2u << 10);
     put32(st + 1792, data_off + 8);
+    if (moon) {                            /* +1824: the moon's 16 entries (rows 0-3, cols 0-3), then its 12 tiles */
+        int r, c, k = 0, row, col;
+        for (r = 0; r < 4; r++)
+            for (c = 0; c < 4; c++) {
+                int corner = (r == 0 || r == 3) && (c == 0 || c == 3);
+                uint32_t e = corner ? MOONBLK : (uint32_t)(872 + k) | (uint32_t)(c < 2 ? 4 : 5) << 10;
+                if (!corner) {
+                    uint8_t *tl = st + 1824 + 32 + 32 * k;
+                    for (row = 0; row < 8; row++) {
+                        uint8_t pl[4] = { 0, 0, 0, 0 };
+                        for (col = 0; col < 8; col++) {
+                            int v = art[(r * 8 + row) * 32 + c * 8 + col], i;
+                            for (i = 0; i < 4; i++) if (v >> i & 1) pl[i] |= (uint8_t)(0x80 >> col);
+                        }
+                        tl[2 * row] = pl[0]; tl[2 * row + 1] = pl[1]; tl[16 + 2 * row] = pl[2]; tl[16 + 2 * row + 1] = pl[3];
+                    }
+                    k++;
+                }
+                put16(st + 1824 + 2 * (r * 4 + c), e);
+            }
+        for (r = 0; r < 4; r++)                /* the corners must be empty: they point at the blank */
+            for (c = 0; c < 4; c++)
+                if ((r == 0 || r == 3) && (c == 0 || c == 3))
+                    for (row = 0; row < 8; row++) for (col = 0; col < 8; col++) if (art[(r * 8 + row) * 32 + c * 8 + col]) die("moonart.bin: a corner tile isn't empty");
+    }
 
     /* the records, and the check: replay by the header, as the player does */
     uint8_t *recs = calloc((size_t)nframes, REC);
@@ -252,6 +310,12 @@ int main(int argc, char **argv) {
     if (!recs) die("out of memory");
     memset(vram, 0, sizeof vram); memset(cgram, 0, sizeof cgram);
     for (uint32_t k = 0; k < 768; k++) vram[MAPW + k] = (uint16_t)rd16(st + 2 * k);
+    if (moon) {                            /* as hx_fmv2.c: BG2's map filled blank, the entries, the tiles */
+        for (uint32_t k = 0; k < 1024; k++) vram[MOONMAP + k] = MOONBLK;
+        for (uint32_t r = 0; r < 4; r++) for (uint32_t c = 0; c < 4; c++) vram[MOONMAP + r * 32 + c] = (uint16_t)rd16(st + 1824 + 2 * (r * 4 + c));
+        for (uint32_t k = 0; k < 192; k++) vram[MOONTIL + k] = (uint16_t)rd16(st + 1824 + 32 + 2 * k);
+    }
+    long moonshown = 0;
     long bad = 0;
     int shown = -1;                        /* parity on screen, -1 none */
     for (uint32_t f = 0; f < nframes; f++) {
@@ -270,9 +334,32 @@ int main(int argc, char **argv) {
             if (fcg) { memcpy(cg, fcg, 256); free(fcg); }
         }
         memcpy(rin + RECIN, cg, 256);
+        uint8_t mb[MOONB] = { 0xFF, 0x00, 0, 0, 0, 0 };   /* WH2 > WH3: no moon */
+        int mon = 0, mbx = 0, mby = 0;
+        if (moon) {                        /* fNNN.b2: shown, box x, box y (the model's picture) */
+            long bn;
+            uint8_t *bb;
+            snprintf(path, sizeof path, "%s/f%03u.b2", dir, f);
+            bb = readall(path, &bn);
+            if (!bb || bn != 5) { fprintf(stderr, "r3d_hxv: %s missing or not 5 B\n", path); return 1; }
+            mon = bb[0]; mbx = (int16_t)rd16(bb + 1); mby = (int16_t)rd16(bb + 3);
+            free(bb);
+            if (mon) {
+                int x0 = mbx + 8, x1 = mbx + 39;   /* the screen's x: the picture at 8-247 */
+                if (x0 < 0) x0 = 0;
+                if (x1 > 255) x1 = 255;
+                if (x0 <= x1) { mb[0] = (uint8_t)x0; mb[1] = (uint8_t)x1; }
+                put16(mb + 2, (uint32_t)(-(mbx + 8)) & 0x3FF);   /* the box's left column on the screen -> map x 0 */
+                put16(mb + 4, (uint32_t)(-(mby + 17) + (brk == 4)) & 0x3FF);   /* its top line (row 0 on line 17) -> map y 0 */
+            }
+        }
         {
             uint32_t at = 0;
-            for (int k = 0; k < NRUN; k++) { memcpy(rout + at, rin + run[k].src, run[k].len); at += run[k].len; }
+            int ins = 0;
+            for (int k = 0; k < NRUN; k++) {
+                if (moon && run[k].phase > 3 && !ins) { memcpy(rout + at, mb, MOONB); at += MOONB; ins = 1; }
+                memcpy(rout + at, rin + run[k].src, run[k].len); at += run[k].len;
+            }
         }
         if (shown >= 0) mark(hd[240 + shown], hd[242 + shown], hd[244]);
         else memset(onscreen, 0, sizeof onscreen);
@@ -284,6 +371,10 @@ int main(int argc, char **argv) {
             for (i = 0; i < len / 2; i++) {
                 uint32_t w = (vm + i) & 0x7FFF;
                 if (e[4] < 5 && onscreen[w]) { if (!bad) fprintf(stderr, "frame %u: run %d writes word $%04X, on screen\n", f, k, w); bad++; }
+                if (moon && ((w >= MOONMAP && w < MOONMAP + 1024) || (w >= MOONTIL && w < MOONTIL + 192) || (w >= 0x77F0 && w < 0x7800))) {
+                    if (!bad) fprintf(stderr, "frame %u: run %d writes word $%04X, the moon's\n", f, k, w);
+                    bad++;
+                }
                 vram[w] = (uint16_t)rd16(src + 2 * i);
             }
         }
@@ -292,6 +383,30 @@ int main(int argc, char **argv) {
         direct(rin, par, want);
         if (memcmp(got, want, sizeof got)) { if (!bad) fprintf(stderr, "frame %u: the picture differs from its record\n", f); bad++; }
         if (memcmp(cgram, cg, 256)) { if (!bad) fprintf(stderr, "frame %u: CGRAM differs\n", f); bad++; }
+        if (moon) {                        /* BG2 as the PPU shows it from the record's 6 bytes: every line, window 2's columns */
+            const uint8_t *m6 = rout + rd16(hd + 48 + 5 * 4) - MOONB;   /* just before V0 */
+            int wh2 = m6[0], wh3 = m6[1], hofs = (int)rd16(m6 + 2), vofs = (int)rd16(m6 + 4), x, y;
+            for (y = 0; y < H; y++)
+                for (x = 0; x < W; x++) {
+                    int sx = x + 8, L = y + 17, X = (sx + hofs) & 255, Y = (L + vofs) & 255, got2 = 0, want2 = 0;
+                    if (sx >= wh2 && sx <= wh3) {
+                        uint16_t e = vram[MOONMAP + (Y >> 3) * 32 + (X >> 3)];
+                        uint32_t t = e & 0x3FF, r = Y & 7, c = X & 7, base = 0x4000;
+                        if (e & 0x8000) r = 7 - r;
+                        if (e & 0x4000) c = 7 - c;
+                        uint16_t w0 = vram[(base + t * 16 + r) & 0x7FFF], w1 = vram[(base + t * 16 + 8 + r) & 0x7FFF];
+                        uint32_t bit = 7 - c;
+                        int v = (w0 >> bit & 1) | (w0 >> (8 + bit) & 1) << 1 | (w1 >> bit & 1) << 2 | (w1 >> (8 + bit) & 1) << 3;
+                        got2 = v ? (int)((e >> 10) & 7) * 16 + v : 0;
+                    }
+                    if (mon && x >= mbx && x < mbx + 32 && y >= mby && y < mby + 32) {
+                        int v = art[(y - mby) * 32 + (x - mbx)];
+                        want2 = v ? (x - mbx < 16 ? 4 : 5) * 16 + v : 0;
+                    }
+                    if (got2 != want2) { if (!bad) fprintf(stderr, "frame %u: BG2 at (%d, %d) is %d, the moon's %d\n", f, x, y, got2, want2); bad++; }
+                    moonshown += got2 != 0;
+                }
+        }
         free(rin);
     }
     if (bad) { fprintf(stderr, "r3d_hxv: FAIL, %ld faults; nothing written\n", bad); return 1; }
@@ -317,5 +432,6 @@ int main(int argc, char **argv) {
     fclose(o);
     printf("r3d_hxv: %u frames (%.1f s) -> %s, %u B; every flip's picture checks, no write hits the frame on screen\n",
            nframes, nframes / 20.0, outp, riff_len + 8);
+    if (moon) printf("r3d_hxv: the moon on BG2, read back every frame: %ld pixels of it in all\n", moonshown);
     return 0;
 }

@@ -96,6 +96,12 @@ static const uint8_t B2T[2][2] = { { 2, 10 }, { 14, 6 } };
 /* PAL1 16-79: the SNES sprite (OBJ) palettes 4-7 (CGRAM 192-255; 4-7 take colour math, so the light
  * layer adds to them as to BG1), colour c of OBJ palette P at 16 + (P - 4) x 16 + c (-objmock) */
 static uint8_t PAL1[80][3], ADD3[4][3];         /* this frame's (set_palette), from the day's below */
+/* -nomerge: dark rock (11) keeps a colour of its own. By default it merges into dark forest (8, one
+   dark mossy grey for both), and colour 11 becomes the night light: the sun's colour, the stars and
+   the BG1 moon (SUNC), so colour 13 goes back to the road and the town's walls. */
+static int opt_merge = 1;
+#define SUNC  (opt_merge ? 11 : 13)
+#define DROCK (opt_merge ? 8 : 11)
 static const uint8_t OBJ_DAY[64][3] = {
     /* 4: the hero: skin, hair, tunic, its trim, boots, trousers, eyes */
     { 0, 0, 0 }, { 28, 20, 15 }, { 11, 6, 2 }, { 4, 9, 24 }, { 26, 22, 6 }, { 8, 5, 3 }, { 15, 12, 8 }, { 2, 2, 3 },
@@ -118,7 +124,7 @@ static void obj_palette(int d, int w) {               /* by the day like the gro
             PAL1[16 + i][k] = (uint8_t)(v < 0 ? 0 : v > 31 ? 31 : v);
         }
 }
-static const uint8_t PAL1_DAY[16][3] = {
+static uint8_t PAL1_DAY[16][3] = {                       /* (8 changed by the merge, at init) */
     { 0, 0, 0 },                                  /* 0: transparent, never drawn (the backdrop) */
     { 2, 5, 14 }, { 3, 10, 18 }, { 22, 20, 12 },   /* deep water, shallow, sand */
     { 12, 19, 6 }, { 8, 15, 5 }, { 5, 11, 4 },     /* light grass, grass, dark grass */
@@ -209,11 +215,11 @@ static void bake(void) {
                 if (b < 0) b = 0;
                 if (h0 < SEA)       m = h0 < SEA - 15 ? 1 : 2;
                 else if (h < SEA + 5)  m = 3;
-                else if (slope > 1.1)  m = h > 170 ? 11 : 10;
+                else if (slope > 1.1)  m = h > 170 ? DROCK : 10;
                 else if (h < 95)       m = n ? 4 : 5;
                 else if (h < 125)      m = n ? 5 : 6;
                 else if (h < 155)      m = n ? 7 : 8;
-                else if (h < 195)      m = slope > 0.6 ? 11 : 10;
+                else if (h < 195)      m = slope > 0.6 ? DROCK : 10;
                 else                   m = 12;
                 CELL(shd, x, z) = (uint8_t)(m <= 2 ? 22 : (int)(b * 40.0 + 0.5));
                 CELL(mat, x, z) = (uint8_t)m;
@@ -470,15 +476,17 @@ static int vlight(int r, int x, int z, int kind) {
  * and turns blue at night, orange at sunset; the sky goes navy, orange,
  * blue. 256 B of CGRAM a frame, sent with the frame. */
 static int clamp31(int v) { return v < 0 ? 0 : v > 31 ? 31 : v; }
-/* -sky: colour 13 is the sun's (the road's slot; the town's walls go to sand): warm white by day,
- * deep orange at sunset (w, the warmth), so the disc stays bright whatever the palette does to the
- * ground (the snow it first used went grey at dusk) */
+/* -sky: colour SUNC is the sun's (11, dark rock's slot, merged into dark forest; -nomerge: 13, the
+ * road's, the town's walls going to sand): warm white by day, deep orange at sunset (w, the warmth),
+ * so the disc stays bright whatever the palette does to the ground (the snow it first used went grey
+ * at dusk). The stars and the BG1 moon use it too; BG2's sun takes its colours from it. */
 static int opt_sky, sky_cam_ok;
 static void sun_colour(int w) {
     static const uint8_t DAY[3] = { 31, 30, 24 }, SET[3] = { 31, 15, 4 };
     int k;
+    if (opt_merge) { static const uint8_t HOT[3] = { 31, 22, 6 }; memcpy(PAL1[SUNC], HOT, 3); return; }   /* the sun's and lava's, day and night */
     if (!opt_sky) return;
-    for (k = 0; k < 3; k++) PAL1[13][k] = (uint8_t)((DAY[k] * (256 - w) + SET[k] * w) >> 8);
+    for (k = 0; k < 3; k++) PAL1[SUNC][k] = (uint8_t)((DAY[k] * (256 - w) + SET[k] * w) >> 8);
 }
 static void set_palette(i64 cam_x) {
     static const uint8_t SKY_N[3] = { 1, 2, 6 }, SKY_S[3] = { 24, 12, 9 }, TOWN_N[3] = { 24, 18, 6 };
@@ -520,7 +528,7 @@ static void set_palette(i64 cam_x) {
             v = k == 0 ? v + ((w * (v + 2)) >> 9) : k == 2 ? v - ((w * v) >> 9) : v;
             ADD3[i][k] = (uint8_t)clamp31(v);
         }
-    sun_colour(w);
+    sun_colour(w);                                       /* (held at its deepest orange while the disc is in view: sky_bodies) */
     obj_palette(d, w);
 }
 
@@ -1388,6 +1396,8 @@ static void mesh_face(mesh *m, int a, int b, int c, int mat, double ox, double o
 static void mesh_box(mesh *m, double x0, double x1, double y0, double y1, double z0, double z1, int mat, double rh, int rmat) {
     int v[8], i;
     double ox = (x0 + x1) / 2, oy = (y0 + y1) / 2, oz = (z0 + z1) / 2;
+    if (mat == 11) mat = DROCK;                          /* dark rock: merged into dark forest */
+    if (rmat == 11) rmat = DROCK;
     for (i = 0; i < 8; i++) v[i] = mesh_vert(m, i & 1 ? x1 : x0, i & 2 ? y1 : y0, i & 4 ? z1 : z0);
     mesh_face(m, v[0], v[1], v[5], mat, ox, oy, oz); mesh_face(m, v[0], v[5], v[4], mat, ox, oy, oz);   /* bottom */
     mesh_face(m, v[0], v[2], v[3], mat, ox, oy, oz); mesh_face(m, v[0], v[3], v[1], mat, ox, oy, oz);   /* z0 side */
@@ -1442,11 +1452,11 @@ static void build_meshes(void) {
     mesh *m;
     /* 0: a town, super-deformed: houses with red roofs round a tower, ~5 cells across */
     m = &meshes[nmesh++]; memset(m, 0, sizeof *m);
-    mesh_box(m, -0.5, 0.5, 0, 2.2, -0.5, 0.5, opt_sky ? 3 : 13, 1.0, 14);   /* the tower (walls: 13 is the sun's with -sky) */
-    mesh_box(m, 1.0, 2.2, 0, 0.9, -0.6, 0.6, opt_sky ? 3 : 13, 0.7, 14);
-    mesh_box(m, -2.3, -1.0, 0, 0.9, -0.4, 0.7, opt_sky ? 3 : 13, 0.7, 14);
-    mesh_box(m, -0.6, 0.6, 0, 0.8, 1.1, 2.2, opt_sky ? 3 : 13, 0.6, 14);
-    mesh_box(m, -0.5, 0.7, 0, 0.8, -2.3, -1.1, opt_sky ? 3 : 13, 0.6, 14);
+    mesh_box(m, -0.5, 0.5, 0, 2.2, -0.5, 0.5, opt_sky || opt_merge ? 3 : 13, 1.0, 14);   /* the tower (walls: 13, the road's; sand with -sky -nomerge, 13 the sun's then) */
+    mesh_box(m, 1.0, 2.2, 0, 0.9, -0.6, 0.6, opt_sky || opt_merge ? 3 : 13, 0.7, 14);
+    mesh_box(m, -2.3, -1.0, 0, 0.9, -0.4, 0.7, opt_sky || opt_merge ? 3 : 13, 0.7, 14);
+    mesh_box(m, -0.6, 0.6, 0, 0.8, 1.1, 2.2, opt_sky || opt_merge ? 3 : 13, 0.6, 14);
+    mesh_box(m, -0.5, 0.7, 0, 0.8, -2.3, -1.1, opt_sky || opt_merge ? 3 : 13, 0.6, 14);
     mesh_radius(m);
     /* 1: a walker, super-deformed: big head, body, legs (~1.4 cells tall), facing its heading (+x):
        the legs side by side across it (it was built turned a quarter, walking sideways) */
@@ -2048,6 +2058,7 @@ static void gather(const camera *c, stats *st) {
 
 /* ============================================================ raster */
 static uint8_t fb_o[SH][SW];                              /* -objmock: the sprite layer's colour (16-79), 0 none */
+static uint8_t fb_b[SH][SW];                              /* BG2, the sun or moon band: palette x 16 + index (49-95), 0 none */
 static uint8_t fb_m[SH][SW], fb_l[SH][SW], fb_cov[SH][SW];   /* fb_cov: inside a terrain triangle (the holes check) */
 static uint8_t fb_sm[SH][SW], fb_tw[SH][SW], fb_fine[SH][SW];                  /* for the checks: a model's shadow marked; a terrain triangle won */
 static uint16_t fb_z[SH][SW];                                 /* and the depth */
@@ -2130,37 +2141,189 @@ static int sky_shade(int y);
 static int opt_moonbreak = 0;
 static double opt_moon = 475, opt_moondays = 8, moon_elapsed = 0;   /* -moon E (1024ths), -moondays D; elapsed: 1024ths of days */
 static double moon_el(void) { return fmod(opt_moon + moon_elapsed / opt_moondays, 1024); }
-static void moon_draw(uint8_t sky[SH][SW], double hour) {
-    double el = moon_el(), m[3], s[3], px, py, qx, qy, tx, ty, tl, cpsi, spsi, dot;
-    int x, y, day = day_k > 8, lv = day_k > 0 ? 1 : 2;   /* white only once the sky is dark: colour 13 is warm while any sun lights it */
+static double moon_r = MOON_R;                           /* the disc's radius: MOON_R, or BG2's moon's (B2_MOONR) with -bg2 */
+/* how far below the true horizon the sun and moon are still drawn (the sine of the elevation). The
+   world curves away (curve_drop), so from height the hills' skyline is several degrees below the
+   eye line: a fixed cut near 0 (it was -0.05) made the setting sun vanish in open sky above them.
+   Drawn down to here and only in sky pixels, the terrain hides them as they sink. */
+#define BODY_LOW (-0.25)
+static int sky_count(uint8_t sky[SH][SW], double px, double py, double r) {   /* sky pixels within r of a point */
+    int x, y, n = 0;
+    for (y = (int)floor(py - r); y <= (int)ceil(py + r); y++)
+        for (x = (int)floor(px - r); x <= (int)ceil(px + r); x++)
+            if (x >= 0 && x < SW && y >= 0 && y < SH && sky[y][x] && (x + 0.5 - px) * (x + 0.5 - px) + (y + 0.5 - py) * (y + 0.5 - py) <= r * r) n++;
+    return n;
+}
+/* where the moon is on the screen, the sun's direction on the screen from it (tx, ty), and the phase
+   angle's cosine and sine; 0 if it's down or behind the camera */
+static int moon_view(double hour, double *px, double *py, double *tx, double *ty, double *cpsi, double *spsi) {
+    double el = moon_el(), m[3], s[3], qx, qy, tl, dot;
     sky_dir(hour - el, opt_tilt * cos(el * 2 * M_PI / 1024), m);
     sky_dir(hour, opt_tilt, s);
-    if (m[1] <= -0.05 || !sky_project(m, &px, &py)) return;
+    if (m[1] <= BODY_LOW || !sky_project(m, px, py)) return 0;
     /* the sun's direction on the screen from the moon: project a point a little toward the sun */
     dot = s[0] * m[0] + s[1] * m[1] + s[2] * m[2];
     {
         double q[3] = { m[0] + 0.01 * (s[0] - dot * m[0]), m[1] + 0.01 * (s[1] - dot * m[1]), m[2] + 0.01 * (s[2] - dot * m[2]) };
-        if (!sky_project(q, &qx, &qy)) { qx = px + 1; qy = py; }
+        if (!sky_project(q, &qx, &qy)) { qx = *px + 1; qy = *py; }
     }
-    tx = qx - px; ty = qy - py; tl = hypot(tx, ty);
-    if (tl < 1e-9) { tx = 1; ty = 0; } else { tx /= tl; ty /= tl; }
-    cpsi = -dot;                                         /* the phase angle: between the viewer and the sun, seen from the moon */
-    spsi = sqrt(fmax(0, 1 - cpsi * cpsi));
-    for (y = (int)floor(py) - MOON_R; y <= (int)floor(py) + MOON_R; y++)
-        for (x = (int)floor(px) - MOON_R; x <= (int)floor(px) + MOON_R; x++) {
-            double dx = (x + 0.5 - px) / MOON_R, dy = (y + 0.5 - py) / MOON_R, r2 = dx * dx + dy * dy, u, nz;
+    *tx = qx - *px; *ty = qy - *py; tl = hypot(*tx, *ty);
+    if (tl < 1e-9) { *tx = 1; *ty = 0; } else { *tx /= tl; *ty /= tl; }
+    *cpsi = -dot;                                        /* the phase angle: between the viewer and the sun, seen from the moon */
+    *spsi = sqrt(fmax(0, 1 - *cpsi * *cpsi));
+    return 1;
+}
+static void moon_draw(uint8_t sky[SH][SW], double hour) {
+    double px, py, tx, ty, cpsi, spsi;
+    int x, y, day = day_k > 8, lv = day_k > 0 ? 1 : 2, R = (int)ceil(moon_r);   /* white only once the sky is dark: colour 13 is warm while any sun lights it */
+    if (!moon_view(hour, &px, &py, &tx, &ty, &cpsi, &spsi)) return;
+    for (y = (int)floor(py) - R; y <= (int)floor(py) + R; y++)
+        for (x = (int)floor(px) - R; x <= (int)floor(px) + R; x++) {
+            double dx = (x + 0.5 - px) / moon_r, dy = (y + 0.5 - py) / moon_r, r2 = dx * dx + dy * dy, u, nz;
             if (x < 0 || x >= SW || y < 0 || y >= SH || !sky[y][x] || r2 > 1) continue;
             u = (dx * tx + dy * ty) * (opt_moonbreak ? -1 : 1);   /* toward the sun on the screen (-moonbreak: away) */
             nz = sqrt(1 - r2);                           /* toward the viewer */
             if (u * spsi + nz * cpsi > 0) {              /* lit */
                 if (day) { int l0 = level_of(sky_shade(y), x, y); fb_m[y][x] = SKY; fb_l[y][x] = (uint8_t)(l0 < 3 ? l0 + 1 : 3); }
-                else { fb_m[y][x] = 13; fb_l[y][x] = (uint8_t)lv; }
+                else if (opt_merge) { fb_m[y][x] = 12; fb_l[y][x] = 3; }   /* snow, lit: the night light's colour is lava's */
+                else { fb_m[y][x] = (uint8_t)SUNC; fb_l[y][x] = (uint8_t)lv; }
             } else if (!day) { fb_m[y][x] = SKY; fb_l[y][x] = (uint8_t)level_of(sky_shade(y), x, y); }   /* the dark side hides the stars */
         }
 }
+/* ---- -bg2 (on by default): the moon on BG2, 32 x 32, with its maria ----
+ * The sun is BG1's (the hot colour, shared with lava); the moon is always BG2's, in BG2's own palettes
+ * 4 and 5 (CGRAM 64-95), so it costs the terrain's palette nothing. Static tiles in the tilemap's
+ * unshown rows: rows 24-27 cols 0-3 hold its map entries; its 12 tiles (a 22-pixel disc in a 32 x 32
+ * box: the four corner tiles are empty) fill the rest, the second halves of rows 24-27 (4) and rows
+ * 28-31 (8). No flips: the maria are its own, not mirrored. The corner entries point at one blank
+ * tile kept in the sprite pool (table 2's last, $FFE0: BG2 tile 1023). BG2's char base is $8000.
+ * One band a frame, BG2 on for the box's lines, clipped by window 2 to its 32 columns, scrolled so the
+ * box sits on the moon. BG2 is below BG1, so where the disc shows the renderer leaves BG1 transparent
+ * (colour 0) in sky pixels only: terrain, clouds and sprites in front hide it. No colour math on BG2.
+ * The phase: each pixel holds its distance across its row of the disc, |x| / half-chord, in 7 buckets,
+ * and whether it is highland or mare: index = bucket (1-7), + 7 for a mare. The left half's tiles take
+ * palette 4, the right half's palette 5, each bucket lit (highland or mare grey) or the sky. On a
+ * sphere the terminator is a straight cut in those units (lit iff t sin psi + sqrt(1 - t^2) cos psi > 0,
+ * the same in every row), so every phase is two palettes: ~60 B a frame. The lit side is left or
+ * right (the sign of the sun's direction on the screen), not tilted. By day the renderer leaves BG1's
+ * dithered sky over the dark side (only the lit pixels are cleared): only the pale lit part shows. */
+#define B2_MOONR  11.0
+#define B2_NB     7
+#define B2_BASE   0x8000
+#define B2_BLANK  0xFFE0                                 /* a blank tile in the sprite pool: BG2 tile 1023 */
+#define B2_GLOW   20                                     /* BG1's halo round the sun: the sky a level brighter */
+static int opt_bg2 = 1;
+static uint8_t b2m[32][32];                              /* the moon: colour indices 0-14 */
+static uint8_t B2PAL[3][16][3];                          /* palettes 3 (unused), 4, 5 */
+static int b2_body = -1, b2_bx, b2_by, b2_y0, b2_y1;     /* the band's body (1 the moon, -1 none), its box's top-left, its lines */
+static int b2_corner_bad = 0;                            /* (art check) a corner tile not empty */
+/* the maria, in the disc's units (x right, y down, radius 1): Imbrium, Serenitatis, Tranquillitatis,
+   Procellarum, Nubium, Fecunditatis, Crisium, Frigoris; edges dithered */
+static const double MARIA[8][3] = {
+    { -0.30, -0.42, 0.30 }, { 0.22, -0.36, 0.20 }, { 0.36, -0.02, 0.24 }, { -0.62, 0.02, 0.34 },
+    { -0.12, 0.46, 0.20 }, { 0.62, 0.30, 0.14 }, { 0.74, -0.30, 0.11 }, { -0.05, -0.80, 0.12 },
+};
+static void b2_art(void) {
+    int x, y, i;
+    for (y = 0; y < 32; y++)
+        for (x = 0; x < 32; x++) {
+            double dx = x + 0.5 - 16, dy = y + 0.5 - 16, d = hypot(dx, dy), m = 0;
+            int v = 0;
+            if (d <= B2_MOONR) {
+                double c = sqrt(B2_MOONR * B2_MOONR - dy * dy), t = fabs(dx) / c, u = dx / B2_MOONR, w = dy / B2_MOONR;
+                int bk = (int)floor(t * B2_NB);
+                v = 1 + (bk > B2_NB - 1 ? B2_NB - 1 : bk);
+                for (i = 0; i < 8; i++) {                /* how deep in a mare: 1 at its middle, 0 at its edge */
+                    double e = 1 - hypot(u - MARIA[i][0], w - MARIA[i][1]) / MARIA[i][2];
+                    if (e > m) m = e;
+                }
+                if (m * 3 > (BAYER[y & 3][x & 3] + 0.5) / 16) v += B2_NB;
+            }
+            b2m[y][x] = (uint8_t)v;
+            if (v && (x < 8 || x >= 24) && (y < 8 || y >= 24)) b2_corner_bad = 1;
+        }
+}
+/* the moon's bucket b (1-7) on the side s (-1 left, +1 right) lit, for the sun's side sgn */
+static int b2_lit(int b, int s, int sgn, double cpsi, double spsi) {
+    double t = (b - 0.5) / B2_NB, u = s * sgn * t;
+    return u * spsi + sqrt(1 - t * t) * cpsi > 0;
+}
+static int b2_bucket(int v) { return (v - 1) % B2_NB + 1; }
+/* the static block: the moon's map entries and 12 tiles, in the tilemap's rows 24-31 */
+static uint8_t vram[65536];
+static int b2_tile_addr(int k) { return k < 4 ? MAP + (24 + k) * 64 + 32 : MAP + 28 * 64 + 32 * (k - 4); }
+static void b2_vram(void) {
+    int r, c, k = 0, row, col;
+    memset(vram + B2_BLANK, 0, 32);
+    for (r = 0; r < 4; r++)
+        for (c = 0; c < 4; c++) {
+            int corner = (r == 0 || r == 3) && (c == 0 || c == 3), t, e, a = MAP + 2 * ((24 + r) * 32 + c);
+            if (corner) t = (B2_BLANK - B2_BASE) / 32;
+            else {
+                uint8_t *tl = vram + b2_tile_addr(k);
+                t = (b2_tile_addr(k) - B2_BASE) / 32;
+                for (row = 0; row < 8; row++) {
+                    uint8_t pl[4] = { 0, 0, 0, 0 };
+                    for (col = 0; col < 8; col++) {
+                        int v = b2m[r * 8 + row][c * 8 + col], i;
+                        for (i = 0; i < 4; i++) if (v >> i & 1) pl[i] |= (uint8_t)(0x80 >> col);
+                    }
+                    tl[2 * row] = pl[0]; tl[2 * row + 1] = pl[1]; tl[16 + 2 * row] = pl[2]; tl[16 + 2 * row + 1] = pl[3];
+                }
+                k++;
+            }
+            e = t | (c < 2 ? 4 : 5) << 10;
+            vram[a] = (uint8_t)e; vram[a + 1] = (uint8_t)(e >> 8);
+        }
+}
+/* the sky's colour at screen row y, plus lift light levels (the sky's dither, averaged) */
+static void b2_skycol(int y, double lift, double *col) {
+    double l = sky_shade(y < 0 ? 0 : y >= SH ? SH - 1 : y) / 16.0 + lift;
+    int k, l0;
+    if (l > 3) l = 3;
+    l0 = (int)floor(l);
+    for (k = 0; k < 3; k++) {
+        double a = l0 >= 3 ? ADD3[3][k] : ADD3[l0][k] + (ADD3[l0 + 1][k] - ADD3[l0][k]) * (l - l0);
+        col[k] = fmin(31, PAL1[SKY][k] + a);
+    }
+}
+static void b2_put(int pal, int i, const double *c) {
+    int k;
+    for (k = 0; k < 3; k++) B2PAL[pal - 3][i][k] = (uint8_t)clamp31((int)lrint(c[k]));
+}
+/* this frame's band: the moon's palettes, its box, and BG1 cleared under its pixels */
+static void b2_draw(uint8_t sky[SH][SW], double px, double py, double tx, double cpsi, double spsi) {
+    static const double HIGH_N[3] = { 27, 27, 25 }, MARE_N[3] = { 16, 16, 17 };
+    double sk[3], hi_d[3], ma_d[3], hi[3], ma[3], dk = day_k > 64 ? 1 : day_k / 64.0;
+    int x, y, i, k, s, sgn = tx >= 0 ? 1 : -1, dayside = day_k > 8;
+    b2_body = 1; b2_bx = (int)lrint(px - 16); b2_by = (int)lrint(py - 16);
+    b2_y0 = b2_by < 0 ? 0 : b2_by; b2_y1 = b2_by + 31 >= SH ? SH - 1 : b2_by + 31;
+    b2_skycol(b2_by + 16, 0, sk);
+    b2_skycol(b2_by + 16, 1, hi_d);                      /* by day a pale patch: the sky a level brighter, */
+    b2_skycol(b2_by + 16, 0.5, ma_d);                    /* the maria half that */
+    for (k = 0; k < 3; k++) { hi[k] = HIGH_N[k] * (1 - dk) + hi_d[k] * dk; ma[k] = MARE_N[k] * (1 - dk) + ma_d[k] * dk; }
+    for (s = 0; s < 2; s++)
+        for (i = 1; i <= 2 * B2_NB; i++) {
+            int lit = b2_lit(b2_bucket(i), s ? 1 : -1, sgn, cpsi, spsi);
+            b2_put(4 + s, i, !lit ? sk : i > B2_NB ? ma : hi);
+        }
+    for (y = b2_y0; y <= b2_y1; y++)
+        for (x = b2_bx < 0 ? 0 : b2_bx; x <= b2_bx + 31 && x < SW; x++) {
+            int lx = x - b2_bx, ly = y - b2_by, v = b2m[ly][lx], pal = lx < 16 ? 4 : 5;
+            if (!v || !sky[y][x]) continue;
+            /* by day the dark side is BG1's own sky (its dither), BG1 left over it: a flat palette
+               colour there would show as a disc; at night it stays, hiding the stars behind it */
+            if (dayside && !b2_lit(b2_bucket(v), lx < 16 ? -1 : 1, sgn, cpsi, spsi)) continue;
+            fb_m[y][x] = 0; fb_l[y][x] = 0; fb_b[y][x] = (uint8_t)(pal * 16 + v);
+        }
+}
+static int b2_onscreen(double px, double py) { return px + 16 > 0 && px - 16 < SW && py + 16 > 0 && py - 16 < SH; }
+
 static void sky_bodies(uint8_t sky[SH][SW]) {
     double hour = cam_hour(sky_camv.x), sv[3], px, py;
-    int i, x, y;
+    double mpx = 0, mpy = 0, mtx = 0, mty = 0, mc = 0, ms = 0;
+    int i, x, y, sun_up, moon_bg2 = 0, glow = opt_merge || opt_bg2 ? B2_GLOW : SUN_GLOW;
+    double sunr = opt_merge ? 7.0 : SUN_R;
     if (!stars_made) {
         for (i = 0; i < NSTARS; i++) {
             uint32_t h1 = hash2(i * 7 + 31337, 17), h2 = hash2(i * 13 + 4242, 29), h3 = hash2(i * 3 + 999, 7);
@@ -2170,7 +2333,8 @@ static void sky_bodies(uint8_t sky[SH][SW]) {
         }
         stars_made = 1;
     }
-    /* the stars, as the daylight goes: the brightest first */
+    /* the stars, as the daylight goes: the brightest first. Snow and the light layer (-nomerge: the
+       sun's colour, white at night) */
     for (i = 0; i < NSTARS; i++) {
         int lv = star_lv[i] - (day_k > 32 ? (day_k - 32) / 21 : 0);
         if (lv <= 0) continue;
@@ -2180,11 +2344,18 @@ static void sky_bodies(uint8_t sky[SH][SW]) {
         if (sv[1] <= 0 || !sky_project(sv, &px, &py)) continue;
         x = (int)floor(px); y = (int)floor(py);
         if (x < 0 || x >= SW || y < 0 || y >= SH || !sky[y][x]) continue;
-        fb_m[y][x] = 13; fb_l[y][x] = (uint8_t)(lv > 3 ? 3 : lv);   /* the sun's colour: white at night (the snow went dim) */
+        fb_m[y][x] = (uint8_t)(opt_merge ? 12 : SUNC); fb_l[y][x] = (uint8_t)(lv > 3 ? 3 : lv);
     }
-    moon_draw(sky, hour);
-    /* the sun and its glow */
+    /* the moon: BG2's band when any of its disc is in the sky's pixels, else (or -nobg2) BG1's */
+    moon_r = opt_bg2 ? B2_MOONR : MOON_R;
+    if (opt_bg2 && moon_view(hour, &mpx, &mpy, &mtx, &mty, &mc, &ms) && b2_onscreen(mpx, mpy) && sky_count(sky, mpx, mpy, B2_MOONR) > 0) moon_bg2 = 1;
+    if (!moon_bg2) moon_draw(sky, hour);
+    /* the sun and its glow, BG1's: with the merge a fixed hot colour (lava's), drawn as it is; else
+       the setting disc in view holds its deepest orange down to the hills (the warmth curve peaks 6
+       degrees up and whitens below it, for the stars, which share the colour then) */
     sky_dir(hour, opt_tilt, sv);
+    sun_up = sv[1] > BODY_LOW && sky_project(sv, &px, &py) && sky_count(sky, px, py, sunr) > 0;
+    if (!opt_merge && sun_up && sv[1] < 0.1) sun_colour(256);
     if (getenv("SKYDBG")) {
         double mv[3], mx = -1, my = -1, sx = -1, sy2 = -1;
         int sp = sky_project(sv, &sx, &sy2), mp;
@@ -2194,14 +2365,16 @@ static void sky_bodies(uint8_t sky[SH][SW]) {
                 sv[0], sv[1], sv[2], (int)lrint(atan2(sv[0], sv[2]) * 512 / M_PI) & 1023, sp, sx, sy2, mv[1], mp, mx, my, day_k);
         fprintf(stderr, "moonaim %d %d\n", (int)lrint(atan2(mv[0], mv[2]) * 512 / M_PI) & 1023, (int)lrint(-asin(mv[1]) * 512 / M_PI));
     }
-    if (sv[1] > -0.05 && sky_project(sv, &px, &py))
-        for (y = (int)py - SUN_GLOW; y <= (int)py + SUN_GLOW; y++)
-            for (x = (int)px - SUN_GLOW; x <= (int)px + SUN_GLOW; x++) {
+    if (sv[1] > BODY_LOW && sky_project(sv, &px, &py))
+        for (y = (int)py - glow; y <= (int)py + glow; y++)
+            for (x = (int)px - glow; x <= (int)px + glow; x++) {
                 double d2 = (x - px) * (x - px) + (y - py) * (y - py);
-                if (x < 0 || x >= SW || y < 0 || y >= SH || !sky[y][x] || d2 > SUN_GLOW * SUN_GLOW) continue;
-                if (d2 <= SUN_R * SUN_R) { fb_m[y][x] = 13; fb_l[y][x] = 3; }
+                if (x < 0 || x >= SW || y < 0 || y >= SH || !sky[y][x] || d2 > glow * glow) continue;
+                if (d2 <= sunr * sunr) { fb_m[y][x] = (uint8_t)SUNC; fb_l[y][x] = (uint8_t)(opt_merge ? 0 : 3); }
                 else if (fb_m[y][x] == SKY && fb_l[y][x] < 3) fb_l[y][x]++;
             }
+    (void)sun_up;
+    if (moon_bg2) b2_draw(sky, mpx, mpy, mtx, mc, ms);
 }
 
 /* the sky's shade by elevation, not screen row: each row's ray (the centre column's; there is no roll)
@@ -2224,6 +2397,7 @@ static int sky_shade(int y) {
 static void sky_fill(void) {
     static uint8_t sky[SH][SW];
     int x, y;
+    memset(fb_b, 0, sizeof fb_b); b2_body = -1;
     for (y = 0; y < SH; y++) {
         int s = sky_shade(y);
         for (x = 0; x < SW; x++) {
@@ -2350,8 +2524,7 @@ static void raster(stats *st) {
 }
 
 /* ============================================================ encode, the record, VRAM */
-static uint8_t chr1[NTILE][32], chr3[NTILE][16];
-static uint8_t vram[65536];
+static uint8_t chr1[NTILE][32], chr3[NTILE][16];   /* (vram: with BG2's static block, above) */
 
 static void encode(void) {
     int p, r, c;
@@ -2410,6 +2583,25 @@ static void tilemap(void) {
         vram[a] = (uint8_t)e;
         vram[a + 1] = (uint8_t)(e >> 8);
     }
+    b2_art();                                            /* BG2's sun and moon in rows 24-31 */
+    b2_vram();
+}
+
+/* BG2 as the PPU shows it: on for the band's lines, inside window 2 (the box's columns), the map
+   pixel by HOFS / VOFS, the tile's flips and palette; returns palette x 16 + index, 0 transparent */
+static int b2_pixel(int x, int y) {
+    int hofs, vofs, X, Y, e, t, r, c, bit, v;
+    const uint8_t *tl;
+    if (b2_body < 0 || y < b2_y0 || y > b2_y1 || x < b2_bx || x > b2_bx + 31) return 0;
+    hofs = -b2_bx; vofs = 24 * 8 - b2_by;
+    X = (x + hofs) & 255; Y = (y + vofs) & 255;
+    e = vram[MAP + 2 * ((Y >> 3) * 32 + (X >> 3))] | vram[MAP + 2 * ((Y >> 3) * 32 + (X >> 3)) + 1] << 8;
+    t = e & 0x3FF; r = Y & 7; c = X & 7;
+    if (e & 0x8000) r = 7 - r;
+    if (e & 0x4000) c = 7 - c;
+    tl = vram + ((B2_BASE + 32 * t) & 0xFFFF); bit = 7 - c;
+    v = (tl[2 * r] >> bit & 1) | (tl[2 * r + 1] >> bit & 1) << 1 | (tl[16 + 2 * r] >> bit & 1) << 2 | (tl[16 + 2 * r + 1] >> bit & 1) << 3;
+    return v ? ((e >> 10) & 7) * 16 + v : 0;
 }
 
 /* the PPU's view: the tilemap, the parity's two char bases, colour math */
@@ -2426,9 +2618,13 @@ static int preview(int parity, uint8_t *rgb) {
             int l = ((c3[2 * r] >> bit) & 1) | (((c3[2 * r + 1] >> bit) & 1) << 1);
             int k, o;
             uint8_t col[3];
+            int b2 = b2_pixel(x, y);
             if (m != fb_m[y][x] || l != fb_l[y][x]) bad++;
+            if (b2 != fb_b[y][x] && (m == 0 || fb_b[y][x])) bad++;   /* BG2 read back through VRAM where BG1 lets it show */
             if (fb_o[y][x])                              /* the sprite layer over BG1, the light added (palettes 4-7) */
                 for (k = 0; k < 3; k++) { o = PAL1[fb_o[y][x]][k] + ADD3[l][k]; col[k] = (uint8_t)(o > 31 ? 31 : o); }
+            else if (m == 0 && b2)                       /* BG2 under a transparent BG1: no colour math */
+                for (k = 0; k < 3; k++) col[k] = B2PAL[(b2 >> 4) - 3][b2 & 15][k];
             else if (m == 0) col[0] = col[1] = col[2] = 0;      /* the backdrop, black */
             else
                 for (k = 0; k < 3; k++) { o = PAL1[m][k] + ADD3[l][k]; col[k] = (uint8_t)(o > 31 ? 31 : o); }
@@ -2452,6 +2648,14 @@ static void write_cgram(const char *path) {
     for (i = 1; i < 16; i++) {
         int v = PAL1[i][0] | PAL1[i][1] << 5 | PAL1[i][2] << 10;
         cg[2 * (PAL * 16 + i)] = (uint8_t)v; cg[2 * (PAL * 16 + i) + 1] = (uint8_t)(v >> 8);
+    }
+    if (opt_bg2) {                                       /* BG2's palettes 3-5 (colours 48-95): the sun, the moon's halves */
+        int p;
+        for (p = 0; p < 3; p++)
+            for (i = 1; i < 16; i++) {
+                int v = B2PAL[p][i][0] | B2PAL[p][i][1] << 5 | B2PAL[p][i][2] << 10, c = (3 + p) * 16 + i;
+                cg[2 * c] = (uint8_t)v; cg[2 * c + 1] = (uint8_t)(v >> 8);
+            }
     }
     f = fopen(path, "wb");
     if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
@@ -2639,6 +2843,10 @@ static void init(void) {
     for (i = 0; i < 1024; i++) SIN[i] = (int16_t)lrint(sin(i * 2 * M_PI / 1024) * 16384);
     for (i = 0; i < 512; i++) RTAB[i] = (uint16_t)((1u << 20) / (512u + (unsigned)i));
     for (i = 0; i < 1024; i++) NRM[i] = (uint16_t)lrint(16384.0 / sqrt(1.0 + i / 16.0));
+    if (opt_merge) {                                      /* dark forest (2,6,3) and dark rock (8,8,8): one dark moss */
+        static const uint8_t DARK[3] = { 4, 7, 4 };
+        memcpy(PAL1_DAY[8], DARK, 3);
+    }
     sun_tod = opt_time;
     set_palette(0);
     for (k = 0; k < 256; k++) { c = k; for (i = 0; i < 8; i++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1; crc_tab[k] = c; }
@@ -2802,6 +3010,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-nosky")) { opt_sky = 0; a++; continue; }
         if (!strcmp(argv[a], "-skyrows")) { opt_skyrows = 1; a++; continue; }
         if (!strcmp(argv[a], "-moonbreak")) { opt_moonbreak = 1; a++; continue; }
+        if (!strcmp(argv[a], "-nobg2")) { opt_bg2 = 0; a++; continue; }
+        if (!strcmp(argv[a], "-nomerge")) { opt_merge = 0; a++; continue; }
         if (!strcmp(argv[a], "-globebreak")) { opt_globebreak = 1; a++; continue; }
         if (!strcmp(argv[a], "-gouraud")) { opt_gouraud = 1; a++; continue; }
         if (!strcmp(argv[a], "-mbswitch")) { opt_mbswitch = 1; a++; continue; }
@@ -2932,9 +3142,9 @@ int main(int argc, char **argv) {
                     for (y = 0; y < SH; y++)
                         for (x = 0; x < SW; x++) {
                             double dx = x + 0.5 - px, dy = y + 0.5 - py;
-                            if (dx * dx + dy * dy > MOON_R * MOON_R) continue;
+                            if (dx * dx + dy * dy > moon_r * moon_r) continue;
                             all++;
-                            if (fb_m[y][x] == 13) { lit++; cx += dx; cy += dy; }
+                            if (fb_m[y][x] == (opt_merge ? 12 : SUNC)) { lit++; cx += dx; cy += dy; }   /* the lit side: snow with the merge */
                         }
                     dot = s[0] * m[0] + s[1] * m[1] + s[2] * m[2];
                     want = (1 - dot) / 2;
@@ -2955,6 +3165,141 @@ int main(int argc, char **argv) {
             if (fabs(e1 - e0 - 1024 / opt_moondays) > 1e-9) fails++;
         }
         printf("%s moon\n", fails ? "FAIL" : "PASS");
+        return fails ? 1 : 0;
+    }
+    if (!strcmp(argv[a], "bodycheck") && argc - a == 2) {
+        /* -bg2's moon: (1) its buckets against the sphere for every phase, both sides: pixels lit
+           differently, and the lit share against (1 + cos phase) / 2; (2) the static block read back
+           as the PPU reads it (map, palettes 4 / 5, 12 tiles and the blank corners) against the art,
+           the corner tiles empty, the picture's map rows untouched, everything inside rows 24-31 bar
+           the blank tile; (3) scenes through `frame` (whose preview reads BG2 back out of VRAM every
+           frame), each also with -nobg2, to dir: sunset over the hills, morning sun, the full moon, a
+           crescent at dusk, the day moon (sun behind the camera), the sun and a young moon together.
+           -moonbreak fails (1). */
+        const char *dir = argv[a + 1];
+        int fails = 0, worst_px = 0, x, y, sc, mare = 0, disc = 0;
+        double worst_share = 0;
+        {   /* (1) */
+            int ph, sgn;
+            b2_art();
+            for (y = 0; y < 32; y++) for (x = 0; x < 32; x++) if (b2m[y][x]) { disc++; mare += b2m[y][x] > B2_NB; }
+            for (sgn = -1; sgn <= 1; sgn += 2)
+                for (ph = 0; ph <= 64; ph++) {
+                    double psi = ph * M_PI / 64, cpsi = cos(psi), spsi = sin(psi), lit = 0, all = 0;
+                    int bad = 0;
+                    for (y = 0; y < 32; y++)
+                        for (x = 0; x < 32; x++) {
+                            int v = b2m[y][x], s = x < 16 ? -1 : 1, bl, ex;
+                            double dx = (x + 0.5 - 16) / B2_MOONR, dy = (y + 0.5 - 16) / B2_MOONR, r2 = dx * dx + dy * dy;
+                            if (!v) { if (r2 <= 1 - 1e-9) bad++; continue; }
+                            bl = b2_lit(b2_bucket(v), s, opt_moonbreak ? -sgn : sgn, cpsi, spsi);
+                            ex = sgn * dx * spsi + sqrt(fmax(0, 1 - r2)) * cpsi > 0;
+                            all++; lit += bl; bad += bl != ex;
+                        }
+                    if (bad > worst_px) worst_px = bad;
+                    worst_share = fmax(worst_share, fabs(lit / all - (1 + cpsi) / 2));
+                }
+            printf("bg2 moon: %d pixels, %d of them maria; 7 buckets a half, every phase both ways: at most %d lit differently from the "
+                   "sphere (the buckets' step, ~2 pixels a row), the lit share within %.3f of (1 + cos phase) / 2; corner tiles %s\n",
+                   disc, mare, worst_px, worst_share, b2_corner_bad ? "NOT EMPTY" : "empty");
+            if (worst_px > 4 * (int)B2_MOONR + 2 || worst_share > 0.05 || b2_corner_bad || mare < disc / 6 || mare > disc / 2) fails++;
+        }
+        {   /* (2) */
+            int bad = 0, p, k, tmin = 1024, tmax = -1, blank = 0;
+            static uint8_t before[65536];
+            memset(vram, 0, sizeof vram);
+            memset(vram + B2_BLANK, 0xA5, 32);           /* (the sprite pool's: b2_vram must clear it) */
+            memcpy(before, vram, sizeof vram);
+            tilemap();
+            for (p = 0; p < NTILE; p++) {
+                int ad = MAP + 2 * ((p / TCOL) * 32 + (p % TCOL));
+                if ((vram[ad] | vram[ad + 1] << 8) != (p | PAL << 10)) bad++;
+            }
+            for (k = 0; k < 65536; k++)                  /* BG2's writes stay in rows 24-31 and the blank tile */
+                if (vram[k] != before[k] && !(k >= MAP && k < MAP + 2048) && !(k >= B2_BLANK && k < B2_BLANK + 32)) bad++;
+            for (k = 0; k < 32; k++) blank |= vram[B2_BLANK + k];
+            b2_body = 1; b2_bx = 0; b2_by = 0; b2_y0 = 0; b2_y1 = 31;
+            for (y = 0; y < 32; y++)
+                for (x = 0; x < 32; x++) {
+                    int v = b2m[y][x], want = v ? (x < 16 ? 4 : 5) * 16 + v : 0;
+                    if (b2_pixel(x, y) != want) bad++;
+                }
+            for (y = 0; y < 4; y++)
+                for (x = 0; x < 4; x++) {
+                    int ad = MAP + 2 * ((24 + y) * 32 + x), t = (vram[ad] | vram[ad + 1] << 8) & 0x3FF;
+                    if ((y == 0 || y == 3) && (x == 0 || x == 3)) continue;
+                    if (t < tmin) tmin = t;
+                    if (t > tmax) tmax = t;
+                }
+            b2_body = -1;
+            printf("bg2 block: the map rows 0-23 intact, the moon read back through its map and palettes as drawn (%d wrong); "
+                   "tiles %d-%d in rows 24-31, the corners on blank tile %d ($%04X, %s)\n",
+                   bad, tmin, tmax, (B2_BLANK - B2_BASE) / 32, B2_BLANK, blank ? "NOT zero" : "zero");
+            if (bad || blank || tmin < 0 || tmax > 1023 || B2_BASE + 32 * tmin < MAP + 24 * 64 || B2_BASE + 32 * tmax + 31 > MAP + 2047) fails++;
+        }
+        {   /* (3) the scenes */
+            static const char *name[6] = { "sunset", "morning", "fullmoon", "crescent", "daymoon", "sun_young_moon" };
+            char cgp[512];
+            opt_sky = 1; opt_globe = 1; opt_sun = 1;
+            snprintf(cgp, sizeof cgp, "%s/cgram.bin", dir);
+            write_cgram(cgp);
+            for (sc = 0; sc < 6; sc++) {
+                camera c;
+                double sv[3], mv[3], el, best = 1e9, aim[3];
+                int t, bt = -1, pass;
+                c.x = 128 * 256; c.z = 128 * 256; cam_zq = c.z;
+                c.y = ground8(c.x, c.z) * HS / 256 + 384;
+                opt_moon = sc == 2 ? 512 : sc == 3 ? 110 : sc == 4 ? 300 : sc == 5 ? 60 : 475;
+                moon_elapsed = 0;
+                for (t = 0; t < 1024; t++) {                 /* the time that suits the scene */
+                    double score, sl;
+                    sun_tod = t; sun_frac = 0;
+                    el = moon_el();
+                    sky_dir(cam_hour(c.x), opt_tilt, sv);
+                    sky_dir(cam_hour(c.x) - el, opt_tilt * cos(el * 2 * M_PI / 1024), mv);
+                    sun_tod = (t + 4) & 1023;
+                    { double s2[3]; sky_dir(cam_hour(c.x), opt_tilt, s2); sl = s2[1] - sv[1]; }
+                    switch (sc) {
+                    case 0: score = sl < 0 ? fabs(sv[1] - 0.06) : 1e9; break;            /* setting, just over the hills */
+                    case 1: score = sl > 0 ? fabs(sv[1] - 0.35) : 1e9; break;            /* morning */
+                    case 2: score = sv[1] < -0.3 ? fabs(mv[1] - 0.3) : 1e9; break;       /* full moon, dark */
+                    case 3: score = sv[1] < -0.12 && sv[1] > -0.25 && mv[1] > 0.08 ? -mv[1] : 1e9; break;   /* dusk crescent */
+                    case 4: score = sv[1] > 0.4 ? fabs(mv[1] - 0.35) : 1e9; break;       /* the day moon */
+                    default: score = sv[1] > 0.02 && sv[1] < 0.15 && mv[1] > 0.02 ? -mv[1] : 1e9; break;   /* both low in the west */
+                    }
+                    if (score < best) { best = score; bt = t; }
+                }
+                if (bt < 0) { printf("bg2 %s: no time suits it\n", name[sc]); fails++; continue; }
+                sun_tod = bt; sun_frac = 0; el = moon_el();
+                sky_dir(cam_hour(c.x), opt_tilt, sv);
+                sky_dir(cam_hour(c.x) - el, opt_tilt * cos(el * 2 * M_PI / 1024), mv);
+                for (x = 0; x < 3; x++) aim[x] = sc == 0 || sc == 1 ? sv[x] : sc == 5 ? (sv[x] + mv[x]) / 2 : mv[x];
+                c.yaw = (int)lrint(atan2(aim[0], aim[2]) * 512 / M_PI) & 1023;
+                c.pitch = (int)lrint(-asin(aim[1]) * 512 / M_PI) + (sc == 0 || sc == 5 ? 24 : 0);
+                if (c.pitch < -200) c.pitch = -200;
+                c.pitch &= 1023;
+                for (pass = 0; pass < 2; pass++) {
+                    char pre[600];
+                    int shown = 0, hid = 0;
+                    opt_bg2 = !pass;
+                    snprintf(pre, sizeof pre, "%s/%s%s", dir, name[sc], pass ? "_old" : "");
+                    frame(&c, 0, -1, pre);
+                    if (pass) continue;
+                    for (y = 0; y < SH; y++)
+                        for (x = 0; x < SW; x++) {
+                            int b = b2_pixel(x, y);
+                            if (b && fb_b[y][x]) shown++;
+                            else if (b) hid++;
+                        }
+                    printf("bg2 %-14s time %4d, moon %3.0f: BG2 %s, band lines %d-%d, %d pixels shown, %d under BG1 (ground, clouds, the day moon's dark side)\n",
+                           name[sc], bt, opt_moon, b2_body == 1 ? "the moon" : "unused  ", b2_y0, b2_y1, shown, hid);
+                    if (b2_body != 1 && sc >= 2 && sc <= 4) fails++;   /* the moon scenes */
+                    {   char cgf[620]; snprintf(cgf, sizeof cgf, "%s.cg", pre); write_cgram(cgf); }
+                }
+                opt_bg2 = 1;
+            }
+        }
+        printf("%s bodycheck\n", fails ? "FAIL" : "PASS");
         return fails ? 1 : 0;
     }
     if (!strcmp(argv[a], "globecheck")) {
@@ -3475,6 +3820,26 @@ int main(int argc, char **argv) {
                 char cgf[520];
                 snprintf(cgf, sizeof cgf, "%s.cg", pre);
                 write_cgram(cgf);
+            }
+            if (opt_bg2) {                                 /* the moon for r3d_hxv: <dir>/moonart.bin once, fNNN.b2 */
+                char bf[520];
+                uint8_t b2r[5];
+                FILE *bo;
+                if (!f) {
+                    snprintf(bf, sizeof bf, "%s/moonart.bin", argv[a + 1]);
+                    bo = fopen(bf, "wb");
+                    if (!bo) { fprintf(stderr, "can't write %s\n", bf); exit(1); }
+                    fwrite(b2m, 1, sizeof b2m, bo);
+                    fclose(bo);
+                }
+                b2r[0] = (uint8_t)(b2_body == 1);
+                b2r[1] = (uint8_t)b2_bx; b2r[2] = (uint8_t)(b2_bx >> 8);
+                b2r[3] = (uint8_t)b2_by; b2r[4] = (uint8_t)(b2_by >> 8);
+                snprintf(bf, sizeof bf, "%s.b2", pre);
+                bo = fopen(bf, "wb");
+                if (!bo) { fprintf(stderr, "can't write %s\n", bf); exit(1); }
+                fwrite(b2r, 1, 5, bo);
+                fclose(bo);
             }
             report(what, &s);
             if (clocks(&s) > cmax) cmax = clocks(&s);

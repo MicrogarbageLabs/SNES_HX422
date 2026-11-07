@@ -337,6 +337,7 @@ u16 hx_fmv_start(const char *path, u16 sub, u16 audio) {
     if (bg_mode == HX_FMV_192HQ) {
         st = hx_fmv2_prep(path, sub, audio);
         BG_MBOX(3) = (u8)hx_fv2_sub;              /* the ARM swaps in this subtitle track */
+        if (!st && hx_fv2_moon) st = HX_ST_FORMAT;   /* a 3D clip's moon takes VRAM a game owns */
     } else {
         i = hx_fmv_sprites ? hx_fmv_sprites : HX_FMV_SPRITES;
         if (i > 128) i = 128;

@@ -163,13 +163,35 @@ the flip window.
 | VRAM | Bytes | Holds |
 |---|---|---|
 | `$0000-$99FF` | 39,424 | BG1 CHR, 1,232 slots |
-| `$9A00-$9FFF` | 1,536 | free |
+| `$9A00-$9FFF` | 1,536 | OBJ tiles (48) |
 | `$A000-$ECFF` | 19,712 | BG3 CHR, 1,232 slots |
-| `$ED00-$EFFF` | 768 | free |
-| `$F000-$F7FF` | 2,048 | the tilemap (BG1SC = BG3SC = `$78`); rows 24-31 never shown (512 B free) |
-| `$F800-$FFFF` | 2,048 | free |
+| `$ED00-$EFFF` | 768 | OBJ tiles (24) |
+| `$F000-$F5FF` | 1,536 | the tilemap, rows 0-23 (BG1SC = BG2SC = BG3SC = `$78`) |
+| `$F600-$F7FF` | 512 | the tilemap's rows 24-31, never shown by BG1 / BG3: **BG2's sun and moon** (below) |
+| `$F800-$FFFF` | 2,048 | OBJ tiles (64) |
 
-61,184 B used, 4,352 free (and the tilemap's last eight rows).
+61,184 B for the picture and 512 B for BG2. **Every other byte is OBJ tiles: 136, one kept blank
+for the BG2 moon's corners, so two sets of 67.** That's 4,352 B, the sets double-buffered for the
+mesh objects (below). All of it is reached by one
+OBSEL setting: base `$8000` (2) with name select 2, so table 1 is at `$8000` and table 2 at `$E000`.
+
+| OBJ tiles | VRAM |
+|---|---|
+| table 1, rows 13-15 (tiles `$D0-$FF`) | `$9A00-$9FFF` |
+| table 2, row 6 cols 8-15 and row 7 (`$168-$17F`) | `$ED00-$EFFF` |
+| table 2, rows 12-15 (`$1C0-$1FF`) | `$F800-$FFFF` |
+
+The base `$C000` that the mockup first used reaches only table 2's 88 of these. The free tiles come
+in rows, so the objects use **8x8 entries** (OBSEL size 0, 8x8 / 16x16, with only the small size
+used). Any free tile then takes any piece, nothing fragments, and empty pieces are left out. If
+the tilemap moves to `$F800` (the r3d_play player puts it there), the free set is the same 136:
+rows 8-11 of table 2 instead of 12-15, and BG2's rows at `$FE00-$FFFF`.
+
+**Nothing else writes the tilemap's rows 24-31 or the OBJ tiles.** The FMV player's HDMA dummy line
+sends 24 bytes to word `$7FA0` (byte `$FF40`) every TV frame. That lands in BG2's rows with the map
+at `$F800`, or in the OBJ tiles with it at `$F000`. The 3D player aims it at the start of the
+first siphon run instead, where the real data overwrites it. The menu's way back rewrites the
+512 B block with the static map.
 
 **A frame's delivery** (frame N even, N+1 odd; the other way round is the mirror image):
 
@@ -199,15 +221,19 @@ The nesdev threads report the same, with no known workaround. So:
 - The FPGA builds OAM, so it marks the covered lines and writes each frame's siphon HDMA table
   without them. The bytes those lines would have carried move to TV frames 1 and 2's windows.
 - **Budget:** a lost line is 24 B in each of the three TV frames, 72 B a frame. The rest has
-  ~12 KB to spare. Sprite tiles (up to 2,816 B, 88 tiles) go in windows 1 and 2, leaving ~9.3 KB:
-  **~129 lines**. The rule is **at most 120 sprite lines a frame**, which the game keeps to (one or
+  ~12 KB to spare. Sprite tiles (up to 2,176 B, a 68-tile set) go in windows 1 and 2, leaving
+  ~9.9 KB: **~137 lines**. The rule is **at most 120 sprite lines a frame**, which the game keeps to (one or
   two lines of margin per sprite included). Typical scenes: on foot, the hero plus two landmarks is
   ~100 lines; the airship (up to 64) plus a landmark is 100-130 lines, at the cap.
-- **OAM goes up at the flip** (TV frame 3's window, ~1.5 KB spare: 544 B fits, less for a short
-  table). The sprites must change in the same vblank as the picture, so their tiles can't be
-  written over the shown ones in windows 1 and 2. **Open:** the tiles double-buffered (2 x 44 of
-  the 88 free, against the mockup's worst scene of 60), more OBJ VRAM found, or only OAM switched
-  at the flip with the tiles in a second area.
+- **The sprites are double-buffered.** The sprites must change in the same vblank as the picture,
+  so frame N+1's tiles go into the set N isn't showing (the two 67-tile sets under "VRAM"), in
+  windows 1 and 2. Only **OAM goes up at the flip**, in TV frame 3's window (~1.5 KB spare):
+  the entries used plus the 32 B high table, ~200 B for the worst mockup scene, 544 B at most.
+  Set A is even frames and set B odd. Which tiles make up a set is the core's allocation: the
+  134 tiles (the 136 less the blank, and one spare) split into two lists of 67.
+- **The mockup's scenes** (`r3d_ref objmock`, 8x8 entries, empty ones left out): on foot (hero,
+  castle, windmill) 37 tiles; the airship low 43; high 19; in the clouds 22. The worst line has 10
+  entries (of the PPU's 32), so a set of 67 has room for a second object or a nearer camera.
 
 **The rest of the PPU setup:** both layers take the tilemap entry's palette bits, so the whole
 picture uses one: palette 2 puts BG1 at colours 32-47 and BG3 at 8-11, clear of each other. The
@@ -215,6 +241,96 @@ picture is 240 of the 256 pixels wide: the PPU's window hides BG1 and BG3 outsid
 blank tile needed). Vertically the map's row 0 is the first line under the top letterbox (with
 the usual BGnVOFS -1). While the menu is up the renderer is paused and the menu has VRAM to
 itself.
+
+**The moon on BG2, the sun in BG1** (2026-11-07, modelled: `r3d_ref bodycheck dir`). The moon is
+a 32x32 BG2 body with its own maria, in a band of lines. It has static tiles and BG2's own palettes,
+so it costs the terrain's palette nothing. The sun is a BG1 disc in the hot colour it shares with
+lava. An earlier version put the sun on BG2 too, but one band can hold only one body.
+- **VRAM: the tilemap's rows 24-31**, which BG1 and BG3 never show:
+
+  | Where | Holds |
+  |---|---|
+  | rows 24-27, cols 0-3 | the moon's 16 map entries: palette 4 for its left half, palette 5 for its right |
+  | rows 24-27, second halves | 4 of its tiles |
+  | rows 28-31 | its other 8 tiles |
+  | the sprite pool's last tile (`$FFE0`, BG2 tile 1023) | a blank tile for the 4 corner entries (the disc never reaches the box's corners) |
+
+  That's 12 unique tiles, as BG2 tiles 945-959 (char base `$8000`, BG12NBA's high nibble 4). No
+  flips: the maria are drawn once, not mirrored. The sprite pool keeps its blank tile at zero, so the
+  pool is 135 tiles.
+- **One band a frame**, when any of the moon's disc is in the sky's pixels:
+  - The CPU sets BG2HOFS/VOFS in vblank so the box sits on the moon. BG2 is on for the box's 32 lines.
+  - Window 2 clips BG2 to the box's 32 columns.
+  - BG2 turns on and off at the band's two edges. This is the FMV subtitle band's mechanism: the CPU
+    repoints siphon channel 6 for one line at each edge, at a cost of ~8 siphon bytes a TV frame.
+  - With `-nobg2`, or with the moon off the band, it's drawn in BG1 as before: lit in snow at light
+    level 3.
+- **In front and behind.** BG2 is below BG1. Where the moon shows, the renderer writes BG1 colour 0
+  (transparent), in sky pixels only, so terrain, clouds and sprites in front hide it. No colour math
+  on BG2.
+- **The moon's art and phase** (palettes 4 and 5, CGRAM 64-95):
+  - The disc's radius is 11 (384 pixels). Its maria are 8 dark patches placed like the real ones
+    (Imbrium, Serenitatis, Tranquillitatis, Procellarum and others), 103 pixels, with dithered edges.
+  - Each pixel's index is its bucket plus 7 if it is a mare. The bucket (1-7) is |x| / the half-chord
+    of its row: how far across its row of the disc it is.
+  - On a sphere the terminator is a straight cut in those units, the same in every row:
+    t sin psi + sqrt(1 - t^2) cos psi > 0 is lit (psi the phase angle). So each frame's phase is just
+    the two palettes, each entry lit (highland grey, or mare grey) or the sky's colour: ~60 B of CGRAM.
+  - The lit side is left or right, the sign of the sun's direction on the screen. It isn't tilted.
+  - By night the dark side hides the stars behind it. By day the renderer clears only the lit
+    pixels, so the dark side is BG1's own dithered sky, and the lit part is pale (the sky a level
+    brighter, the maria half that).
+  - Seven buckets put the terminator within ~2 pixels a row of the sphere. A crescent thinner than one
+    bucket doesn't show.
+- **The sun** is BG1's: a disc of radius 7 in colour 11 at light level 0, the fixed hot (31, 22, 6),
+  with BG1's own glow (the sky a light level brighter) out to radius 20.
+  - It is drawn down to 14 degrees below the true horizon (sine -0.25), in sky pixels only. From
+    height, the curving world puts the hills' skyline several degrees below the eye line. A cut near
+    0 (it was -0.05) made the setting sun vanish in open sky above the hills on the cart's clip. Now
+    the terrain hides it as it sinks.
+  - The moon is drawn down to the same depth.
+- **The palette this frees for lava** (the model's default; `-nomerge` is the old palette):
+
+  | Colour | Was | Now |
+  |---|---|---|
+  | 8 | dark forest | dark forest and dark rock merged: one dark moss, (4, 7, 4) by day |
+  | 11 | dark rock | **hot: the sun and lava's glow**, (31, 22, 6) day and night |
+  | 12 | snow | snow, and the stars (snow plus the light layer, a soft grey-white at night) |
+  | 13 | road, then the sun | **free for lava** (the road merges into dirt; the town's walls are sand) |
+  | 14 | town red (roofs, walkers' bodies, the airship's fin) | **free**: nothing that isn't terrain is drawn in BG1 (below) |
+
+  **John, 2026-11-07: anything that isn't terrain is a sprite with its own palette.** Towns,
+  castles, landmarks, the hero and the airship are all OBJ, in palettes 4-7. There are no NPC
+  walkers on the overworld; any there are, are sprites too. So BG1's 15 colours are terrain, sky,
+  stars and lava only, and colour 14 is free. The model's BG1 town and walker meshes (`-sprites`)
+  predate this. The sprite budget (the 120-line rule, two 67-tile sets) now has to hold the towns:
+  one town close up is ~40 tiles and ~40 lines, so towns are spaced like the other landmarks.
+
+  The moon left BG1 altogether. Over a day's flight the dark merge changes 1.3% of pixels, 5.3% at
+  most, on steep high slopes.
+- **Checked** (`bodycheck`):
+  - Every phase both ways against the sphere: at most 14 pixels differ, and the lit share is within
+    0.036 of (1 + cos psi) / 2.
+  - The corner tiles are empty.
+  - The block reads back exactly through the map and palettes, and its writes stay in rows 24-31 and
+    the blank tile.
+  - Six scenes, each beside its `-nobg2` picture. `frame`'s preview reads BG2 back out of VRAM every
+    frame. `-moonbreak` fails it.
+- **On the cart** (`r3d_moon_sky.hxv`, 2026-11-07): r3d_play shows the BG2 moon, but without the
+  band. The player's layout leaves `$F000-$F7FF` free, which the core's doesn't.
+  - BG2 gets a whole map there (BG2SC `$78`): every entry is `$7F7F` (tile 895, `$EFE0`, zero,
+    transparent) except the moon's 16. The 12 tiles are at `$ED00`.
+  - BG2 is masked outside window 1 or outside window 2 (`$2123 = $F3`), so the moon's column is
+    clear above and below it.
+  - Each record carries 6 bytes after V2's runs: WH2, WH3, BG2HOFS, BG2VOFS. The player reads them at
+    V2 and writes them in the V0 window with the flip (`fmv2.asm` F2_MOONREAD / F2_MOONFLIP), so
+    the moon moves with the picture whose BG1 leaves its hole.
+  - The static block carries the entries and tiles after its track table (416 B, ending at 2,540 of
+    2,560).
+  - Header +218 = 6, +219 = 1. Other clips have 0 there, and a moon clip is refused under a game.
+  - `r3d_hxv` reads BG2 back through that map, scroll and window every frame against the art, and
+    fails if a run touches the moon's map or tiles. `-break 4` (a scroll off by one) fails it.
+  - The band itself (the core's way, with its VRAM full) is still to be tried on the cart.
 
 ## The menu
 
@@ -704,7 +820,8 @@ a constant slot into one `sta.l`; a pointer costs about six instructions), as `h
    **Mesh objects on the SNES sprite layer** (2026-11-07, a mockup: `r3d_ref objmock dir`). John
    wanted colours of their own for the hero, the airship and some objects (region palettes later)
    without cutting the terrain's. Merging terrain colours was tried and dropped: the three greens
-   and two waters carry most of the ground's variety (dark forest and dark rock could go unseen).
+   and two waters carry most of the ground's variety. Dark forest and dark rock were later merged
+   anyway (the sun and moon on BG2, below), to free colour 11 for the night light.
    BG3 can't carry them (2bpp: 3 colours a tile, and it is the light). Instead the hero, the airship
    and sparse landmarks draw on the OBJ layer in palettes 4-7 (15 colours each, CGRAM 192-255): 4-7
    take colour math, so the light layer shades them as it does BG1 (night, shadows, lamps), and the
@@ -714,9 +831,9 @@ a constant slot into one `sta.l`; a pointer costs about six instructions), as `h
    models stay models (perspective, turning, animation), so their size goes as 1 / distance; the
    camera's nearest approach sets the worst case. John's scale: walking, the camera 18 cells back and
    36 degrees up (the hero ~11 x 17 px); the airship no nearer than ~15 cells (~77 x 38 px). VRAM:
-   with the OBJ base at `$C000`, 88 tiles are free (`$F800-$FFFF` 64, `$ED00-$EFFF` 24), written in
-   vblank each frame. The mockup's scenes need 48 (on foot: hero, castle, windmill), 60 (airship
-   low), 24 (high), 32 (in the clouds); worst line 6 entries of 32. John: only the walker, the airship
+   134 OBJ tiles, double-buffered as two sets of 67 (OBSEL base `$8000`, name select 2; see
+   "VRAM"). In 8x8 entries the scenes take 37 (on foot: hero, castle, windmill), 43 (airship low),
+   19 (high) and 22 (in the clouds); worst line 10 entries of 32. John: only the walker, the airship
    and sparsely placed objects use it, so the budget holds. **Cart-tested** (2026-11-07,
    `snes/obj_siphon/`): a siphon H-blank breaks the next line's sprites whatever the timing, so the
    core skips the siphon above sprite lines, at most 120 a frame (the sprite-line rule, under "A

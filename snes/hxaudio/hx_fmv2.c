@@ -64,7 +64,8 @@ u16 hx_fmv2_runs(const u8 *hd) {
     /* the subtitle box: bytes after V2's runs that the loop reads itself
      * (the port hands them out in record order like any other) */
     boxn = hd[218];
-    if (boxn != 0 && boxn != 4) return HX_ST_FORMAT;
+    hx_fv2_moon = hd[219] ? 1 : 0;       /* a 3D clip's moon (tools/r3d_hxv.c): 6 bytes, not a box */
+    if (hx_fv2_moon ? boxn != 6 : (boxn != 0 && boxn != 4)) return HX_ST_FORMAT;
     hx_fv2_boxn = boxn;
     n = rd16(hd + 72);
     if (n == 0 || n > 13) return HX_ST_FORMAT;
@@ -162,6 +163,13 @@ void hx_fmv2_ppu(const u8 *hd) {
     REG(0x002131) = 0x21;
     REG(0x002132) = 0xE0;                /* fixed colour black (the sub backdrop) */
     REG(0x002133) = 0;
+    if (hx_fv2_moon) {
+        /* the moon: BG2's own map at word $7800 (the 3D layout leaves $F000-
+         * $F7FF free), masked outside window 1 OR outside window 2 (the
+         * moon's columns, set with the flip), so it needs no band */
+        REG(0x002108) = 0x78;
+        REG(0x002123) = 0xF3;            /* BG1: window 1, inverted; BG2: windows 1 and 2, both inverted */
+    }
 
     REG(0x002115) = 0x80;                /* all 64 KB of VRAM: zero */
     REGW(0x002116) = 0;
@@ -223,6 +231,7 @@ static u16 header(const char *path) {
     maps = (u16)rd32(hd + 28);
     tbl = (v == 4) ? 1824 : 1728;        /* version 4 adds the track table */
     if (maps + tbl > (u16)HD_LOAD) return HX_ST_FORMAT;
+    if (hd[219] && maps + 2240u > (u16)HD_LOAD) return HX_ST_FORMAT;   /* the moon's block */
     for (k = 0; k < 8; k++)
         for (j = 0; j < 5; j++) { hx_fmv2_subtag[k][j] = 0; hx_fmv2_audtag[k][j] = 0; }
     if (v == 3) { hx_fmv2_nsub = 1; hx_fmv2_naudio = 1; return HX_OK; }
@@ -285,6 +294,25 @@ u16 hx_fmv2_prep(const char *path, u16 sub, u16 audio) {
     dma7(0x01, 0x18, msrc, 1536);
     REGW(0x002116) = 0x7B00;             /* BG2's subtitle rows */
     dma7(0x01, 0x18, msrc + 1536UL, 192);
+    if (hx_fv2_moon) {
+        /* BG2's map: every entry $7F7F (tile 895 from $8000: $EFE0, zero:
+         * transparent), then the moon's 16 entries (rows 0-3, cols 0-3) and
+         * its 12 tiles at $ED00, from the static block after its track table */
+        u32 zsrc;
+        u16 r;
+        hx_fv2_zero = 0x7F7F;
+        zsrc = (u32)&hx_fv2_zero;
+        REGW(0x002116) = 0x7800;
+        dma7(0x09, 0x18, zsrc, 2048);    /* fixed source: $7F to both bytes */
+        hx_fv2_zero = 0;
+        for (r = 0; r < 4; r++) {
+            REGW(0x002116) = 0x7800 + r * 32;
+            dma7(0x01, 0x18, msrc + 1824UL + r * 8, 8);
+        }
+        REGW(0x002116) = 0x7680;
+        dma7(0x01, 0x18, msrc + 1856UL, 384);
+        hx_fv2_tmon = 0x03;              /* BG1 + BG2 on main: the masks do the rest */
+    }
 
     /* the ring goes over the voice ring and the SFX bank: everything but the
      * music stops, and the bank's sounds are gone */

@@ -61,6 +61,14 @@
 ;  there either (the encoder fitted those rows without it). BG2's text
 ;  has no colour math. Every other line: $02 / $21, BG3 added to BG1.
 ;
+;  The moon (hx_fv2_moon = 1, a 3D clip from tools/r3d_hxv.c): BG2 has a
+;  map of its own (hx_fmv2.c), all blank but the moon's, and is masked
+;  outside window 1 or outside window 2, so no band is needed. 6 bytes
+;  follow V2's runs instead of a box: WH2, WH3, BG2HOFS, BG2VOFS. They are
+;  read at V2 and written in the V0 window with the flip, so the moon moves
+;  with the picture whose BG1 leaves its hole. The band's ch6 writes keep
+;  every mask on (TMW $03 at t too).
+;
 ;  The soundtrack is the clock, as in fmv.asm: frame n flips once the
 ;  music voice has played n * spf frames, keyed on with frame 0. A frame
 ;  two behind at the start of its record is skipped with the next (the
@@ -133,6 +141,7 @@ hx_fv2_naud    dsw 1                     ; soundtracks in the file
 hx_fv2_aoff    dsb 32                    ; [track] its file offset (u32)
 hx_fv2_boxn    dsw 1                     ; bytes of subtitle box after V2's runs: 4, or 0 (none in the file)
 hx_fv2_box     dsw 1                     ; 1 = draw the box (when the stream has one); SELECT toggles it
+hx_fv2_moon    dsw 1                     ; 1 = a 3D clip's moon on BG2: 6 bytes after V2 (WH2, WH3, HOFS, VOFS)
 ; ---- results ----
 hx_fv2_shown   dsw 1                     ; frames flipped
 hx_fv2_skipped dsw 1                     ; records skipped to catch up
@@ -179,6 +188,7 @@ f2_bxin    dsb 4                         ; the box from the stream: x0, x1, t, b
 f2_bxv     dsw 1                         ; 1 = it is a box
 f2_tl      dsw 1                         ; the band's lines: t (176) and b (200)
 f2_bl      dsw 1
+f2_mp      dsb 6                         ; the moon's bytes, read at V2, written at the flip
 f2_b80     dsb 128                       ; ch0's source: $80 per line
 f2_b0f     dsb 128                       ; ch7's: $0F per line
 .ENDS
@@ -441,6 +451,50 @@ _f2_bms\@:
         sta.w f2_tmoff+2
         lda #$00FF
         sta.w $2128                      ; window 2 empty
+        sta.w f2_mp                      ; the moon: WH2 > WH3, none yet
+        stz.w f2_mp+2
+        stz.w f2_mp+4
+        lda.w hx_fv2_moon
+        beq _f2_bi\@
+        lda #F2_MASKOFF                  ; the moon: BG2 masked on every line, t too
+        sta.w f2_tmon
+_f2_bi\@:
+.ENDM
+
+; ---- V2's moon bytes from the port, kept for the flip (A 16 in and out, DB 0) ----
+.MACRO F2_MOONREAD
+        sep #$20
+.accu 8
+        lda.l $336000
+        sta.w f2_mp
+        lda.l $336000
+        sta.w f2_mp+1
+        lda.l $336000
+        sta.w f2_mp+2
+        lda.l $336000
+        sta.w f2_mp+3
+        lda.l $336000
+        sta.w f2_mp+4
+        lda.l $336000
+        sta.w f2_mp+5
+        rep #$20
+.accu 16
+.ENDM
+
+; ---- the moon at the flip: window 2, BG2's scroll (A 8, in the window) ----
+.MACRO F2_MOONFLIP
+        lda.w f2_mp
+        sta.w $2128                      ; WH2
+        lda.w f2_mp+1
+        sta.w $2129                      ; WH3
+        lda.w f2_mp+2
+        sta.w $210F                      ; BG2HOFS, low then high
+        lda.w f2_mp+3
+        sta.w $210F
+        lda.w f2_mp+4
+        sta.w $2110                      ; BG2VOFS
+        lda.w f2_mp+5
+        sta.w $2110
 .ENDM
 
 ; ---- step to the next record (A 16, DB 0) ----
@@ -649,6 +703,10 @@ f2_runs_done:
 +       lda.w hx_fv2_boxn
         bne +
         brl f2_nobox
++       lda.w hx_fv2_moon
+        beq +
+        F2_MOONREAD
+        brl f2_nobox
 +       F2_BOXREAD
 f2_nobox:
         ; how many lines did it take from line 209?
@@ -688,7 +746,10 @@ f2_nobox:
         sta.w $210B                      ; BG12NBA
         lda.w hx_fv2_flip+1,x
         sta.w $210C                      ; BG34NBA
-        rep #$20
+        lda.w hx_fv2_moon
+        beq +
+        F2_MOONFLIP
++       rep #$20
 .accu 16
         lda.w f2_on
         bne f2_noburst
@@ -1754,6 +1815,10 @@ fc_runs_done:
 +       lda.w hx_fv2_boxn
         bne +
         brl fc_nobox
++       lda.w hx_fv2_moon
+        beq +
+        F2_MOONREAD
+        brl fc_nobox
 +       F2_BOXREAD
 fc_nobox:
         sep #$20
@@ -1792,7 +1857,10 @@ fc_nobox:
         sta.w $210B
         lda.w hx_fv2_flip+1,x
         sta.w $210C
-        rep #$20
+        lda.w hx_fv2_moon
+        beq +
+        F2_MOONFLIP
++       rep #$20
 .accu 16
         lda.w f2_on
         bne fc_noburst

@@ -1144,7 +1144,8 @@ static int world_fly(const char *dir, int n) {
  * hero), the airship low, the airship high. Per scene: the picture, the picture with each object's
  * 16 x 16 OAM grid drawn on it, and the accounting: each object's box, its 16 x 16 entries and 8 x 8
  * tiles, the worst line's entries and 8-pixel slivers (the PPU's 32 and 34), and whether the tiles
- * fit the VRAM left (88 tiles: $F800-$FFFF, 64, and $ED00-$EFFF, 24, with the OBJ base at $C000). */
+ * fit the VRAM left: 134 tiles at OBSEL base $8000 / name select 2, double-buffered as two sets of
+ * 67, filled with 8x8 entries that leave empty tiles out (the 16x16 count is printed for comparison). */
 static int objmock_land(int32_t *x, int32_t *z, double ang, double r0, double r1) {   /* flat land along a heading */
     double r;
     for (r = r0; r <= r1; r += 0.5) {
@@ -1308,9 +1309,52 @@ static int objmock(const char *dir) {
             if (e > worst_e) worst_e = e;
             if (sl > worst_s) worst_s = sl;
         }
-        printf("  total: %d entries, %d tiles (%d B a frame); worst line %d entries (of 32), %d slivers (of 34); VRAM %s (88 tiles)\n",
-               entries, tiles, tiles * 32, worst_e, worst_s, tiles <= 88 ? "fits" : "OVER");
-        if (tiles > 88) total_fit = 0;
+        printf("  16x16: %d entries, %d tiles (%d B a frame); worst line %d entries (of 32), %d slivers (of 34)\n",
+               entries, tiles, tiles * 32, worst_e, worst_s);
+        {   /* 8x8 entries, empty tiles left out: what the double-buffered OBJ VRAM holds
+             * (OBSEL base $8000, name select 2: 136 tiles, one blank for BG2's moon, 67 a set, in rows) */
+            int t8 = 0, w8 = 0, ty;
+            static int rowcnt[SH / 8 + 2];
+            memset(rowcnt, 0, sizeof rowcnt);
+            for (p = 0; p < 4; p++) {
+                int tx, txs, tys;
+                if (!px[p]) continue;
+                txs = (bx1[p] - bx0[p] + 8) / 8; tys = (by1[p] - by0[p] + 8) / 8;
+                for (ty = 0; ty < tys; ty++)
+                    for (tx = 0; tx < txs; tx++) {
+                        int any = 0, xx, yy;
+                        for (yy = 0; yy < 8 && !any; yy++)
+                            for (xx = 0; xx < 8 && !any; xx++) {
+                                int sx = bx0[p] + tx * 8 + xx, sy = by0[p] + ty * 8 + yy;
+                                if (sx < SW && sy < SH && fb_o[sy][sx] && ((fb_o[sy][sx] - 16) >> 4) == p) any = 1;
+                            }
+                        if (any) { t8++; rowcnt[(by0[p] + ty * 8) / 8]++; }
+                    }
+            }
+            /* a tile row's entries all share its 8 lines, but objects' rows are offset: take the worst
+             * line as the sum over objects of their tiles in the row covering it */
+            for (y = 0; y < SH; y++) {
+                int e = 0;
+                for (p = 0; p < 4; p++) {
+                    int tx, txs, r;
+                    if (!px[p] || y < by0[p] || y > by1[p]) continue;
+                    r = (y - by0[p]) / 8; txs = (bx1[p] - bx0[p] + 8) / 8;
+                    for (tx = 0; tx < txs; tx++) {
+                        int any = 0, xx, yy;
+                        for (yy = 0; yy < 8 && !any; yy++)
+                            for (xx = 0; xx < 8 && !any; xx++) {
+                                int sx = bx0[p] + tx * 8 + xx, sy = by0[p] + r * 8 + yy;
+                                if (sx < SW && sy < SH && fb_o[sy][sx] && ((fb_o[sy][sx] - 16) >> 4) == p) any = 1;
+                            }
+                        e += any;
+                    }
+                }
+                if (e > w8) w8 = e;
+            }
+            printf("  8x8:   %d tiles (%d B a frame); worst line %d entries/slivers (of 32/34); VRAM %s (67 a set)\n",
+                   t8, t8 * 32, w8, t8 <= 67 && w8 <= 32 ? "fits" : "OVER");
+            if (t8 > 67 || w8 > 32) total_fit = 0;
+        }
         {   /* the picture with the OAM grids */
             static uint8_t img[SW * SH * 3];
             char path[600];
@@ -1318,7 +1362,8 @@ static int objmock(const char *dir) {
             for (y = 0; y < SH; y++)
                 for (x = 0; x < SW; x++)
                     for (k = 0; k < 3; k++) {
-                        int o = fb_o[y][x] ? PAL1[fb_o[y][x]][k] + ADD3[fb_l[y][x]][k] : fb_m[y][x] ? PAL1[fb_m[y][x]][k] + ADD3[fb_l[y][x]][k] : 0;
+                        int o = fb_o[y][x] ? PAL1[fb_o[y][x]][k] + ADD3[fb_l[y][x]][k] : fb_m[y][x] ? PAL1[fb_m[y][x]][k] + ADD3[fb_l[y][x]][k]
+                              : fb_b[y][x] ? B2PAL[(fb_b[y][x] >> 4) - 3][fb_b[y][x] & 15][k] : 0;
                         img[(y * SW + x) * 3 + k] = (uint8_t)((o > 31 ? 31 : o) * 255 / 31);
                     }
             for (p = 0; p < 4; p++) {
