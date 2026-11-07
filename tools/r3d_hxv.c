@@ -261,6 +261,14 @@ int main(int argc, char **argv) {
         rin = readall(path, &n);
         if (!rin || n != RECIN) { fprintf(stderr, "r3d_hxv: %s missing or not %d B\n", path, RECIN); return 1; }
         rin = realloc(rin, RECIN + 256);
+        {   /* the frame's own palette (fNNN.cg, a day/night flight), else the flight's */
+            long cn;
+            uint8_t *fcg;
+            snprintf(path, sizeof path, "%s/f%03u.cg", dir, f);
+            fcg = readall(path, &cn);
+            if (fcg && cn != 256) die("a frame's .cg isn't 256 B");
+            if (fcg) { memcpy(cg, fcg, 256); free(fcg); }
+        }
         memcpy(rin + RECIN, cg, 256);
         {
             uint32_t at = 0;

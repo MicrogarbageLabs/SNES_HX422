@@ -87,7 +87,8 @@ static uint16_t RTAB[512];              /* 2^20 / m, m = 512..1023 */
 static const uint8_t BAYER[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
 
 /* ---- the palette (5-bit RGB): BG1 materials, BG3 light, by adding ---- */
-static const uint8_t PAL1[16][3] = {
+static uint8_t PAL1[16][3], ADD3[4][3];         /* this frame's (set_palette), from the day's below */
+static const uint8_t PAL1_DAY[16][3] = {
     { 0, 0, 0 },                                  /* 0: transparent, never drawn (the backdrop) */
     { 2, 5, 14 }, { 3, 10, 18 }, { 22, 20, 12 },   /* deep water, shallow, sand */
     { 12, 19, 6 }, { 8, 15, 5 }, { 5, 11, 4 },     /* light grass, grass, dark grass */
@@ -95,7 +96,23 @@ static const uint8_t PAL1[16][3] = {
     { 12, 11, 10 }, { 8, 8, 8 }, { 23, 24, 26 },   /* rock, dark rock, snow */
     { 16, 14, 10 }, { 18, 9, 7 }, { 8, 14, 26 },   /* road, town, the sky */
 };
-static const uint8_t ADD3[4][3] = { { 0, 0, 0 }, { 2, 2, 3 }, { 5, 5, 6 }, { 9, 9, 10 } };
+static const uint8_t ADD3_DAY[4][3] = { { 0, 0, 0 }, { 2, 2, 3 }, { 5, 5, 6 }, { 9, 9, 10 } };
+
+/* ---- the sun and the time of day (-sun) ----
+ * The world is WORLD_C cells round (the 256-cell terrain repeats in it for
+ * now); the sun's hour angle at a vertex is the time plus its longitude,
+ * so one side of the world has day while the other has night, and the
+ * line between them sweeps round. A vertex's light is its slope (height
+ * differences over its level's step) dotted with the sun: a few multiplies
+ * and a 1/sqrt table. The mood (night's dark, sunset's warmth, the sky) is
+ * the palette, sent with every frame anyway. Off: the baked light, the
+ * day's palette, as before. */
+#define WORLD_C 2048
+static int opt_sun = 0, opt_time = 0, opt_tilt = 70;   /* time: 1024ths of a day, 0 = noon at x = 0; tilt ~25 deg */
+static int opt_days = 1;                                /* fly -sun: days over the flight */
+static int sun_tod, day_k = 256, haze_k;                 /* this frame's time, daylight at the camera (0..256), haze */
+static uint16_t NRM[1024];                              /* Q14 1/sqrt(1 + i/16) */
+#define AMB     4                                       /* moonlight, 16ths of a level */
 
 /* ============================================================ the terrain bake */
 static uint32_t hash2(int x, int z) {
@@ -214,10 +231,76 @@ static void lod_maps(void) {
  * material two of them share, else the first's; the light their mean
  * (x 171 >> 9, a divide by 3 the RTL can do). -notri: the old way, the
  * cell under the centroid, passed in (cx, cz). */
+/* a vertex's light in the sun, 16ths of a level (0..48): kind 0 the
+ * ground (its slope over its level's step, 2s cells), 1 flat ground (the
+ * coast's sand), 2 the sea (flat, darker) */
+static int vlight(int r, int x, int z, int kind) {
+    int s = 1 << r, H = (sun_tod + (x >> 1)) & 1023;   /* x >> 1: 1024 a turn of WORLD_C = 2048 cells */
+    i64 ct = SIN[(opt_tilt + 256) & 1023], st = SIN[opt_tilt & 1023];
+    i64 sx = -(((i64)SIN[H] * ct) >> 14), sy = ((i64)SIN[(H + 256) & 1023] * ct) >> 14, sz = -st;
+    i64 gx = 0, gz = 0, g2, dot, b;
+    if (kind == 0 && CELL(hraw, x, z) >= SEA) {          /* Q8 cells a cell: dh x HS / 256 / 2s x 256 */
+        gx = ((i64)(CELL(hgt, x + s, z) - CELL(hgt, x - s, z)) * (HS / 2)) >> r;
+        gz = ((i64)(CELL(hgt, x, z + s) - CELL(hgt, x, z - s)) * (HS / 2)) >> r;
+    }
+    g2 = (gx * gx + gz * gz) >> 12;                      /* Q4 */
+    dot = -gx * sx + 256 * sy - gz * sz;                 /* Q22 */
+    b = (dot * NRM[g2 > 1023 ? 1023 : g2]) >> 22;        /* Q14, the cosine */
+    if (b < 0) b = 0;
+    return AMB + (int)((b * (kind == 2 ? 29 : 40)) >> 14);
+}
+
+/* this frame's palette from the sun's height where the camera is: e, the
+ * sine of its elevation (Q14), makes the daylight d (0 at e = -0.1, full by
+ * e = +0.39) and a sunset warmth w peaking at e = +0.1. Materials go from
+ * night's (a third of the day's, a little blue) to the day's, warmed at
+ * sunset; the town (14) lights its windows at night; the light layer dims
+ * and turns blue at night, orange at sunset; the sky goes navy, orange,
+ * blue. 256 B of CGRAM a frame, sent with the frame. */
+static int clamp31(int v) { return v < 0 ? 0 : v > 31 ? 31 : v; }
+static void set_palette(i64 cam_x) {
+    static const uint8_t SKY_N[3] = { 1, 2, 6 }, SKY_S[3] = { 24, 12, 9 }, TOWN_N[3] = { 24, 18, 6 };
+    int H, e, d, w, i, k;
+    if (!opt_sun) {
+        memcpy(PAL1, PAL1_DAY, sizeof PAL1); memcpy(ADD3, ADD3_DAY, sizeof ADD3);
+        day_k = 256; haze_k = opt_haze;
+        return;
+    }
+    H = (sun_tod + (int)((cam_x >> 8) >> 1)) & 1023;
+    e = (int)(((i64)SIN[(H + 256) & 1023] * SIN[(opt_tilt + 256) & 1023]) >> 14);
+    d = (e + 1638) * 256 / 8000; d = d < 0 ? 0 : d > 256 ? 256 : d;
+    w = 256 - abs(e - 1638) * 256 / 4000; w = w < 0 ? 0 : w;
+    day_k = d;
+    haze_k = opt_haze * (32 + d * 224 / 256) / 256;
+    for (i = 1; i < 16; i++)
+        for (k = 0; k < 3; k++) {
+            int day = PAL1_DAY[i][k], night = day * 85 / 256 + (k == 2), v;
+            if (i == 14) night = TOWN_N[k];
+            if (i == 15) { v = (SKY_N[k] * (256 - d) + PAL1_DAY[15][k] * d) >> 8; v = (v * (256 - w) + SKY_S[k] * w) >> 8; }
+            else {
+                v = (night * (256 - d) + day * d) >> 8;
+                v += k == 0 ? (w * 3) >> 8 : k == 2 ? -((w * 2) >> 8) : 0;
+            }
+            PAL1[i][k] = (uint8_t)clamp31(v);
+        }
+    for (i = 0; i < 4; i++)
+        for (k = 0; k < 3; k++) {
+            int day = ADD3_DAY[i][k], night = day * (k == 2 ? 140 : k == 1 ? 90 : 70) / 256, v;
+            v = (night * (256 - d) + day * d) >> 8;
+            v = k == 0 ? v + ((w * (v + 2)) >> 9) : k == 2 ? v - ((w * v) >> 9) : v;
+            ADD3[i][k] = (uint8_t)clamp31(v);
+        }
+}
+
 static void tri_ml(int r, int ax, int az, int bx, int bz, int qx, int qz, int cx, int cz, int *m, int *l) {
     int ma = CELL(matL[r], ax, az), mb = CELL(matL[r], bx, bz), mq = CELL(matL[r], qx, qz);
     if (!opt_tri) { *m = CELL(mat, cx, cz); *l = CELL(shd, cx, cz); return; }
     *m = (ma == mb || ma == mq) ? ma : (mb == mq ? mb : ma);
+    if (opt_sun) {
+        int k = *m <= 2 ? 2 : 0;                         /* the open sea: flat */
+        *l = ((vlight(r, ax, az, k) + vlight(r, bx, bz, k) + vlight(r, qx, qz, k)) * 171) >> 9;
+        return;
+    }
     *l = ((CELL(shdL[r], ax, az) + CELL(shdL[r], bx, bz) + CELL(shdL[r], qx, qz)) * 171) >> 9;
 }
 
@@ -330,7 +413,7 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
     rD = recip30(D);
     t->a16 = (na * rD) >> 14;
     t->b16 = (nb * rD) >> 14;
-    haze = (int)((((v0->cz + v1->cz + v2->cz) >> 8) * opt_haze) >> 8);
+    haze = (int)((((v0->cz + v1->cz + v2->cz) >> 8) * haze_k) >> 8);   /* haze_k: opt_haze, less by night */
     s += haze;
     t->s = (uint8_t)(s > 48 ? 48 : s);
     t->m = (uint8_t)(m & 15);           /* m packs m | m2 << 4 | f << 8 */
@@ -396,14 +479,19 @@ static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, in
          * the sea, along the triangle, not along the grid */
         int below = (CELL(hraw, ax, az) < SEA) + (CELL(hraw, bx, bz) < SEA) + (CELL(hraw, qx, qz) < SEA);
         if (opt_water && below && below < 3) {
+            int lsand = 30, lsea = 22;
+            if (opt_sun) {
+                lsand = ((vlight(r, ax, az, 1) + vlight(r, bx, bz, 1) + vlight(r, qx, qz, 1)) * 171) >> 9;
+                lsea = ((vlight(r, ax, az, 2) + vlight(r, bx, bz, 2) + vlight(r, qx, qz, 2)) * 171) >> 9;
+            }
             va = transform(c, ax, az, CELL(hraw, ax, az));
             vb = transform(c, bx, bz, CELL(hraw, bx, bz));
             vq = transform(c, qx, qz, CELL(hraw, qx, qz));
-            triangle(&va, &vb, &vq, m <= 2 ? 3 : m, m <= 2 ? 30 : l, st);
+            triangle(&va, &vb, &vq, m <= 2 ? 3 : m, m <= 2 ? lsand : l, st);
             va = transform(c, ax, az, SEA);
             vb = transform(c, bx, bz, SEA);
             vq = transform(c, qx, qz, SEA);
-            triangle(&va, &vb, &vq, 2, 22, st);
+            triangle(&va, &vb, &vq, 2, lsea, st);
             return;
         }
     }
@@ -503,6 +591,7 @@ static int box_out(const camera *c, int X0, int X1, int Z0, int Z1, int lo, int 
 static void gather(const camera *c, stats *st) {
     int cx = (int)((c->x >> 8) & ~(i64)3) + opt_snap, cz = (int)((c->z >> 8) & ~(i64)3) + opt_snap;
     int r, x, z;
+    set_palette(c->x);
     for (r = 0; r < 3; r++) {
         int s = 1 << r, ri = RING_IN[r], ro = RING_OUT[r];
         int band = r < 2 ? 2 * s : 0;                     /* the outermost ring has no coarser one */
@@ -845,6 +934,9 @@ static void init(void) {
     uint32_t k, c;
     for (i = 0; i < 1024; i++) SIN[i] = (int16_t)lrint(sin(i * 2 * M_PI / 1024) * 16384);
     for (i = 0; i < 512; i++) RTAB[i] = (uint16_t)((1u << 20) / (512u + (unsigned)i));
+    for (i = 0; i < 1024; i++) NRM[i] = (uint16_t)lrint(16384.0 / sqrt(1.0 + i / 16.0));
+    sun_tod = opt_time;
+    set_palette(0);
     for (k = 0; k < 256; k++) { c = k; for (i = 0; i < 8; i++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1; crc_tab[k] = c; }
     bake();
     lod_maps();
@@ -933,7 +1025,9 @@ static int usage(void) {
                     "       r3d_ref [opts] pops <n>   (the rings' pop: colour change when they move a step)\n"
                     "       r3d_ref [opts] cull <n>   (block culling: n random cameras, culled == unculled)\n"
                     "opts: -seed N -nodither -noclip -nolodmat -notri -nowater -nomix -nocull -cullbreak\n"
-                    "      -rings A,B -snap N -curv K -haze K -focal F -scale S\n");
+                    "      -rings A,B -snap N -curv K -haze K -focal F -scale S\n"
+                    "      -sun (light by the sun, a palette by the time of day) -time T (1024ths of a day,\n"
+                    "      0 = noon at x = 0) -days D (fly: days over the flight, 1) -tilt T (the sun off the zenith at noon)\n");
     return 2;
 }
 
@@ -949,6 +1043,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-qlight")) { opt_qlight = 1; a++; continue; }
         if (!strcmp(argv[a], "-nocull")) { opt_cull = 0; a++; continue; }
         if (!strcmp(argv[a], "-cullbreak")) { opt_cullbreak = 1; a++; continue; }
+        if (!strcmp(argv[a], "-sun")) { opt_sun = 1; a++; continue; }
         if (a + 1 >= argc) return usage();
         if (!strcmp(argv[a], "-seed")) opt_seed = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-curv")) opt_curv = atoi(argv[a + 1]);
@@ -956,6 +1051,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "-focal")) opt_focal = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-scale")) opt_scale = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-snap")) opt_snap = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-time")) { opt_time = atoi(argv[a + 1]) & 1023; opt_sun = 1; }
+        else if (!strcmp(argv[a], "-days")) { opt_days = atoi(argv[a + 1]); opt_sun = 1; }
+        else if (!strcmp(argv[a], "-tilt")) opt_tilt = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-rings")) {   /* -rings A,B: step 1 to A cells, step 2 to B, step 4 to 128 */
             if (sscanf(argv[a + 1], "%d,%d", &RING_OUT[0], &RING_OUT[1]) != 2) return usage();
             RING_IN[1] = RING_OUT[0]; RING_IN[2] = RING_OUT[1];
@@ -1115,7 +1213,13 @@ int main(int argc, char **argv) {
             c.pitch = 56;
             snprintf(pre, sizeof pre, "%s/f%03d", argv[a + 1], f);
             snprintf(what, sizeof what, "f%03d", f);
+            if (opt_sun) sun_tod = (int)((opt_time + (i64)f * 1024 * opt_days / n) & 1023);   /* the day turns over the flight */
             s = frame(&c, f & 1, f ? (f - 1) & 1 : -1, pre);
+            if (opt_sun) {                                 /* the frame's own palette: <dir>/fNNN.cg */
+                char cgf[520];
+                snprintf(cgf, sizeof cgf, "%s.cg", pre);
+                write_cgram(cgf);
+            }
             report(what, &s);
             if (clocks(&s) > cmax) cmax = clocks(&s);
             csum += clocks(&s);

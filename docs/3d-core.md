@@ -256,6 +256,15 @@ same way with the 2D core.
    cameras rendered culled and unculled must be identical (1,000 of 1,000; `-cullbreak`, flat
    boxes, fails 126 of 300). Triangles generated 33,015 -> 6,561 a frame, ~7.2 -> ~4.2 ms; the
    600-frame flight 7.70 -> 4.92 ms, byte-identical records.
+   **The sun and the time of day** (2026-11-07, `-sun`, `-time T`, `-days D`): the world is 2,048
+   cells round; a vertex's hour angle is the time plus its longitude, so day and night sweep
+   round it. A vertex's light is its slope (height differences over its level's step, Q8) dotted
+   with the sun, times a 1,024-entry 1/sqrt table, plus a moonlight floor; flat for the sea. The
+   mood is the palette, computed per frame from the sun's height at the camera (night a third of
+   the day's colours and bluer, sunset warmer, the town material lit at night, the light layer
+   and the sky likewise) and sent as the frame's CGRAM (`fly` writes `fNNN.cg`; `r3d_hxv` takes
+   it per frame and checks it). Haze fades by night. Pops unchanged (5.7-7.2 areas a frame by
+   the time); culling still identical. Without `-sun` the records are byte-identical to before.
    Still to do: the airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.
