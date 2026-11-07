@@ -312,6 +312,32 @@ same way with the 2D core.
    puffs. Without `-clouds` the records are byte-identical to before. The day flight with clouds
    (`-fpitch 30`): 4.94 ms a frame (worst 5.27); random cameras 4.7 ms (worst 9.4, inside a
    cloud); culling still identical.
+   **Mesh sprites** (2026-11-07, `-sprites`): an OAM for 3D models. A mesh is up to 64 vertices
+   (int8, 1/16 cells) and 96 faces (3 vertex numbers, a material, a baked Q6 normal, wound
+   outward). A sprite entry: the mesh, flags (shown, casts a shadow, sits on the ground),
+   x/z (Q8 cells), y (height x 256, above the ground with the flag), yaw/pitch/roll (1024ths),
+   scale (Q4), and a velocity, a forward speed along its heading and a turn rate that the core
+   adds every frame (`moam_step`), as the actor engine moves 2D sprites: walkers circle a
+   town with no CPU. Per sprite a rotation from the sine table; per vertex rotate, scale, offset
+   and the terrain's transform; per face the normal turned and lit by the sun (with the
+   exposure and the terrain shadow where it stands). Tested as a box, and its shadow's reach
+   tested apart (a model just off the screen still throws its shadow onto it). **Model
+   shadows:** each face toward the sun is cast onto the ground, each corner marched down the
+   sun's ray (half a cell a step, then 5 halvings) to the first ground it meets, and a face
+   whose cast is over 2 cells a side is split at its own midpoints (up to 3 times) so a long
+   shadow follows the ground. The raster's second pass over a tile marks the pixels whose
+   surface is at or just behind a shadow triangle (a window in inverse depth), once however
+   many overlap, then takes most of the sun's part of their light; light is now dithered at
+   the tile's end, after the shadows. Below ~8 degrees of sun models cast nothing (the light is
+   diffuse; the shadows would be 60-cell streaks). `r3d_ref sshadows`: each ground pixel taken
+   back to its world point and a ray cast toward the sun against every model face, at five sun
+   heights round each town: 98.5% of the shadowed pixels marked, 99.8% of the marks right,
+   2+ pixels from an edge; `-sshadowbreak` (a mirrored sun) scores 11%. Getting there: one
+   flat cast 88%/85%; split faces 98%/83%; the march (the old cast jumped rises) 98%/99.8%.
+   **Binning by tile overlap:** a triangle goes only into the tiles none of whose corners are
+   all outside one edge (three edge tests at 4 corners a tile), not its whole bounding box;
+   pictures identical, and a long sliver no longer costs every tile under its box. The day
+   flight with sprites and clouds: 5.10 ms a frame (worst 5.68).
    Still to do: the airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.

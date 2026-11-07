@@ -434,7 +434,7 @@ typedef struct {
     int px0, py0, px1, py1;             /* pixel bounds */
     uint8_t m, s;                       /* material, light (1/16 levels, 0..48) */
     uint8_t m2, f;                      /* the second material, on f/16 of the pixels (dithered) */
-    uint8_t a, pat, terr;               /* opacity (16 solid, else a/16 of the pixels), its pattern's offset; terrain? */
+    uint8_t a, pat, terr, shadow;       /* opacity (16 solid, else a/16 of the pixels), its pattern's offset; terrain? a model's shadow? */
 } tri;
 
 typedef struct { i64 x, y, z; int yaw, pitch; } camera;
@@ -510,7 +510,8 @@ typedef struct { long gen, near, clipped, back, off, drawn, bins, tested, inside
 #define MAXTRI 65536
 static tri tris[MAXTRI];
 static int ntri;
-static int cur_a = 16, cur_pat = 0, cur_terr = 1;   /* the next triangles' opacity, pattern offset, terrain flag */
+static int cur_a = 16, cur_pat = 0, cur_terr = 1, cur_shadow = 0;   /* the next triangles' opacity, pattern offset, terrain flag, shadow */
+static int opt_tilebin = 1;                               /* bin by the tiles a triangle can touch (-notilebin: its box) */
 static int *bin[RTX * RTY], nbin[RTX * RTY], cbin[RTX * RTY];
 
 static void bin_add(int b, int t) {
@@ -560,11 +561,28 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
     s += haze;
     t->s = (uint8_t)(s > 48 ? 48 : s);
     t->m = (uint8_t)(m & 15);           /* m packs m | m2 << 4 | f << 8 */
-    t->a = (uint8_t)cur_a; t->pat = (uint8_t)cur_pat; t->terr = (uint8_t)cur_terr;
+    t->a = (uint8_t)cur_a; t->pat = (uint8_t)cur_pat; t->terr = (uint8_t)cur_terr; t->shadow = (uint8_t)cur_shadow;
     t->m2 = (uint8_t)((m >> 4) & 15);
     t->f = (uint8_t)(m >> 8);
     for (ty = t->py0 >> 5; ty <= t->py1 >> 5; ty++)
-        for (tx = t->px0 >> 5; tx <= t->px1 >> 5; tx++) { bin_add(ty * RTX + tx, ntri); st->bins++; }
+        for (tx = t->px0 >> 5; tx <= t->px1 >> 5; tx++) {
+            /* only the tiles it can touch: a tile all of whose corner pixels are
+             * outside one edge has none inside (the edge is linear). A long thin
+             * triangle across the screen then costs the tiles under it, not its
+             * whole bounding box. Three edges at a tile's 4 corners. */
+            int e, out = 0;
+            i64 xa = (i64)tx * RT * 16 + 8, xb = ((i64)tx * RT + RT - 1) * 16 + 8;
+            i64 ya = (i64)ty * RT * 16 + 8, yb = ((i64)ty * RT + RT - 1) * 16 + 8;
+            for (e = 0; e < 3 && opt_tilebin && !out; e++) {
+                int a2 = e, b2 = (e + 1) % 3;
+                i64 dx = t->x[b2] - t->x[a2], dy = t->y[b2] - t->y[a2];
+#define EDGE(px, py) (dx * ((py) - t->y[a2]) - dy * ((px) - t->x[a2]))
+                out = EDGE(xa, ya) < 0 && EDGE(xb, ya) < 0 && EDGE(xa, yb) < 0 && EDGE(xb, yb) < 0;
+#undef EDGE
+            }
+            if (out) continue;
+            bin_add(ty * RTX + tx, ntri); st->bins++;
+        }
     i = ntri++;
     (void)i;
     st->drawn++;
@@ -989,6 +1007,344 @@ static void sky_objects(const camera *c, stats *st) {
     cur_a = 16; cur_pat = 0; cur_terr = 1;
 }
 
+/* ---- mesh sprites: an OAM for 3D models ----
+ * A mesh: up to 64 vertices in 1/16 cells (int8, so +/-8 cells before the
+ * scale), up to 96 faces, each 3 vertex numbers, a material and a baked
+ * normal (Q6), wound outward. A sprite (16-20 bytes an entry, 64 of them):
+ * the mesh, flags (shown, casts a shadow, sits on the ground), position
+ * (x, z Q8 cells; y height x 256, or above the ground when it sits),
+ * yaw/pitch/roll (1024ths), scale (Q4), and a velocity and turn rate the
+ * core adds every frame, as the 2D actor engine moves sprites: walkers,
+ * drifting things, circling things with no CPU. Per sprite a rotation
+ * from the sine table (a few multiplies), then per vertex the rotation,
+ * scale and offset and the terrain's transform; per face the normal
+ * turned, n . sun lit with the exposure, and the terrain's shadow and the
+ * clouds' where the sprite stands. A sprite is box-tested as the blocks.
+ * Its shadow: each face turned toward the sun, laid along the sun onto the
+ * ground (each corner draped at the ground's height where it lands), as
+ * shadow triangles for the raster's second pass. */
+#define MAXMV 64
+#define MAXMF 96
+typedef struct { int nv, nf, rad; int8_t v[MAXMV][3]; uint8_t f[MAXMF][3], fm[MAXMF]; int8_t fn[MAXMF][3]; } mesh;
+typedef struct {
+    uint8_t mesh, flags;                 /* MS_* */
+    int32_t x, z, y;                     /* Q8 cells; height x 256 (above the ground with MS_GROUND) */
+    uint16_t yaw, pitch, roll;           /* 1024ths */
+    uint8_t scale;                       /* Q4, 16 = 1x */
+    int16_t vx, vz, vy;                  /* a frame: Q8 cells, height x 256 */
+    int8_t vyaw;                         /* a frame, 1024ths */
+    int16_t fwd;                         /* a frame along its heading (its +x), Q8 cells: walk, sail */
+} msprite;
+#define MS_SHOW   1
+#define MS_SHADOW 2
+#define MS_GROUND 4
+static mesh meshes[8];
+static int nmesh;
+static msprite moam[64];
+static int nmoam, opt_sprites = 0, opt_sshadow = 1, opt_sshadowbreak = 0, opt_sshadowfix = 2;   /* 2: march, 1: refine, 0: once */
+static int opt_swf = 4, opt_swb = 3;                      /* the shadow pass's depth window: in front by iz >> F, behind by iz >> B */
+static double swtri[8192][3][3];                          /* for the checks: this frame's sprite faces in the world, cells (x, height, z) */
+static int nswtri;
+
+static int mesh_vert(mesh *m, double x, double y, double z) {   /* cells, y up */
+    int i;
+    int8_t v[3] = { (int8_t)lrint(x * 16), (int8_t)lrint(y * 16), (int8_t)lrint(z * 16) };
+    for (i = 0; i < m->nv; i++) if (!memcmp(m->v[i], v, 3)) return i;
+    memcpy(m->v[m->nv], v, 3);
+    return m->nv++;
+}
+/* a face, turned outward from (ox, oy, oz) (its part's centre), its normal baked */
+static void mesh_face(mesh *m, int a, int b, int c, int mat, double ox, double oy, double oz) {
+    double e1[3], e2[3], n[3], nl, cx, cy, cz;
+    int k;
+    for (k = 0; k < 3; k++) { e1[k] = (m->v[b][k] - m->v[a][k]) / 16.0; e2[k] = (m->v[c][k] - m->v[a][k]) / 16.0; }
+    n[0] = e1[1] * e2[2] - e1[2] * e2[1]; n[1] = e1[2] * e2[0] - e1[0] * e2[2]; n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+    nl = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    if (nl < 1e-9) return;
+    cx = (m->v[a][0] + m->v[b][0] + m->v[c][0]) / 48.0 - ox;
+    cy = (m->v[a][1] + m->v[b][1] + m->v[c][1]) / 48.0 - oy;
+    cz = (m->v[a][2] + m->v[b][2] + m->v[c][2]) / 48.0 - oz;
+    if (n[0] * cx + n[1] * cy + n[2] * cz < 0) { int t = b; b = c; c = t; for (k = 0; k < 3; k++) n[k] = -n[k]; }
+    m->f[m->nf][0] = (uint8_t)a; m->f[m->nf][1] = (uint8_t)b; m->f[m->nf][2] = (uint8_t)c;
+    m->fm[m->nf] = (uint8_t)mat;
+    for (k = 0; k < 3; k++) m->fn[m->nf][k] = (int8_t)lrint(n[k] / nl * 63);
+    m->nf++;
+}
+/* a box (x0..x1, y0..y1, z0..z1 cells), and optionally a pyramid roof of height rh */
+static void mesh_box(mesh *m, double x0, double x1, double y0, double y1, double z0, double z1, int mat, double rh, int rmat) {
+    int v[8], i;
+    double ox = (x0 + x1) / 2, oy = (y0 + y1) / 2, oz = (z0 + z1) / 2;
+    for (i = 0; i < 8; i++) v[i] = mesh_vert(m, i & 1 ? x1 : x0, i & 2 ? y1 : y0, i & 4 ? z1 : z0);
+    mesh_face(m, v[0], v[1], v[5], mat, ox, oy, oz); mesh_face(m, v[0], v[5], v[4], mat, ox, oy, oz);   /* bottom */
+    mesh_face(m, v[0], v[2], v[3], mat, ox, oy, oz); mesh_face(m, v[0], v[3], v[1], mat, ox, oy, oz);   /* z0 side */
+    mesh_face(m, v[4], v[5], v[7], mat, ox, oy, oz); mesh_face(m, v[4], v[7], v[6], mat, ox, oy, oz);   /* z1 side */
+    mesh_face(m, v[0], v[4], v[6], mat, ox, oy, oz); mesh_face(m, v[0], v[6], v[2], mat, ox, oy, oz);   /* x0 side */
+    mesh_face(m, v[1], v[3], v[7], mat, ox, oy, oz); mesh_face(m, v[1], v[7], v[5], mat, ox, oy, oz);   /* x1 side */
+    if (rh <= 0) { mesh_face(m, v[2], v[6], v[7], mat, ox, oy, oz); mesh_face(m, v[2], v[7], v[3], mat, ox, oy, oz); return; }
+    {
+        int t = mesh_vert(m, ox, y1 + rh, oz);
+        double cy = y1 + rh / 3;
+        mesh_face(m, v[2], v[3], t, rmat, ox, cy, oz); mesh_face(m, v[3], v[7], t, rmat, ox, cy, oz);
+        mesh_face(m, v[7], v[6], t, rmat, ox, cy, oz); mesh_face(m, v[6], v[2], t, rmat, ox, cy, oz);
+    }
+}
+static void mesh_radius(mesh *m) {
+    int i, r = 0;
+    for (i = 0; i < m->nv; i++) {
+        int d = (int)ceil(sqrt((double)m->v[i][0] * m->v[i][0] + (double)m->v[i][1] * m->v[i][1] + (double)m->v[i][2] * m->v[i][2]));
+        if (d > r) r = d;
+    }
+    m->rad = r;                          /* 1/16 cells */
+}
+static void build_meshes(void) {
+    mesh *m;
+    /* 0: a town, super-deformed: houses with red roofs round a tower, ~5 cells across */
+    m = &meshes[nmesh++]; memset(m, 0, sizeof *m);
+    mesh_box(m, -0.5, 0.5, 0, 2.2, -0.5, 0.5, 13, 1.0, 14);              /* the tower */
+    mesh_box(m, 1.0, 2.2, 0, 0.9, -0.6, 0.6, 13, 0.7, 14);
+    mesh_box(m, -2.3, -1.0, 0, 0.9, -0.4, 0.7, 13, 0.7, 14);
+    mesh_box(m, -0.6, 0.6, 0, 0.8, 1.1, 2.2, 13, 0.6, 14);
+    mesh_box(m, -0.5, 0.7, 0, 0.8, -2.3, -1.1, 13, 0.6, 14);
+    mesh_radius(m);
+    /* 1: a walker, super-deformed: big head, body, legs (~1.4 cells tall) */
+    m = &meshes[nmesh++]; memset(m, 0, sizeof *m);
+    mesh_box(m, -0.3, 0.3, 0.75, 1.35, -0.3, 0.3, 3, 0, 0);              /* the head */
+    mesh_box(m, -0.25, 0.25, 0.3, 0.75, -0.18, 0.18, 14, 0, 0);          /* the body */
+    mesh_box(m, -0.2, -0.04, 0, 0.3, -0.1, 0.1, 9, 0, 0);
+    mesh_box(m, 0.04, 0.2, 0, 0.3, -0.1, 0.1, 9, 0, 0);
+    mesh_radius(m);
+    /* 2: an airship: a hull and an envelope over it (~6 cells long) */
+    m = &meshes[nmesh++]; memset(m, 0, sizeof *m);
+    mesh_box(m, -1.6, 1.6, 0, 0.6, -0.6, 0.6, 9, 0, 0);                  /* the hull */
+    mesh_box(m, -2.8, 2.8, 1.3, 2.7, -1.0, 1.0, 12, 0.5, 12);            /* the envelope */
+    mesh_box(m, 2.0, 3.2, 1.6, 2.4, -0.25, 0.25, 11, 0, 0);              /* the nose */
+    mesh_box(m, -3.6, -2.6, 1.5, 3.0, -0.08, 0.08, 14, 0, 0);            /* the fin */
+    mesh_radius(m);
+}
+
+/* ground height (x 256) under a point (Q8 cells), between the four vertices */
+static i64 ground8(i64 xq, i64 zq) {
+    int x = (int)(xq >> 8), z = (int)(zq >> 8);
+    i64 fx = xq & 255, fz = zq & 255;
+    i64 h0 = CELL(hgt, x, z) * (256 - fx) + CELL(hgt, x + 1, z) * fx;
+    i64 h1 = CELL(hgt, x, z + 1) * (256 - fx) + CELL(hgt, x + 1, z + 1) * fx;
+    return (h0 * (256 - fz) + h1 * fz) >> 8;
+}
+
+/* the core's per-frame step: velocities, turns, sitting on the ground */
+static void moam_step(void) {
+    int i;
+    for (i = 0; i < nmoam; i++) {
+        msprite *s = &moam[i];
+        s->x += s->vx + ((s->fwd * SIN[(s->yaw + 256) & 1023]) >> 14);
+        s->z += s->vz - ((s->fwd * SIN[s->yaw & 1023]) >> 14);
+        s->y += s->vy;
+        s->yaw = (uint16_t)((s->yaw + s->vyaw) & 1023);
+    }
+}
+
+/* a model's shadow, cast face by face */
+typedef struct { const camera *c; stats *st; i64 gb; double sx, sy, sz; } shadow_ctx;
+#define SHADOW_SPLIT 2.0                                 /* cells: a cast face's longest side before it is split */
+static int opt_ssplit = 3;                               /* splits, at most (-ssplit N; 0: none) */
+
+/* a point of a face (x, z Q8 cells; height x 256) cast along the sun onto
+ * the ground: from the ground under the sprite, then refined 4 times (the
+ * ground where it landed, again) */
+static void shadow_cast(const shadow_ctx *sc, const double *P, i64 *gx, i64 *gz, i64 *g) {
+    int it;
+    *g = sc->gb; *gx = (i64)P[0]; *gz = (i64)P[2];
+    if (opt_sshadowfix == 2) {
+        /* march down the sun's ray (half a cell a step, across or down) to the first
+         * ground it meets, then halve the last step 5 times: the shadow ends on a
+         * rise in front instead of jumping it. At most 128 steps (64 cells or so) */
+        double px = P[0] / 256.0, py = P[1] * HS / 65536.0, pz = P[2] / 256.0;
+        double hxz = sqrt(sc->sx * sc->sx + sc->sz * sc->sz), dt = 0.5 / (hxz > sc->sy ? hxz : sc->sy), t0 = 0, t1 = 0;
+        int hit = 0;
+        for (it = 0; it < 128 && !hit; it++) {
+            double qx, qy, qz;
+            t1 = t0 + dt;
+            qx = px - t1 * sc->sx; qy = py - t1 * sc->sy; qz = pz - t1 * sc->sz;
+            if (qy <= ground8((i64)(qx * 256), (i64)(qz * 256)) * HS / 65536.0) hit = 1; else t0 = t1;
+        }
+        for (it = 0; it < 5 && hit; it++) {
+            double tm = (t0 + t1) / 2, qx = px - tm * sc->sx, qy = py - tm * sc->sy, qz = pz - tm * sc->sz;
+            if (qy <= ground8((i64)(qx * 256), (i64)(qz * 256)) * HS / 65536.0) t1 = tm; else t0 = tm;
+        }
+        *gx = (i64)((px - t1 * sc->sx) * 256); *gz = (i64)((pz - t1 * sc->sz) * 256);
+        *g = ground8(*gx, *gz);
+        return;
+    }
+    for (it = 0; it < (opt_sshadowfix ? 4 : 1); it++) {
+        double up = (P[1] - (double)*g) * HS / 65536.0;  /* cells above that ground */
+        if (up < 0) up = 0;
+        *gx = (i64)(P[0] - up * sc->sx / sc->sy * 256); *gz = (i64)(P[2] - up * sc->sz / sc->sy * 256);
+        *g = ground8(*gx, *gz);
+    }
+}
+
+static void shadow_face(const shadow_ctx *sc, const double *A, const double *B, const double *C, int depth) {
+    i64 x[3], z[3], g[3];
+    const double *P[3] = { A, B, C };
+    double lmax = 0;
+    int k;
+    for (k = 0; k < 3; k++) shadow_cast(sc, P[k], &x[k], &z[k], &g[k]);
+    for (k = 0; k < 3; k++) {
+        double dx = (double)(x[(k + 1) % 3] - x[k]) / 256.0, dz = (double)(z[(k + 1) % 3] - z[k]) / 256.0;
+        double l = sqrt(dx * dx + dz * dz);
+        if (l > lmax) lmax = l;
+    }
+    if (depth < opt_ssplit && lmax > SHADOW_SPLIT) {     /* split at the face's own midpoints */
+        double ab[3], bc[3], ca[3];
+        for (k = 0; k < 3; k++) { ab[k] = (A[k] + B[k]) / 2; bc[k] = (B[k] + C[k]) / 2; ca[k] = (C[k] + A[k]) / 2; }
+        shadow_face(sc, A, ab, ca, depth + 1); shadow_face(sc, ab, B, bc, depth + 1);
+        shadow_face(sc, ca, bc, C, depth + 1); shadow_face(sc, ab, bc, ca, depth + 1);
+        return;
+    }
+    {
+        vtx v[3];
+        for (k = 0; k < 3; k++) v[k] = transform_q(sc->c, x[k], z[k], g[k] + 16);
+        triangle(&v[0], &v[2], &v[1], 1, 0, sc->st);
+        triangle(&v[0], &v[1], &v[2], 1, 0, sc->st);    /* either winding: one survives */
+    }
+}
+
+static void sprite_draw(const camera *c, const msprite *s, const double *sun, stats *st) {
+    const mesh *m = &meshes[s->mesh];
+    i64 sy = SIN[s->yaw & 1023], cy = SIN[(s->yaw + 256) & 1023];
+    i64 sp = SIN[s->pitch & 1023], cp = SIN[(s->pitch + 256) & 1023];
+    i64 sr = SIN[s->roll & 1023], cr = SIN[(s->roll + 256) & 1023];
+    i64 R[3][3], gb = ground8(s->x, s->z);
+    i64 wy0 = (s->flags & MS_GROUND ? gb : 0) + s->y;   /* height x 256 */
+    i64 wx[MAXMV], wz[MAXMV], wh[MAXMV];
+    int i, k, rad = (m->rad * s->scale) >> 4, light_base, show = 1, cast = 0;   /* rad: 1/16 cells */
+    vtx v[MAXMV];
+    {   /* box tests, apart: the model (its ball as a box), and its shadow's reach along the
+         * sun (a model just off the screen can still throw its shadow onto it) */
+        int r = rad / 16 + 1, X = (int)(s->x >> 8), Z = (int)(s->z >> 8), H = (int)(wy0 >> 8), rh = rad * 256 / 16 / HS + 1;
+        if (opt_cull) show = !box_out(c, X - r, X + r + 1, Z - r, Z + r + 1, H - rh, H + rh);
+        if ((s->flags & MS_SHADOW) && opt_sshadow && sun[1] > 0.14) {   /* below ~8 degrees the light is diffuse: no model shadows */
+            /* as far as the shadow can land: the top's height above the lowest ground
+             * (0), along the sun, but no further than the march goes (64 cells) */
+            double up = (double)wy0 * HS / 65536.0 + rad / 16.0 + 1;
+            double sxx = opt_sshadowbreak ? -sun[0] : sun[0];
+            int ox = (int)floor(-up * sxx / sun[1]) + (sxx > 0 ? -1 : 1), oz = (int)floor(-up * sun[2] / sun[1]) + (sun[2] > 0 ? -1 : 1);
+            ox = ox < -65 ? -65 : ox > 65 ? 65 : ox; oz = oz < -65 ? -65 : oz > 65 ? 65 : oz;
+            cast = !opt_cull || !box_out(c, X - r - 1 + (ox < 0 ? ox : 0), X + r + 2 + (ox > 0 ? ox : 0),
+                                            Z - r - 1 + (oz < 0 ? oz : 0), Z + r + 2 + (oz > 0 ? oz : 0), 0, 255);
+        }
+    }
+    /* the rotation, Q14: yaw about y, then pitch about x, then roll about z (model space) */
+    {
+        i64 Ry[3][3] = { { cy, 0, sy }, { 0, 16384, 0 }, { -sy, 0, cy } };
+        i64 Rp[3][3] = { { 16384, 0, 0 }, { 0, cp, -sp }, { 0, sp, cp } };
+        i64 Rr[3][3] = { { cr, -sr, 0 }, { sr, cr, 0 }, { 0, 0, 16384 } };
+        i64 T[3][3];
+        int a, b2, j;
+        for (a = 0; a < 3; a++) for (b2 = 0; b2 < 3; b2++) { T[a][b2] = 0; for (j = 0; j < 3; j++) T[a][b2] += Rp[a][j] * Rr[j][b2]; T[a][b2] >>= 14; }
+        for (a = 0; a < 3; a++) for (b2 = 0; b2 < 3; b2++) { R[a][b2] = 0; for (j = 0; j < 3; j++) R[a][b2] += Ry[a][j] * T[j][b2]; R[a][b2] >>= 14; }
+    }
+    for (i = 0; i < m->nv; i++) {
+        i64 lx = m->v[i][0] * s->scale, ly = m->v[i][1] * s->scale, lz = m->v[i][2] * s->scale;   /* 1/256 cells */
+        i64 rx = (R[0][0] * lx + R[0][1] * ly + R[0][2] * lz) >> 14;
+        i64 ry = (R[1][0] * lx + R[1][1] * ly + R[1][2] * lz) >> 14;
+        i64 rz = (R[2][0] * lx + R[2][1] * ly + R[2][2] * lz) >> 14;
+        wx[i] = s->x + rx; wz[i] = s->z + rz;
+        wh[i] = wy0 + ry * 256 / HS;                     /* cells x 256 -> height x 256 */
+        v[i] = transform_q(c, wx[i], wz[i], wh[i]);
+    }
+    /* the light where it stands: the terrain's shadow and the clouds' take the sun */
+    light_base = 16 - (opt_sun && opt_shadow ? CELL(shL[0], (int)(s->x >> 8), (int)(s->z >> 8)) : 0);
+    for (i = 0; i < m->nf; i++) {
+        double n[3], b;
+        int l;
+        for (k = 0; k < 3; k++) n[k] = (R[k][0] * m->fn[i][0] + R[k][1] * m->fn[i][1] + R[k][2] * m->fn[i][2]) / 16384.0 / 63.0;
+        b = n[0] * sun[0] + n[1] * sun[1] + n[2] * sun[2];
+        if (b < 0) b = 0;
+        l = AMB + (int)(b * 40 * (opt_sun ? sun_gain / 256.0 : 1.0) * light_base / 16.0);
+        if (l > 48) l = 48;
+        if (show) triangle(&v[m->f[i][0]], &v[m->f[i][2]], &v[m->f[i][1]], m->fm[i], l, st);
+        if (nswtri < 8192 && (s->flags & MS_SHADOW)) {  /* (kept for the shadow check: the casters) */
+            for (k = 0; k < 3; k++) {
+                int vi = m->f[i][k];
+                swtri[nswtri][k][0] = wx[vi] / 256.0; swtri[nswtri][k][1] = wh[vi] * HS / 256.0 / 256.0; swtri[nswtri][k][2] = wz[vi] / 256.0;
+            }
+            nswtri++;
+        }
+    }
+    /* the shadow: the faces toward the sun, laid along it onto the ground */
+    if (cast) {
+        /* the shadow, face by face (the faces toward the sun make its outline): each
+         * corner cast along the sun onto the ground; a face whose cast is longer than
+         * SHADOW_SPLIT cells a side is split in four at its edges' midpoints (real
+         * points of the face, cast again), up to 3 times, so a long shadow follows
+         * the ground's bumps instead of cutting through them */
+        shadow_ctx sc;
+        sc.c = c; sc.st = st; sc.gb = gb;
+        sc.sx = opt_sshadowbreak ? -sun[0] : sun[0];        /* -sshadowbreak: a mirrored sun, must fail `sshadows` */
+        sc.sy = sun[1]; sc.sz = sun[2];
+        cur_shadow = 1;
+        for (i = 0; i < m->nf; i++) {
+            double n[3], b, P[3][3];
+            for (k = 0; k < 3; k++) n[k] = (R[k][0] * m->fn[i][0] + R[k][1] * m->fn[i][1] + R[k][2] * m->fn[i][2]) / 16384.0 / 63.0;
+            b = n[0] * sun[0] + n[1] * sun[1] + n[2] * sun[2];
+            if (b <= 0) continue;
+            for (k = 0; k < 3; k++) {
+                int vi = m->f[i][k];
+                P[k][0] = (double)wx[vi]; P[k][1] = (double)wh[vi]; P[k][2] = (double)wz[vi];
+            }
+            shadow_face(&sc, P[0], P[1], P[2], 0);
+        }
+        cur_shadow = 0;
+    }
+}
+
+static void mesh_sprites(const camera *c, stats *st) {
+    double sun[3];
+    int i;
+    nswtri = 0;
+    sun_q14(c->x, sun);
+    cur_terr = 0;
+    for (i = 0; i < nmoam; i++) if (moam[i].flags & MS_SHOW) sprite_draw(c, &moam[i], sun, st);
+    cur_terr = 1;
+}
+
+/* the flight's sprites (fly -sprites): towns on land near the route, two
+ * walkers round each (a speed and a turn rate: the core walks them), and
+ * the player's airship, which the game places ahead of the camera each frame */
+static int ship_slot = -1;
+static void fly_sprites_init(void) {
+    int a, r, n = 0;
+    nmoam = 0;
+    for (r = 42; r <= 78; r += 36)
+        for (a = 0; a < 1024 && n < 8; a += 128) {
+            int x = 128 + (int)lrint(r * cos((a + r * 4) * 2 * M_PI / 1024)), z = 128 + (int)lrint(r * sin((a + r * 4) * 2 * M_PI / 1024));
+            int h = CELL(hgt, x, z), ok = h > SEA + 8 && h < 140, i, j, k;
+            for (j = -3; j <= 3 && ok; j++)
+                for (i = -3; i <= 3; i++) if (abs(CELL(hgt, x + i, z + j) - h) > 14 || CELL(hraw, x + i, z + j) < SEA) ok = 0;
+            if (!ok) continue;
+            moam[nmoam] = (msprite){ 0, MS_SHOW | MS_SHADOW | MS_GROUND, x * 256, z * 256, 0, (uint16_t)(a * 3 & 1023), 0, 0, 16, 0, 0, 0, 0, 0 };
+            nmoam++; n++;
+            for (k = 0; k < 2; k++) {
+                int ang = k * 512 + a;
+                moam[nmoam] = (msprite){ 1, MS_SHOW | MS_SHADOW | MS_GROUND, (int32_t)((x + 4.5 * cos(ang * 2 * M_PI / 1024)) * 256),
+                                         (int32_t)((z + 4.5 * sin(ang * 2 * M_PI / 1024)) * 256), 0, (uint16_t)((256 - ang) & 1023), 0, 0, 12,
+                                         0, 0, 0, (int8_t)(k ? 4 : -4), 10 };
+                nmoam++;
+            }
+        }
+    ship_slot = nmoam;
+    moam[nmoam++] = (msprite){ 2, MS_SHOW | MS_SHADOW, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0 };
+}
+static void fly_ship(const camera *c, int f) {   /* the game: the airship 9 cells ahead, 3 down, banking gently */
+    msprite *s = &moam[ship_slot];
+    s->x = (int32_t)(c->x + ((9 * 256 * (i64)SIN[c->yaw & 1023]) >> 14));
+    s->z = (int32_t)(c->z + ((9 * 256 * (i64)SIN[(c->yaw + 256) & 1023]) >> 14));
+    s->y = (int32_t)((c->y - 3 * 256) * 256 / HS);
+    s->yaw = (uint16_t)((c->yaw - 256) & 1023);
+    s->roll = (uint16_t)((int)lrint(14 * sin(f * 0.05)) & 1023);
+}
+
 #define VISN 48
 static void gather(const camera *c, stats *st) {
     int cx = (int)((c->x >> 8) & ~(i64)3) + opt_snap, cz = (int)((c->z >> 8) & ~(i64)3) + opt_snap;
@@ -1042,10 +1398,13 @@ static void gather(const camera *c, stats *st) {
 #undef VIS
     }
     if (opt_clouds) sky_objects(c, st);
+    if (opt_sprites && nmoam) mesh_sprites(c, st);
 }
 
 /* ============================================================ raster */
 static uint8_t fb_m[SH][SW], fb_l[SH][SW], fb_cov[SH][SW];   /* fb_cov: inside a terrain triangle (the holes check) */
+static uint8_t fb_sm[SH][SW], fb_tw[SH][SW];                  /* for the checks: a model's shadow marked; a terrain triangle won */
+static uint16_t fb_z[SH][SW];                                 /* and the depth */
 
 static int level_of(int s, int x, int y) {
     int l;
@@ -1083,6 +1442,7 @@ static int inside(const tri *t, i64 px, i64 py) {
 }
 
 static void raster(stats *st) {
+    static uint8_t fs[RT][RT], smask[RT][RT];          /* the tile's light (16ths, before the dither) and shadow marks */
     static uint16_t zb[RT * RT];
     int tx, ty, k;
     for (ty = 0; ty < RTY; ty++)
@@ -1094,11 +1454,13 @@ static void raster(stats *st) {
                 if (y0 + k >= SH) break;
                 for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_cov[y0 + k][x] = 0; }
             }
+            memset(fs, 0, sizeof fs); memset(smask, 0, sizeof smask);
             for (k = 0; k < nbin[b]; k++) {
                 const tri *t = &tris[bin[b][k]];
                 int xa = t->px0 > x0 ? t->px0 : x0, xb = t->px1 < x0 + RT - 1 ? t->px1 : x0 + RT - 1;
                 int ya = t->py0 > y0 ? t->py0 : y0, yb = t->py1 < y0 + RT - 1 ? t->py1 : y0 + RT - 1;
                 int x, y;
+                if (t->shadow) continue;                         /* the second pass's */
                 for (y = ya; y <= yb; y++)
                     for (x = xa; x <= xb; x++) {
                         i64 px = (i64)x * 16 + 8, py = (i64)y * 16 + 8, iz;
@@ -1119,9 +1481,40 @@ static void raster(stats *st) {
                         if (iz <= *z) continue;
                         *z = (uint16_t)iz;
                         fb_m[y][x] = t->f > BAYER[x & 3][y & 3] ? t->m2 : t->m;   /* transposed: not in step with the light's */
-                        fb_l[y][x] = (uint8_t)level_of(t->s, x, y);
+                        fs[y - y0][x - x0] = t->s;               /* the light, 16ths, dithered at the tile's end */
+                        fb_tw[y][x] = t->terr;
                         st->written++;
                     }
+            }
+            /* the models' shadows, a second pass over the tile: a shadow triangle (a
+             * model's face laid along the sun onto the ground) marks the pixels whose
+             * surface is at it or behind it, but not far behind (a bias each way in
+             * inverse depth); marked once however many overlap, then darkened once */
+            for (k = 0; k < nbin[b]; k++) {
+                const tri *t = &tris[bin[b][k]];
+                int xa = t->px0 > x0 ? t->px0 : x0, xb = t->px1 < x0 + RT - 1 ? t->px1 : x0 + RT - 1;
+                int ya = t->py0 > y0 ? t->py0 : y0, yb = t->py1 < y0 + RT - 1 ? t->py1 : y0 + RT - 1;
+                int x, y;
+                if (!t->shadow) continue;
+                for (y = ya; y <= yb; y++)
+                    for (x = xa; x <= xb; x++) {
+                        i64 px = (i64)x * 16 + 8, py = (i64)y * 16 + 8, iz, zp = zb[(y - y0) * RT + (x - x0)];
+                        st->tested++;
+                        if (!zp || !inside(t, px, py)) continue;
+                        iz = t->iz0 + ((t->a16 * (px - t->x[0]) + t->b16 * (py - t->y[0])) >> 16);
+                        if (zp <= iz + (iz >> opt_swf) + 2 && zp >= iz - (iz >> opt_swb) - 2) smask[y - y0][x - x0] = 1;
+                    }
+            }
+            for (k = 0; k < RT && y0 + k < SH; k++) {
+                int x;
+                for (x = x0; x < x0 + RT && x < SW; x++) {
+                    int s = fs[k][x - x0];
+                    fb_sm[y0 + k][x] = smask[k][x - x0];
+                    fb_z[y0 + k][x] = zb[k * RT + (x - x0)];
+                    if (!fb_m[y0 + k][x]) continue;
+                    if (smask[k][x - x0] && s > AMB) s = AMB + ((s - AMB) * 6 >> 4);   /* the sun's part, mostly gone */
+                    fb_l[y0 + k][x] = (uint8_t)level_of(s, x, y0 + k);
+                }
             }
         }
 }
@@ -1353,6 +1746,7 @@ static void init(void) {
     lod_maps();
     cull_maps();
     cloud_map();
+    build_meshes();
     tilemap();
 }
 
@@ -1443,6 +1837,8 @@ static int usage(void) {
                     "      -nomorph (no geomorphing) -fall K -fallr R (the fall past the horizon from R cells; K 0: off)\n"
                     "      -noshadow -soft H -noexpose (shadows, their soft edge, exposure)\n"
                     "      -clouds (puffs, mist, their shadows) -nomist -wind W (Q8 cells a frame) -fpitch P (fly's pitch)\n"
+                    "      -sprites (mesh sprites: towns, walkers, the airship) -nosshadow -notilebin\n"
+                    "       r3d_ref [opts] sshadows   (the models' shadows against a ray cast)\n"
                     "       r3d_ref [opts] shadows    (the shadow sweep against a ray march)\n");
     return 2;
 }
@@ -1461,10 +1857,16 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-cullbreak")) { opt_cullbreak = 1; a++; continue; }
         if (!strcmp(argv[a], "-sun")) { opt_sun = 1; a++; continue; }
         if (!strcmp(argv[a], "-nomorph")) { opt_morph = 0; a++; continue; }
+        if (!strcmp(argv[a], "-notilebin")) { opt_tilebin = 0; a++; continue; }
         if (!strcmp(argv[a], "-noshadow")) { opt_shadow = 0; a++; continue; }
         if (!strcmp(argv[a], "-noexpose")) { opt_expose = 0; a++; continue; }
         if (!strcmp(argv[a], "-clouds")) { opt_clouds = 1; a++; continue; }
         if (!strcmp(argv[a], "-nomist")) { opt_mist = 0; a++; continue; }
+        if (!strcmp(argv[a], "-sprites")) { opt_sprites = 1; a++; continue; }
+        if (!strcmp(argv[a], "-nosshadow")) { opt_sshadow = 0; a++; continue; }
+        if (!strcmp(argv[a], "-sshadowbreak")) { opt_sshadowbreak = 1; a++; continue; }
+        if (!strcmp(argv[a], "-sshadow1")) { opt_sshadowfix = 0; a++; continue; }
+        if (!strcmp(argv[a], "-sshadowrefine")) { opt_sshadowfix = 1; a++; continue; }
         if (!strcmp(argv[a], "-shadowbreak")) { opt_shadowbreak = 1; a++; continue; }
         if (a + 1 >= argc) return usage();
         if (!strcmp(argv[a], "-seed")) opt_seed = atoi(argv[a + 1]);
@@ -1480,6 +1882,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "-fallr")) FALL_R0 = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-soft")) opt_soft = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-wind")) opt_wind = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-swf")) opt_swf = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-swb")) opt_swb = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-ssplit")) opt_ssplit = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-fpitch")) opt_fpitch = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-rings")) {   /* -rings A,B: step 1 to A cells, step 2 to B, step 4 to 128 */
             if (sscanf(argv[a + 1], "%d,%d", &RING_OUT[0], &RING_OUT[1]) != 2) return usage();
@@ -1491,6 +1896,108 @@ int main(int argc, char **argv) {
     if (a >= argc) return usage();
     init();
     if (!strcmp(argv[a], "test")) return test_clip(2000);
+    if (!strcmp(argv[a], "sshadows") && argc - a == 1) {
+        /* the models' shadows against a ray cast: cameras round each town at
+         * several sun heights; each ground pixel is taken back to the world
+         * point it shows (its depth, the camera undone, the curve added
+         * back) and a ray from there toward the sun is tested against every
+         * model face; in shadow if one is hit. Compared with the raster's
+         * marks away from the shadow's edges (pixels whose 8 neighbours all
+         * agree). -sshadowbreak (the shadow along a mirrored sun) must fail */
+        static int8_t truth[SH][SW];
+        static const int times[] = { 960, 40, 100, 140, 170 };
+        long tp = 0, fn = 0, fp = 0;
+        int town, ti, yi, x, y, ntown = 0, tx[8], tz[8];
+        opt_sprites = 1; opt_sun = 1;
+        fly_sprites_init();
+        for (x = 0; x < nmoam; x++) if (moam[x].mesh == 0 && ntown < 8) { tx[ntown] = moam[x].x; tz[ntown] = moam[x].z; ntown++; }
+        if (getenv("SSNOSHIP")) moam[ship_slot].flags &= (uint8_t)~MS_SHADOW;   /* (diagnosis: the ship casting nothing) */
+        for (town = 0; town < ntown; town++)
+            for (ti = 0; ti < (int)(sizeof times / sizeof times[0]); ti++)
+                for (yi = 0; yi < 3; yi++) {
+                    camera c;
+                    stats st;
+                    double sun[3], sy, cy, sp, cp;
+                    int i, k;
+                    c.yaw = (yi * 341 + 100) & 1023; c.pitch = 120;
+                    c.x = tx[town] - ((12 * 256 * (i64)SIN[c.yaw]) >> 14);
+                    c.z = tz[town] - ((12 * 256 * (i64)SIN[(c.yaw + 256) & 1023]) >> 14);
+                    c.y = ground8(c.x, c.z) * HS / 256 + 8 * 256;
+                    sun_tod = times[ti];
+                    fly_ship(&c, 0);
+                    memset(&st, 0, sizeof st);
+                    ntri = 0;
+                    for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
+                    gather(&c, &st);
+                    raster(&st);
+                    sun_q14(c.x, sun);
+                    if (sun[1] <= 0.14) continue;                /* models cast nothing below ~8 degrees */
+                    sy = SIN[c.yaw & 1023] / 16384.0; cy = SIN[(c.yaw + 256) & 1023] / 16384.0;
+                    sp = SIN[c.pitch & 1023] / 16384.0; cp = SIN[(c.pitch + 256) & 1023] / 16384.0;
+                    for (y = 0; y < SH; y++)
+                        for (x = 0; x < SW; x++) {
+                            double cz, cxx, cyy, z1, dyy, dxx, dzz, P[3];
+                            truth[y][x] = -1;
+                            if (!fb_m[y][x] || !fb_tw[y][x] || !fb_z[y][x]) continue;
+                            cz = 16777216.0 / fb_z[y][x];
+                            cxx = ((x * 16 + 8) - CX16) * cz / (opt_focal * 16.0);
+                            cyy = (CY16 - (y * 16 + 8)) * cz / (opt_focal * 16.0);
+                            dyy = cyy * cp - cz * sp; z1 = cyy * sp + cz * cp;
+                            dxx = cxx * cy + z1 * sy; dzz = -cxx * sy + z1 * cy;
+                            P[0] = (c.x + dxx) / 256.0; P[2] = (c.z + dzz) / 256.0;
+                            P[1] = (c.y + dyy + curve_drop((i64)(dxx * dxx + dzz * dzz))) / 256.0;
+                            truth[y][x] = 0;
+                            for (k = 0; k < nswtri && !truth[y][x]; k++) {
+                                const double *A = swtri[k][0], *B = swtri[k][1], *C = swtri[k][2];
+                                double e1[3] = { B[0] - A[0], B[1] - A[1], B[2] - A[2] }, e2[3] = { C[0] - A[0], C[1] - A[1], C[2] - A[2] };
+                                double d[3] = { sun[0], sun[1], sun[2] }, pv[3], tv[3], qv[3], det, u, v, t;
+                                pv[0] = d[1] * e2[2] - d[2] * e2[1]; pv[1] = d[2] * e2[0] - d[0] * e2[2]; pv[2] = d[0] * e2[1] - d[1] * e2[0];
+                                det = e1[0] * pv[0] + e1[1] * pv[1] + e1[2] * pv[2];
+                                if (fabs(det) < 1e-12) continue;
+                                tv[0] = P[0] - A[0]; tv[1] = P[1] - A[1]; tv[2] = P[2] - A[2];
+                                u = (tv[0] * pv[0] + tv[1] * pv[1] + tv[2] * pv[2]) / det;
+                                if (u < 0 || u > 1) continue;
+                                qv[0] = tv[1] * e1[2] - tv[2] * e1[1]; qv[1] = tv[2] * e1[0] - tv[0] * e1[2]; qv[2] = tv[0] * e1[1] - tv[1] * e1[0];
+                                v = (d[0] * qv[0] + d[1] * qv[1] + d[2] * qv[2]) / det;
+                                if (v < 0 || u + v > 1) continue;
+                                t = (e2[0] * qv[0] + e2[1] * qv[1] + e2[2] * qv[2]) / det;
+                                if (t > 0.05) truth[y][x] = 1;
+                            }
+                        }
+                    if (getenv("SSDIR")) {   /* SSDIR=dir: the picture, both in shadow dark, the ray cast's only red, the raster's only blue */
+                        static uint8_t rgb[SW * SH * 3];
+                        char p[512];
+                        int kk;
+                        for (y = 0; y < SH; y++)
+                            for (x = 0; x < SW; x++) {
+                                int tr = truth[y][x] == 1, mk = fb_sm[y][x] && truth[y][x] >= 0;
+                                for (kk = 0; kk < 3; kk++) {
+                                    int o = PAL1[fb_m[y][x]][kk] + ADD3[fb_l[y][x]][kk];
+                                    rgb[(y * SW + x) * 3 + kk] = (uint8_t)((o > 31 ? 31 : o) * 255 / 31);
+                                }
+                                if (tr && mk) { rgb[(y * SW + x) * 3] /= 3; rgb[(y * SW + x) * 3 + 1] /= 3; rgb[(y * SW + x) * 3 + 2] /= 3; }
+                                else if (tr) { rgb[(y * SW + x) * 3] = 255; rgb[(y * SW + x) * 3 + 1] = 0; rgb[(y * SW + x) * 3 + 2] = 0; }
+                                else if (mk) { rgb[(y * SW + x) * 3] = 0; rgb[(y * SW + x) * 3 + 1] = 64; rgb[(y * SW + x) * 3 + 2] = 255; }
+                            }
+                        snprintf(p, sizeof p, "%s/ss_%d_%d_%d.png", getenv("SSDIR"), town, times[ti], yi);
+                        write_png(p, rgb, SW, SH, 2);
+                    }
+                    for (y = 2; y < SH - 2; y++)
+                        for (x = 2; x < SW - 2; x++) {
+                            int j, ii, edge = 0;
+                            if (truth[y][x] < 0) continue;
+                            for (j = -2; j <= 2; j++) for (ii = -2; ii <= 2; ii++) edge |= truth[y + j][x + ii] != truth[y][x];   /* 2 pixels from an edge: either answer is fair */
+                            if (edge) continue;
+                            tp += truth[y][x] && fb_sm[y][x]; fn += truth[y][x] && !fb_sm[y][x]; fp += !truth[y][x] && fb_sm[y][x];
+                        }
+                }
+        printf("sshadows: %d towns x %d times x 3 views; 2+ pixels from an edge: %ld pixels in shadow by the ray cast, "
+               "the raster marks %.1f%% of them, and %.1f%% of its marks are in shadow\n", ntown, (int)(sizeof times / sizeof times[0]),
+               tp + fn, tp + fn ? 100.0 * tp / (tp + fn) : 0.0, tp + fp ? 100.0 * tp / (tp + fp) : 0.0);
+        if (tp + fn < 500 || tp * 20 < (tp + fn) * 19 || tp * 20 < (tp + fp) * 19) { printf("FAIL sprite shadows\n"); return 1; }   /* 95% both ways */
+        printf("PASS sprite shadows\n");
+        return 0;
+    }
     if (!strcmp(argv[a], "shadows") && argc - a == 1) {
         /* the sweep against a ray march in doubles: from random vertices
          * toward the sun, in 1/8-cell steps over two laps of the wrapped
@@ -1556,6 +2063,7 @@ int main(int argc, char **argv) {
             for (j = -2; j <= 2; j++) for (i = -2; i <= 2; i++) if (CELL(hgt, gx + i, gz + j) > top) top = CELL(hgt, gx + i, gz + j);
             c.y = (i64)top * HS + 128 + (i64)CRND(f & 1 ? 40 * 256 : 6 * 256);   /* half low, half high */
             c.yaw = CRND(1024); c.pitch = (CRND(240) - 60) & 1023;               /* a little up to steeply down */
+            if (opt_sprites) { if (!f) fly_sprites_init(); fly_ship(&c, f); }   /* the sprites too: their boxes and their shadows' */
             for (pass = 0; pass < 2; pass++) {
                 memset(&s, 0, sizeof s);
                 opt_cull = !pass;
@@ -1679,6 +2187,12 @@ int main(int argc, char **argv) {
             c.y += (i64)top * HS;
         }
         c.yaw = atoi(argv[a + 5]); c.pitch = atoi(argv[a + 6]);
+        if (opt_sprites) {                                 /* the flight's towns and walkers, and the ship ahead */
+            int i;
+            fly_sprites_init();
+            fly_ship(&c, 0);
+            for (i = 0; i < nmoam; i++) if (moam[i].mesh == 0) fprintf(stderr, "town at %d, %d\n", moam[i].x >> 8, moam[i].z >> 8);
+        }
         s = frame(&c, 0, -1, argv[a + 1]);
         report(argv[a + 1], &s);
         return 0;
@@ -1708,6 +2222,10 @@ int main(int argc, char **argv) {
             snprintf(what, sizeof what, "f%03d", f);
             if (opt_sun) sun_tod = (int)((opt_time + (i64)f * 1024 * opt_days / n) & 1023);   /* the day turns over the flight */
             wind_x = (i64)f * opt_wind; wind_z = (i64)f * opt_wind / 2;   /* the clouds drift */
+            if (opt_sprites) {                             /* the core steps the sprites; the game places the ship */
+                if (!f) fly_sprites_init(); else moam_step();
+                fly_ship(&c, f);
+            }
             s = frame(&c, f & 1, f ? (f - 1) & 1 : -1, pre);
             if (opt_sun) {                                 /* the frame's own palette: <dir>/fNNN.cg */
                 char cgf[520];
