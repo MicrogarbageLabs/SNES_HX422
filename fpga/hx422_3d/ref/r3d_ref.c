@@ -338,6 +338,28 @@ static int cloud_shade(int x, int z, int h, i64 sx, i64 sy, i64 sz) {
     return cv > CSHADE_MAX ? CSHADE_MAX : cv;
 }
 
+/* ---- point lights (the snapshot's, from the world engine: w3d.c) ----
+ * Each adds (1 - d^2/r^2) x level to a vertex's light (terrain and models),
+ * d in 3D; none in range adds nothing, so a world without lights renders
+ * byte for byte as before. The core would list the lights touching each
+ * terrain block at the block test, so a vertex looks at those only. */
+typedef struct { i64 x, z, h8; int radius, level, on; } plight_t;   /* x, z Q8 cells; h8 height x 256 */
+static plight_t lsnap[8];
+static int nlsnap;
+static int plight(i64 xq, i64 zq, i64 h8) {
+    int i, sum = 0;
+    for (i = 0; i < nlsnap; i++) {
+        const plight_t *L = &lsnap[i];
+        double dx, dz, dy, d2, r2;
+        if (!L->on || !L->radius) continue;
+        dx = (xq - L->x) / 256.0; dz = (zq - L->z) / 256.0; dy = (h8 - L->h8) * HS / 65536.0;
+        d2 = dx * dx + dy * dy + dz * dz; r2 = (double)L->radius * L->radius;
+        if (d2 < r2) sum += (int)(L->level * (1.0 - d2 / r2));
+    }
+    return sum;
+}
+#define PLV(x, z) (nlsnap ? plight((i64)(x) * 256, (i64)(z) * 256, (i64)CELL(hgt, x, z) * 256) : 0)
+
 /* a vertex's light in the sun, 16ths of a level (0..48): kind 0 the
  * ground (its slope over its level's step, 2s cells), 1 flat ground (the
  * coast's sand), 2 the sea (flat, darker) */
@@ -358,7 +380,7 @@ static int vlight(int r, int x, int z, int kind) {
     if (b > 18000) b = 18000;
     if (opt_shadow) b = (b * (16 - CELL(shL[r], x, z))) >> 4;   /* the shadow takes the sun, not the moonlight */
     if (opt_clouds) b = (b * (16 - cloud_shade(x, z, CELL(hgt, x, z), sx, sy, sz))) >> 4;
-    return AMB + (int)((b * (kind == 2 ? 29 : 40)) >> 14);
+    return AMB + (int)((b * (kind == 2 ? 29 : 40)) >> 14) + PLV(x, z);
 }
 
 /* this frame's palette from the sun's height where the camera is: e, the
@@ -414,7 +436,7 @@ static void tri_ml(int r, int ax, int az, int bx, int bz, int qx, int qz, int cx
         *l = ((vlight(r, ax, az, k) + vlight(r, bx, bz, k) + vlight(r, qx, qz, k)) * 171) >> 9;
         return;
     }
-    *l = ((CELL(shdL[r], ax, az) + CELL(shdL[r], bx, bz) + CELL(shdL[r], qx, qz)) * 171) >> 9;
+    *l = ((CELL(shdL[r], ax, az) + PLV(ax, az) + CELL(shdL[r], bx, bz) + PLV(bx, bz) + CELL(shdL[r], qx, qz) + PLV(qx, qz)) * 171) >> 9;
 }
 
 static i64 recip30(i64 z) {
@@ -751,7 +773,7 @@ static int morph_k(const camera *c, int r, int x, int z) {   /* 0..256 */
 
 static int vl(int r, int x, int z, int kind) {
     if (opt_sun) return vlight(r, x, z, kind);
-    return kind == 1 ? 30 : kind == 2 ? 22 : CELL(shdL[r], x, z);   /* baked: sand and sea flat, as the bake */
+    return (kind == 1 ? 30 : kind == 2 ? 22 : CELL(shdL[r], x, z)) + PLV(x, z);   /* baked: sand and sea flat, as the bake */
 }
 
 /* a vertex at level r slid k/256 of the way to level r + 1: its height x 256 and light */
@@ -1263,6 +1285,10 @@ static void sprite_draw(const camera *c, const msprite *s, const double *sun, st
         b = n[0] * sun[0] + n[1] * sun[1] + n[2] * sun[2];
         if (b < 0) b = 0;
         l = AMB + (int)(b * 40 * (opt_sun ? sun_gain / 256.0 : 1.0) * light_base / 16.0);
+        if (nlsnap) {                                    /* the point lights, at the face's centre */
+            int a0 = m->f[i][0], a1 = m->f[i][1], a2 = m->f[i][2];
+            l += plight((wx[a0] + wx[a1] + wx[a2]) / 3, (wz[a0] + wz[a1] + wz[a2]) / 3, (wh[a0] + wh[a1] + wh[a2]) / 3);
+        }
         if (l > 48) l = 48;
         if (show) triangle(&v[m->f[i][0]], &v[m->f[i][2]], &v[m->f[i][1]], m->fm[i], l, st);
         if (nswtri < 8192 && (s->flags & MS_SHADOW)) {  /* (kept for the shadow check: the casters) */
@@ -1880,6 +1906,8 @@ static int test_clip(int n) {
     return 0;
 }
 
+#include "w3d.c"   /* the world engine: the live tables, the 60 Hz step, the snapshot */
+
 static int usage(void) {
     fprintf(stderr, "usage: r3d_ref [opts] shot <prefix> <x> <z> <alt> <yaw> <pitch>\n"
                     "       r3d_ref [opts] fly <dir> <frames>\n"
@@ -1895,6 +1923,9 @@ static int usage(void) {
                     "      -clouds (puffs, mist, their shadows) -nomist -wind W (Q8 cells a frame) -fpitch P (fly's pitch)\n"
                     "      -sprites (mesh sprites: towns, walkers, the airship) -nosshadow -notilebin\n"
                     "       r3d_ref [opts] sshadows   (the models' shadows against a ray cast)\n"
+                    "       r3d_ref [opts] world      (the world engine: walls, the pass, solids, contacts, the layout)\n"
+                    "       r3d_ref [opts] wfly <dir> <n>  (the pad-driven flight: 60 Hz steps, 20 Hz snapshots)\n"
+                    "      -worldbreak K (1 walkers ignore WALK, 2 flyers the block height, 3 boxes turned wrong)\n"
                     "       r3d_ref [opts] shadows    (the shadow sweep against a ray march)\n");
     return 2;
 }
@@ -1941,6 +1972,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "-swf")) opt_swf = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-swb")) opt_swb = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-ssplit")) opt_ssplit = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-worldbreak")) opt_worldbreak = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-fpitch")) opt_fpitch = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-rings")) {   /* -rings A,B: step 1 to A cells, step 2 to B, step 4 to 128 */
             if (sscanf(argv[a + 1], "%d,%d", &RING_OUT[0], &RING_OUT[1]) != 2) return usage();
@@ -1952,6 +1984,8 @@ int main(int argc, char **argv) {
     if (a >= argc) return usage();
     init();
     if (!strcmp(argv[a], "test")) return test_clip(2000);
+    if (!strcmp(argv[a], "world")) return world_test();
+    if (!strcmp(argv[a], "wfly") && argc - a == 3) return world_fly(argv[a + 1], atoi(argv[a + 2]));
     if (!strcmp(argv[a], "sshadows") && argc - a == 1) {
         /* the models' shadows against a ray cast: cameras round each town at
          * several sun heights; each ground pixel is taken back to the world

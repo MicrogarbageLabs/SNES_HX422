@@ -205,6 +205,109 @@ set the engines up again (the mixer's voices and master, the SRAM access length,
 fade back in. The terrain can be loaded into SRAM before the swap: a swap keeps it. Back out the
 same way with the 2D core.
 
+## The 65816 interface (spec, 2026-11-07)
+
+**The rule:** the 65816 never sends commands and never does the math. It writes intent into
+block RAM the core reads directly (one long store a field, as the 2D actor table at `$3400`);
+the core moves, turns, collides, follows and renders. Game logic runs at 60 fps; the renderer
+takes a snapshot at 20.
+
+**Address plan** (the actor engine's windows, free in the 3D core; to confirm against the core's
+decoder when the RTL is written). System banks, fast (3.58 MHz), outside PSRAM:
+
+| Address | | |
+|---|---|---|
+| `$3400-$3BFF` | R/W | the live mesh sprite table, slot s at +32·s (64 slots) |
+| `$3C20-$3C3F` | R/W | the register page (below) |
+| `$32:6000-60FF` | R/W | 16 motion presets x 16 B |
+| `$32:6100-617F` | R/W | 8 lights x 16 B |
+| `$32:6200-63FF` | R/W | 64 collision shapes x 8 B |
+| `$32:6800-69FF` | R | the results, as at the last snapshot (double-buffered) |
+| SRAM (second bus) | | the meshes, the pass map, the terrain: loaded with the area, never by the 65816 |
+
+**A mesh sprite** (32 B, little-endian):
+
+| Off | Field | |
+|---|---|---|
+| 0-2 | x | Q8 cells, signed (a child: the offset in its parent's frame) |
+| 3-5 | z | Q8 cells, signed |
+| 6-8 | y | height units x 256, signed; above the ground with SITS; a child's: its offset |
+| 9-10 | yaw | 1024ths (bits 0-9) |
+| 11-12 | pitch | 1024ths |
+| 13-14 | roll | 1024ths |
+| 15 | scale | Q4, 16 = 1x |
+| 16 | mesh | number in the area's mesh bank |
+| 17 | flags | bit 0 SHOWN, 1 SHADOW (casts one), 2 SITS (on the ground), 3 COLLIDES, 4 SOLID (blocks movers), 5 CHILD (follows `parent`), 6 MOVES (the core steps it), 7 PAD (driven by the pad register) |
+| 18 | preset | motion preset number (mode, speeds, shapes) |
+| 19 | parent | slot it follows with CHILD |
+| 20-21 | vx | Q8 cells a TV frame, signed |
+| 22-23 | vz | Q8 cells a TV frame, signed |
+| 24-25 | vy | height units x 256 a TV frame, signed |
+| 26-27 | fwd | Q8 cells a TV frame along the heading (the mesh's +x), signed |
+| 28 | vyaw | 1024ths a TV frame, signed |
+| 29 | layer | what it is (bit number 0-7) |
+| 30 | mask | which layers it reports touching |
+| 31 | spare | the game's |
+
+**A motion preset** (16 B): 0 mode (0 free: no terrain rules; 1 walk; 2 fly; 3 static), 1 top
+speed (Q8 cells a frame), 2 acceleration (Q8 a frame), 3 turn rate (1024ths a frame), 4 climb rate
+(height units x 16 a frame), 5 clearance (height units over the block height a flyer keeps; a
+walker's step-up), 6 first shape, 7 shape count, 8 boost (Q4 x speed), 9-15 spare. The sound
+handles' lesson: one byte (`preset`) switches everything a sprite does.
+
+**A collision shape** (8 B): 0 kind (0 box turned by the yaw, 1 cylinder), 1-2 half sizes x and z
+(1/16 cells; a cylinder's radius in 1), 3-4 bottom and top (1/16 cells above the sprite's y),
+5-6 offset x and z (1/16 cells, in the sprite's frame), 7 spare.
+
+**A light** (16 B): 0-2 x, 3-5 z (Q8 cells; offsets with a parent), 6-7 y (height units x 16),
+8 radius (cells), 9 level (16ths of a light level, 0-48), 10 parent slot (`$FF` none), 11 flags
+(bit 0 on), 12-15 spare. Its light adds to a vertex's by (1 - d²/r²) x level, terrain and models.
+
+**The register page** (`$3C20`):
+
+| Address | | |
+|---|---|---|
+| `$3C20` | W | bit 0 FRAME DONE (the game's 60 Hz logic is consistent: the core may snapshot), bit 1 CLEAR (every slot off, results cleared) |
+| `$3C20` | R | bit 0 TAKEN (a snapshot since the last FRAME DONE), bit 1 LATE (the renderer used an older snapshot), bit 2 RESULTS READY |
+| `$3C21` | R/W | feature switches: bit 0 sun, 1 shadows, 2 clouds, 3 mist, 4 model shadows, 5 dither, 6 haze, 7 morphing |
+| `$3C22-$3C23` | R/W | time of day, 1024ths (bits 0-9); the core doesn't advance it |
+| `$3C24` | R/W | camera mode: 0 free (the registers below), 1 follow `$3C25` |
+| `$3C25` | R/W | followed slot |
+| `$3C26-$3C2E` | R/W | free: x, z (Q8 cells, 3 B each), y (Q8 cells, 3 B); follow: back, up (Q8 cells, 2 B each), height offset |
+| `$3C30-$3C33` | R/W | yaw, pitch (1024ths); follow: added to the sprite's |
+| `$3C34-$3C35` | R/W | the pad word, as `$4218` reads it |
+| `$3C36` | R/W | the pad's slot (with PAD in its flags) |
+
+**The results** (per slot 4 B, then the contacts): status (bit 0 BUMPED: a move was blocked and
+slid, 1 ON GROUND, 2 CAN LAND: in a landing zone, flat, slow, 3 BLOCKED: no move possible),
+zone number (the pass map's, 0 none), ground height under it (2 B); then a count and up to 64
+contact pairs (slot, slot) whose shapes overlap and whose layer is in the other's mask.
+
+**The pass map** (SRAM, the area's, 2 B per 2 x 2 cells): byte 0 the block height (a flyer must
+be at least this plus its clearance to enter; `$FF` a wall at any height; the valleys' cut passes
+lower), byte 1 bit 7 WALK, bit 6 LAND, bits 0-5 the zone (0 none; a town, a cave mouth: the game
+sees it in the results).
+
+**A TV frame** (60 Hz), in the core: for each slot with MOVES: the preset's mode; PAD applies the
+pad (turn, strafe, climb, forward, back, boost, with the preset's speeds and acceleration);
+velocity, forward along the yaw, turn; then the rules: a walker's destination must be WALK and
+not more than its step-up above where it stands; a flyer's must be at least the block height
+plus its clearance; neither may overlap a SOLID shape. A blocked move tries x alone, then z alone
+(sliding along walls), and sets BUMPED; nothing at all, BLOCKED. Then SITS sprites take the
+ground's height, CHILD slots their parent's frame, the follow camera its sprite. Contacts by
+bounding circles, then shape against shape. About 0.3-0.4 ms of the 16.7.
+
+**A snapshot** (20 Hz): at the renderer's deadline (about 3 ms before the cycle's first line,
+measured), if a FRAME DONE has come since the last snapshot, the core copies the live table, the
+lights, the registers and the camera it worked out (about 1.3 KB, ~15 us) and renders from the
+copy; else it renders the last one again and sets LATE. The game can write the live table at
+any time; FRAME DONE marks it consistent.
+
+**What a game frame costs the 65816:** pass the pad (one store to `$3C34`), a few stores for
+scripted sprites, one to three loads of results, FRAME DONE: about 10-30 us. In C the tables
+are arrays pinned at their addresses, written by constant slot or a global index (816-tcc folds
+a constant slot into one `sta.l`; a pointer costs about six instructions), as `hx_act`.
+
 ## Open items
 
 - **The colour-math palette:** 16 materials x 4 light levels that read well added together, and
@@ -351,6 +454,28 @@ same way with the 2D core.
    lines), the order saving ~3 ms (and ~6 ms in the worst frames, e.g. inside a cloud). The
    order is fixed per parity (it depends on the layout, not the picture): a 48-entry table, plus
    a late flag where the stream port overtakes the renderer. Cheap, so the design takes it.
+   **The world engine** (2026-11-07, `fpga/hx422_3d/ref/w3d.c`, included by the model; the spec
+   is "The 65816 interface" above): the live tables in the spec's layout (a sprite's 32 bytes
+   round-trip), the 60 Hz step (the pad through the preset, velocity, forward along the yaw,
+   turning, the pass map's walk and fly rules at the centre, a box's corners and a cylinder's
+   four extreme points, solid shapes, sliding x then z, BUMPED and BLOCKED, ground, zone, ON
+   GROUND, CAN LAND; then contacts by bounding circles and shape against shape), and the 20 Hz
+   snapshot (poses with children resolved, the follow camera, the lights into the renderer).
+   Turning is checked too: a ship turning in place swings its corners into a wall (the first
+   run's flyers broke the rules 38,904 times out of 72,000 steps until it was). Point lights add
+   (1 - d²/r²) x level to terrain vertices and model faces; with none the records are unchanged.
+   `r3d_ref world`: 40 walkers wander 3,000 frames (turned round when blocked, as a game would)
+   and never stand off WALK ground; 24 flyers climbing and sinking at random for 3,000 frames
+   are never under a block height or in a wall; an airship flies a cut pass through the highest
+   peak's range and is stopped 10 cells to the side at the same height; 16 walkers driven at a
+   town never enter its footprint; 3,699 random box and cylinder pairs agree 100% with a sampled
+   reference (shapes grown and shrunk by 0.075 cells, 301 pairs too close to call left out).
+   `-worldbreak 1/2/3` (walkers ignore WALK, flyers the block height, boxes turned the wrong way)
+   each fail it. `r3d_ref wfly <dir> <n>`: the airship driven through the pad register by a small
+   autopilot (pure pursuit along the legs, easing off near a waypoint, no boost in the pass) over
+   both towns (zones 1 and 2 reported), through the pass (scraping its walls for 17 frames,
+   BUMPED), the afternoon into night with the lanterns and the ship's lamp lit, the camera
+   following; 480 frames, 1,440 core steps, 5.5 ms a frame (worst 7.7).
    Still to do: the airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.
