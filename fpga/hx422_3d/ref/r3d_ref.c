@@ -64,8 +64,18 @@ typedef int64_t i64;
 #define GN      256                     /* the grid window, cells (wraps) */
 #define HS      24                      /* a height unit, in 1/256 cells */
 #define SEA     70
-static uint8_t hgt[GN * GN], mat[GN * GN], shd[GN * GN];
+static uint8_t hgt[GN * GN], mat[GN * GN], shd[GN * GN], hraw[GN * GN];   /* hraw: below the sea too */
 #define CELL(a, x, z) a[(((z) & (GN - 1)) * GN) + ((x) & (GN - 1))]
+/* the vertex maps per LOD level (0 = the bake's own, 1 = step 2, 2 = step 4):
+ * a level's vertex has the commonest material of the s x s cells round it
+ * and their average light, so a coarse ring keeps the fine one's colours
+ * on average instead of taking one corner cell's. Baked, as the SRAM
+ * copies are: nothing for the core to compute. */
+static uint8_t matL[3][GN * GN], shdL[3][GN * GN];
+static int opt_lodmat = 1, opt_tri = 1, opt_snap = 0, opt_water = 1, opt_mix = 1;
+static uint16_t qmix[3][GN * GN];   /* per quad at levels 1, 2: two materials and a mix (lod_maps) */
+static uint8_t qshd[3][GN * GN];    /* and the quad's mean light */
+static int opt_qlight = 0;
 
 /* ---- parameters ---- */
 static int opt_clip = 1;
@@ -127,6 +137,7 @@ static void bake(void) {
             int h = (int)(v * v * 255.0 * 1.15);          /* lowlands wider, peaks sharper */
             if (h > 255) h = 255;
             CELL(hgt, x, z) = (uint8_t)(h < SEA ? SEA : h);
+            CELL(hraw, x, z) = (uint8_t)h;
             CELL(mat, x, z) = (uint8_t)h;                 /* the true height, for now */
         }
     /* materials and the baked light: the sun's angle on the cell, 0..40 of 48 */
@@ -161,6 +172,55 @@ static void bake(void) {
 /* 2^30 / z, z > 0: normalise z to a 10-bit mantissa m (512..1023) and an
  * exponent k (z ~ m * 2^k, low bits dropped), then 2^20/m from the table,
  * shifted by 10 - k. One table, a leading-zero count and two shifters. */
+static void lod_maps(void) {
+    int r, x, z, i, j;
+    memcpy(matL[0], mat, sizeof mat); memcpy(shdL[0], shd, sizeof shd);
+    for (r = 1; r < 3; r++) {
+        int sz = 1 << r;
+        for (z = 0; z < GN; z++)
+            for (x = 0; x < GN; x++) {
+                int cnt[16] = { 0 }, best = CELL(mat, x, z), sum = 0;
+                if (!opt_lodmat) { CELL(matL[r], x, z) = CELL(mat, x, z); CELL(shdL[r], x, z) = CELL(shd, x, z); continue; }
+                for (j = -sz / 2; j < sz - sz / 2; j++)
+                    for (i = -sz / 2; i < sz - sz / 2; i++) { cnt[CELL(mat, x + i, z + j)]++; sum += CELL(shd, x + i, z + j); }
+                for (i = 0; i < 16; i++) if (cnt[i] > cnt[best]) best = i;   /* ties: the vertex's own, then the lower */
+                CELL(matL[r], x, z) = (uint8_t)best;
+                CELL(shdL[r], x, z) = (uint8_t)((sum + sz * sz / 2) / (sz * sz));
+            }
+        /* per s x s quad (cells x..x+s-1): the commonest material, the next,
+         * and the next's share in 16ths, packed m | m2 << 4 | f << 8. A
+         * coarse triangle dithers the two, so on average it shows what the
+         * fine cells under it show and a ring stepping over it changes the
+         * texture, not the colour. Baked: a table, nothing to compute. */
+        for (z = 0; z < GN; z += sz)
+            for (x = 0; x < GN; x += sz) {
+                int cnt[16] = { 0 }, m1 = -1, m2 = -1, f, sum;
+                for (j = 0; j < sz; j++)
+                    for (i = 0; i < sz; i++) cnt[CELL(mat, x + i, z + j)]++;
+                for (i = 0; i < 16; i++) if (cnt[i] && (m1 < 0 || cnt[i] > cnt[m1])) m1 = i;
+                for (i = 0; i < 16; i++) if (cnt[i] && i != m1 && (m2 < 0 || cnt[i] > cnt[m2])) m2 = i;
+                if (m2 < 0) m2 = m1;
+                f = (cnt[m2] * 16 + sz * sz / 2) / (sz * sz);
+                if (m2 == m1) f = 0;
+                CELL(qmix[r], x, z) = (uint16_t)(m1 | m2 << 4 | f << 8);
+                for (sum = 0, j = 0; j < sz; j++)
+                    for (i = 0; i < sz; i++) sum += CELL(shd, x + i, z + j);
+                CELL(qshd[r], x, z) = (uint8_t)((sum + sz * sz / 2) / (sz * sz));
+            }
+    }
+}
+
+/* a triangle's material and light from its three vertices at level r: the
+ * material two of them share, else the first's; the light their mean
+ * (x 171 >> 9, a divide by 3 the RTL can do). -notri: the old way, the
+ * cell under the centroid, passed in (cx, cz). */
+static void tri_ml(int r, int ax, int az, int bx, int bz, int qx, int qz, int cx, int cz, int *m, int *l) {
+    int ma = CELL(matL[r], ax, az), mb = CELL(matL[r], bx, bz), mq = CELL(matL[r], qx, qz);
+    if (!opt_tri) { *m = CELL(mat, cx, cz); *l = CELL(shd, cx, cz); return; }
+    *m = (ma == mb || ma == mq) ? ma : (mb == mq ? mb : ma);
+    *l = ((CELL(shdL[r], ax, az) + CELL(shdL[r], bx, bz) + CELL(shdL[r], qx, qz)) * 171) >> 9;
+}
+
 static i64 recip30(i64 z) {
     int k = 0;
     i64 m = z, t;
@@ -177,6 +237,7 @@ typedef struct {
     i64 a16, b16;                       /* the Z plane, per Q4 unit, Q16 */
     int px0, py0, px1, py1;             /* pixel bounds */
     uint8_t m, s;                       /* material, light (1/16 levels, 0..48) */
+    uint8_t m2, f;                      /* the second material, on f/16 of the pixels (dithered) */
 } tri;
 
 typedef struct { i64 x, y, z; int yaw, pitch; } camera;
@@ -226,7 +287,7 @@ static vtx cut(const vtx *a, const vtx *b) {
 }
 
 /* ---- stats for one frame ---- */
-typedef struct { long gen, near, clipped, back, off, drawn, bins, tested, inside, written, holes; } stats;
+typedef struct { long gen, near, clipped, back, off, drawn, bins, tested, inside, written, holes, blocks, bculled; } stats;
 
 #define MAXTRI 65536
 static tri tris[MAXTRI];
@@ -272,7 +333,9 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
     haze = (int)((((v0->cz + v1->cz + v2->cz) >> 8) * opt_haze) >> 8);
     s += haze;
     t->s = (uint8_t)(s > 48 ? 48 : s);
-    t->m = (uint8_t)m;
+    t->m = (uint8_t)(m & 15);           /* m packs m | m2 << 4 | f << 8 */
+    t->m2 = (uint8_t)((m >> 4) & 15);
+    t->f = (uint8_t)(m >> 8);
     for (ty = t->py0 >> 5; ty <= t->py1 >> 5; ty++)
         for (tx = t->px0 >> 5; tx <= t->px1 >> 5; tx++) { bin_add(ty * RTX + tx, ntri); st->bins++; }
     i = ntri++;
@@ -319,17 +382,40 @@ static void triangle(const vtx *a, const vtx *b, const vtx *c, int m, int s, sta
  * (a, c, b) in a quad), its material and light from the s-cell holding
  * its centroid */
 static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, int qz, int s, stats *st) {
-    int t, mx, mz, x0, z0;
+    int t, mx, mz, x0, z0, m, l, r = s == 1 ? 0 : s == 2 ? 1 : 2;
     i64 cr = (i64)(bx - ax) * (qz - az) - (i64)(bz - az) * (qx - ax);
     vtx va, vb, vq;
     if (cr > 0) { t = bx; bx = qx; qx = t; t = bz; bz = qz; qz = t; }
     mx = ax + bx + qx; mz = az + bz + qz;                 /* 3 x the centroid */
     x0 = (mx >= 0 ? mx / 3 : -((-mx + 2) / 3)) & ~(s - 1);   /* floor, then to the s grid */
     z0 = (mz >= 0 ? mz / 3 : -((-mz + 2) / 3)) & ~(s - 1);
+    tri_ml(r, ax, az, bx, bz, qx, qz, x0, z0, &m, &l);
+    {   /* the coast: a triangle with corners both sides of the sea is drawn
+         * twice, the ground at its true heights (as land) and the sea flat
+         * over it; the Z test cuts the shoreline where the ground crosses
+         * the sea, along the triangle, not along the grid */
+        int below = (CELL(hraw, ax, az) < SEA) + (CELL(hraw, bx, bz) < SEA) + (CELL(hraw, qx, qz) < SEA);
+        if (opt_water && below && below < 3) {
+            va = transform(c, ax, az, CELL(hraw, ax, az));
+            vb = transform(c, bx, bz, CELL(hraw, bx, bz));
+            vq = transform(c, qx, qz, CELL(hraw, qx, qz));
+            triangle(&va, &vb, &vq, m <= 2 ? 3 : m, m <= 2 ? 30 : l, st);
+            va = transform(c, ax, az, SEA);
+            vb = transform(c, bx, bz, SEA);
+            vq = transform(c, qx, qz, SEA);
+            triangle(&va, &vb, &vq, 2, 22, st);
+            return;
+        }
+    }
+    if (opt_mix && r)   /* a coarse triangle: its quad's two commonest materials, mixed as the fine cells are */
+    {
+        m = CELL(qmix[r], x0, z0);
+        if (opt_qlight) l = CELL(qshd[r], x0, z0);
+    }
     va = transform(c, ax, az, CELL(hgt, ax, az));
     vb = transform(c, bx, bz, CELL(hgt, bx, bz));
     vq = transform(c, qx, qz, CELL(hgt, qx, qz));
-    triangle(&va, &vb, &vq, CELL(mat, x0, z0), CELL(shd, x0, z0), st);
+    triangle(&va, &vb, &vq, m, l, st);
 }
 
 /* a 2s x 2s block at (x0, z0), fanned from its centre; a side whose flag
@@ -352,34 +438,116 @@ static void block(const camera *c, int x0, int z0, int s, int south, int east, i
         grid_tri(c, qx[i], qz[i], qx[j], qz[j], cx, cz, s, st);
     }
 }
-static const int RING_IN[3] = { 0, 20, 56 }, RING_OUT[3] = { 20, 56, 128 };
+static int RING_IN[3] = { 0, 20, 56 }, RING_OUT[3] = { 20, 56, 128 };
 
+/* ---- block culling ----
+ * Each level's grid is cut into blocks of 8 x 8 quads (8s cells a side),
+ * each with its lowest and highest vertex baked (bmin, bmax: a table, as
+ * the SRAM copies are). Before a ring's quads are fetched, every block it
+ * touches is tested as a box: the 8 corners through the same rotation as a
+ * vertex, out if all 8 are behind the near plane or past one screen edge.
+ * The world's curve isn't linear, so the box's height range is widened by
+ * the least and most the curve drops anywhere over it. Conservative: a
+ * culled block can't have put a pixel on the screen (`cull` checks it). */
+#define CB      8                        /* quads a block side */
+static uint8_t bmin[3][GN * GN / 64], bmax[3][GN * GN / 64];
+static int opt_cull = 1, opt_cullbreak = 0;
+
+static void cull_maps(void) {
+    int r, bx, bz, i, j;
+    for (r = 0; r < 3; r++) {
+        int w = CB << r, nb = GN / w;                 /* block side, cells; blocks a row */
+        for (bz = 0; bz < nb; bz++)
+            for (bx = 0; bx < nb; bx++) {
+                int lo = 255, hi = 0;
+                for (j = 0; j <= w; j++)              /* its vertices: both edges */
+                    for (i = 0; i <= w; i++) {
+                        int x = bx * w + i, z = bz * w + j;
+                        if (CELL(hraw, x, z) < lo) lo = CELL(hraw, x, z);   /* the coast's ground goes below the sea */
+                        if (CELL(hgt, x, z) > hi) hi = CELL(hgt, x, z);
+                    }
+                bmin[r][bz * nb + bx] = (uint8_t)lo;
+                bmax[r][bz * nb + bx] = (uint8_t)(opt_cullbreak ? lo : hi);   /* -cullbreak: a flat box, must fail `cull` */
+            }
+    }
+}
+
+static i64 curve_drop(i64 d2) { return (d2 * opt_curv) >> 24; }
+
+/* the box [X0, X1] x [Z0, Z1] cells, heights lo..hi: 1 if it is surely off the screen */
+static int box_out(const camera *c, int X0, int X1, int Z0, int Z1, int lo, int hi) {
+    i64 dx0 = (i64)X0 * 256 - c->x, dx1 = (i64)X1 * 256 - c->x;
+    i64 dz0 = (i64)Z0 * 256 - c->z, dz1 = (i64)Z1 * 256 - c->z;
+    i64 nx = dx0 > 0 ? dx0 : dx1 < 0 ? dx1 : 0, nz = dz0 > 0 ? dz0 : dz1 < 0 ? dz1 : 0;   /* the nearest point */
+    i64 fx = -dx0 > dx1 ? dx0 : dx1, fz = -dz0 > dz1 ? dz0 : dz1;                         /* the farthest */
+    i64 dy0 = (i64)lo * HS - c->y - curve_drop(fx * fx + fz * fz);
+    i64 dy1 = (i64)hi * HS - c->y - curve_drop(nx * nx + nz * nz);
+    i64 sy = SIN[c->yaw & 1023], cy = SIN[(c->yaw + 256) & 1023];
+    i64 sp = SIN[c->pitch & 1023], cp = SIN[(c->pitch + 256) & 1023];
+    i64 f = opt_focal, M = 64;                         /* a quarter cell for the transform's rounding */
+    int k, out_n = 1, out_r = 1, out_l = 1, out_t = 1, out_b = 1;
+    for (k = 0; k < 8; k++) {
+        i64 dx = k & 1 ? dx1 : dx0, dz = k & 2 ? dz1 : dz0, dy = k & 4 ? dy1 : dy0;
+        i64 x1 = (dx * cy - dz * sy) >> 14, z1 = (dx * sy + dz * cy) >> 14;
+        i64 vx = x1, vy = (dy * cp + z1 * sp) >> 14, vz = (z1 * cp - dy * sp) >> 14;
+        out_n &= vz < ZNEAR - M;
+        out_r &= vx * f - 121 * vz > M * (f + 121);    /* past x = 240 (a pixel's margin) */
+        out_l &= -vx * f - 121 * vz > M * (f + 121);
+        out_t &= vy * f - 97 * vz > M * (f + 97);      /* above y = 0 */
+        out_b &= -vy * f - 97 * vz > M * (f + 97);
+    }
+    return out_n | out_r | out_l | out_t | out_b;
+}
+
+#define VISN 48
 static void gather(const camera *c, stats *st) {
-    int cx = (int)((c->x >> 8) & ~(i64)3), cz = (int)((c->z >> 8) & ~(i64)3);
+    int cx = (int)((c->x >> 8) & ~(i64)3) + opt_snap, cz = (int)((c->z >> 8) & ~(i64)3) + opt_snap;
     int r, x, z;
     for (r = 0; r < 3; r++) {
         int s = 1 << r, ri = RING_IN[r], ro = RING_OUT[r];
         int band = r < 2 ? 2 * s : 0;                     /* the outermost ring has no coarser one */
         int x0 = cx - ro, x1 = cx + ro, z0 = cz - ro, z1 = cz + ro;
+        int sh = 3 + r, w = CB << r, nb = GN / w, vbx = x0 >> sh, vbz = z0 >> sh;
+        static uint8_t vis[VISN][VISN];
+        /* the blocks the ring touches (outside its hole), tested once each */
+        {
+            int bx, bz;
+            for (bz = vbz; bz <= (z1 - 1) >> sh; bz++)
+                for (bx = vbx; bx <= (x1 - 1) >> sh; bx++) {
+                    int X0 = bx * w, Z0 = bz * w, k = (bz & (nb - 1)) * nb + (bx & (nb - 1));
+                    if (X0 >= cx - ri && X0 + w <= cx + ri && Z0 >= cz - ri && Z0 + w <= cz + ri) { vis[bz - vbz][bx - vbx] = 0; continue; }
+                    st->blocks += opt_cull;
+                    vis[bz - vbz][bx - vbx] = !(opt_cull && box_out(c, X0, X0 + w, Z0, Z0 + w, bmin[r][k], bmax[r][k]));
+                    st->bculled += !vis[bz - vbz][bx - vbx];
+                }
+        }
+#define VIS(x, z) vis[((z) >> sh) - vbz][((x) >> sh) - vbx]
+        if (band && ((x0 | z0) & (2 * s - 1))) { fprintf(stderr, "gather: ring %d's edge isn't on its 2x2 blocks' grid\n", r); exit(1); }
         /* the inside of the ring: plain quads */
         for (z = z0 + band; z < z1 - band; z += s)
             for (x = x0 + band; x < x1 - band; x += s) {
-                vtx a, b, cc, d;
                 if (x >= cx - ri && x < cx + ri && z >= cz - ri && z < cz + ri) continue;
-                a  = transform(c, x,     z,     CELL(hgt, x,     z));
-                b  = transform(c, x + s, z,     CELL(hgt, x + s, z));
-                cc = transform(c, x,     z + s, CELL(hgt, x,     z + s));
-                d  = transform(c, x + s, z + s, CELL(hgt, x + s, z + s));
-                triangle(&a, &cc, &b, CELL(mat, x, z), CELL(shd, x, z), st);
-                triangle(&b, &cc, &d, CELL(mat, x, z), CELL(shd, x, z), st);
+                if (!VIS(x, z)) continue;
+                /* the diagonal: a-d when those two corners share a material and
+                 * b, c don't, so a border runs along it rather than in steps
+                 * (a rule on the vertex materials: no bit to store) */
+                if (opt_tri && CELL(matL[r], x, z) == CELL(matL[r], x + s, z + s)
+                    && CELL(matL[r], x + s, z) != CELL(matL[r], x, z + s)) {
+                    grid_tri(c, x, z, x, z + s, x + s, z + s, s, st);
+                    grid_tri(c, x, z, x + s, z + s, x + s, z, s, st);
+                } else {
+                    grid_tri(c, x, z, x, z + s, x + s, z, s, st);
+                    grid_tri(c, x + s, z, x, z + s, x + s, z + s, s, st);
+                }
             }
         if (!band) continue;
         /* the outer band: 2s x 2s blocks, their outer sides the coarser ring's */
         for (z = z0; z < z1; z += 2 * s)
             for (x = x0; x < x1; x += 2 * s) {
                 int south = z == z0, north = z + 2 * s == z1, west = x == x0, east = x + 2 * s == x1;
-                if (south || north || west || east) block(c, x, z, s, south, east, north, west, st);
+                if ((south || north || west || east) && VIS(x, z)) block(c, x, z, s, south, east, north, west, st);
             }
+#undef VIS
     }
 }
 
@@ -450,7 +618,7 @@ static void raster(stats *st) {
                         if (iz > 65535) iz = 65535;
                         if (iz <= *z) continue;
                         *z = (uint16_t)iz;
-                        fb_m[y][x] = t->m;
+                        fb_m[y][x] = t->f > BAYER[x & 3][y & 3] ? t->m2 : t->m;   /* transposed: not in step with the light's */
                         fb_l[y][x] = (uint8_t)level_of(t->s, x, y);
                         st->written++;
                     }
@@ -661,7 +829,8 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
 /* the FPGA's clocks for a frame, by the doc's estimate: setup 16 a
  * triangle, a pixel tested a clock, 3 bytes a vertex fetched at 5 clocks,
  * the record written at 5 clocks a byte */
-static long clocks(const stats *s) { return 16 * s->drawn + s->tested + 5 * 3 * (s->gen / 2 + s->gen / 4) + 5L * REC_BYTES; }
+static long clocks(const stats *s) { return 16 * s->drawn + s->tested + 5 * 3 * (s->gen / 2 + s->gen / 4) + 5L * REC_BYTES + 12 * s->blocks; }
+/* (a block's test: 2 bytes fetched, 8 corners through the pipelined rotation, the compares: ~12) */
 
 static void report(const char *what, const stats *s) {
     long c = clocks(s);
@@ -678,6 +847,8 @@ static void init(void) {
     for (i = 0; i < 512; i++) RTAB[i] = (uint16_t)((1u << 20) / (512u + (unsigned)i));
     for (k = 0; k < 256; k++) { c = k; for (i = 0; i < 8; i++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1; crc_tab[k] = c; }
     bake();
+    lod_maps();
+    cull_maps();
     tilemap();
 }
 
@@ -759,7 +930,10 @@ static int usage(void) {
     fprintf(stderr, "usage: r3d_ref [opts] shot <prefix> <x> <z> <alt> <yaw> <pitch>\n"
                     "       r3d_ref [opts] fly <dir> <frames>\n"
                     "       r3d_ref [opts] test       (clipping against a ray cast)\n"
-                    "opts: -seed N -nodither -noclip -curv K -haze K -focal F -scale S\n");
+                    "       r3d_ref [opts] pops <n>   (the rings' pop: colour change when they move a step)\n"
+                    "       r3d_ref [opts] cull <n>   (block culling: n random cameras, culled == unculled)\n"
+                    "opts: -seed N -nodither -noclip -nolodmat -notri -nowater -nomix -nocull -cullbreak\n"
+                    "      -rings A,B -snap N -curv K -haze K -focal F -scale S\n");
     return 2;
 }
 
@@ -768,18 +942,140 @@ int main(int argc, char **argv) {
     while (a < argc && argv[a][0] == '-') {
         if (!strcmp(argv[a], "-nodither")) { opt_dither = 0; a++; continue; }
         if (!strcmp(argv[a], "-noclip")) { opt_clip = 0; a++; continue; }
+        if (!strcmp(argv[a], "-nolodmat")) { opt_lodmat = 0; a++; continue; }
+        if (!strcmp(argv[a], "-notri")) { opt_tri = 0; a++; continue; }
+        if (!strcmp(argv[a], "-nowater")) { opt_water = 0; a++; continue; }
+        if (!strcmp(argv[a], "-nomix")) { opt_mix = 0; a++; continue; }
+        if (!strcmp(argv[a], "-qlight")) { opt_qlight = 1; a++; continue; }
+        if (!strcmp(argv[a], "-nocull")) { opt_cull = 0; a++; continue; }
+        if (!strcmp(argv[a], "-cullbreak")) { opt_cullbreak = 1; a++; continue; }
         if (a + 1 >= argc) return usage();
         if (!strcmp(argv[a], "-seed")) opt_seed = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-curv")) opt_curv = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-haze")) opt_haze = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-focal")) opt_focal = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-scale")) opt_scale = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-snap")) opt_snap = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-rings")) {   /* -rings A,B: step 1 to A cells, step 2 to B, step 4 to 128 */
+            if (sscanf(argv[a + 1], "%d,%d", &RING_OUT[0], &RING_OUT[1]) != 2) return usage();
+            RING_IN[1] = RING_OUT[0]; RING_IN[2] = RING_OUT[1];
+        }   /* the rings moved, cells (a multiple of 4) */
         else return usage();
         a += 2;
     }
     if (a >= argc) return usage();
     init();
     if (!strcmp(argv[a], "test")) return test_clip(2000);
+    if (!strcmp(argv[a], "cull") && argc - a == 2) {
+        /* random cameras (low and high, level and steep, any heading):
+         * each rendered with block culling and without; the pictures must
+         * be identical, and the work saved is reported */
+        static uint8_t m0[SH][SW], l0[SH][SW];
+        int n = atoi(argv[a + 1]), f, bad = 0, i;
+        uint32_t rs = 777;
+        double g[2] = { 0 }, d[2] = { 0 }, ck[2] = { 0 }, bl = 0, bc = 0, cmax[2] = { 0 };
+#define CRND(k) ((rs = rs * 1103515245u + 12345u), (int)((rs >> 8) % (uint32_t)(k)))
+        for (f = 0; f < n; f++) {
+            camera c;
+            stats s;
+            int gx, gz, top = 0, j, pass;
+            c.x = (i64)(64 + CRND(128)) * 256 + CRND(256); c.z = (i64)(64 + CRND(128)) * 256 + CRND(256);
+            gx = (int)(c.x >> 8); gz = (int)(c.z >> 8);
+            for (j = -2; j <= 2; j++) for (i = -2; i <= 2; i++) if (CELL(hgt, gx + i, gz + j) > top) top = CELL(hgt, gx + i, gz + j);
+            c.y = (i64)top * HS + 128 + (i64)CRND(f & 1 ? 40 * 256 : 6 * 256);   /* half low, half high */
+            c.yaw = CRND(1024); c.pitch = (CRND(240) - 60) & 1023;               /* a little up to steeply down */
+            for (pass = 0; pass < 2; pass++) {
+                memset(&s, 0, sizeof s);
+                opt_cull = !pass;
+                ntri = 0;
+                for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
+                gather(&c, &s);
+                raster(&s);
+                g[pass] += s.gen; d[pass] += s.drawn; ck[pass] += clocks(&s);
+                if (clocks(&s) > cmax[pass]) cmax[pass] = clocks(&s);
+                if (!pass) { bl += s.blocks; bc += s.bculled; memcpy(m0, fb_m, sizeof m0); memcpy(l0, fb_l, sizeof l0); continue; }
+                if (memcmp(m0, fb_m, sizeof m0) || memcmp(l0, fb_l, sizeof l0)) {
+                    int x, y, px = 0;
+                    for (y = 0; y < SH; y++) for (x = 0; x < SW; x++) px += m0[y][x] != fb_m[y][x] || l0[y][x] != fb_l[y][x];
+                    if (bad < 5) printf("  camera %d differs: %d pixels\n", f, px);
+                    bad++;
+                }
+            }
+        }
+#undef CRND
+        opt_cull = 1;
+        printf("cull: %d cameras; blocks %.0f a frame, %.0f%% culled\n", n, bl / n, bl ? 100.0 * bc / bl : 0.0);
+        printf("  triangles generated %.0f -> %.0f a frame (%.0f%% fewer), drawn %.0f -> %.0f\n",
+               g[1] / n, g[0] / n, 100.0 * (1 - g[0] / g[1]), d[1] / n, d[0] / n);
+        printf("  clocks %.2f -> %.2f ms a frame (worst %.2f -> %.2f)\n", ck[1] / n / 96000.0, ck[0] / n / 96000.0, cmax[1] / 96000.0, cmax[0] / 96000.0);
+        if (bad) { printf("FAIL culling: %d of %d pictures differ\n", bad, n); return 1; }
+        printf("PASS culling: every picture identical\n");
+        return 0;
+    }
+    if (!strcmp(argv[a], "pops") && argc - a == 2) {
+        /* along the flight: render each camera with the rings where they
+         * are and one step (4 cells) on, as they jump while flying; the
+         * pixels whose colour changes are the pop */
+        static uint8_t m0[SH][SW], l0[SH][SW];
+        int n = atoi(argv[a + 1]), f, x, y;
+        long diff = 0, dist = 0, bpop = 0;
+        double bsum = 0;
+        for (f = 0; f < n; f++) {
+            camera c;
+            stats s;
+            int ang = f * 1024 / n, gx, gz, top = 0, i, j, pass;
+            double th = ang * 2 * M_PI / 1024;
+            c.x = (i64)((128 + 60 * cos(th)) * 256); c.z = (i64)((128 + 60 * sin(th)) * 256);
+            gx = (int)(c.x >> 8); gz = (int)(c.z >> 8);
+            for (j = -6; j <= 6; j++) for (i = -6; i <= 6; i++) if (CELL(hgt, gx + i, gz + j) > top) top = CELL(hgt, gx + i, gz + j);
+            c.y = (i64)top * HS + (i64)((8 + 3 * sin(th * 3)) * 256);
+            c.yaw = (768 - ang) & 1023; c.pitch = 56;
+            for (pass = 0; pass < 2; pass++) {
+                memset(&s, 0, sizeof s);
+                opt_snap = pass ? 4 : 0;
+                ntri = 0;
+                for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
+                gather(&c, &s);
+                raster(&s);
+                sky_fill();
+                if (!pass) { memcpy(m0, fb_m, sizeof m0); memcpy(l0, fb_l, sizeof l0); continue; }
+                {   /* what the eye calls a pop: an 8 x 8 area whose mean colour moves */
+                    int bx, by, k, xx, yy;
+                    for (by = 0; by < SH / 8; by++)
+                        for (bx = 0; bx < SW / 8; bx++) {
+                            long s0[3] = { 0 }, s1[3] = { 0 }, d = 0;
+                            for (yy = by * 8; yy < by * 8 + 8; yy++)
+                                for (xx = bx * 8; xx < bx * 8 + 8; xx++)
+                                    for (k = 0; k < 3; k++) {
+                                        int o0 = PAL1[m0[yy][xx]][k] + ADD3[l0[yy][xx]][k], o1 = PAL1[fb_m[yy][xx]][k] + ADD3[fb_l[yy][xx]][k];
+                                        s0[k] += o0 > 31 ? 31 : o0; s1[k] += o1 > 31 ? 31 : o1;
+                                    }
+                            for (k = 0; k < 3; k++) d += labs(s0[k] - s1[k]);
+                            bsum += d / 64.0;
+                            if (d >= 3 * 64) bpop++;
+                        }
+                }
+                for (y = 0; y < SH; y++)
+                    for (x = 0; x < SW; x++)
+                        if (m0[y][x] != fb_m[y][x] || l0[y][x] != fb_l[y][x]) {
+                            int k, d = 0, o0, o1;
+                            diff++;
+                            for (k = 0; k < 3; k++) {
+                                o0 = PAL1[m0[y][x]][k] + ADD3[l0[y][x]][k]; o1 = PAL1[fb_m[y][x]][k] + ADD3[fb_l[y][x]][k];
+                                if (o0 > 31) o0 = 31;
+                                if (o1 > 31) o1 = 31;
+                                d += abs(o0 - o1);
+                            }
+                            dist += d;
+                        }
+            }
+        }
+        opt_snap = 0;
+        printf("pops: %d cameras, %.2f%% of pixels change when the rings step, mean change %.2f (sum of 5-bit RGB) where they do, %.3f per pixel\n",
+               n, 100.0 * diff / ((double)n * SW * SH), diff ? (double)dist / diff : 0.0, (double)dist / ((double)n * SW * SH));
+        printf("pops: 8x8 areas whose mean colour moves 3+ (sum of RGB): %.2f a frame of 720; mean move %.3f\n", (double)bpop / n, bsum / ((double)n * 720));
+        return 0;
+    }
     if (!strcmp(argv[a], "shot") && argc - a == 7) {
         camera c;
         stats s;

@@ -240,6 +240,22 @@ same way with the 2D core.
    of the same transform). With the top-left rule that is watertight by construction. Each frame
    now counts its holes (sky with ground both sides and ground above it in its column; a one-pixel
    notch in the skyline has only sky above): the 16-frame flight went from 344 crack pixels to 0.
+   **Pops and borders** (2026-11-07, after the first cart flight showed squares popping colour as
+   the rings step): `r3d_ref pops <n>` renders each camera with the rings where they are and one
+   step on and counts the 8 x 8 areas whose mean colour moves. Baked per-level vertex maps (a
+   coarse vertex takes the commonest material and the mean light of the cells round it),
+   per-triangle material (the one two corners share) and light (the corners' mean, x171>>9), a
+   quad diagonal that follows material borders, coastlines cut by drawing the ground at its true
+   height under a flat sea, wider rings (`-rings 40,96`), and coarse triangles that dither their
+   quad's two commonest materials (packed `m | m2<<4 | f<<8`, one comparator a pixel against the
+   Bayer table transposed): 24.2 pop areas a frame down to 6.75.
+   **Block culling** (2026-11-07): each level's grid in blocks of 8 x 8 quads with their lowest
+   and highest vertex baked; a block is tested as a box (8 corners through the rotation, its
+   height range widened by the least and most the curve drops over it) and skipped if all
+   corners are behind the near plane or past one screen edge. `r3d_ref cull <n>`: random
+   cameras rendered culled and unculled must be identical (1,000 of 1,000; `-cullbreak`, flat
+   boxes, fails 126 of 300). Triangles generated 33,015 -> 6,561 a frame, ~7.2 -> ~4.2 ms; the
+   600-frame flight 7.70 -> 4.92 ms, byte-identical records.
    Still to do: the airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.
