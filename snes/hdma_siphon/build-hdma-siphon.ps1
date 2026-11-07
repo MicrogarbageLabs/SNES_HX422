@@ -33,13 +33,15 @@ $variants = @(
 
 # H-IRQ + GP-DMA ROM: one image, HTIME / bytes / trigger mode swept live from the joypad
 $variants += ,@("irq_siphon", 0, 0, 150, 0)
+# the same with a grid of outlined 8x8 sprites over the band: does an earlier blank save the sprite fetch?
+$variants += ,@("irq_siphon_obj", 0, 0, 150, 2)
 
 foreach ($v in $variants) {
     $name, $dc, $va, $sl, $ob = $v
     $obj = Join-Path $out "$name.o"
     $sfc = Join-Path $out "$name.sfc"
     Write-Host "== $name" -ForegroundColor Cyan
-    if ($name -eq "irq_siphon") {
+    if ($name -like "irq_siphon*") {
         & $ca65 --cpu 65816 -D SIP_LINES=$sl -D OBJ=$ob -o $obj (Join-Path $here "irq_siphon.s")
     } else {
         & $ca65 --cpu 65816 -D DATA_CH=$dc -D VMADD_CH=$va -D SIP_LINES=$sl -D OBJ=$ob `

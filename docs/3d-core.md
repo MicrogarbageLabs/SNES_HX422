@@ -14,7 +14,7 @@ through the FMV stream port. Status: design (2026-11-06); nothing built yet.
 | Colour | 6 bits a pixel: BG1 4bpp the material (16 colours), BG3 2bpp one of 4 grey light levels over it by colour math |
 | Shading | optionally **dithered** between the 4 light levels (below) |
 | Tiles | every tile has a fixed slot and is sent every frame: no solid-tile redirection, no tile packing, no per-frame tilemap (both tilemaps resident, flipped like the FMV's) |
-| Sprites | none: the airship is a 3D model in the picture |
+| Sprites | mesh objects (the hero, the airship, sparse landmarks) on the OBJ layer, palettes 4-7; **no siphon in the H-blank above a sprite line**, at most **120 sprite lines** a frame (below) |
 | Menu | **by fade**, not an overlay: the 3D picture fades out, the renderer pauses, the menu has VRAM; on the way back the renderer draws a fresh frame before the fade-in (not the old one resent: no chance of a stutter) |
 | Cores | a 2D core (actor engine, canopy masking) and this one, swapped by `hx_core_swap`: ~500 ms measured, SRAM and PSRAM kept (docs/bringup.md, SW1) |
 
@@ -32,7 +32,8 @@ only in force-blanked time:
 
 Three TV frames give ~48 KB against the 34.6 KB a frame needs: 20 fps with ~13 KB spare. **Without
 the siphon it is ~360 B short** (three windows, ~34.2 KB), so at 240 wide the siphon is part of
-the design. No OAM goes up (no sprites) and no tilemap does. Because the rate is locked and every
+the design. No tilemap goes up; the mesh objects' sprites and OAM do (the sprite-line rule
+under "A frame's delivery"). Because the rate is locked and every
 tile is sent, a frame costs the same whatever is in it: detail, dithering and motion never cost
 frames.
 
@@ -182,6 +183,31 @@ siphons (36.7 KB) with ~12 KB to spare. Without the siphon the rest gets 24.4 KB
 The frame record is laid out in this order for its parity (the shared slots last), as BG1 runs
 and BG3 runs, so each burst is one or two contiguous VRAM runs; the siphon carries on the current
 run. Checked by `tools/vram3d.py`.
+
+**The sprite-line rule** (cart-tested 2026-11-07, `snes/obj_siphon/`). The PPU fetches each line's
+sprite slivers in the H-blank before that line. While force-blanked it fetches nothing, so a
+siphon H-blank leaves the next line's sprites garbled or missing. The cart tests showed:
+- Every variant breaks sprites: a shorter burst (12 B), an earlier blank (`irq_siphon_obj`), the
+  3-chip INIDISP fix (mode 1 to `$21FF`), and sprites in OAM 64-127 instead of 0-63.
+- Without force blank the sprites are fine but every VRAM write is dropped (`obj_siphon_noblank`).
+- Lines whose H-blank above has no siphon are clean, even between siphon lines (`obj_bands`).
+
+The nesdev threads report the same, with no known workaround. So:
+- **The core leaves out the siphon in the H-blank above every line where a sprite shows.** A sprite
+  over lines y..y+h-1 costs the H-blanks after lines y-1..y+h-2: h siphon lines. Sprites side by
+  side share lines, so the cost is the number of lines covered, not the number of sprites.
+- The FPGA builds OAM, so it marks the covered lines and writes each frame's siphon HDMA table
+  without them. The bytes those lines would have carried move to TV frames 1 and 2's windows.
+- **Budget:** a lost line is 24 B in each of the three TV frames, 72 B a frame. The rest has
+  ~12 KB to spare. Sprite tiles (up to 2,816 B, 88 tiles) go in windows 1 and 2, leaving ~9.3 KB:
+  **~129 lines**. The rule is **at most 120 sprite lines a frame**, which the game keeps to (one or
+  two lines of margin per sprite included). Typical scenes: on foot, the hero plus two landmarks is
+  ~100 lines; the airship (up to 64) plus a landmark is 100-130 lines, at the cap.
+- **OAM goes up at the flip** (TV frame 3's window, ~1.5 KB spare: 544 B fits, less for a short
+  table). The sprites must change in the same vblank as the picture, so their tiles can't be
+  written over the shown ones in windows 1 and 2. **Open:** the tiles double-buffered (2 x 44 of
+  the 88 free, against the mockup's worst scene of 60), more OBJ VRAM found, or only OAM switched
+  at the flip with the tiles in a second area.
 
 **The rest of the PPU setup:** both layers take the tilemap entry's palette bits, so the whole
 picture uses one: palette 2 puts BG1 at colours 32-47 and BG3 at 8-11, clear of each other. The
@@ -691,9 +717,10 @@ a constant slot into one `sta.l`; a pointer costs about six instructions), as `h
    with the OBJ base at `$C000`, 88 tiles are free (`$F800-$FFFF` 64, `$ED00-$EFFF` 24), written in
    vblank each frame. The mockup's scenes need 48 (on foot: hero, castle, windmill), 60 (airship
    low), 24 (high), 32 (in the clouds); worst line 6 entries of 32. John: only the walker, the airship
-   and sparsely placed objects use it, so the budget holds. **Open:** the siphon force-blanks during
-   shown lines and the PPU's sprite evaluation may drop or garble sprites after it; a cart test of
-   sprites beside the siphon comes before building on this.
+   and sparsely placed objects use it, so the budget holds. **Cart-tested** (2026-11-07,
+   `snes/obj_siphon/`): a siphon H-blank breaks the next line's sprites whatever the timing, so the
+   core skips the siphon above sprite lines, at most 120 a frame (the sprite-line rule, under "A
+   frame's delivery").
    Still to do: the airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.

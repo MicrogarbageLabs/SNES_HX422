@@ -37,7 +37,12 @@
 ;                  columns. Left-edge notches/noise = blank ran into the
 ;                  next line (too late / too many bytes). Missing RIGHT
 ;                  marker = blank started inside the image (HTIME too early).
-;    sprites       columns at x=8 and x=200 (OBJ=1).
+;    sprites       OBJ=1: columns at x=8 and x=200 (solid 8x8).
+;                  OBJ=2: a grid of outlined 8x8 boxes (yellow frame, blue
+;                  fill) down the band, 6 columns at x = 8, 48 .. 208: with
+;                  the blank moved earlier (Left / L), watch which columns
+;                  and rows of boxes come back whole. A missing sliver is a
+;                  box gone on that line; a broken frame a part-fetched one.
 ;
 ;  Build-time knobs (ca65 -D): SIP_FIRST, SIP_LINES, OBJ.
 ;
@@ -273,6 +278,21 @@ reset:
     stz VMDATAL+1
     dey
     bne @obj
+.if OBJ = 2
+    ; ---- OBJ tile 1: an outlined box, colour 1 frame, colour 2 fill (OBJ=2) ----
+    ldx #OBJ_CHR + 16
+    stx VMADDL
+    ldx #$0000
+@box:
+    lda box_tile,x
+    sta VMDATAL
+    lda box_tile+1,x
+    sta VMDATAL+1
+    inx
+    inx
+    cpx #16
+    bne @box
+.endif
 
     rep #$20
     .a16
@@ -346,6 +366,12 @@ reset:
     sta CGDATA
     lda #>$03FF
     sta CGDATA
+.if OBJ = 2
+    lda #<$5000                     ; OBJ colour 2 = dark blue (the boxes' fill)
+    sta CGDATA
+    lda #>$5000
+    sta CGDATA
+.endif
 
     ; ---- OAM ----
     stz OAMADDL
@@ -364,7 +390,34 @@ reset:
     stz OAMDATA
     dex
     bne @oam_hi
-.if OBJ
+.if OBJ = 2
+    ; the grid: 6 columns (x = 8 + 40 c) x the band's rows of 8 lines, tile 1
+    stz OAMADDL
+    stz OAMADDH
+    ldy #$0000                      ; row
+@grow:
+    ldx #$0000                      ; column
+@gcol:
+    lda gridx,x
+    sta OAMDATA
+    tya
+    asl
+    asl
+    asl
+    clc
+    adc #SIP_FIRST
+    sta OAMDATA
+    lda #1
+    sta OAMDATA
+    lda #$30
+    sta OAMDATA
+    inx
+    cpx #6
+    bne @gcol
+    iny
+    cpy #SIP_LINES / 8
+    bne @grow
+.elseif OBJ
     stz OAMADDL
     stz OAMADDH
     ldy #$0000
@@ -411,7 +464,7 @@ reset:
     sta BG34NBA
     lda #OBJ_CHR >> 13
     sta OBSEL
-    lda #$07 | (OBJ * $10)
+    lda #$07 | ((OBJ <> 0) * $10)
     sta TM
 
     ; ---- the three siphon channels (fixed parts) ----
@@ -870,6 +923,16 @@ font:   ; 0-9, H, B, W, S, L, C
     .byte $60,$60,$60,$60,$60,$60,$7E,$00
     .byte $3C,$66,$60,$60,$60,$66,$3C,$00
 font_end:
+
+.if OBJ = 2
+box_tile:                           ; 2bpp planes 0/1 per row (planes 2/3 stay zero)
+    .byte $FF, $00
+.repeat 6
+    .byte $81, $7E
+.endrep
+    .byte $FF, $00
+gridx:  .byte 8, 48, 88, 128, 168, 208
+.endif
 
 palette:                            ; BGR555
     .word $0000                     ; 0  black
