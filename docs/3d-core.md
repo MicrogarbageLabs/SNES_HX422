@@ -221,6 +221,7 @@ decoder when the RTL is written). System banks, fast (3.58 MHz), outside PSRAM:
 | `$3C20-$3C3F` | R/W | the register page (below) |
 | `$32:6000-60FF` | R/W | 16 motion presets x 16 B |
 | `$32:6100-617F` | R/W | 8 lights x 16 B |
+| `$32:6180-61FF` | R/W | 8 ground fog zones x 16 B |
 | `$32:6200-63FF` | R/W | 64 collision shapes x 8 B |
 | `$32:6800-69FF` | R | the results, as at the last snapshot (double-buffered) |
 | SRAM (second bus) | | the meshes, the pass map, the terrain: loaded with the area, never by the 65816 |
@@ -262,6 +263,14 @@ handles' lesson: one byte (`preset`) switches everything a sprite does.
 **A light** (16 B): 0-2 x, 3-5 z (Q8 cells; offsets with a parent), 6-7 y (height units x 16),
 8 radius (cells), 9 level (16ths of a light level, 0-48), 10 parent slot (`$FF` none), 11 flags
 (bit 0 on), 12-15 spare. Its light adds to a vertex's by (1 - d²/r²) x level, terrain and models.
+
+**A ground fog zone** (16 B): 0-2 x, 3-5 z (Q8 cells, the centre), 6 radius (cells), 7 density
+(16ths), 8-9 the fog's top (height units x 16), 10 flags (bit 0 on), 11-15 spare. The game
+switches and thickens them (morning valley fog, a haunted marsh); the core draws each as one
+see-through sheet at its top: a vertex's opacity is the density x how deep the ground lies under
+the top (full at 3 cells) x the slant of the look (1/sin, floored at 0.15) x a soft rim (the outer
+35%), none where the ground is over the top, so hills stand out of it. The clouds' pale colour,
+so it follows the day and the night with the palette.
 
 **The register page** (`$3C20`):
 
@@ -476,6 +485,78 @@ a constant slot into one `sta.l`; a pointer costs about six instructions), as `h
    both towns (zones 1 and 2 reported), through the pass (scraping its walls for 17 frames,
    BUMPED), the afternoon into night with the lanterns and the ship's lamp lit, the camera
    following; 480 frames, 1,440 core steps, 5.5 ms a frame (worst 7.7).
+   **Ground fog zones** (2026-11-07): the table above, copied at the snapshot, drawn by the
+   renderer as a sheet of max(2, radius/8)-cell quads. `r3d_ref fogcheck`: 3 zones in valleys x 6
+   views (from above, a slant, from inside); each view drawn with and without fog; for each pixel
+   the ray to the ground (from the fogless depth) is crossed with the fog's top in the world's
+   curve (bisection) and the formula gives the opacity there; binned by that, the share of fog
+   pixels matches within 3 points (e.g. opacity 4-8: 36.9% against 36.7%), and where no crossing
+   is in front, 0.8%. Left out, as too close to call: crossings nearer than the near plane (1
+   cell: the sheet is clipped there, as everything is), ground within 0.6 cells past the top along
+   the ray (the depth test's rounding decides), and steep opacity jumps. `-fogbreak` (inverted
+   opacity) fails it. Opacity blended in perspective (`-alpersp`, a divide a pixel) measured no
+   better, so the plane stays flat on the screen. In the flight: evening fog in the second town's
+   valley (the lit roofs glint through it) and in the pass, the density scripted by the game.
+   **Material borders in the coarse rings** (2026-11-07): on the cart a clean snow/rock border far
+   off became one evenly dithered square (the quad mix spreads a quad's two materials over all of
+   it), which split into two solid triangles close up. Two fixes built behind options and compared
+   on a snowy peak at middle distance: `-halfmix` (the mix baked per triangle half, the cells each
+   side of the quad's diagonal; no new hardware, the table doubles) keeps the blocks, only finer;
+   `-matblend` (per vertex at each level the two commonest materials of the s x s cells round it
+   and the second's share; a triangle takes one pair, A the material two corners share, B the
+   commonest other among its corners', and each corner's share of B, interpolated across the
+   triangle as a plane like the opacity; a pixel is B where its share beats the pattern; in the
+   slide past halfway the coarse triangle's pair and its corners' shares at the fine vertices, the
+   way the heights are taken) makes the borders follow the land: snow, rock and grass meet along
+   their own lines, dithered only along them. Pops with it: 0.09 / 0.14 areas a frame (sunset /
+   noon), coastal 0.03 / 0.06; culling, shadows, model shadows, fog, clipping and the world checks
+   all pass with it on; without it the records are byte-identical. Hardware: one more plane a
+   triangle and a compare a pixel on the opacity's datapath, 2 more bytes a vertex a level.
+   **And in the slide:** on the cart the triangles still changed sharpness one at a time as the
+   camera came closer: past halfway in the slide each took the coarse level's (softer) shares at
+   once. Now in the slide a triangle takes the coarse triangle's pair and each vertex's share of B
+   is slid from its own level's to the coarse level's by the vertex's own k, as its height is, so
+   a border softens with distance (`-mbswitch`: the old switch). `r3d_ref kpops <n>` measures it:
+   the camera stays and only the slide moves an eighth of a cell (as if the camera had), so a
+   change is a switch, not motion: material changes 26.5 pixels a frame with the switch (a line of
+   whole triangles flipping at the slide's halfway distance, in POPDIR's pictures) against 16.4
+   with the shares slid (scattered pixels creeping along borders, and shorelines moving as the
+   ground slides); with no morphing at all, 0. (`mpops` moves the camera itself; ordinary motion
+   swamps it, ~4 areas a frame either way.)
+   **`-dither2`, a cleaner dither to try** (2026-11-07, John's idea): no dither coarser than 2 x 2.
+   The light goes to the nearest half level, a half drawn as a checkerboard: the 4 levels and 3
+   halves, 7 shades a material. Material blends and opacity use the 2 x 2 ordered pattern
+   (quarters). Terrain reads as flat tones with a fine checkerboard between them instead of the
+   4 x 4 crosshatch; the sky becomes 7 bands; borders and cloud edges tighten. Pops 0.16 (0.14
+   with the 4 x 4), the slide's material changes 13.3 pixels per eighth of a cell (13.6); culling,
+   model shadows, fog and the world checks pass with it. Hardware: smaller than the 4 x 4 (a
+   2 x 2 table, and the light's compare is one bit).
+   **Water popping near the camera with `-dither2`** (2026-11-07): `mpops` now also counts water
+   areas (8 x 8) whose mean light level jumps a quarter level or more in an eighth of a cell, with
+   WATERDIR pictures. The big cause was a bug every mode had: the camera's sun (the exposure, the
+   day/night palette, the shadow sweep's direction, the clouds' light) used the camera's longitude
+   rounded to the 2-cell step a vertex uses, so every 2 cells of travel all the light stepped at
+   once; the 4 x 4 hid it, `-dither2` showed it as whole areas flipping between solid and
+   checkerboard. Now continuous (`cam_hour`: the core interpolates the sine table): water jumps
+   0.19 -> 0.06 a frame at a low sun, 0 at noon. Tried and not kept: haze starting further out
+   (worse: the haze's gradient is what makes a threshold sweep as a line rather than a whole flat
+   area flipping at once); `-gouraud` (the light and haze per vertex, a plane across the triangle;
+   kept as an option, no measurable gain here); `-dither2q` (the light in 2 x 2 quarters, 13
+   shades; jumps a quarter level more often). What is left, a few jumps at a low sun, is the cost
+   of 7 shades on calm water.
+   **And as the sun moves:** on the cart the water near the first cape still popped. `wfly` with
+   WJUMP=n (and WJTIME=1) renders each frame's camera against a frame's travel, or against the next
+   frame's time: the travel gave a stray jump every few frames, the time whole patches (9 areas at
+   frame 47 near the cape): calm water's light is nearly even, so as the sun moves (fast: the demo
+   squeezes a day into ~74 s) each half-level crossing flips a patch at once. So under `-dither2`
+   the water keeps the 4 x 4 light dither (`-nowater4`: not), land and sky the 2 x 2: frames with
+   water jumps 40 -> 13 of 480, and those 13 (frames 81-103, sunset, the exposure moving fast)
+   match the 4 x 4 version frame for frame. The per-material dither choice is the design's own.
+   **Defaults** (John, 2026-11-07): the 2 x 2 dither (with the water's light 4 x 4) and the
+   per-vertex material blend are now the model's defaults; `-nodither2 -nomatblend` gives the
+   records of before, byte for byte. With the defaults every check passes (clipping, shadows,
+   model shadows, culling with sprites and clouds, fog, the world) and every planted fault fails;
+   pops 0.09 areas a frame, the slide's material changes 13.3 pixels an eighth of a cell.
    Still to do: the airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.

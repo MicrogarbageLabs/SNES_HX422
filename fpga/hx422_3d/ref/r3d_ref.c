@@ -85,6 +85,12 @@ static int opt_seed = 1, opt_dither = 1, opt_curv = 6, opt_haze = 13, opt_focal 
 static int16_t SIN[1024];               /* Q14 */
 static uint16_t RTAB[512];              /* 2^20 / m, m = 512..1023 */
 static const uint8_t BAYER[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+/* -dither2: dithering no coarser than 2 x 2. The light: the 4 levels and a checkerboard halfway
+ * between each two, 7 shades a material. Material blends and opacity: the 2 x 2 ordered
+ * pattern (quarters), its thresholds in the 16ths the 4 x 4 one uses (the middle of each quarter) */
+static int opt_dither2 = 1, opt_water4 = 1;              /* opt_water4: under -dither2 the water keeps the 4 x 4 (-nowater4: not) */
+static const uint8_t B2T[2][2] = { { 2, 10 }, { 14, 6 } };
+#define DTH(i, j) (opt_dither2 ? B2T[(i) & 1][(j) & 1] : BAYER[(i) & 3][(j) & 3])
 
 /* ---- the palette (5-bit RGB): BG1 materials, BG3 light, by adding ---- */
 static uint8_t PAL1[16][3], ADD3[4][3];         /* this frame's (set_palette), from the day's below */
@@ -248,10 +254,20 @@ static void lod_maps(void) {
 static uint8_t shad[GN * GN], shL[3][GN * GN];
 static int opt_shadow = 1, opt_soft = 8, opt_shadowbreak = 0;
 
+/* the sun at the camera, its hour angle in 1024ths with the fraction (the camera's own longitude,
+ * not rounded to the 2-cell step a vertex uses: rounded, the exposure, the palette and the shadows
+ * all jumped a step every 2 cells the camera moved, -dither2 showing it as whole areas flipping;
+ * the core: the sine table interpolated) */
+static double cam_hour(i64 cam_x) { return sun_tod + cam_x / 512.0; }
+static void sun_cam(i64 cam_x, i64 *sx, i64 *sy, i64 *sz) {   /* Q14 */
+    double a = cam_hour(cam_x) * 2 * M_PI / 1024, t = opt_tilt * 2 * M_PI / 1024;
+    *sx = (i64)lrint(-sin(a) * cos(t) * 16384); *sy = (i64)lrint(cos(a) * cos(t) * 16384); *sz = (i64)lrint(-sin(t) * 16384);
+}
+
 static void shadow_sweep(i64 cam_x) {
-    int H = (sun_tod + (int)((cam_x >> 8) >> 1)) & 1023, l, i, r, x, z;
-    i64 ct = SIN[(opt_tilt + 256) & 1023], st = SIN[opt_tilt & 1023];
-    i64 sx = -(((i64)SIN[H] * ct) >> 14), sy = ((i64)SIN[(H + 256) & 1023] * ct) >> 14, sz = -st;
+    int l, i, r, x, z;
+    i64 sx, sy, sz;
+    sun_cam(cam_x, &sx, &sy, &sz);
     memset(shad, 0, sizeof shad);
     if (sy <= 0) memset(shad, 16, sizeof shad);          /* the sun is down: all of it */
     else {
@@ -393,14 +409,17 @@ static int vlight(int r, int x, int z, int kind) {
 static int clamp31(int v) { return v < 0 ? 0 : v > 31 ? 31 : v; }
 static void set_palette(i64 cam_x) {
     static const uint8_t SKY_N[3] = { 1, 2, 6 }, SKY_S[3] = { 24, 12, 9 }, TOWN_N[3] = { 24, 18, 6 };
-    int H, e, d, w, i, k;
+    int e, d, w, i, k;
     if (!opt_sun) {
         memcpy(PAL1, PAL1_DAY, sizeof PAL1); memcpy(ADD3, ADD3_DAY, sizeof ADD3);
         day_k = 256; haze_k = opt_haze;
         return;
     }
-    H = (sun_tod + (int)((cam_x >> 8) >> 1)) & 1023;
-    e = (int)(((i64)SIN[(H + 256) & 1023] * SIN[(opt_tilt + 256) & 1023]) >> 14);
+    {
+        i64 sx0, sy0, sz0;
+        sun_cam(cam_x, &sx0, &sy0, &sz0);
+        e = (int)sy0;
+    }
     d = (e + 1638) * 256 / 8000; d = d < 0 ? 0 : d > 256 ? 256 : d;
     w = 256 - abs(e - 1638) * 256 / 4000; w = w < 0 ? 0 : w;
     day_k = d;
@@ -448,12 +467,14 @@ static i64 recip30(i64 z) {
     return (10 - k) >= 0 ? (t << (10 - k)) : (t >> (k - 10));
 }
 
-typedef struct { i64 cx, cy, cz; i64 x, y; int iz; int al; } vtx;   /* camera space, then Q4 screen; al: opacity x 256 (4096 solid) */
+typedef struct { i64 cx, cy, cz; i64 x, y; int iz; int al, mw, lt; } vtx;   /* camera space, then Q4 screen; al: opacity x 256 (4096 solid) */
 typedef struct {
     i64 x[3], y[3];                     /* Q4 screen */
     int iz0;
     i64 a16, b16;                       /* the Z plane, per Q4 unit, Q16 */
-    int al0, aplane; i64 aa16, ab16;    /* the opacity plane (see-through models), as the Z plane */
+    int al0, aplane; i64 al0q, aa16, ab16;   /* the opacity plane (see-through models), as the Z plane */
+    int mw0, mwplane; i64 ma16, mb16;   /* -matblend: material B's share, a plane the same way */
+    int lt0, gplane; i64 la16, lb16;    /* -gouraud: the light (and haze) per vertex, a plane the same way */
     int px0, py0, px1, py1;             /* pixel bounds */
     uint8_t m, s;                       /* material, light (1/16 levels, 0..48) */
     uint8_t m2, f;                      /* the second material, on f/16 of the pixels (dithered) */
@@ -499,7 +520,7 @@ static vtx transform_q(const camera *c, i64 xq, i64 zq, i64 h8) {   /* x, z in Q
     v.cx = x1;
     v.cy = (dy * cp + z1 * sp) >> 14;
     v.cz = (z1 * cp - dy * sp) >> 14;
-    v.x = v.y = 0; v.iz = 0; v.al = 4096;
+    v.x = v.y = 0; v.iz = 0; v.al = 4096; v.mw = 0; v.lt = -1;
     return v;
 }
 
@@ -523,6 +544,8 @@ static vtx cut(const vtx *a, const vtx *b) {
     p.cy = a->cy + (((b->cy - a->cy) * t16) >> 16);
     p.cz = ZNEAR;
     p.al = a->al + (int)((((i64)b->al - a->al) * t16) >> 16);
+    p.mw = a->mw + (int)((((i64)b->mw - a->mw) * t16) >> 16);
+    p.lt = a->lt < 0 || b->lt < 0 ? -1 : a->lt + (int)((((i64)b->lt - a->lt) * t16) >> 16);
     project(&p);
     return p;
 }
@@ -534,7 +557,10 @@ typedef struct { long gen, near, clipped, back, off, drawn, bins, tested, inside
 static tri tris[MAXTRI];
 static int ntri;
 static int cur_a = 16, cur_pat = 0, cur_terr = 1, cur_shadow = 0;   /* the next triangles' opacity, pattern offset, terrain flag, shadow */
-static int opt_tilebin = 1;                               /* bin by the tiles a triangle can touch (-notilebin: its box) */
+static int opt_matblend, opt_halfmix;                     /* (defined with the mix maps) */
+static int opt_kshift = 0, opt_gouraud = 0;   /* -gouraud: the light per vertex, a plane across the triangle */
+static int opt_mbswitch = 0;                              /* -mbswitch: the material blend switches at halfway in the slide (the old way) */
+static int opt_tilebin = 1, opt_alpersp = 0;   /* bin by tile overlap; -alpersp: opacity blended in perspective (a divide a pixel; measured no better: fogcheck) */
 static int *bin[RTX * RTY], nbin[RTX * RTY], cbin[RTX * RTY];
 
 static void bin_add(int b, int t) {
@@ -576,9 +602,30 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
     t->aplane = v0->al < 4096 || v1->al < 4096 || v2->al < 4096;
     t->al0 = v0->al; t->aa16 = t->ab16 = 0;
     if (t->aplane) {
-        i64 qa = (i64)(v1->al - v0->al) * (v2->y - v0->y) - (i64)(v2->al - v0->al) * (v1->y - v0->y);
-        i64 qb = (i64)(v2->al - v0->al) * (v1->x - v0->x) - (i64)(v1->al - v0->al) * (v2->x - v0->x);
+        /* in perspective (opt_alpersp): the plane is of al x iz, divided by the pixel's iz
+         * in the raster, as a texture coordinate is; otherwise of al itself */
+        i64 a0 = opt_alpersp ? (i64)v0->al * v0->iz : v0->al, a1 = opt_alpersp ? (i64)v1->al * v1->iz : v1->al;
+        i64 a2 = opt_alpersp ? (i64)v2->al * v2->iz : v2->al;
+        i64 qa = (a1 - a0) * (v2->y - v0->y) - (a2 - a0) * (v1->y - v0->y);
+        i64 qb = (a2 - a0) * (v1->x - v0->x) - (a1 - a0) * (v2->x - v0->x);
+        t->al0q = a0;
         t->aa16 = (qa * rD) >> 14; t->ab16 = (qb * rD) >> 14;
+    }
+    t->mwplane = opt_matblend && ((m >> 4) & 15) && ((m >> 4) & 15) != (m & 15);
+    t->mw0 = v0->mw; t->ma16 = t->mb16 = 0;
+    if (t->mwplane) {
+        i64 qa = (i64)(v1->mw - v0->mw) * (v2->y - v0->y) - (i64)(v2->mw - v0->mw) * (v1->y - v0->y);
+        i64 qb = (i64)(v2->mw - v0->mw) * (v1->x - v0->x) - (i64)(v1->mw - v0->mw) * (v2->x - v0->x);
+        t->ma16 = (qa * rD) >> 14; t->mb16 = (qb * rD) >> 14;
+    }
+    t->gplane = opt_gouraud && v0->lt >= 0 && v1->lt >= 0 && v2->lt >= 0;
+    t->lt0 = 0; t->la16 = t->lb16 = 0;
+    if (t->gplane) {   /* each vertex its light plus its own haze (3 x its depth, so the mean is the triangle's) */
+        i64 l0 = v0->lt + ((((3 * v0->cz) >> 8) * haze_k) >> 8) * 256, l1 = v1->lt + ((((3 * v1->cz) >> 8) * haze_k) >> 8) * 256;
+        i64 l2 = v2->lt + ((((3 * v2->cz) >> 8) * haze_k) >> 8) * 256;
+        i64 qa = (l1 - l0) * (v2->y - v0->y) - (l2 - l0) * (v1->y - v0->y);
+        i64 qb = (l2 - l0) * (v1->x - v0->x) - (l1 - l0) * (v2->x - v0->x);
+        t->lt0 = (int)l0; t->la16 = (qa * rD) >> 14; t->lb16 = (qb * rD) >> 14;
     }
     haze = (int)((((v0->cz + v1->cz + v2->cz) >> 8) * haze_k) >> 8);   /* haze_k: opt_haze, less by night */
     s += haze;
@@ -649,7 +696,12 @@ static void triangle(const vtx *a, const vtx *b, const vtx *c, int m, int s, sta
 /* a triangle by grid corners, turned to face up (the xz winding of
  * (a, c, b) in a quad), its material and light from the s-cell holding
  * its centroid */
-static int opt_morph;
+static int opt_morph, opt_matblend, opt_halfmix;
+static int quad_mix(int r, int X, int Z, int mx, int mz);
+static void mb_pair(int r, const int *cx, const int *cz, int *A, int *B);
+static int mb_share(int r, int x, int z, int B);
+static int mb_share_coarse(int r, int x, int z, int B);
+static void coarse_tri(int r, int mx, int mz, int *cx, int *cz);
 static int vl(int r, int x, int z, int kind);
 
 /* a packed material (m | m2 << 4 | f << 8) made all ground (water -> sand)
@@ -672,8 +724,11 @@ static int RING_IN[3] = { 0, 20, 56 }, RING_OUT[3] = { 20, 56, 128 };
 static int morph_k(const camera *c, int r, int x, int z);
 static void morph_v(const uint8_t *ha, int r, int x, int z, int k, int kind, int *h8, int *l);
 static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, int qz, int s, stats *st) {
-    int t, mx, mz, x0, z0, m, l, r = s == 1 ? 0 : s == 2 ? 1 : 2;
+    int t, mx, mz, x0, z0, m, l, r = s == 1 ? 0 : s == 2 ? 1 : 2, mbw[3] = { 0, 0, 0 }, mbon = 0, lkind;
     i64 cr = (i64)(bx - ax) * (qz - az) - (i64)(bz - az) * (qx - ax);
+#define MBSET() do { if (mbon) { va.mw = mbw[0]; vb.mw = mbw[1]; vq.mw = mbw[2]; } } while (0)
+#define LTSET(A, B, Q) do { if (opt_gouraud) { va.lt = (A) * 256; vb.lt = (B) * 256; vq.lt = (Q) * 256; } } while (0)
+#define LTK(K) LTSET(vl(r, ax, az, K), vl(r, bx, bz, K), vl(r, qx, qz, K))
     vtx va, vb, vq;
     if (cr > 0) { t = bx; bx = qx; qx = t; t = bz; bz = qz; qz = t; }
     mx = ax + bx + qx; mz = az + bz + qz;                 /* 3 x the centroid */
@@ -687,7 +742,15 @@ static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, in
      * water. The ground's light is the sand's (flat) when LM is mostly water,
      * else the slope's. */
     tri_ml(r, ax, az, bx, bz, qx, qz, x0, z0, &m, &l);
-    if (opt_mix && r) m = CELL(qmix[r], x0, z0);
+    lkind = (m & 15) <= 2 ? 2 : 0;                       /* (tri_ml's: the open sea flat) */
+    if (opt_mix && r) m = quad_mix(r, x0, z0, mx, mz);
+    if (opt_matblend) {                                  /* the pair and each corner's share of B, at this level */
+        int cx[3] = { ax, bx, qx }, cz[3] = { az, bz, qz }, A, B, k;
+        mb_pair(r, cx, cz, &A, &B);
+        for (k = 0; k < 3; k++) mbw[k] = mb_share(r, cx[k], cz[k], B) * 256;
+        m = A == B ? A : A | B << 4 | 8 << 8;            /* (f: any non-zero, so the coast's remap keeps both) */
+        mbon = 1;
+    }
     if (opt_morph && r < 2) {
         int ka = morph_k(c, r, ax, az), kb = morph_k(c, r, bx, bz), kq = morph_k(c, r, qx, qz);
         if (ka | kb | kq) {
@@ -697,7 +760,21 @@ static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, in
             int ha, hb, hq, la, lb, lq, sea8 = SEA * 256, lo, hi, kind;
             /* past halfway the triangle takes the coarse level's colours (its quad's
              * mix there): a triangle at a time, as the camera moves, not a strip at once */
-            if (opt_mix && ka + kb + kq >= 3 * 128) m = CELL(qmix[r + 1], x0 & ~(2 * s - 1), z0 & ~(2 * s - 1));
+            if (opt_mix && ka + kb + kq >= 3 * 128) m = quad_mix(r + 1, x0 & ~(2 * s - 1), z0 & ~(2 * s - 1), mx, mz);
+            if (opt_matblend && (opt_mbswitch ? ka + kb + kq >= 3 * 128 : 1)) {
+                /* in the slide: the coarse triangle's pair, and each vertex's share of B slid
+                 * from its own level's to the coarse level's by the vertex's own k, as its
+                 * height is, so the border softens with distance instead of switching a
+                 * triangle at a time (-mbswitch: the switch at halfway, the old way) */
+                int ccx[3], ccz[3], fx[3] = { ax, bx, qx }, fz[3] = { az, bz, qz }, kk[3] = { ka, kb, kq }, A, B, k;
+                coarse_tri(r, mx, mz, ccx, ccz);
+                mb_pair(r + 1, ccx, ccz, &A, &B);
+                for (k = 0; k < 3; k++) {
+                    int wc = mb_share_coarse(r, fx[k], fz[k], B) * 128, wf = mb_share(r, fx[k], fz[k], B) * 256;
+                    mbw[k] = opt_mbswitch ? wc : wf + (((wc - wf) * kk[k]) >> 8);
+                }
+                m = A == B ? A : A | B << 4 | 8 << 8;
+            }
             kind = (m & 15) <= 2 ? 1 : 0;
             morph_v(hraw, r, ax, az, ka, kind, &ha, &la);
             morph_v(hraw, r, bx, bz, kb, kind, &hb, &lb);
@@ -706,10 +783,12 @@ static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, in
             hi = ha > hb ? ha : hb; hi = hi > hq ? hi : hq;
             if (!opt_water || hi >= sea8) {
                 va = transform8(c, ax, az, ha); vb = transform8(c, bx, bz, hb); vq = transform8(c, qx, qz, hq);
+                MBSET(); LTSET(la, lb, lq);
                 triangle(&va, &vb, &vq, sandify(m), ((la + lb + lq) * 171) >> 9, st);
             }
             if (opt_water && lo < sea8) {
                 va = transform(c, ax, az, SEA); vb = transform(c, bx, bz, SEA); vq = transform(c, qx, qz, SEA);
+                MBSET(); LTK(2);
                 triangle(&va, &vb, &vq, waterify(m), tri_l(r, ax, az, bx, bz, qx, qz, 2), st);
             }
             return;
@@ -724,21 +803,28 @@ static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, in
             va = transform(c, ax, az, CELL(hraw, ax, az));
             vb = transform(c, bx, bz, CELL(hraw, bx, bz));
             vq = transform(c, qx, qz, CELL(hraw, qx, qz));
+            MBSET(); LTK((m & 15) <= 2 ? 1 : 0);
             triangle(&va, &vb, &vq, sandify(m), tri_l(r, ax, az, bx, bz, qx, qz, (m & 15) <= 2 ? 1 : 0), st);
             va = transform(c, ax, az, SEA);
             vb = transform(c, bx, bz, SEA);
             vq = transform(c, qx, qz, SEA);
+            MBSET(); LTK(2);
             triangle(&va, &vb, &vq, waterify(m), tri_l(r, ax, az, bx, bz, qx, qz, 2), st);
             return;
         }
-        if (opt_water && below == 3) m = waterify(m), l = tri_l(r, ax, az, bx, bz, qx, qz, 2);
-        else if (opt_water) { l = tri_l(r, ax, az, bx, bz, qx, qz, (m & 15) <= 2 ? 1 : 0); m = sandify(m); }
+        if (opt_water && below == 3) m = waterify(m), l = tri_l(r, ax, az, bx, bz, qx, qz, 2), lkind = 2;
+        else if (opt_water) { lkind = (m & 15) <= 2 ? 1 : 0; l = tri_l(r, ax, az, bx, bz, qx, qz, lkind); m = sandify(m); }
     }
     if (opt_qlight && opt_mix && r) l = CELL(qshd[r], x0, z0);
     va = transform(c, ax, az, CELL(hgt, ax, az));
     vb = transform(c, bx, bz, CELL(hgt, bx, bz));
     vq = transform(c, qx, qz, CELL(hgt, qx, qz));
+    MBSET();
+    if (!(opt_qlight && opt_mix && r)) LTK(lkind);
     triangle(&va, &vb, &vq, m, l, st);
+#undef MBSET
+#undef LTSET
+#undef LTK
 }
 
 /* ---- geomorphing ----
@@ -759,13 +845,128 @@ static int diag_ad(int r, int x, int z, int s) {         /* the quad at (x, z), 
     return opt_tri && CELL(matL[r], x, z) == CELL(matL[r], x + s, z + s) && CELL(matL[r], x + s, z) != CELL(matL[r], x, z + s);
 }
 
+/* ---- keeping a material border's shape in the coarse rings (two ways, to compare) ----
+ * The quad mix (qmix) spreads a quad's two materials evenly over the whole quad, so a
+ * clean snow/rock border becomes one evenly dithered square far off and two solid
+ * triangles close up.
+ *
+ * -halfmix: the mix baked per triangle half (the half each side of the diagonal the quad
+ *   is drawn with; a cell on the diagonal counts half to each). A triangle takes its
+ *   half's; in the slide, the coarse half its centroid lies in. No new hardware: the
+ *   table doubles.
+ *
+ * -matblend: per vertex, at each level, the commonest material of the s x s cells round
+ *   it, the next, and the next's share (16ths). A triangle takes one pair (A: the
+ *   material two corners share, else the first's; B: the commonest other one among its
+ *   corners' two), and each corner's share of B; the share is interpolated across the
+ *   triangle as a plane (as the opacity is) and a pixel is B where it beats the pattern.
+ *   The border keeps its line, dithered only along it. In the slide past halfway, the
+ *   coarse triangle's pair, and at each fine vertex the coarse corners' shares the way
+ *   its height is taken (its coarse side's ends, or its quad's diagonal's). Hardware:
+ *   one more plane a triangle and a compare a pixel, on the opacity's datapath; per
+ *   vertex 2 more bytes a level. */
+static int opt_halfmix = 0, opt_matblend = 1;   /* the material blend is the default (-nomatblend: the quad mix) */
+static uint16_t qmixh[3][GN * GN][2];
+static uint8_t vm1[3][GN * GN], vm2[3][GN * GN], vw[3][GN * GN];
+
+static void mix_maps(void) {
+    int r, x, z, i, j, k;
+    for (r = 0; r < 3; r++) {
+        int sz = 1 << r;
+        for (z = 0; z < GN; z++)                         /* per vertex: the two commonest and the second's share */
+            for (x = 0; x < GN; x++) {
+                int cnt[16] = { 0 }, m1 = CELL(matL[r], x, z), m2 = -1;
+                for (j = -sz / 2; j < sz - sz / 2; j++)
+                    for (i = -sz / 2; i < sz - sz / 2; i++) cnt[CELL(mat, x + i, z + j)]++;
+                if (!r) cnt[m1] = 1;                     /* the finest: the vertex's own cell, as matL[0] */
+                for (k = 0; k < 16; k++) if (k != m1 && cnt[k] && (m2 < 0 || cnt[k] > cnt[m2])) m2 = k;
+                CELL(vm1[r], x, z) = (uint8_t)m1;
+                CELL(vm2[r], x, z) = (uint8_t)(m2 < 0 ? m1 : m2);
+                CELL(vw[r], x, z) = (uint8_t)(m2 < 0 ? 0 : (cnt[m2] * 16 + sz * sz / 2) / (sz * sz));
+            }
+        if (!r) continue;
+        for (z = 0; z < GN; z += sz)                     /* per quad half */
+            for (x = 0; x < GN; x += sz) {
+                int c2[2][16] = { { 0 } }, h, ad = diag_ad(r, x, z, sz);
+                for (j = 0; j < sz; j++)
+                    for (i = 0; i < sz; i++) {
+                        int m = CELL(mat, x + i, z + j), u = 2 * i + 1, v = 2 * j + 1, side;   /* centres x 2 */
+                        side = ad ? (v > u ? 0 : v < u ? 1 : 2) : (u + v < 2 * sz ? 0 : u + v > 2 * sz ? 1 : 2);
+                        if (side == 2) { c2[0][m] += 1; c2[1][m] += 1; }   /* on the diagonal: half to each (counted x 2) */
+                        else c2[side][m] += 2;
+                    }
+                for (h = 0; h < 2; h++) {
+                    int m1 = -1, m2 = -1, tot = 0, f;
+                    for (k = 0; k < 16; k++) { tot += c2[h][k]; if (c2[h][k] && (m1 < 0 || c2[h][k] > c2[h][m1])) m1 = k; }
+                    for (k = 0; k < 16; k++) if (k != m1 && c2[h][k] && (m2 < 0 || c2[h][k] > c2[h][m2])) m2 = k;
+                    if (m2 < 0) m2 = m1;
+                    f = m2 == m1 ? 0 : (c2[h][m2] * 16 + tot / 2) / tot;
+                    qmixh[r][(z & (GN - 1)) * GN + (x & (GN - 1))][h] = (uint16_t)(m1 | m2 << 4 | f << 8);
+                }
+            }
+    }
+}
+
+/* the mix a triangle at level r takes: its quad's, or with -halfmix its half's ((mx, mz) is 3 x its centroid) */
+static int quad_mix(int r, int X, int Z, int mx, int mz) {
+    int s = 1 << r, ad, u3, v3, h;
+    if (!opt_halfmix) return CELL(qmix[r], X, Z);
+    ad = diag_ad(r, X, Z, s);
+    u3 = mx - 3 * X; v3 = mz - 3 * Z;
+    h = ad ? (v3 > u3 ? 0 : 1) : (u3 + v3 < 3 * s ? 0 : 1);
+    return qmixh[r][(Z & (GN - 1)) * GN + (X & (GN - 1))][h];
+}
+
+/* -matblend: a vertex's share of material B at level r (16ths) */
+static int mb_share(int r, int x, int z, int B) {
+    int a = CELL(vm1[r], x, z), b = CELL(vm2[r], x, z), w = CELL(vw[r], x, z);
+    return a == B ? 16 - w : (b == B && b != a) ? w : 0;
+}
+/* the pair (A, B) for three corners at level r */
+static void mb_pair(int r, const int *cx, const int *cz, int *A, int *B) {
+    int m1[3], m2[3], w2[3], k, cnt[16] = { 0 }, best = -1;
+    for (k = 0; k < 3; k++) { m1[k] = CELL(vm1[r], cx[k], cz[k]); m2[k] = CELL(vm2[r], cx[k], cz[k]); w2[k] = CELL(vw[r], cx[k], cz[k]); }
+    *A = (m1[0] == m1[1] || m1[0] == m1[2]) ? m1[0] : (m1[1] == m1[2] ? m1[1] : m1[0]);
+    for (k = 0; k < 3; k++) {
+        if (m1[k] != *A) cnt[m1[k]] += 2;
+        if (w2[k] && m2[k] != *A) cnt[m2[k]] += 1;
+    }
+    for (k = 0; k < 16; k++) if (cnt[k] && (best < 0 || cnt[k] > cnt[best])) best = k;
+    *B = best < 0 ? *A : best;
+}
+/* a fine vertex's share of B as the coarse level r + 1 has it (the morph's ends) */
+static int mb_share_coarse(int r, int x, int z, int B) {
+    int s = 1 << r, S = 2 * s, ox = (x & (S - 1)) != 0, oz = (z & (S - 1)) != 0;
+    if (!ox && !oz) return mb_share(r + 1, x, z, B) * 2;   /* (x 2: halved by the caller with the means) */
+    if (ox && !oz) return mb_share(r + 1, x - s, z, B) + mb_share(r + 1, x + s, z, B);
+    if (!ox && oz) return mb_share(r + 1, x, z - s, B) + mb_share(r + 1, x, z + s, B);
+    {
+        int X = x - s, Z = z - s;
+        if (diag_ad(r + 1, X, Z, S)) return mb_share(r + 1, X, Z, B) + mb_share(r + 1, X + S, Z + S, B);
+        return mb_share(r + 1, X + S, Z, B) + mb_share(r + 1, X, Z + S, B);
+    }
+}
+/* the coarse triangle (level r + 1) under the centroid (mx, mz = 3 x it): its corners */
+static void coarse_tri(int r, int mx, int mz, int *cx, int *cz) {
+    int s = 2 << r, X = (mx >= 0 ? mx / 3 : -((-mx + 2) / 3)) & ~(s - 1), Z = (mz >= 0 ? mz / 3 : -((-mz + 2) / 3)) & ~(s - 1);
+    int ad = diag_ad(r + 1, X, Z, s), u3 = mx - 3 * X, v3 = mz - 3 * Z;
+    int ax = X, az = Z, bx = X + s, bz = Z, ccx = X, ccz = Z + s, dx = X + s, dz = Z + s;
+    if (ad) {
+        if (v3 > u3) { cx[0] = ax; cz[0] = az; cx[1] = ccx; cz[1] = ccz; cx[2] = dx; cz[2] = dz; }
+        else         { cx[0] = ax; cz[0] = az; cx[1] = dx; cz[1] = dz; cx[2] = bx; cz[2] = bz; }
+    } else {
+        if (u3 + v3 < 3 * s) { cx[0] = ax; cz[0] = az; cx[1] = ccx; cz[1] = ccz; cx[2] = bx; cz[2] = bz; }
+        else                 { cx[0] = bx; cz[0] = bz; cx[1] = ccx; cz[1] = ccz; cx[2] = dx; cz[2] = dz; }
+    }
+}
+
 static int morph_k(const camera *c, int r, int x, int z) {   /* 0..256 */
     int s = 1 << r;
     i64 dx = (i64)x * 256 - c->x, dz = (i64)z * 256 - c->z, d;
     i64 full = (i64)(RING_OUT[r] - 4 - 2 * s) * 256, start = full - (i64)MORPH_W[r] * 256;
     if (dx < 0) dx = -dx;
     if (dz < 0) dz = -dz;
-    d = dx > dz ? dx : dz;
+    d = (dx > dz ? dx : dz) + opt_kshift;                 /* (opt_kshift: the slide as if from a camera moved, for kpops) */
     if (d <= start) return 0;
     if (d >= full) return 256;
     return (int)((d - start) * 256 / (full - start));
@@ -886,7 +1087,7 @@ static int box_out(const camera *c, int X0, int X1, int Z0, int Z1, int lo, int 
  * toward the horizon), the sky's colour, brighter. */
 static void sun_q14(i64 cam_x, double *sv) {
     if (opt_sun) {
-        int H = (sun_tod + (int)((cam_x >> 8) >> 1)) & 1023;
+        double H = cam_hour(cam_x);
         double ct = cos(opt_tilt * 2 * M_PI / 1024), st = sin(opt_tilt * 2 * M_PI / 1024);
         sv[0] = -sin(H * 2 * M_PI / 1024) * ct; sv[1] = cos(H * 2 * M_PI / 1024) * ct; sv[2] = -st;
     } else {
@@ -1372,6 +1573,73 @@ static void fly_ship(const camera *c, int f) {   /* the game: the airship 9 cell
     s->roll = (uint16_t)((int)lrint(14 * sin(f * 0.05)) & 1023);
 }
 
+/* ---- ground fog zones (the snapshot's, from the world engine) ----
+ * A zone: centre, radius, the fog's top (height x 256) and a density
+ * (16ths). Drawn as one see-through sheet at the top over the zone, a
+ * grid of max(2, radius/8)-cell quads, both sides (from above or inside).
+ * A vertex's opacity: the density x how deep the ground is under the top
+ * (full at FOG_DEEP cells), more at a slant (1/sin of the look down,
+ * floored at 0.15) x a soft edge (the outer 35% of the radius); none
+ * where the ground is over the top, so hills stand out of it. The sky's
+ * colour, brighter: it takes the time of day with the palette. */
+typedef struct { i64 x, z, top8; int radius, density, on; } fogzone_t;
+static fogzone_t fsnap[8];
+static int nfsnap, opt_fogbreak = 0;
+#define FOG_DEEP 3.0
+
+static double fog_alpha(const fogzone_t *F, const camera *c, double x, double z) {   /* cells; 0..16 */
+    double d = hypot(x - F->x / 256.0, z - F->z / 256.0), edge, thick, dy, dist3, sl, a;
+    if (d >= F->radius) return 0;
+    edge = (F->radius - d) / (0.35 * F->radius);
+    if (edge > 1) edge = 1;
+    thick = (F->top8 - ground8((i64)(x * 256), (i64)(z * 256))) * HS / 65536.0;
+    if (thick <= 0) return 0;
+    dy = F->top8 * HS / 65536.0 - c->y / 256.0;
+    dist3 = sqrt(pow(x - c->x / 256.0, 2) + pow(z - c->z / 256.0, 2) + dy * dy) + 1e-9;
+    sl = fabs(dy) / dist3;
+    if (sl < 0.15) sl = 0.15;
+    a = thick / FOG_DEEP / sl;
+    if (a > 1) a = 1;
+    a *= F->density * edge;
+    return opt_fogbreak ? 16 - a : a;                    /* -fogbreak: inverted, must fail `fogcheck` */
+}
+
+static void fog_zones(const camera *c, stats *st) {
+    int z, i, j, k, t;
+    cur_terr = 0; cur_a = 16;
+    for (z = 0; z < nfsnap; z++) {
+        const fogzone_t *F = &fsnap[z];
+        int S, n, X0, Z0, top = (int)(F->top8 >> 8);
+        if (!F->on || F->radius <= 0 || F->density <= 0) continue;
+        S = F->radius / 8 < 2 ? 2 : F->radius / 8;
+        if (getenv("FOGS")) S = atoi(getenv("FOGS"));
+        X0 = (int)(F->x >> 8) - F->radius; Z0 = (int)(F->z >> 8) - F->radius;
+        n = (2 * F->radius + S - 1) / S;
+        if (opt_cull && box_out(c, X0, X0 + n * S, Z0, Z0 + n * S, top - 1, top + 1)) continue;
+        cur_pat = 9 + z;
+        for (j = 0; j < n; j++)
+            for (i = 0; i < n; i++)
+                for (t = 0; t < 2; t++) {
+                    int px[3], pz[3], any = 0;
+                    vtx v[3];
+                    int qx = X0 + i * S, qz = Z0 + j * S;
+                    if (!t) { px[0] = qx; pz[0] = qz; px[1] = qx + S; pz[1] = qz; px[2] = qx; pz[2] = qz + S; }
+                    else    { px[0] = qx + S; pz[0] = qz; px[1] = qx + S; pz[1] = qz + S; px[2] = qx; pz[2] = qz + S; }
+                    for (k = 0; k < 3; k++) {
+                        double a = fog_alpha(F, c, px[k], pz[k]);
+                        v[k] = transform_q(c, (i64)px[k] * 256, (i64)pz[k] * 256, F->top8);
+                        v[k].al = (int)(a * 256);
+                        if (v[k].al > 4095) v[k].al = 4095;
+                        any |= v[k].al > 128;
+                    }
+                    if (!any) continue;
+                    triangle(&v[0], &v[2], &v[1], 12, 30, st);   /* the clouds' pale colour; both sides: the back one is dropped by setup */
+                    triangle(&v[0], &v[1], &v[2], 12, 30, st);
+                }
+    }
+    cur_a = 16; cur_pat = 0; cur_terr = 1;
+}
+
 #define VISN 48
 static void gather(const camera *c, stats *st) {
     int cx = (int)((c->x >> 8) & ~(i64)3) + opt_snap, cz = (int)((c->z >> 8) & ~(i64)3) + opt_snap;
@@ -1426,6 +1694,7 @@ static void gather(const camera *c, stats *st) {
     }
     if (opt_clouds) sky_objects(c, st);
     if (opt_sprites && nmoam) mesh_sprites(c, st);
+    if (nfsnap) fog_zones(c, st);
 }
 
 /* ============================================================ raster */
@@ -1437,6 +1706,15 @@ static long tile_tested[RTX * RTY];                           /* the raster's wo
 static int level_of(int s, int x, int y) {
     int l;
     if (!opt_dither) { l = (s + 8) >> 4; return l > 3 ? 3 : l; }
+    if (opt_dither2 == 2) {                              /* -dither2q: the 2 x 2 pattern in quarters, 13 shades */
+        l = (s >> 4) + ((s & 15) > B2T[y & 1][x & 1]);
+        return l > 3 ? 3 : l;
+    }
+    if (opt_dither2) {                                   /* to the nearest half level: a half is a checkerboard */
+        int q = (s + 4) >> 3;
+        l = (q >> 1) + ((q & 1) && ((x + y) & 1));
+        return l > 3 ? 3 : l;
+    }
     l = (s >> 4) + ((s & 15) > BAYER[y & 3][x & 3]);
     return l > 3 ? 3 : l;
 }
@@ -1498,10 +1776,14 @@ static void raster(stats *st) {
                         if (!inside(t, px, py)) continue;
                         if (t->terr) fb_cov[y][x] = 1;
                         /* see-through: drawn on a/16 of the pixels, by the pattern turned and shifted by the cloud's offset */
-                        if (t->a < 16 && t->a <= BAYER[(x + (t->pat >> 2)) & 3][(y + 3 * t->pat + 1) & 3]) continue;
+                        if (t->a < 16 && t->a <= DTH(x + (t->pat >> 2), y + 3 * t->pat + 1)) continue;
                         if (t->aplane) {   /* the opacity across the triangle, one more plane: drawn where it beats the pattern */
-                            i64 al = t->al0 + ((t->aa16 * (px - t->x[0]) + t->ab16 * (py - t->y[0])) >> 16);
-                            if (al <= BAYER[(x + (t->pat >> 2)) & 3][(y + 3 * t->pat + 1) & 3] * 256 + 128) continue;
+                            i64 al = t->al0q + ((t->aa16 * (px - t->x[0]) + t->ab16 * (py - t->y[0])) >> 16);
+                            if (opt_alpersp) {
+                                i64 izp = t->iz0 + ((t->a16 * (px - t->x[0]) + t->b16 * (py - t->y[0])) >> 16);
+                                al = izp > 0 ? al / izp : 0;     /* (the core: the reciprocal it already has for Z) */
+                            }
+                            if (al <= DTH(x + (t->pat >> 2), y + 3 * t->pat + 1) * 256 + 128) continue;
                         }
                         st->inside++;
                         iz = t->iz0 + ((t->a16 * (px - t->x[0]) + t->b16 * (py - t->y[0])) >> 16);
@@ -1509,8 +1791,16 @@ static void raster(stats *st) {
                         if (iz > 65535) iz = 65535;
                         if (iz <= *z) continue;
                         *z = (uint16_t)iz;
-                        fb_m[y][x] = t->f > BAYER[x & 3][y & 3] ? t->m2 : t->m;   /* transposed: not in step with the light's */
-                        fs[y - y0][x - x0] = t->s;               /* the light, 16ths, dithered at the tile's end */
+                        if (t->mwplane) {                        /* -matblend: B where its share beats the pattern */
+                            i64 w = t->mw0 + ((t->ma16 * (px - t->x[0]) + t->mb16 * (py - t->y[0])) >> 16);
+                            fb_m[y][x] = w > DTH(x, y) * 256 + 128 ? t->m2 : t->m;
+                        } else
+                            fb_m[y][x] = t->f > DTH(x, y) ? t->m2 : t->m;   /* transposed: not in step with the light's */
+                        if (t->gplane) {                         /* -gouraud: the light's plane at the pixel */
+                            i64 lv = (t->lt0 + ((t->la16 * (px - t->x[0]) + t->lb16 * (py - t->y[0])) >> 16) + 128) >> 8;
+                            fs[y - y0][x - x0] = (uint8_t)(lv < 0 ? 0 : lv > 48 ? 48 : lv);
+                        } else
+                            fs[y - y0][x - x0] = t->s;           /* the light, 16ths, dithered at the tile's end */
                         fb_tw[y][x] = t->terr;
                         st->written++;
                     }
@@ -1542,7 +1832,13 @@ static void raster(stats *st) {
                     fb_z[y0 + k][x] = zb[k * RT + (x - x0)];
                     if (!fb_m[y0 + k][x]) continue;
                     if (smask[k][x - x0] && s > AMB) s = AMB + ((s - AMB) * 6 >> 4);   /* the sun's part, mostly gone */
-                    fb_l[y0 + k][x] = (uint8_t)level_of(s, x, y0 + k);
+                    {   /* -dither2: water keeps the 4 x 4 (calm water's light is nearly even, and a 2 x 2 step
+                           flips a whole patch at once as the sun moves; the 4 x 4 steps a sixteenth) */
+                        int keep = opt_dither2;
+                        if (opt_dither2 && opt_water4 && (fb_m[y0 + k][x] == 1 || fb_m[y0 + k][x] == 2)) opt_dither2 = 0;
+                        fb_l[y0 + k][x] = (uint8_t)level_of(s, x, y0 + k);
+                        opt_dither2 = keep;
+                    }
                 }
             }
         }
@@ -1827,6 +2123,7 @@ static void init(void) {
     bake();
     lod_maps();
     cull_maps();
+    mix_maps();
     cloud_map();
     build_meshes();
     tilemap();
@@ -1925,6 +2222,17 @@ static int usage(void) {
                     "       r3d_ref [opts] sshadows   (the models' shadows against a ray cast)\n"
                     "       r3d_ref [opts] world      (the world engine: walls, the pass, solids, contacts, the layout)\n"
                     "       r3d_ref [opts] wfly <dir> <n>  (the pad-driven flight: 60 Hz steps, 20 Hz snapshots)\n"
+                    "       r3d_ref [opts] fogcheck   (ground fog against the fog's top crossed by each pixel's ray)\n"
+                    "      -fogbreak 1 (inverted fog opacity) -alpersp (opacity blended in perspective)\n"
+                    "      -nomatblend (the quad mix, not the per-vertex material blend, the default) -halfmix (the quad mix per half)\n"
+                    "      -mbswitch (the blend switches at halfway in the slide, the old way)\n"
+                    "      -nodither2 (the 4 x 4 everywhere; the default: nothing coarser than 2 x 2, the light in 7 shades,\n"
+                    "      blends and opacity in quarters, the water's light still 4 x 4)\n"
+                    "      -dither2q (the light in 2 x 2 quarters, 13 shades) -gouraud (the light per vertex, a plane)\n"
+                    "      -nowater4 (under -dither2, the water too in 2 x 2; by default it keeps the 4 x 4)\n"
+                    "       (mpops/kpops: WATERDIR=dir pictures of the water's light-only changes)\n"
+                    "       r3d_ref [opts] kpops <n>  (the slide moved 1/8 cell, the camera still: switches; POPDIR=dir pictures)\n"
+                    "       r3d_ref [opts] mpops <n>  (the camera moved 1/8 cell)\n"
                     "      -worldbreak K (1 walkers ignore WALK, 2 flyers the block height, 3 boxes turned wrong)\n"
                     "       r3d_ref [opts] shadows    (the shadow sweep against a ray march)\n");
     return 2;
@@ -1945,6 +2253,16 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-sun")) { opt_sun = 1; a++; continue; }
         if (!strcmp(argv[a], "-nomorph")) { opt_morph = 0; a++; continue; }
         if (!strcmp(argv[a], "-notilebin")) { opt_tilebin = 0; a++; continue; }
+        if (!strcmp(argv[a], "-alpersp")) { opt_alpersp = 1; a++; continue; }
+        if (!strcmp(argv[a], "-halfmix")) { opt_halfmix = 1; a++; continue; }
+        if (!strcmp(argv[a], "-matblend")) { opt_matblend = 1; a++; continue; }
+        if (!strcmp(argv[a], "-dither2")) { opt_dither2 = 1; a++; continue; }
+        if (!strcmp(argv[a], "-dither2q")) { opt_dither2 = 2; a++; continue; }
+        if (!strcmp(argv[a], "-nowater4")) { opt_water4 = 0; a++; continue; }
+        if (!strcmp(argv[a], "-nodither2")) { opt_dither2 = 0; a++; continue; }
+        if (!strcmp(argv[a], "-nomatblend")) { opt_matblend = 0; a++; continue; }
+        if (!strcmp(argv[a], "-gouraud")) { opt_gouraud = 1; a++; continue; }
+        if (!strcmp(argv[a], "-mbswitch")) { opt_mbswitch = 1; a++; continue; }
         if (!strcmp(argv[a], "-noshadow")) { opt_shadow = 0; a++; continue; }
         if (!strcmp(argv[a], "-noexpose")) { opt_expose = 0; a++; continue; }
         if (!strcmp(argv[a], "-clouds")) { opt_clouds = 1; a++; continue; }
@@ -1973,6 +2291,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "-swb")) opt_swb = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-ssplit")) opt_ssplit = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-worldbreak")) opt_worldbreak = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-fogbreak")) opt_fogbreak = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-fpitch")) opt_fpitch = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-rings")) {   /* -rings A,B: step 1 to A cells, step 2 to B, step 4 to 128 */
             if (sscanf(argv[a + 1], "%d,%d", &RING_OUT[0], &RING_OUT[1]) != 2) return usage();
@@ -1985,6 +2304,7 @@ int main(int argc, char **argv) {
     init();
     if (!strcmp(argv[a], "test")) return test_clip(2000);
     if (!strcmp(argv[a], "world")) return world_test();
+    if (!strcmp(argv[a], "fogcheck")) return fog_test();
     if (!strcmp(argv[a], "wfly") && argc - a == 3) return world_fly(argv[a + 1], atoi(argv[a + 2]));
     if (!strcmp(argv[a], "sshadows") && argc - a == 1) {
         /* the models' shadows against a ray cast: cameras round each town at
@@ -2180,6 +2500,111 @@ int main(int argc, char **argv) {
         printf("  clocks %.2f -> %.2f ms a frame (worst %.2f -> %.2f)\n", ck[1] / n / 96000.0, ck[0] / n / 96000.0, cmax[1] / 96000.0, cmax[0] / 96000.0);
         if (bad) { printf("FAIL culling: %d of %d pictures differ\n", bad, n); return 1; }
         printf("PASS culling: every picture identical\n");
+        return 0;
+    }
+    if ((!strcmp(argv[a], "mpops") || !strcmp(argv[a], "kpops")) && argc - a == 2) {
+        int kp = !strcmp(argv[a], "kpops");
+        long pxch = 0, ltch = 0, wch = 0, wjump = 0;   /* kpops: the camera stays; only the slide moves, as if it had (a jump is a switch) */
+        /* pops while moving: each camera of the flight's circle and the same camera an
+         * eighth of a cell further along its heading; an 8 x 8 area whose mean colour moves 3+
+         * between the two is a jump (smooth motion moves an area's mean by a fraction) */
+        static uint8_t m0[SH][SW], l0[SH][SW];
+        int n = atoi(argv[a + 1]), f, i, pass;
+        long bpop = 0;
+        for (f = 0; f < n; f++) {
+            camera c;
+            stats s;
+            int ang = f * 1024 / n, gx, gz, top = 0, j;
+            double th = ang * 2 * M_PI / 1024;
+            c.x = (i64)((128 + 60 * cos(th)) * 256); c.z = (i64)((128 + 60 * sin(th)) * 256);
+            gx = (int)(c.x >> 8); gz = (int)(c.z >> 8);
+            for (j = -6; j <= 6; j++) for (i = -6; i <= 6; i++) if (CELL(hgt, gx + i, gz + j) > top) top = CELL(hgt, gx + i, gz + j);
+            c.y = (i64)top * HS + (i64)((8 + 3 * sin(th * 3)) * 256);
+            c.yaw = (768 - ang) & 1023; c.pitch = 56;
+            for (pass = 0; pass < 2; pass++) {
+                if (pass && kp) opt_kshift = -32;
+                else if (pass) { c.x += (32 * (i64)SIN[c.yaw & 1023]) >> 14; c.z += (32 * (i64)SIN[(c.yaw + 256) & 1023]) >> 14; }
+                memset(&s, 0, sizeof s);
+                ntri = 0;
+                for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
+                gather(&c, &s);
+                raster(&s);
+                sky_fill();
+                opt_kshift = 0;
+                if (!pass) { memcpy(m0, fb_m, sizeof m0); memcpy(l0, fb_l, sizeof l0); continue; }
+                {
+                    int px2, py2;
+                    long here = 0;
+                    for (py2 = 0; py2 < SH; py2++) for (px2 = 0; px2 < SW; px2++) here += m0[py2][px2] != fb_m[py2][px2];
+                    pxch += here;
+                    for (py2 = 0; py2 < SH; py2++)
+                        for (px2 = 0; px2 < SW; px2++)
+                            if (m0[py2][px2] == fb_m[py2][px2] && l0[py2][px2] != fb_l[py2][px2]) {
+                                ltch++;
+                                wch += m0[py2][px2] == 1 || m0[py2][px2] == 2;   /* on water */
+                            }
+                    {   /* water areas (8 x 8, 48+ water pixels both times) whose mean light level jumps a quarter level or more */
+                        int bx2, by2, xx2, yy2;
+                        for (by2 = 0; by2 < SH / 8; by2++)
+                            for (bx2 = 0; bx2 < SW / 8; bx2++) {
+                                int nw0 = 0, nw1 = 0, s0 = 0, s1 = 0;
+                                for (yy2 = by2 * 8; yy2 < by2 * 8 + 8; yy2++)
+                                    for (xx2 = bx2 * 8; xx2 < bx2 * 8 + 8; xx2++) {
+                                        if (m0[yy2][xx2] == 1 || m0[yy2][xx2] == 2) { nw0++; s0 += l0[yy2][xx2]; }
+                                        if (fb_m[yy2][xx2] == 1 || fb_m[yy2][xx2] == 2) { nw1++; s1 += fb_l[yy2][xx2]; }
+                                    }
+                                if (nw0 >= 48 && nw1 >= 48 && fabs((double)s0 / nw0 - (double)s1 / nw1) >= 0.25) wjump++;
+                            }
+                    }
+                    if (getenv("WATERDIR")) {   /* the light-only changes on water, cyan, where there are many */
+                        static uint8_t rgb[SW * SH * 3];
+                        long wn = 0;
+                        int kk;
+                        char pth[512];
+                        for (py2 = 0; py2 < SH; py2++)
+                            for (px2 = 0; px2 < SW; px2++) {
+                                int ch = m0[py2][px2] == fb_m[py2][px2] && l0[py2][px2] != fb_l[py2][px2] && (m0[py2][px2] == 1 || m0[py2][px2] == 2);
+                                wn += ch;
+                                for (kk = 0; kk < 3; kk++) {
+                                    int o = PAL1[m0[py2][px2]][kk] + ADD3[l0[py2][px2]][kk];
+                                    rgb[(py2 * SW + px2) * 3 + kk] = ch ? (kk == 0 ? 0 : 255) : (uint8_t)((o > 31 ? 31 : o) * 255 / 31);
+                                }
+                            }
+                        if (wn > 150) { snprintf(pth, sizeof pth, "%s/w%03d_%ld.png", getenv("WATERDIR"), f, wn); write_png(pth, rgb, SW, SH, 2); }
+                    }
+                    if (getenv("POPDIR") && here > 40) {   /* the frames with the most: changed pixels in magenta */
+                        static uint8_t rgb[SW * SH * 3];
+                        char pth[512];
+                        int kk;
+                        for (py2 = 0; py2 < SH; py2++)
+                            for (px2 = 0; px2 < SW; px2++)
+                                for (kk = 0; kk < 3; kk++) {
+                                    int o = PAL1[m0[py2][px2]][kk] + ADD3[l0[py2][px2]][kk], ch = m0[py2][px2] != fb_m[py2][px2];
+                                    rgb[(py2 * SW + px2) * 3 + kk] = ch ? (kk == 1 ? 0 : 255) : (uint8_t)((o > 31 ? 31 : o) * 255 / 31);
+                                }
+                        snprintf(pth, sizeof pth, "%s/kpop%03d_%ld.png", getenv("POPDIR"), f, here);
+                        write_png(pth, rgb, SW, SH, 2);
+                    }
+                }
+                {
+                    int bx, by, k, xx, yy;
+                    for (by = 0; by < SH / 8; by++)
+                        for (bx = 0; bx < SW / 8; bx++) {
+                            long s0[3] = { 0 }, s1[3] = { 0 }, d = 0;
+                            for (yy = by * 8; yy < by * 8 + 8; yy++)
+                                for (xx = bx * 8; xx < bx * 8 + 8; xx++)
+                                    for (k = 0; k < 3; k++) {
+                                        int o0 = PAL1[m0[yy][xx]][k] + ADD3[l0[yy][xx]][k], o1 = PAL1[fb_m[yy][xx]][k] + ADD3[fb_l[yy][xx]][k];
+                                        s0[k] += o0 > 31 ? 31 : o0; s1[k] += o1 > 31 ? 31 : o1;
+                                    }
+                            for (k = 0; k < 3; k++) d += labs(s0[k] - s1[k]);
+                            if (d >= 3 * 64) bpop++;
+                        }
+                }
+            }
+        }
+        printf("%s: %d cameras, %s 1/8 cell: 8x8 areas moving 3+: %.2f a frame; material changes %.1f px; light-only %.1f px (%.1f on water); water areas jumping 1/4 level+: %.2f a frame%c",
+               argv[a], n, kp ? "the slide moved" : "moved", (double)bpop / n, (double)pxch / n, (double)ltch / n, (double)wch / n, (double)wjump / n, 10);
         return 0;
     }
     if (!strcmp(argv[a], "pops") && argc - a == 2) {

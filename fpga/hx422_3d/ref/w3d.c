@@ -67,6 +67,25 @@ typedef struct { uint8_t status, zone; uint16_t ground; } wresult;
 #define PAD_L     0x0020
 #define PAD_R     0x0010
 
+/* ---- ground fog zones: the live table (16 B each, 8 of them) ----
+ * 0-2 x, 3-5 z (Q8 cells), 6 radius (cells), 7 density (16ths), 8-9 the
+ * fog's top (height units x 16), 10 flags (bit 0 on), 11-15 spare. The
+ * snapshot copies them to the renderer with the rest. */
+typedef struct { int32_t x, z; uint8_t radius, density; int16_t top; uint8_t flags; } wfog;
+static wfog wfz[8];
+
+static void w_fog_snapshot(void) {
+    int i;
+    nfsnap = 0;
+    for (i = 0; i < 8; i++) {
+        const wfog *F = &wfz[i];
+        if (!(F->flags & 1) || !F->radius || !F->density) continue;
+        fsnap[nfsnap].x = F->x; fsnap[nfsnap].z = F->z; fsnap[nfsnap].top8 = (i64)F->top * 16;
+        fsnap[nfsnap].radius = F->radius; fsnap[nfsnap].density = F->density; fsnap[nfsnap].on = 1;
+        nfsnap++;
+    }
+}
+
 static wsprite wlive[64];
 static wpreset wpre[16];
 static wshape wsh[64];
@@ -413,6 +432,7 @@ static void w_snapshot(camera *cam) {
         P->radius = L->radius; P->level = L->level; P->on = 1;
         nlsnap++;
     }
+    w_fog_snapshot();
     if (wreg.cam_mode == 1) {                            /* follow: behind and above the sprite, along its heading */
         const wpose *q = &wp[wreg.follow & 63];
         i64 cy = SIN[(q->yaw + 256) & 1023], sy = SIN[q->yaw & 1023];
@@ -458,6 +478,7 @@ static void w_choose_pass(void) {
 static void w_reset(void) {
     memset(wlive, 0, sizeof wlive); memset(wpre, 0, sizeof wpre); memset(wsh, 0, sizeof wsh);
     memset(wlt, 0, sizeof wlt); memset(wres, 0, sizeof wres); memset(&wreg, 0, sizeof wreg);
+    memset(wfz, 0, sizeof wfz);
     nwcontact = 0;
     /* shapes, 1/16 cells: 0 a walker (cylinder r 0.3, 1.4 high); 1 the airship's hull and
        2 its envelope (boxes); 3 a town's footprint (a box 4.6 x 4.6, 3 high) */
@@ -858,7 +879,63 @@ static int world_fly(const char *dir, int n) {
             lights_on = 1;
         }
         wind_x = (i64)f * opt_wind; wind_z = (i64)f * opt_wind / 2;
+        {   /* the game's evening fog: in the second town's valley and in the pass, thickening from
+               a third of the way through to half (the density byte, 0 to 12) */
+            int dens = (int)((f - n * 0.15) / (n * 0.2) * 12);
+            dens = dens < 0 ? 0 : dens > 12 ? 12 : dens;
+            if (ntown > 1) {
+                int32_t x = wlive[3].x, z = wlive[3].z;
+                wfz[0] = (wfog){ x, z, 22, (uint8_t)dens, (int16_t)(((ground8(x, z) >> 8) + 30) * 16), 1 };
+            }
+            if (nwpass) {
+                int32_t x = (int32_t)((wpass[0].x0 + wpass[0].x1) / 2 * 256), z = (int32_t)((wpass[0].z0 + wpass[0].z1) / 2 * 256);
+                wfz[1] = (wfog){ x, z, 18, (uint8_t)(dens * 3 / 4), (int16_t)(((ground8(x, z) >> 8) + 20) * 16), 1 };
+            }
+        }
         w_snapshot(&c);                                  /* FRAME DONE, then the deadline */
+        if (getenv("WJUMP") && f < atoi(getenv("WJUMP"))) {
+            /* (diagnosis) this frame's camera and the same an eighth of a cell on: water areas whose
+               light jumps a quarter level, counted, and pictured (cyan) where there are any */
+            static uint8_t m0[SH][SW], l0[SH][SW], rgb[SW * SH * 3];
+            int pass, x, y, jumps = 0, kk;
+            camera c2 = c;
+            for (pass = 0; pass < 2; pass++) {
+                stats s2;
+                if (pass && getenv("WJTIME")) sun_tod = (100 + (f + 1) * 330 / (n > 1 ? n : 1)) & 1023;   /* the next frame's time, same camera */
+                else if (pass) { c2.x += (192 * (i64)SIN[c2.yaw & 1023]) >> 14; c2.z += (192 * (i64)SIN[(c2.yaw + 256) & 1023]) >> 14; }   /* a frame's travel, 0.75 cells */
+                memset(&s2, 0, sizeof s2);
+                ntri = 0;
+                for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
+                gather(&c2, &s2);
+                raster(&s2);
+                sky_fill();
+                if (!pass) { memcpy(m0, fb_m, sizeof m0); memcpy(l0, fb_l, sizeof l0); }
+            }
+            sun_tod = (100 + f * 330 / (n > 1 ? n : 1)) & 1023;   /* (back to this frame's) */
+            for (y = 0; y < SH / 8; y++)
+                for (x = 0; x < SW / 8; x++) {
+                    int nw0 = 0, nw1 = 0, s0 = 0, s1 = 0, yy, xx;
+                    for (yy = y * 8; yy < y * 8 + 8; yy++)
+                        for (xx = x * 8; xx < x * 8 + 8; xx++) {
+                            if (m0[yy][xx] == 1 || m0[yy][xx] == 2) { nw0++; s0 += l0[yy][xx]; }
+                            if (fb_m[yy][xx] == 1 || fb_m[yy][xx] == 2) { nw1++; s1 += fb_l[yy][xx]; }
+                        }
+                    if (nw0 >= 48 && nw1 >= 48 && fabs((double)s0 / nw0 - (double)s1 / nw1) >= 0.25) jumps++;
+                }
+            if (jumps) {
+                char pth[512];
+                for (y = 0; y < SH; y++)
+                    for (x = 0; x < SW; x++)
+                        for (kk = 0; kk < 3; kk++) {
+                            int o = PAL1[m0[y][x]][kk] + ADD3[l0[y][x]][kk];
+                            int ch = (m0[y][x] == 1 || m0[y][x] == 2) && m0[y][x] == fb_m[y][x] && l0[y][x] != fb_l[y][x];
+                            rgb[(y * SW + x) * 3 + kk] = ch ? (kk == 0 ? 0 : 255) : (uint8_t)((o > 31 ? 31 : o) * 255 / 31);
+                        }
+                snprintf(pth, sizeof pth, "%s/wj%03d_%d.png", dir, f, jumps);
+                write_png(pth, rgb, SW, SH, 2);
+                fprintf(stderr, "  f%03d: %d water areas jump\n", f, jumps);
+            }
+        }
         snprintf(pre, sizeof pre, "%s/f%03d", dir, f);
         snprintf(what, sizeof what, "f%03d zone %d%s%s", f, wres[ship].zone, wres[ship].status & WR_BUMPED ? " BUMPED" : "",
                  wres[ship].status & WR_CANLAND ? " CAN LAND" : "");
@@ -873,5 +950,144 @@ static int world_fly(const char *dir, int n) {
            n, n * 3, ntown, slot, bumps);
     for (i = 1; i < 64; i++) if (zone_seen[i]) printf(" %d", i);
     printf("; clocks avg %.2f ms, worst %.2f ms\n", csum / (double)(n ? n : 1) / 96000.0, cmax / 96000.0);
+    return 0;
+}
+
+/* ---- the check: fog against where each pixel's ray crosses the fog's top ----
+ * Each view is drawn without fog and with it. A pixel is fog where a fog
+ * triangle won it. From the fogless depth, the ray to the ground (or 400
+ * cells, the sky); where it crosses the fog's top before that (in the
+ * world's curve, by bisection) the formula gives the opacity it should
+ * have. Pixels binned by that: each bin's share of fog pixels must be its
+ * mean opacity / 16 within 0.06, and where no crossing is in front, at most
+ * 1% fog (the edges of the soft rim, interpolated across a quad). */
+static int fog_test(void) {
+    static uint8_t m0[SH][SW];
+    static uint16_t z0[SH][SW];
+    static const double edges[6] = { 0, 0.5, 4, 8, 12, 16.01 };
+    long cnt[5] = { 0 }, fog[5] = { 0 }, none = 0, none_fog = 0, vc[6] = { 0 }, vf[6] = { 0 }, nsteep = 0, nclose = 0, nnear = 0;
+    static double ea[SH][SW];
+    static uint8_t fogm[SH][SW];
+    double va[6] = { 0 };
+    double asum[5] = { 0 };
+    int view, zone, fails = 0, x, y, b;
+    uint32_t rs2 = 31337;
+    for (zone = 0; zone < 3; zone++) {
+        int cx, cz, g, tries = 0;
+        do {                                             /* a valley floor: land, lower than its surroundings */
+            rs2 = rs2 * 1103515245u + 12345u; cx = (int)(rs2 >> 8) & 255;
+            rs2 = rs2 * 1103515245u + 12345u; cz = (int)(rs2 >> 8) & 255;
+            g = CELL(hgt, cx, cz); tries++;
+        } while ((g < SEA + 6 || g > 150 || CELL(hgt, cx + 10, cz) < g + 15) && tries < 100000);
+        nfsnap = 1;
+        fsnap[0].x = cx * 256; fsnap[0].z = cz * 256; fsnap[0].top8 = (i64)(g + 40) * 256;
+        fsnap[0].radius = 14 + zone * 6; fsnap[0].density = 10 + zone * 3; fsnap[0].on = 1;
+        for (view = 0; view < 6; view++) {
+            camera c;
+            stats st;
+            double sy, cy, sp, cp;
+            int i, pass;
+            c.yaw = (view * 171 + zone * 50) & 1023;
+            c.pitch = view < 4 ? 90 + view * 20 : 30;
+            c.x = (i64)cx * 256 - ((22 * 256 * (i64)SIN[c.yaw]) >> 14);
+            c.z = (i64)cz * 256 - ((22 * 256 * (i64)SIN[(c.yaw + 256) & 1023]) >> 14);
+            c.y = (view == 5 ? (fsnap[0].top8 - 20 * 256) : (fsnap[0].top8 + (8 + view * 6) * 256)) * HS / 256;   /* view 5: inside the fog */
+            if (c.y < ground8(c.x, c.z) * HS / 256 + 256) c.y = ground8(c.x, c.z) * HS / 256 + 256;
+            for (pass = 0; pass < 2; pass++) {
+                int keep = nfsnap;
+                if (!pass) nfsnap = 0;
+                memset(&st, 0, sizeof st);
+                ntri = 0;
+                for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
+                gather(&c, &st);
+                raster(&st);
+                nfsnap = keep;
+                if (!pass) { memcpy(m0, fb_m, sizeof m0); memcpy(z0, fb_z, sizeof z0); }
+            }
+            sy = SIN[c.yaw & 1023] / 16384.0; cy = SIN[(c.yaw + 256) & 1023] / 16384.0;
+            sp = SIN[c.pitch & 1023] / 16384.0; cp = SIN[(c.pitch + 256) & 1023] / 16384.0;
+            for (y = 0; y < SH; y++)
+                for (x = 0; x < SW; x++) {
+                    /* the ray in the camera's (curved) frame, per 1 of depth: then into the world's axes */
+                    double rx = ((x * 16 + 8) - CX16) / (opt_focal * 16.0), ry = (CY16 - (y * 16 + 8)) / (opt_focal * 16.0), rz = 1;
+                    double dyy = ry * cp - rz * sp, z1 = ry * sp + rz * cp, dxx = rx * cy + z1 * sy, dzz = -rx * sy + z1 * cy;
+                    double tP = z0[y][x] ? 16777216.0 / z0[y][x] / 256.0 : 400.0, lo = 0, hi, a, topc = fsnap[0].top8 * HS / 65536.0, cyc = c.y / 256.0;
+                    int isfog = fb_m[y][x] && !fb_tw[y][x], k2, found = 0;
+                    /* g(t): the ray's height over the (curved) fog top at depth t (cells) */
+#define GT(t) ((t) * dyy - (topc - cyc - curve_drop((i64)(((t) * dxx * 256) * ((t) * dxx * 256) + ((t) * dzz * 256) * ((t) * dzz * 256))) / 256.0))
+                    hi = tP;
+                    if ((GT(0.0) > 0) != (GT(hi) > 0)) {
+                        found = 1;
+                        for (k2 = 0; k2 < 40; k2++) { double mid = (lo + hi) / 2; if ((GT(mid) > 0) == (GT(lo) > 0)) lo = mid; else hi = mid; }
+                    }
+#undef GT
+                    if (getenv("FOGDIR") && view == 0) {   /* the picture: fog magenta; the formula's opacity in the other image */
+                        static uint8_t rgb1[SW * SH * 3], rgb2[SW * SH * 3];
+                        int kk;
+                        double ea = 0;
+                        if (found) { int fb = opt_fogbreak; opt_fogbreak = 0; ea = fog_alpha(&fsnap[0], &c, c.x / 256.0 + hi * dxx, c.z / 256.0 + hi * dzz); opt_fogbreak = fb; }
+                        for (kk = 0; kk < 3; kk++) {
+                            int o = PAL1[m0[y][x]][kk] + ADD3[fb_l[y][x]][kk];
+                            rgb1[(y * SW + x) * 3 + kk] = isfog ? (kk == 1 ? 0 : 255) : (uint8_t)((o > 31 ? 31 : o) * 255 / 31);
+                            rgb2[(y * SW + x) * 3 + kk] = (uint8_t)(ea * 15);
+                        }
+                        if (y == SH - 1 && x == SW - 1) {
+                            char p[512];
+                            snprintf(p, sizeof p, "%s/fog_drawn%d.png", getenv("FOGDIR"), zone); write_png(p, rgb1, SW, SH, 2);
+                            snprintf(p, sizeof p, "%s/fog_formula%d.png", getenv("FOGDIR"), zone); write_png(p, rgb2, SW, SH, 2);
+                        }
+                    }
+                    fogm[y][x] = (uint8_t)isfog;
+                    ea[y][x] = -1;
+                    if (!found) continue;
+                    {
+                        int fb = opt_fogbreak;
+                        opt_fogbreak = 0;
+                        a = fog_alpha(&fsnap[0], &c, c.x / 256.0 + hi * dxx, c.z / 256.0 + hi * dzz);
+                        opt_fogbreak = fb;
+                    }
+                    ea[y][x] = a;
+                    if (z0[y][x] && tP - hi < 0.6) ea[y][x] = -2;   /* the ground within 0.6 cells past the fog's top, along the ray: the depth test's rounding decides */
+                    if (hi < ZNEAR / 256.0 + 0.05) ea[y][x] = -3;     /* nearer than the near plane: clipped, as everything is */
+                }
+            /* the tally, leaving out pixels where the expected opacity jumps more than 2/16 to a
+               neighbour (the fog's top nearly edge-on: a pixel's offset is a big change there) */
+            for (y = 1; y < SH - 1; y++)
+                for (x = 1; x < SW - 1; x++) {
+                    double a = ea[y][x];
+                    int isfog = fogm[y][x], d2, steep = 0;
+                    static const int nb[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+                    if (a == -2) { nclose++; continue; }
+                    if (a == -3) { nnear++; continue; }
+                    if (a < 0) { none++; none_fog += isfog; continue; }
+                    for (d2 = 0; d2 < 4; d2++) {
+                        double o = ea[y + nb[d2][1]][x + nb[d2][0]];
+                        if (o == -2 || o == -3) continue;
+                        if (o < 0 ? a > 2 : fabs(o - a) > 2) steep = 1;
+                    }
+                    if (steep) { nsteep++; continue; }
+                    for (b = 0; b < 5; b++) if (a >= edges[b] && a < edges[b + 1]) break;
+                    cnt[b]++; asum[b] += a; fog[b] += isfog;
+                    if (b == 2) { vc[view]++; vf[view] += isfog; va[view] += a; }
+                }
+        }
+    }
+    nfsnap = 0;
+    printf("fog: 3 zones x 6 views (above, a slant, inside); left out: %ld pixels with the ground within 0.6 cells past the fog's top, "
+           "%ld where the opacity jumps, %ld nearer than the near plane\n", nclose, nsteep, nnear);
+    if (getenv("WDEBUG"))
+        for (b = 0; b < 6; b++)
+            printf("  view %d, opacity 4-8: %ld pixels, fog %.1f%%, the formula %.1f%%\n", b, vc[b], vc[b] ? 100.0 * vf[b] / vc[b] : 0.0, vc[b] ? 100 * va[b] / vc[b] / 16 : 0.0);
+    for (b = 0; b < 5; b++) {
+        double want = cnt[b] ? asum[b] / cnt[b] / 16 : 0, got = cnt[b] ? (double)fog[b] / cnt[b] : 0;
+        printf("  opacity %4.1f-%4.1f: %6ld pixels, fog on %5.1f%% (the formula %5.1f%%)\n", edges[b], edges[b + 1] > 16 ? 16 : edges[b + 1],
+               cnt[b], 100 * got, 100 * want);
+        if (cnt[b] >= 500 && fabs(got - want) > 0.06) fails++;
+    }
+    printf("  no crossing in front: %ld pixels, fog on %.2f%%\n", none, none ? 100.0 * none_fog / none : 0.0);
+    if (none && none_fog * 100 > none) fails++;
+    if (cnt[3] + cnt[4] < 500) { printf("  (too little thick fog seen)\n"); fails++; }
+    if (fails) { printf("FAIL fog\n"); return 1; }
+    printf("PASS fog\n");
     return 0;
 }
