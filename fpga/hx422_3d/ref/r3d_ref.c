@@ -292,6 +292,51 @@ static void shadow_sweep(i64 cam_x) {
     }
 }
 
+/* ---- clouds (-clouds) ----
+ * One cover map (0..255, wrapping, its own noise) drives all of it: puffs
+ * where it's high, a thin mist sheet high up where it's moderate (fog in
+ * the sky, thicker toward the horizon), and the clouds' shadows on the
+ * ground, offset along the sun from the puffs' height. The wind moves the
+ * map (wind_x, wind_z: Q8 cells). Baked, as the terrain is. */
+static uint8_t cov[GN * GN];
+static int opt_clouds = 0, opt_wind = 40, opt_mist = 1;   /* wind: Q8 cells a frame along x (and half along z) */
+static int opt_fpitch = 56;                               /* fly: the camera's pitch (1024ths, down +) */
+static i64 wind_x, wind_z;
+#define CLOUD_Y   330                   /* the puffs' centres, height units (~31 cells) */
+#define MIST_Y    430                   /* the mist sheet (~40 cells) */
+
+static void cloud_map(void) {
+    int x, z, seed = opt_seed;
+    opt_seed = seed * 31 + 7;                            /* not the terrain's noise */
+    for (z = 0; z < GN; z++)
+        for (x = 0; x < GN; x++) {
+            double v = 0.6 * vnoise(x / 32.0, z / 32.0, GN / 32) + 0.3 * vnoise(x / 16.0, z / 16.0, GN / 16)
+                     + 0.1 * vnoise(x / 8.0, z / 8.0, GN / 8);
+            int c = (int)((v - 0.42) * 2.4 * 255);
+            CELL(cov, x, z) = (uint8_t)(c < 0 ? 0 : c > 255 ? 255 : c);
+        }
+    opt_seed = seed;
+}
+
+/* the cover over world cell (x, z) now, the wind's drift taken off */
+static int cover_at(i64 xq, i64 zq) {   /* Q8 cells */
+    return CELL(cov, (int)((xq - wind_x) >> 8), (int)((zq - wind_z) >> 8));
+}
+
+/* the clouds' shadow on a ground vertex, 0..10 of 16: the cover where the
+ * sun's ray from it meets the puffs' height (sx, sy, sz the sun, Q14) */
+static int cloud_shade(int x, int z, int h, i64 sx, i64 sy, i64 sz) {
+    i64 up, ox, oz;
+    int cv;
+    if (!opt_clouds || sy < 1000) return 0;
+    up = (i64)(CLOUD_Y - h) * HS;                        /* Q8 cells up to the cloud layer */
+    if (up < 0) return 0;
+    ox = up * sx / sy; oz = up * sz / sy;
+    cv = cover_at((i64)x * 256 + ox, (i64)z * 256 + oz);
+    cv = cv < 140 ? 0 : (cv - 140) * 10 / 115;
+    return cv > 10 ? 10 : cv;
+}
+
 /* a vertex's light in the sun, 16ths of a level (0..48): kind 0 the
  * ground (its slope over its level's step, 2s cells), 1 flat ground (the
  * coast's sand), 2 the sea (flat, darker) */
@@ -311,6 +356,7 @@ static int vlight(int r, int x, int z, int kind) {
     b = (b * sun_gain) >> 8;                             /* exposure: a low sun lights as much, the palette dims */
     if (b > 18000) b = 18000;
     if (opt_shadow) b = (b * (16 - CELL(shL[r], x, z))) >> 4;   /* the shadow takes the sun, not the moonlight */
+    if (opt_clouds) b = (b * (16 - cloud_shade(x, z, CELL(hgt, x, z), sx, sy, sz))) >> 4;
     return AMB + (int)((b * (kind == 2 ? 29 : 40)) >> 14);
 }
 
@@ -379,14 +425,16 @@ static i64 recip30(i64 z) {
     return (10 - k) >= 0 ? (t << (10 - k)) : (t >> (k - 10));
 }
 
-typedef struct { i64 cx, cy, cz; i64 x, y; int iz; } vtx;   /* camera space, then Q4 screen */
+typedef struct { i64 cx, cy, cz; i64 x, y; int iz; int al; } vtx;   /* camera space, then Q4 screen; al: opacity x 256 (4096 solid) */
 typedef struct {
     i64 x[3], y[3];                     /* Q4 screen */
     int iz0;
     i64 a16, b16;                       /* the Z plane, per Q4 unit, Q16 */
+    int al0, aplane; i64 aa16, ab16;    /* the opacity plane (see-through models), as the Z plane */
     int px0, py0, px1, py1;             /* pixel bounds */
     uint8_t m, s;                       /* material, light (1/16 levels, 0..48) */
     uint8_t m2, f;                      /* the second material, on f/16 of the pixels (dithered) */
+    uint8_t a, pat, terr;               /* opacity (16 solid, else a/16 of the pixels), its pattern's offset; terrain? */
 } tri;
 
 typedef struct { i64 x, y, z; int yaw, pitch; } camera;
@@ -412,9 +460,13 @@ static i64 curve_drop(i64 d2) {
 /* into camera space: x right, y up, z ahead */
 static vtx transform8(const camera *c, int xw, int zw, int h8);
 static vtx transform(const camera *c, int xw, int zw, int h) { return transform8(c, xw, zw, h << 8); }
+static vtx transform_q(const camera *c, i64 xq, i64 zq, i64 h8);
 static vtx transform8(const camera *c, int xw, int zw, int h8) {   /* h8: the height x 256 (a morphed vertex's) */
+    return transform_q(c, (i64)xw * 256, (i64)zw * 256, h8);
+}
+static vtx transform_q(const camera *c, i64 xq, i64 zq, i64 h8) {   /* x, z in Q8 cells (a model's vertex) */
     vtx v;
-    i64 dx = (i64)xw * 256 - c->x, dz = (i64)zw * 256 - c->z, dy = (((i64)h8 * HS) >> 8) - c->y;
+    i64 dx = xq - c->x, dz = zq - c->z, dy = ((h8 * HS) >> 8) - c->y;
     i64 sy = SIN[c->yaw & 1023], cy = SIN[(c->yaw + 256) & 1023];
     i64 sp = SIN[c->pitch & 1023], cp = SIN[(c->pitch + 256) & 1023];
     i64 x1, z1;
@@ -424,7 +476,7 @@ static vtx transform8(const camera *c, int xw, int zw, int h8) {   /* h8: the he
     v.cx = x1;
     v.cy = (dy * cp + z1 * sp) >> 14;
     v.cz = (z1 * cp - dy * sp) >> 14;
-    v.x = v.y = 0; v.iz = 0;
+    v.x = v.y = 0; v.iz = 0; v.al = 4096;
     return v;
 }
 
@@ -447,6 +499,7 @@ static vtx cut(const vtx *a, const vtx *b) {
     p.cx = a->cx + (((b->cx - a->cx) * t16) >> 16);
     p.cy = a->cy + (((b->cy - a->cy) * t16) >> 16);
     p.cz = ZNEAR;
+    p.al = a->al + (int)((((i64)b->al - a->al) * t16) >> 16);
     project(&p);
     return p;
 }
@@ -457,6 +510,7 @@ typedef struct { long gen, near, clipped, back, off, drawn, bins, tested, inside
 #define MAXTRI 65536
 static tri tris[MAXTRI];
 static int ntri;
+static int cur_a = 16, cur_pat = 0, cur_terr = 1;   /* the next triangles' opacity, pattern offset, terrain flag */
 static int *bin[RTX * RTY], nbin[RTX * RTY], cbin[RTX * RTY];
 
 static void bin_add(int b, int t) {
@@ -495,10 +549,18 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
     rD = recip30(D);
     t->a16 = (na * rD) >> 14;
     t->b16 = (nb * rD) >> 14;
+    t->aplane = v0->al < 4096 || v1->al < 4096 || v2->al < 4096;
+    t->al0 = v0->al; t->aa16 = t->ab16 = 0;
+    if (t->aplane) {
+        i64 qa = (i64)(v1->al - v0->al) * (v2->y - v0->y) - (i64)(v2->al - v0->al) * (v1->y - v0->y);
+        i64 qb = (i64)(v2->al - v0->al) * (v1->x - v0->x) - (i64)(v1->al - v0->al) * (v2->x - v0->x);
+        t->aa16 = (qa * rD) >> 14; t->ab16 = (qb * rD) >> 14;
+    }
     haze = (int)((((v0->cz + v1->cz + v2->cz) >> 8) * haze_k) >> 8);   /* haze_k: opt_haze, less by night */
     s += haze;
     t->s = (uint8_t)(s > 48 ? 48 : s);
     t->m = (uint8_t)(m & 15);           /* m packs m | m2 << 4 | f << 8 */
+    t->a = (uint8_t)cur_a; t->pat = (uint8_t)cur_pat; t->terr = (uint8_t)cur_terr;
     t->m2 = (uint8_t)((m >> 4) & 15);
     t->f = (uint8_t)(m >> 8);
     for (ty = t->py0 >> 5; ty <= t->py1 >> 5; ty++)
@@ -770,6 +832,163 @@ static int box_out(const camera *c, int X0, int X1, int Z0, int Z1, int lo, int 
     return out_n | out_r | out_l | out_t | out_b;
 }
 
+/* ---- the clouds' geometry ----
+ * A puff is a lumpy ball: 3 rings of 8 and two poles (48 faces), each
+ * vertex's radius jittered, the bottom flattened. Clouds sit on a 16-cell
+ * grid in the cover map's own space (so they drift with the wind), one
+ * where the cover beats 150, 1 to 3 puffs by how much. Each is tested as a
+ * box first (the terrain blocks' test); faces are lit by the sun (n . sun,
+ * brighter than the ground: they scatter), the snow material, see-through
+ * by the cover and thinner edge-on (|n . view|), each cloud its own
+ * pattern offset. The mist: a 16-cell grid at MIST_Y, a/16 from the
+ * moderate cover, thicker where it's seen at a grazing angle (far off, so
+ * toward the horizon), the sky's colour, brighter. */
+static void sun_q14(i64 cam_x, double *sv) {
+    if (opt_sun) {
+        int H = (sun_tod + (int)((cam_x >> 8) >> 1)) & 1023;
+        double ct = cos(opt_tilt * 2 * M_PI / 1024), st = sin(opt_tilt * 2 * M_PI / 1024);
+        sv[0] = -sin(H * 2 * M_PI / 1024) * ct; sv[1] = cos(H * 2 * M_PI / 1024) * ct; sv[2] = -st;
+    } else {
+        double sl = sqrt(0.55 * 0.55 + 0.75 * 0.75 + 0.35 * 0.35);
+        sv[0] = -0.55 / sl; sv[1] = 0.75 / sl; sv[2] = -0.35 / sl;
+    }
+}
+
+static void puff(const camera *c, double px, double pz, double py, double R, int seed, int a0, int pat, const double *sun, stats *st) {
+    /* px, pz Q8 cells; py height units; R cells */
+    double vx[26], vy[26], vz[26];
+    int i, j, n = 0, f[48][3], nf = 0;
+    static const double LAT[3] = { -0.6, 0.0, 0.7 };
+    vx[n] = 0; vy[n] = -1; vz[n] = 0; n++;
+    for (j = 0; j < 3; j++)
+        for (i = 0; i < 8; i++) {
+            double th = (i + (j & 1) * 0.5) * 2 * M_PI / 8;
+            vx[n] = cos(LAT[j]) * cos(th); vy[n] = sin(LAT[j]); vz[n] = cos(LAT[j]) * sin(th); n++;
+        }
+    vx[n] = 0; vy[n] = 1; vz[n] = 0; n++;
+    for (i = 0; i < n; i++) {                            /* lumpy, flat-bottomed */
+        double k = 0.8 + 0.4 * ((hash2(seed * 31 + i, seed) & 255) / 255.0);
+        vx[i] *= k; vz[i] *= k; vy[i] = vy[i] * k * 0.6;
+        if (vy[i] < -0.25) vy[i] = -0.25;
+    }
+    for (i = 0; i < 8; i++) {                            /* faces, outward (checked by the normal below) */
+        int a = 1 + i, b = 1 + (i + 1) % 8;
+        f[nf][0] = 0; f[nf][1] = a; f[nf][2] = b; nf++;
+        for (j = 0; j < 2; j++) {
+            int r0 = 1 + 8 * j, r1 = 1 + 8 * (j + 1);
+            int a0i = r0 + i, a1i = r0 + (i + 1) % 8, b0i = r1 + i, b1i = r1 + (i + 1) % 8;
+            if (j == 0) { f[nf][0] = a0i; f[nf][1] = b0i; f[nf][2] = a1i; nf++; f[nf][0] = a1i; f[nf][1] = b0i; f[nf][2] = b1i; nf++; }
+            else        { f[nf][0] = a0i; f[nf][1] = b0i; f[nf][2] = a1i; nf++; f[nf][0] = a1i; f[nf][1] = b0i; f[nf][2] = b1i; nf++; }
+        }
+        f[nf][0] = 17 + i; f[nf][1] = 25; f[nf][2] = 17 + (i + 1) % 8; nf++;
+    }
+    for (i = 0; i < nf; i++) {
+        double ax = vx[f[i][0]], ay = vy[f[i][0]], az = vz[f[i][0]];
+        double e1[3] = { vx[f[i][1]] - ax, vy[f[i][1]] - ay, vz[f[i][1]] - az };
+        double e2[3] = { vx[f[i][2]] - ax, vy[f[i][2]] - ay, vz[f[i][2]] - az };
+        double nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0];
+        double nl = sqrt(nx * nx + ny * ny + nz * nz), cx3, cy3, cz3, vxv, vyv, vzv, vl2, cv, b;
+        int k, a, l, ord[3];
+        vtx v[3];
+        if (nl < 1e-9) continue;
+        nx /= nl; ny /= nl; nz /= nl;
+        cx3 = (ax + vx[f[i][1]] + vx[f[i][2]]) / 3; cy3 = (ay + vy[f[i][1]] + vy[f[i][2]]) / 3; cz3 = (az + vz[f[i][1]] + vz[f[i][2]]) / 3;
+        if (nx * cx3 + ny * cy3 + nz * cz3 < 0) { nx = -nx; ny = -ny; nz = -nz; ord[0] = 0; ord[1] = 2; ord[2] = 1; }
+        else { ord[0] = 0; ord[1] = 1; ord[2] = 2; }
+        /* view: from the camera to the face (cells) */
+        vxv = px / 256.0 + cx3 * R - c->x / 256.0; vzv = pz / 256.0 + cz3 * R - c->z / 256.0;
+        vyv = (py + cy3 * R * 256.0 / HS) * HS / 256.0 - c->y / 256.0;
+        vl2 = sqrt(vxv * vxv + vyv * vyv + vzv * vzv) + 1e-9;
+        cv = fabs(nx * vxv + ny * vyv + nz * vzv) / vl2;
+        b = nx * sun[0] + ny * sun[1] + nz * sun[2];
+        if (b < 0) b = 0;
+        l = (int)(14 + 30 * b * (sun_gain / 256.0));
+        if (l > 48) l = 48;
+        (void)cv; (void)a;
+        cur_a = 16;
+        cur_pat = pat;
+        for (k = 0; k < 3; k++) {   /* opacity per vertex: thinner where its (ball) normal is edge-on */
+            int vi = f[i][ord[k]];
+            double wx = px / 256.0 + vx[vi] * R, wz = pz / 256.0 + vz[vi] * R, wy = (py * HS + vy[vi] * R * 256.0) / 256.0;
+            double ex = wx - c->x / 256.0, ey = wy - c->y / 256.0, ez = wz - c->z / 256.0, el = sqrt(ex * ex + ey * ey + ez * ez) + 1e-9;
+            double nn = sqrt(vx[vi] * vx[vi] + vy[vi] * vy[vi] / 0.36 + vz[vi] * vz[vi]) + 1e-9;
+            double cvv = fabs((vx[vi] * ex + vy[vi] / 0.36 * ey + vz[vi] * ez) / nn / el);
+            v[k] = transform_q(c, (i64)(wx * 256), (i64)(wz * 256), (i64)((py + vy[vi] * R * 256.0 / HS) * 256));
+            v[k].al = (int)(a0 * 256 * (0.15 + 0.85 * cvv));
+            if (v[k].al > 4095) v[k].al = 4095;
+        }
+        /* triangle() wants the screen winding the terrain uses: the faces face out, so the
+           back ones are dropped by its area test */
+        triangle(&v[0], &v[2], &v[1], 12, l, st);
+    }
+}
+
+static void sky_objects(const camera *c, stats *st) {
+    double sun[3];
+    i64 mx = c->x - wind_x, mz = c->z - wind_z;          /* the camera in the map's space, Q8 */
+    int gx0 = (int)((mx >> 8) - 120) >> 4, gz0 = (int)((mz >> 8) - 120) >> 4, gx, gz;
+    sun_q14(c->x, sun);
+    cur_terr = 0;
+    for (gz = gz0; gz <= gz0 + 15; gz++)
+        for (gx = gx0; gx <= gx0 + 15; gx++) {
+            uint32_t h = hash2(gx * 7 + 1000, gz * 13 + 2000);
+            int cxm = gx * 16 + (int)(h & 15), czm = gz * 16 + (int)((h >> 4) & 15);   /* map space, cells */
+            int cv = CELL(cov, cxm, czm), np, k;
+            double R, dist, fade;
+            i64 wx = (i64)cxm * 256 + wind_x, wz = (i64)czm * 256 + wind_z;   /* world, Q8 */
+            i64 ddx = wx - c->x, ddz = wz - c->z;
+
+            if (cv <= 110) continue;
+            R = 4.0 + (cv - 110) / 20.0;
+            dist = sqrt((double)ddx * ddx + (double)ddz * ddz) / 256.0;
+            if (dist > 106.0 - 2 * R) continue;              /* the whole cloud clear of the fall at 112 */
+            fade = dist < 80.0 - 2 * R ? 1.0 : (106.0 - 2 * R - dist) / 26.0;   /* and thinning toward it */
+            np = 1 + (cv - 110) / 30;
+            if (np > 4) np = 4;
+            if (opt_cull && box_out(c, (int)(wx >> 8) - (int)(2 * R) - 1, (int)(wx >> 8) + (int)(2 * R) + 2,
+                                    (int)(wz >> 8) - (int)(2 * R) - 1, (int)(wz >> 8) + (int)(2 * R) + 2,
+                                    CLOUD_Y - (int)(R * 256 / HS), CLOUD_Y + (int)(R * 256 / HS))) continue;
+            for (k = 0; k < np; k++) {
+                uint32_t q = hash2(gx * 5 + k * 97, gz * 3 + k * 61);
+                double ox = k ? ((int)(q & 255) - 128) / 128.0 * R : 0, oz = k ? ((int)((q >> 8) & 255) - 128) / 128.0 * R : 0;
+                double rr = k ? R * (0.6 + 0.3 * ((q >> 16) & 255) / 255.0) : R;
+                int a0 = (int)((9 + (cv - 110) * 7 / 145) * fade + 0.5);
+                puff(c, (double)wx + ox * 256, (double)wz + oz * 256, CLOUD_Y + (k ? rr * 3 : 0), rr, (int)(h ^ q), a0, (int)((h >> 8) & 15), sun, st);
+            }
+        }
+    if (opt_mist) {   /* the mist sheet */
+        int S = 16, x0 = (int)(c->x >> 8) & ~(S - 1), z0 = (int)(c->z >> 8) & ~(S - 1), i, j;
+        double hd = fabs((double)MIST_Y * HS - (double)c->y) / 256.0 + 1;   /* cells between the eye and the sheet */
+
+        for (j = -8; j < 8; j++)
+            for (i = -8; i < 8; i++) {
+                int qx = x0 + i * S, qz = z0 + j * S, t;
+                for (t = 0; t < 2; t++) {
+                    int px3[3], pz3[3], k, any = 0;
+                    vtx v[3];
+                    if (!t) { px3[0] = qx; pz3[0] = qz; px3[1] = qx + S; pz3[1] = qz; px3[2] = qx; pz3[2] = qz + S; }
+                    else    { px3[0] = qx + S; pz3[0] = qz; px3[1] = qx + S; pz3[1] = qz + S; px3[2] = qx; pz3[2] = qz + S; }
+                    cur_a = 16; cur_pat = 5;
+                    for (k = 0; k < 3; k++) {   /* opacity per vertex: the moderate cover, more at a grazing look, none at the sheet's edge */
+                        int cv = cover_at((i64)px3[k] * 256, (i64)pz3[k] * 256);
+                        double m = (cv < 40 ? 0 : cv > 160 ? 120 : cv - 40) / 120.0;
+                        double ddx = px3[k] - c->x / 256.0, ddz = pz3[k] - c->z / 256.0;
+                        double d = sqrt(ddx * ddx + ddz * ddz), edge = d > 105 ? 0 : d > 80 ? (105 - d) / 25 : 1;   /* gone before the fall at 112 */
+                        double a = m * 5.0 * (0.4 + d / hd / 4.0) * edge;   /* up to 5/16 overhead */
+                        if (a > 7) a = 7;
+                        v[k] = transform_q(c, (i64)px3[k] * 256, (i64)pz3[k] * 256, (i64)MIST_Y * 256);
+                        v[k].al = (int)(a * 256);
+                        any |= v[k].al > 128;
+                    }
+                    if (!any) continue;
+                    triangle(&v[0], &v[2], &v[1], 15, 34, st);   /* both sides: the back one is dropped by setup */
+                    triangle(&v[0], &v[1], &v[2], 15, 34, st);
+                }
+            }
+    }
+    cur_a = 16; cur_pat = 0; cur_terr = 1;
+}
+
 #define VISN 48
 static void gather(const camera *c, stats *st) {
     int cx = (int)((c->x >> 8) & ~(i64)3) + opt_snap, cz = (int)((c->z >> 8) & ~(i64)3) + opt_snap;
@@ -822,10 +1041,11 @@ static void gather(const camera *c, stats *st) {
             }
 #undef VIS
     }
+    if (opt_clouds) sky_objects(c, st);
 }
 
 /* ============================================================ raster */
-static uint8_t fb_m[SH][SW], fb_l[SH][SW];
+static uint8_t fb_m[SH][SW], fb_l[SH][SW], fb_cov[SH][SW];   /* fb_cov: inside a terrain triangle (the holes check) */
 
 static int level_of(int s, int x, int y) {
     int l;
@@ -872,7 +1092,7 @@ static void raster(stats *st) {
             for (k = 0; k < RT; k++) {
                 int x;
                 if (y0 + k >= SH) break;
-                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; }
+                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_cov[y0 + k][x] = 0; }
             }
             for (k = 0; k < nbin[b]; k++) {
                 const tri *t = &tris[bin[b][k]];
@@ -885,6 +1105,13 @@ static void raster(stats *st) {
                         uint16_t *z = &zb[(y - y0) * RT + (x - x0)];
                         st->tested++;
                         if (!inside(t, px, py)) continue;
+                        if (t->terr) fb_cov[y][x] = 1;
+                        /* see-through: drawn on a/16 of the pixels, by the pattern turned and shifted by the cloud's offset */
+                        if (t->a < 16 && t->a <= BAYER[(x + (t->pat >> 2)) & 3][(y + 3 * t->pat + 1) & 3]) continue;
+                        if (t->aplane) {   /* the opacity across the triangle, one more plane: drawn where it beats the pattern */
+                            i64 al = t->al0 + ((t->aa16 * (px - t->x[0]) + t->ab16 * (py - t->y[0])) >> 16);
+                            if (al <= BAYER[(x + (t->pat >> 2)) & 3][(y + 3 * t->pat + 1) & 3] * 256 + 128) continue;
+                        }
                         st->inside++;
                         iz = t->iz0 + ((t->a16 * (px - t->x[0]) + t->b16 * (py - t->y[0])) >> 16);
                         if (iz < 1) iz = 1;
@@ -1079,8 +1306,8 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
         int x, y, k, ground_above;
         for (y = 1; y < SH - 1; y++)
             for (x = 1; x < SW - 1; x++)
-                if (!fb_m[y][x] && ((fb_m[y][x - 1] && fb_m[y][x + 1]) || (fb_m[y - 1][x] && fb_m[y + 1][x]))) {
-                    for (k = 0, ground_above = 0; k < y; k++) ground_above |= fb_m[k][x] != 0;
+                if (!fb_cov[y][x] && ((fb_cov[y][x - 1] && fb_cov[y][x + 1]) || (fb_cov[y - 1][x] && fb_cov[y + 1][x]))) {
+                    for (k = 0, ground_above = 0; k < y; k++) ground_above |= fb_cov[k][x] != 0;
                     st.holes += ground_above;
                 }
     }
@@ -1125,6 +1352,7 @@ static void init(void) {
     bake();
     lod_maps();
     cull_maps();
+    cloud_map();
     tilemap();
 }
 
@@ -1164,7 +1392,7 @@ static int test_clip(int n) {
         int in;
         do {
             for (k = 0; k < 3; k++) {
-                v[k].cz = RND(-600, 2400);
+                v[k].cz = RND(-600, 2400); v[k].al = 4096;
                 v[k].cx = (i64)RND(-1000, 1000) * (v[k].cz > 300 ? v[k].cz : 300) / 900;
                 v[k].cy = (i64)RND(-800, 800) * (v[k].cz > 300 ? v[k].cz : 300) / 900;
             }
@@ -1212,7 +1440,10 @@ static int usage(void) {
                     "      -rings A,B -snap N -curv K -haze K -focal F -scale S\n"
                     "      -sun (light by the sun, a palette by the time of day) -time T (1024ths of a day,\n"
                     "      0 = noon at x = 0) -days D (fly: days over the flight, 1) -tilt T (the sun off the zenith at noon)\n"
-                    "      -nomorph (no geomorphing) -fall K -fallr R (the fall past the horizon from R cells; K 0: off)\n");
+                    "      -nomorph (no geomorphing) -fall K -fallr R (the fall past the horizon from R cells; K 0: off)\n"
+                    "      -noshadow -soft H -noexpose (shadows, their soft edge, exposure)\n"
+                    "      -clouds (puffs, mist, their shadows) -nomist -wind W (Q8 cells a frame) -fpitch P (fly's pitch)\n"
+                    "       r3d_ref [opts] shadows    (the shadow sweep against a ray march)\n");
     return 2;
 }
 
@@ -1232,6 +1463,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-nomorph")) { opt_morph = 0; a++; continue; }
         if (!strcmp(argv[a], "-noshadow")) { opt_shadow = 0; a++; continue; }
         if (!strcmp(argv[a], "-noexpose")) { opt_expose = 0; a++; continue; }
+        if (!strcmp(argv[a], "-clouds")) { opt_clouds = 1; a++; continue; }
+        if (!strcmp(argv[a], "-nomist")) { opt_mist = 0; a++; continue; }
         if (!strcmp(argv[a], "-shadowbreak")) { opt_shadowbreak = 1; a++; continue; }
         if (a + 1 >= argc) return usage();
         if (!strcmp(argv[a], "-seed")) opt_seed = atoi(argv[a + 1]);
@@ -1246,6 +1479,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "-fall")) opt_fall = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-fallr")) FALL_R0 = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-soft")) opt_soft = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-wind")) opt_wind = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-fpitch")) opt_fpitch = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-rings")) {   /* -rings A,B: step 1 to A cells, step 2 to B, step 4 to 128 */
             if (sscanf(argv[a + 1], "%d,%d", &RING_OUT[0], &RING_OUT[1]) != 2) return usage();
             RING_IN[1] = RING_OUT[0]; RING_IN[2] = RING_OUT[1];
@@ -1468,10 +1703,11 @@ int main(int argc, char **argv) {
                 for (i = -6; i <= 6; i++) if (CELL(hgt, gx + i, gz + j) > top) top = CELL(hgt, gx + i, gz + j);
             c.y = (i64)top * HS + (i64)((8 + 3 * sin(th * 3)) * 256);
             c.yaw = (768 - ang) & 1023;                    /* along the circle */
-            c.pitch = 56;
+            c.pitch = opt_fpitch;
             snprintf(pre, sizeof pre, "%s/f%03d", argv[a + 1], f);
             snprintf(what, sizeof what, "f%03d", f);
             if (opt_sun) sun_tod = (int)((opt_time + (i64)f * 1024 * opt_days / n) & 1023);   /* the day turns over the flight */
+            wind_x = (i64)f * opt_wind; wind_z = (i64)f * opt_wind / 2;   /* the clouds drift */
             s = frame(&c, f & 1, f ? (f - 1) & 1 : -1, pre);
             if (opt_sun) {                                 /* the frame's own palette: <dir>/fNNN.cg */
                 char cgf[520];

@@ -297,6 +297,21 @@ same way with the 2D core.
    land turned to shallow water; the ground's light is the sand's when that material is mostly
    water. A coast then looks the same whichever level draws it: pops 1.58 -> 0.09 areas a frame
    (0.05 coastal), mean move 0.037 -> 0.017; culling, clipping and shadows still pass.
+   **Clouds and sky fog** (2026-11-07, `-clouds`, `-nomist`, `-wind W`): one cloud-cover map
+   (its own noise, wrapping, moved by the wind) drives puffs where it is high, a mist sheet high
+   up where it is moderate, and the clouds' shadows on the ground (the cover where the sun's
+   ray from a vertex meets the puffs' height, up to 10/16 of the sun taken). Puffs are lumpy
+   flat-bottomed balls (48 faces) on a 16-cell grid in the map's space, 1-4 a cloud, box-tested
+   as the terrain blocks are, lit by the sun (brighter than the ground), the snow material, so
+   no palette slot and the day/night tint for free. **See-through by dithering:** a vertex
+   carries an opacity, interpolated across the triangle as a third plane beside Z (one more
+   adder a pixel), and a pixel is drawn where it beats the 4 x 4 pattern, turned and shifted per
+   cloud so overlapping clouds don't hide each other's holes. A puff thins where it is edge-on
+   (soft silhouettes); the mist (a 16-cell grid, the sky's colour, brighter, both sides) thickens
+   at a grazing look, so toward the horizon, and fades out before the fall at 112, as do the
+   puffs. Without `-clouds` the records are byte-identical to before. The day flight with clouds
+   (`-fpitch 30`): 4.94 ms a frame (worst 5.27); random cameras 4.7 ms (worst 9.4, inside a
+   cloud); culling still identical.
    Still to do: the airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.
