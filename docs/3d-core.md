@@ -223,6 +223,8 @@ decoder when the RTL is written). System banks, fast (3.58 MHz), outside PSRAM:
 | `$32:6100-617F` | R/W | 8 lights x 16 B |
 | `$32:6180-61FF` | R/W | 8 ground fog zones x 16 B |
 | `$32:6200-63FF` | R/W | 64 collision shapes x 8 B |
+| `$32:6400-64FF` | R/W | 16 animations x 16 B |
+| `$32:6500-65FF` | R/W | each slot's animation state, 4 B a slot |
 | `$32:6800-69FF` | R | the results, as at the last snapshot (double-buffered) |
 | SRAM (second bus) | | the meshes, the pass map, the terrain: loaded with the area, never by the 65816 |
 
@@ -256,6 +258,24 @@ speed (Q8 cells a frame), 2 acceleration (Q8 a frame), 3 turn rate (1024ths a fr
 walker's step-up), 6 first shape, 7 shape count, 8 boost (Q4 x speed), 9-15 spare. The sound
 handles' lesson: one byte (`preset`) switches everything a sprite does.
 
+**An animation** (16 B, shared like a preset): 0 first (added to the slot's mesh: the frames are
+meshes mesh + first to mesh + first + frames - 1, so one walk serves every walker whose meshes are
+laid out alike, and switching walk / idle / wave is one byte), 1 frames (1: no mesh swap), 2 ticks a
+frame, 3 mode (0 loop, 1 ping-pong, 2 once: holds the last frame and reports FINISHED), 4 pitch
+spin, 5 roll spin (signed 1024ths a TV frame, added to the live pitch and roll as `vyaw` is to the
+yaw: a windmill, a tumbling rock), 6 pitch swing, 7 roll swing (1024ths: pitch by the sine of the
+swing's phase, roll by its cosine; added at the snapshot only, never written back: rocking, swaying),
+8 bob (height units: up twice a swing, never below the pose), 9 the swing's period (ticks), 10-15
+spare.
+
+**A slot's animation state** (4 B): 0 animation (`$FF` none), 1 control (bit 0 RUN, bit 1 RESTART:
+from the first frame, the core clears the bit, bit 2 BY MOTION), 2 speed (Q4, 16 = 1x), 3 spare.
+The clock runs a tick a TV frame at 1x; BY MOTION it runs a tick a 1/16 cell moved at 1x (the
+distance as max + min / 2 of |dx|, |dz|: no root), so feet keep pace with any speed, stop when the
+sprite stops, and slow when it is blocked. The core steps the clocks at 60 Hz with the rest; the
+renderer draws at 20, so a frame should last 3 TV frames or more (the demo's walk: a two-step cycle
+every 1 1/3 cells, about 2 a second at walking pace).
+
 **A collision shape** (8 B): 0 kind (0 box turned by the yaw, 1 cylinder), 1-2 half sizes x and z
 (1/16 cells; a cylinder's radius in 1), 3-4 bottom and top (1/16 cells above the sprite's y),
 5-6 offset x and z (1/16 cells, in the sprite's frame), 7 spare.
@@ -286,6 +306,7 @@ so it follows the day and the night with the palette.
 | `$3C30-$3C33` | R/W | yaw, pitch (1024ths); follow: added to the sprite's |
 | `$3C34-$3C35` | R/W | the pad word, as `$4218` reads it |
 | `$3C36` | R/W | the pad's slot (with PAD in its flags) |
+| `$3C38-$3C39` | R/W | the moon, 1/65536 of a turn east of the sun (its elongation: 0 new, 1/4 first quarter, 1/2 full, 3/4 last quarter); the core doesn't advance it: the game adds a month's share each day (the model's demo: a turn every 8 days), so it rises later each day and its phases follow |
 | `$3C37` | R/W | star rate, 256ths: how fast the stars turn as the camera travels, against a true planet's (32 = 1/8, the default; 0 a sky that ignores travel, 256 a true planet). Only the stars: the sun and moon keep the true rate, as the sun's direction is the lighting's. Writable any frame (an area or a cutscene may want a stiller or livelier sky) |
 
 **The world data** carries the world's circumference in cells (2 B; pole to pole is half of it),
@@ -295,7 +316,9 @@ stars and how fast the sky turns as you travel all scale from it; the core reads
 **The results** (per slot 4 B, then the contacts): status (bit 0 BUMPED: a move was blocked and
 slid, 1 ON GROUND, 2 CAN LAND: in a landing zone, flat, slow, 3 BLOCKED: no move possible),
 zone number (the pass map's, 0 none), ground height under it (2 B); then a count and up to 64
-contact pairs (slot, slot) whose shapes overlap and whose layer is in the other's mask.
+contact pairs (slot, slot) whose shapes overlap and whose layer is in the other's mask; then 64 B,
+each slot's animation frame (bit 7 FINISHED: a one-shot reached its end, so the game can chain the
+next).
 
 **The pass map** (SRAM, the area's, 2 B per 2 x 2 cells): byte 0 the block height (a flyer must
 be at least this plus its clearance to enter; `$FF` a wall at any height; the valleys' cut passes
@@ -627,6 +650,50 @@ a constant slot into one `sta.l`; a pointer costs about six instructions), as `h
    **Defaults since 2026-11-07:** `-globe`, `-sky`, 8,192 cells round, star rate 1/8 (`-noglobe
    -nosky -worldc 2048` gives the earlier pictures byte for byte). The `shadows` check's ray march
    had the 2,048-cell world's longitude built in; it now takes the hour from the world's size.
+   **The sky's gradient by elevation** (2026-11-07): each row's shade from its ray's elevation
+   through the camera's pitch (there is no roll), put back on the row a level camera sees it on, so a
+   level camera's sky is unchanged and looking up shows the dark zenith instead of the horizon's
+   band at the screen's foot. `-skyrows` the old way (with `-noglobe -nosky -worldc 2048`: the old
+   pictures byte for byte).
+   **The moon** (John: its own pace; not visible by day, or only lightly): its own clock, the
+   elongation (`-moon E` 1024ths, the core's `$3C38`), a turn every `-moondays` days (8), so it rises
+   later each day; its declination swings with it. Phases from the geometry: each disc pixel (radius
+   4) a point on its sphere, lit if it faces the sun, so crescents, quarters and gibbous fall out and
+   the lit side faces the sun. The dark side is the sky with no stars through it. By day, and through
+   dusk, only its lit pixels as the sky a level brighter (colour 13 is warm while the sun lights
+   anything, which turned it orange at sunset); white once the sky is dark. `r3d_ref mooncheck`: 938
+   views over the month, the day and 60 S-60 N, the lit share of the disc within 0.08 of
+   (1 + cos phase) / 2 and the lit side toward the sun in all 410 crescents and quarters; a day on,
+   the elongation 1024 / moondays further; `-moonbreak` (lit side away) fails.
+   **Mesh sprite animation** (the tables above): frame swaps (meshes in a row), loop / ping-pong /
+   once with FINISHED, pitch and roll spins, swings and a bob, a clock by time or by distance moved.
+   The walker was built facing sideways (its legs one behind the other along its heading); rebuilt
+   facing +x, with four stride frames (meshes 3-6: legs apart, passing, apart the other way,
+   passing; arms against the legs). The demo: walkers on the walk by motion (stride cycle 1 1/3
+   cells), the airship rocking (pitch 5, roll 8, bob 4 units, 4 s). `r3d_ref animcheck`: 300 timed
+   runs against each mode's sequence written out tick by tick (random lengths, holds, speeds), the
+   snapshot's mesh, the spins, the swings and bob in range and never written back, RESTART; 100 runs
+   by motion, standing still holding the frame; `-worldbreak 4` (a frame held a tick long) fails.
+   Cost: per slot a few adds and a divide at 60 Hz, two sines at 20; the frame times didn't move.
+   **Mesh objects on the SNES sprite layer** (2026-11-07, a mockup: `r3d_ref objmock dir`). John
+   wanted colours of their own for the hero, the airship and some objects (region palettes later)
+   without cutting the terrain's. Merging terrain colours was tried and dropped: the three greens
+   and two waters carry most of the ground's variety (dark forest and dark rock could go unseen).
+   BG3 can't carry them (2bpp: 3 colours a tile, and it is the light). Instead the hero, the airship
+   and sparse landmarks draw on the OBJ layer in palettes 4-7 (15 colours each, CGRAM 192-255): 4-7
+   take colour math, so the light layer shades them as it does BG1 (night, shadows, lamps), and the
+   renderer already decides each pixel's front, so a cloud, fog or terrain pixel in front of an
+   object goes to BG1 with the sprite's pixel left clear: clouds pass in front (the mockup's
+   `ship_clouds`). Which layer: the slot's animation state byte 3 (0 BG1, 4-7 an OBJ palette). The
+   models stay models (perspective, turning, animation), so their size goes as 1 / distance; the
+   camera's nearest approach sets the worst case. John's scale: walking, the camera 18 cells back and
+   36 degrees up (the hero ~11 x 17 px); the airship no nearer than ~15 cells (~77 x 38 px). VRAM:
+   with the OBJ base at `$C000`, 88 tiles are free (`$F800-$FFFF` 64, `$ED00-$EFFF` 24), written in
+   vblank each frame. The mockup's scenes need 48 (on foot: hero, castle, windmill), 60 (airship
+   low), 24 (high), 32 (in the clouds); worst line 6 entries of 32. John: only the walker, the airship
+   and sparsely placed objects use it, so the budget holds. **Open:** the siphon force-blanks during
+   shown lines and the PPU's sprite evaluation may drop or garble sprites after it; a cart test of
+   sprites beside the siphon comes before building on this.
    Still to do: the airship model, and a palette pass.
 2. **The SNES player on the cart, fed by the model's frames** (from the FMV 200 player: 6bpp,
    192 lines, the siphon): proves the VRAM layout, the bandwidth and the flip with no renderer.

@@ -19,7 +19,11 @@
  *  -worldbreak K                 1 walkers ignore WALK, 2 flyers ignore
  *                                the block height, 3 boxes turned the
  *                                wrong way in the narrow test: each must
- *                                fail `world`
+ *                                fail `world`; 4 a frame held a tick
+ *                                too long: must fail `animcheck`
+ *  r3d_ref [opts] animcheck      the animations (frames, modes, spins,
+ *                                swings, the clock by motion)
+ *  wfly env: WFFOLLOW=slot (the camera close behind it), WNOANIM
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -85,6 +89,33 @@ static void w_fog_snapshot(void) {
         nfsnap++;
     }
 }
+
+/* ---- animation: 16 animations x 16 B ($32:6400-64FF), each slot's 4 B ($32:6500-65FF) ----
+ * An animation (shared, like a preset; one byte in a slot's state picks it): 0 first (added to the
+ * slot's mesh: the frames are meshes mesh + first .. + frames - 1, so one walk serves every walker
+ * laid out alike), 1 frames (1: no swap), 2 ticks a frame, 3 mode (0 loop, 1 ping-pong, 2 once: holds
+ * the last and reports FINISHED), 4 pitch spin, 5 roll spin (signed 1024ths a TV frame: the core adds
+ * them to the live pitch and roll, as vyaw to the yaw: a windmill, a tumbling rock), 6 pitch swing,
+ * 7 roll swing (1024ths: pitch sin, roll cos of the swing's phase, at the snapshot only: rocking,
+ * swaying), 8 bob (height units: up twice a swing, never below), 9 the swing's period (ticks), 10-15
+ * spare. A slot's state: 0 animation ($FF none), 1 control (bit 0 RUN, bit 1 RESTART: from frame 0,
+ * the core clears it, bit 2 BY MOTION: the clock runs by distance moved, a tick a 1/16 cell, so feet
+ * keep pace with any speed and stop when it stops), 2 speed (Q4, 16 = 1x), 3 spare. The clock: a tick
+ * a TV frame at 1x, or by motion (the distance max + min / 2 of |dx|, |dz|: no root). The results
+ * report each slot's frame (bit 7 FINISHED). */
+typedef struct { uint8_t first, frames, ticks, mode; int8_t vpitch, vroll; uint8_t pswing, rswing, bob, period; } wanim;
+#define WA_LOOP     0
+#define WA_PINGPONG 1
+#define WA_ONCE     2
+#define WAC_RUN     1
+#define WAC_RESTART 2
+#define WAC_MOTION  4
+typedef struct { uint8_t anim, ctrl, speed, spare; } wastate;
+static wanim wan[16];
+static wastate wst[64];
+static uint32_t wclk[64];                                 /* the core's: the clock, 1/256 ticks */
+static uint16_t wsph[64];                                 /* the swing's phase, 1/65536 of a turn */
+static uint8_t wfrm[64];                                  /* reported: the frame, bit 7 FINISHED */
 
 static wsprite wlive[64];
 static wpreset wpre[16];
@@ -310,10 +341,47 @@ static int move_ok(int s, i64 x, i64 z, i64 h8, int yaw, i64 ox, i64 oz) {
     return 1;
 }
 
+static void w_anim_frame(int s) {
+    const wanim *a = &wan[wst[s].anim & 15];
+    uint32_t n = a->frames ? a->frames : 1, per = a->ticks ? a->ticks : 1, step = (wclk[s] >> 8) / per, cyc;
+    if (opt_worldbreak == 4) step = (wclk[s] >> 8) / (per + 1);   /* (a planted fault: a frame held a tick too long) */
+    if (a->mode == WA_ONCE) { wfrm[s] = (uint8_t)(step >= n ? (n - 1) | 0x80 : step); return; }
+    if (a->mode == WA_PINGPONG && n > 1) { cyc = 2 * n - 2; step %= cyc; wfrm[s] = (uint8_t)(step < n ? step : cyc - step); return; }
+    wfrm[s] = (uint8_t)(step % n);
+}
+static void w_anim_step(const i64 *px, const i64 *pz) {
+    int s;
+    for (s = 0; s < 64; s++) {
+        wastate *t = &wst[s];
+        const wanim *a;
+        uint32_t inc, n, per, wrap;
+        if (t->anim == 0xFF) continue;
+        a = &wan[t->anim & 15];
+        if (t->ctrl & WAC_RESTART) { wclk[s] = 0; wsph[s] = 0; t->ctrl &= (uint8_t)~WAC_RESTART; }
+        if (t->ctrl & WAC_RUN) {
+            if (t->ctrl & WAC_MOTION) {
+                i64 dx = llabs(wp[s].x - px[s]), dz = llabs(wp[s].z - pz[s]);
+                inc = (uint32_t)((dx > dz ? dx + dz / 2 : dz + dx / 2) * t->speed);   /* Q8 cells x Q4: 1/16 cell a tick at 1x */
+            } else inc = (uint32_t)t->speed * 16;
+            n = a->frames ? a->frames : 1; per = a->ticks ? a->ticks : 1;
+            wrap = (a->mode == WA_PINGPONG && n > 1 ? 2 * n - 2 : n) * per * 256;
+            wclk[s] += inc;
+            if (a->mode == WA_ONCE) { if (wclk[s] > wrap) wclk[s] = wrap; }
+            else if (wrap) wclk[s] %= wrap;
+            if (a->period) wsph[s] = (uint16_t)(wsph[s] + inc * 256 / a->period);
+            wlive[s].pitch = (uint16_t)((wlive[s].pitch + a->vpitch) & 1023);
+            wlive[s].roll = (uint16_t)((wlive[s].roll + a->vroll) & 1023);
+        }
+        w_anim_frame(s);
+    }
+}
+
 /* ---- the core's TV frame ---- */
 static void w_step(void) {
     int s, i, j;
+    i64 apx[64], apz[64];                                /* where each slot stood: the animations' distance */
     pose_all();
+    for (s = 0; s < 64; s++) { apx[s] = wp[s].x; apz[s] = wp[s].z; }
     for (s = 0; s < 64; s++) {
         wsprite *w = &wlive[s];
         const wpreset *p = &wpre[w->preset & 15];
@@ -372,6 +440,7 @@ static void w_step(void) {
         pose_one(s, 0);
     }
     pose_all();
+    w_anim_step(apx, apz);
     /* the results: ground, zone, on the ground, can land */
     for (s = 0; s < 64; s++) {
         const wsprite *w = &wlive[s];
@@ -416,6 +485,15 @@ static void w_snapshot(camera *cam) {
         m->mesh = w->mesh; m->flags = (uint8_t)(MS_SHOW | (w->flags & WF_SHADOW ? MS_SHADOW : 0));
         m->x = (int32_t)wp[s].x; m->z = (int32_t)wp[s].z; m->y = (int32_t)wp[s].h8;
         m->yaw = (uint16_t)wp[s].yaw; m->pitch = (uint16_t)wp[s].pitch; m->roll = (uint16_t)wp[s].roll; m->scale = w->scale;
+        m->opal = wst[s].spare;                          /* -objmock: the animation state's byte 3, the sprite palette (4-7; 0 BG1) */
+        if (wst[s].anim != 0xFF) {                       /* the animation: the frame's mesh, the swings, the bob */
+            const wanim *a = &wan[wst[s].anim & 15];
+            int ph = wsph[s] >> 6;                       /* 1024ths */
+            m->mesh = (uint8_t)(w->mesh + a->first + (wfrm[s] & 0x7F));
+            m->pitch = (uint16_t)((m->pitch + ((a->pswing * SIN[ph & 1023]) >> 14)) & 1023);
+            m->roll = (uint16_t)((m->roll + ((a->rswing * SIN[(ph + 256) & 1023]) >> 14)) & 1023);
+            m->y += (int32_t)(((i64)a->bob * 256 * (16384 - SIN[(2 * ph + 256) & 1023])) >> 15);   /* (1 - cos 2 phase) / 2 */
+        }
     }
     nlsnap = 0;
     for (i = 0; i < 8; i++) {
@@ -479,6 +557,14 @@ static void w_reset(void) {
     memset(wlive, 0, sizeof wlive); memset(wpre, 0, sizeof wpre); memset(wsh, 0, sizeof wsh);
     memset(wlt, 0, sizeof wlt); memset(wres, 0, sizeof wres); memset(&wreg, 0, sizeof wreg);
     memset(wfz, 0, sizeof wfz);
+    memset(wan, 0, sizeof wan); memset(wst, 0xFF, sizeof wst); memset(wclk, 0, sizeof wclk); memset(wsph, 0, sizeof wsph); memset(wfrm, 0, sizeof wfrm);
+    {   int s; for (s = 0; s < 64; s++) { wst[s].ctrl = 0; wst[s].speed = 16; wst[s].spare = 0; } }
+    /* animations: 0 a walk (the walker's meshes + 2: four stride frames, by motion; a sway and a bob
+       twice a stride), 1 the airship's rock (no swap; pitch and roll swings, a slow bob),
+       2 a spin (a windmill: roll 4 a frame) */
+    wan[0] = (wanim){ 2, 4, 4, WA_LOOP, 0, 0, 0, 6, 1, 16 };
+    wan[1] = (wanim){ 0, 1, 1, WA_LOOP, 0, 0, 5, 8, 4, 240 };
+    wan[2] = (wanim){ 0, 1, 1, WA_LOOP, 0, 4, 0, 0, 0, 0 };
     nwcontact = 0;
     /* shapes, 1/16 cells: 0 a walker (cylinder r 0.3, 1.4 high); 1 the airship's hull and
        2 its envelope (boxes); 3 a town's footprint (a box 4.6 x 4.6, 3 high) */
@@ -507,6 +593,79 @@ static int in_shape_ref(int s, double x, double z, double m) {
     double c = cos(a), sn = sin(a), lx = dx * c - dz * sn, lz = dx * sn + dz * c;   /* local +x is (cos, -sin) in the world */
     if (h->kind) return dx * dx + dz * dz <= (hx + m) * (hx + m);
     return fabs(lx) <= hx + m && fabs(lz) <= hz + m;
+}
+
+/* the animations against a reference built tick by tick: each mode's frame sequence written out
+   whole (loop: 0..n-1 each held `ticks`; ping-pong: up and back; once: up, then the last held,
+   FINISHED), indexed by the ticks run; random lengths, holds and speeds; then the clock by motion
+   (a free mover at a known speed: a tick a 1/16 cell x speed; standing still: no change), RESTART,
+   the spins against frames x rate, the swings and bob only in the snapshot (the live table's pitch
+   and roll only the spin's), the bob in 0..bob. -worldbreak 4 (a frame held a tick too long) fails. */
+static int anim_ref(const wanim *a, long tick) {
+    static int seq[1024];
+    int n = a->frames ? a->frames : 1, per = a->ticks ? a->ticks : 1, len = 0, k, j;
+    for (k = 0; k < n; k++) for (j = 0; j < per; j++) seq[len++] = k;
+    if (a->mode == WA_PINGPONG) for (k = n - 2; k >= 1; k--) for (j = 0; j < per; j++) seq[len++] = k;
+    if (a->mode == WA_ONCE) return tick >= len ? (n - 1) | 0x80 : seq[tick];
+    return seq[tick % len];
+}
+static int anim_test(void) {
+    int fails = 0, trial, bad = 0, runs = 0, mbad = 0, mruns = 0, spinbad = 0, swingbad = 0, restartbad = 0, f;
+    uint32_t r = 777;
+#define ARND(n) ((int)(((r = r * 1103515245u + 12345u) >> 8) % (uint32_t)(n)))
+    for (trial = 0; trial < 300; trial++) {
+        int frames = 1 + ARND(8), ticks = 1 + ARND(6), mode = ARND(3), speed = 4 + ARND(40), T = 1 + ARND(200);
+        camera cam;
+        w_reset();
+        wan[5] = (wanim){ (uint8_t)ARND(3), (uint8_t)frames, (uint8_t)ticks, (uint8_t)mode, (int8_t)(ARND(21) - 10), (int8_t)(ARND(21) - 10),
+                          (uint8_t)ARND(30), (uint8_t)ARND(30), (uint8_t)ARND(8), (uint8_t)(1 + ARND(200)) };
+        wlive[9] = (wsprite){ 100 * 256, 100 * 256, 60 * 256, 0, 10, 20, 16, 1, WF_SHOWN, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        wst[9] = (wastate){ 5, WAC_RUN, (uint8_t)speed, 0 };
+        for (f = 0; f < T; f++) w_step();
+        {   /* the ticks run: speed/16 a frame, whole ticks only */
+            long tick = (long)T * speed * 16 / 256;
+            int want = anim_ref(&wan[5], tick), m = -1, i;
+            runs++;
+            if (wfrm[9] != want) { bad++; if (getenv("ADBG") && bad < 5) fprintf(stderr, "  mode %d n %d per %d speed %d T %d: frame %02X, want %02X\n", mode, frames, ticks, speed, T, wfrm[9], want); }
+            if (wlive[9].pitch != ((10 + T * wan[5].vpitch) & 1023) || wlive[9].roll != ((20 + T * wan[5].vroll) & 1023)) spinbad++;
+            w_snapshot(&cam);
+            for (i = 0; i < nmoam; i++) if (moam[i].x == 100 * 256 && moam[i].z == 100 * 256) m = i;
+            if (m < 0 || moam[m].mesh != 1 + wan[5].first + (want & 0x7F)) bad++;
+            else {
+                int dp = ((moam[m].pitch - wlive[9].pitch + 512) & 1023) - 512, dr = ((moam[m].roll - wlive[9].roll + 512) & 1023) - 512;
+                i64 dy = moam[m].y - wlive[9].y;
+                if (abs(dp) > wan[5].pswing || abs(dr) > wan[5].rswing || dy < 0 || dy > (i64)wan[5].bob * 256) swingbad++;
+            }
+        }
+        /* RESTART: back to the first frame, the bit cleared */
+        wst[9].ctrl |= WAC_RESTART;
+        w_step();
+        if ((wst[9].ctrl & WAC_RESTART) || wfrm[9] != anim_ref(&wan[5], (long)speed * 16 / 256)) restartbad++;
+    }
+    /* by motion: a free mover going straight at fwd Q8 a frame; ticks = distance x speed / 16 / 16 */
+    for (trial = 0; trial < 100; trial++) {
+        int fwd = 4 + ARND(40), speed = 8 + ARND(32), T = 1 + ARND(120), yaw = ARND(4) * 256, want;
+        long dist = 0;
+        w_reset();
+        wan[6] = (wanim){ 0, 4, 4, WA_LOOP, 0, 0, 0, 0, 0, 16 };
+        wlive[9] = (wsprite){ 128 * 256, 128 * 256, 200 * 256, (uint16_t)yaw, 0, 0, 16, 1, WF_SHOWN | WF_MOVES, 3, 0, 0, 0, 0, (int16_t)fwd, 0, 0, 0, 0 };
+        wst[9] = (wastate){ 6, WAC_RUN | WAC_MOTION, (uint8_t)speed, 0 };
+        for (f = 0; f < T; f++) { i64 x0 = wlive[9].x, z0 = wlive[9].z; w_step(); dist += (long)(llabs(wlive[9].x - x0) + llabs(wlive[9].z - z0)); }
+        want = anim_ref(&wan[6], dist * speed / 256);    /* (straight along an axis: the distance is |dx| + |dz|) */
+        mruns++;
+        if (wfrm[9] != want) mbad++;
+        wlive[9].fwd = 0;                                /* standing: the frame holds */
+        for (f = 0; f < 30; f++) w_step();
+        if (wfrm[9] != want) mbad++;
+    }
+#undef ARND
+    printf("anim: %d timed runs (loop, ping-pong, once; random lengths, holds, speeds): %d frames or meshes wrong; spins wrong %d; swings or bob outside their range %d; restart wrong %d\n",
+           runs, bad, spinbad, swingbad, restartbad);
+    printf("anim: %d runs by motion (a tick a 1/16 cell x speed): %d wrong, standing still included\n", mruns, mbad);
+    if (bad || spinbad || swingbad || restartbad || mbad) fails++;
+    printf("%s anim\n", fails ? "FAIL" : "PASS");
+    w_reset();
+    return fails ? 1 : 0;
 }
 
 static int world_test(void) {
@@ -782,6 +941,7 @@ static void wf_time(int f, int n, int span) {
     i64 t = (getenv("WFSTART") ? atoi(getenv("WFSTART")) : 100) * 64 + (i64)f * span * 64 / (n > 1 ? n : 1);   /* WFSTART: the start, 1024ths */
     if (getenv("WFCOARSE") && *getenv("WFCOARSE")) t &= ~(i64)63;
     sun_tod = (int)((t >> 6) & 1023); sun_frac = (int)(t & 63);
+    moon_elapsed = (double)f * span / (n > 1 ? n : 1);   /* the moon's clock runs with the flight's */
 }
 static int world_fly(const char *dir, int n) {
     int wfspan = getenv("WFSPAN") ? atoi(getenv("WFSPAN")) : 330;   /* the flight's time, 1024ths of a day from 100 (330: afternoon to night) */
@@ -807,6 +967,7 @@ static int world_fly(const char *dir, int n) {
             double a = k * M_PI + ntown;
             wlive[slot] = (wsprite){ (int32_t)(x + 4.5 * cos(a) * 256), (int32_t)(z + 4.5 * sin(a) * 256), 0, (uint16_t)(lrint(-a * 512 / M_PI + 256) & 1023),
                                      0, 0, 12, 1, WF_SHOWN | WF_SHADOW | WF_SITS | WF_MOVES | WF_COLLIDES, 0, 0, 0, 0, 0, 12, (int8_t)(k ? 4 : -4), 0, 1, 0 };
+            if (!getenv("WNOANIM")) wst[slot] = (wastate){ 0, WAC_RUN | WAC_MOTION, 12, 0 };   /* the walk, by distance: a cycle (two steps) 1 1/3 cells, ~2 a second: slow enough for 20 fps */
             slot++;
         }
         ntown++;
@@ -822,6 +983,7 @@ static int world_fly(const char *dir, int n) {
         wlive[ship] = (wsprite){ x, z, (top + 40) * 256, 768, 0, 0, 16, 2, WF_SHOWN | WF_SHADOW | WF_MOVES | WF_PAD | WF_COLLIDES, 1, 0,
                                  0, 0, 0, 0, 0, 0, 1, 0 };
         wlt[7] = (wlight){ 0, 0, -40, 9, 18, (uint8_t)ship, 0 };   /* the ship's own lamp, under the hull */
+        if (!getenv("WNOANIM")) wst[ship] = (wastate){ 1, WAC_RUN, 16, 0 };   /* the rock: pitch and roll swings, a bob */
     }
     /* the route: over the first town, through the cut pass (nearest end first), over the
      * other town, and back; each leg's height clears the highest non-wall block near
@@ -863,6 +1025,10 @@ static int world_fly(const char *dir, int n) {
     wreg.padslot = (uint8_t)ship;
     wreg.cam_mode = 1; wreg.follow = (uint8_t)ship;
     wreg.back = 14 * 256; wreg.up = 5 * 256; wreg.pitch = 60;
+    if (getenv("WFFOLLOW")) {                            /* WFFOLLOW=slot: the camera on that slot, close (a walker: 1) */
+        wreg.follow = (uint8_t)atoi(getenv("WFFOLLOW"));
+        wreg.back = 3 * 256; wreg.up = 1 * 256; wreg.pitch = 40;   /* close behind */
+    }
     snprintf(cgp, sizeof cgp, "%s/cgram.bin", dir);
     write_cgram(cgp);
     for (f = 0; f < n; f++) {
@@ -969,6 +1135,208 @@ static int world_fly(const char *dir, int n) {
     for (i = 1; i < 64; i++) if (zone_seen[i]) printf(" %d", i);
     printf("; clocks avg %.2f ms, worst %.2f ms\n", csum / (double)(n ? n : 1) / 96000.0, cmax / 96000.0);
     return 0;
+}
+
+/* ---- objmock: a mockup of mesh objects on the SNES sprite (OBJ) layer ----
+ * The hero, the airship, a castle and a windmill (its sails a spinning child) drawn in OBJ palettes
+ * 4-7 (their own 15 colours each; 4-7 take colour math, so the light layer shades them as the
+ * ground), the towns and walkers staying in BG1. Scenes: on foot (an RPG camera behind and above the
+ * hero), the airship low, the airship high. Per scene: the picture, the picture with each object's
+ * 16 x 16 OAM grid drawn on it, and the accounting: each object's box, its 16 x 16 entries and 8 x 8
+ * tiles, the worst line's entries and 8-pixel slivers (the PPU's 32 and 34), and whether the tiles
+ * fit the VRAM left (88 tiles: $F800-$FFFF, 64, and $ED00-$EFFF, 24, with the OBJ base at $C000). */
+static int objmock_land(int32_t *x, int32_t *z, double ang, double r0, double r1) {   /* flat land along a heading */
+    double r;
+    for (r = r0; r <= r1; r += 0.5) {
+        int cx = (int)(*x / 256 + r * cos(ang)), cz = (int)(*z / 256 + r * sin(ang)), u, v, lo = 999, hi = -1, ok = 1;
+        for (v = -3; v <= 3; v++)
+            for (u = -3; u <= 3; u++) {
+                int h = CELL(hgt, cx + u, cz + v);
+                if (CELL(hraw, cx + u, cz + v) < SEA + 3) ok = 0;
+                lo = h < lo ? h : lo; hi = h > hi ? h : hi;
+            }
+        if (ok && hi - lo < 14) { *x = cx * 256 + 128; *z = cz * 256 + 128; return 1; }
+    }
+    return 0;
+}
+/* a camera dist cells from a point (x, z, height x 256), elev degrees up, from the bearing az (sprite-yaw 1024ths: the camera
+   stands along that heading from the point), looking at it */
+static void objmock_cam(camera *c, i64 x, i64 z, i64 h8, double dist, double elev, int az) {
+    double a = az * 2 * M_PI / 1024, e = elev * M_PI / 180, hd = dist * cos(e);
+    c->x = x + (i64)(hd * cos(a) * 256); c->z = z - (i64)(hd * sin(a) * 256);
+    c->y = h8 * HS / 256 + (i64)(dist * sin(e) * 256);
+    c->yaw = (az + 512 + 256) & 1023;                    /* looking back along the bearing (the camera's yaw: a heading + 256) */
+    c->pitch = (int)lrint(elev * 1024 / 360) & 1023;
+}
+#define OMDIST (getenv("OMDIST") ? atof(getenv("OMDIST")) : 18)   /* the on-foot camera: distance, elevation, bearing off straight behind */
+#define OMELEV (getenv("OMELEV") ? atof(getenv("OMELEV")) : 36)
+#define OMAZ (getenv("OMAZ") ? atoi(getenv("OMAZ")) : 0)
+static int objmock(const char *dir) {
+    static const char *names[4] = { "hero", "airship", "castle", "windmill" };
+    int32_t tx = 0, tz = 0, hx, hz, ax, az, cx2, cz2, wx2, wz2;
+    int i, slot = 0, hero, ship, castle, mill, sails, sc, f, total_fit = 1, cloud_az = 0;
+    char cgp[512];
+    opt_sprites = 1;
+    w_reset();
+    w_choose_pass();
+    pass_build();
+    fly_sprites_init();
+    for (i = 0; i < nmoam; i++) if (moam[i].mesh == 0) { tx = moam[i].x; tz = moam[i].z; break; }
+    /* the first town and its walkers, in BG1 as now */
+    wlive[slot] = (wsprite){ tx, tz, 0, 0, 0, 0, 16, 0, WF_SHOWN | WF_SHADOW | WF_SITS | WF_SOLID | WF_COLLIDES, 2, 0, 0, 0, 0, 0, 0, 1, 0, 0 };
+    slot++;
+    for (i = 0; i < 2; i++) {
+        double a = i * M_PI + 0.7;
+        wlive[slot] = (wsprite){ (int32_t)(tx + 4.5 * cos(a) * 256), (int32_t)(tz + 4.5 * sin(a) * 256), 0, (uint16_t)(lrint(-a * 512 / M_PI + 256) & 1023),
+                                 0, 0, 12, 1, WF_SHOWN | WF_SHADOW | WF_SITS | WF_MOVES | WF_COLLIDES, 0, 0, 0, 0, 0, 12, (int8_t)(i ? 4 : -4), 0, 1, 0 };
+        wst[slot] = (wastate){ 0, WAC_RUN | WAC_MOTION, 12, 0 };
+        slot++;
+    }
+    /* the hero: walking away from the town, the camera behind */
+    hx = tx; hz = tz;
+    if (!objmock_land(&hx, &hz, 0.3, 7, 30)) { hx = tx + 7 * 256; hz = tz; }
+    hero = slot++;
+    wlive[hero] = (wsprite){ hx, hz, 0, 0, 0, 0, 16, 7, WF_SHOWN | WF_SHADOW | WF_SITS | WF_MOVES | WF_COLLIDES, 0, 0, 0, 0, 0, 10, 0, 1, 0, 0 };
+    wst[hero] = (wastate){ 3, WAC_RUN | WAC_MOTION, 12, 4 };
+    wan[3] = (wanim){ 1, 4, 4, WA_LOOP, 0, 0, 0, 6, 1, 16 };   /* the hero's walk: its mesh + 1 */
+    /* the airship, moored low beside the town */
+    ax = tx; az = tz;
+    if (!objmock_land(&ax, &az, 2.2, 8, 30)) { ax = tx - 6 * 256; az = tz + 6 * 256; }
+    ship = slot++;
+    wlive[ship] = (wsprite){ ax, az, (int32_t)(1.5 * 256 * 256 / HS), 300, 0, 0, 16, 12, WF_SHOWN | WF_SHADOW | WF_SITS | WF_COLLIDES, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0 };
+    wst[ship] = (wastate){ 1, WAC_RUN, 16, 5 };
+    /* the landmarks: a castle ahead of the hero, a windmill to the side */
+    cx2 = hx; cz2 = hz;
+    if (!objmock_land(&cx2, &cz2, 0.3, 10, 40)) { cx2 = hx + 12 * 256; cz2 = hz; }
+    castle = slot++;
+    wlive[castle] = (wsprite){ cx2, cz2, 0, 128, 0, 0, 16, 13, WF_SHOWN | WF_SHADOW | WF_SITS | WF_SOLID | WF_COLLIDES, 2, 0, 0, 0, 0, 0, 0, 1, 0, 0 };
+    wst[castle].spare = 6;
+    wx2 = hx; wz2 = hz;
+    if (!objmock_land(&wx2, &wz2, 1.0, 8, 30)) { wx2 = hx + 6 * 256; wz2 = hz + 8 * 256; }
+    mill = slot++;
+    wlive[mill] = (wsprite){ wx2, wz2, 0, 700, 0, 0, 16, 14, WF_SHOWN | WF_SHADOW | WF_SITS | WF_SOLID | WF_COLLIDES, 2, 0, 0, 0, 0, 0, 0, 1, 0, 0 };
+    wst[mill].spare = 7;
+    sails = slot++;                                      /* the sails: a child up the tower's front, turning */
+    wlive[sails] = (wsprite){ 0, (int32_t)(0.75 * 256), (int32_t)(1.9 * 256 * 256 / HS), 0, 0, 0, 16, 15,
+                              WF_SHOWN | WF_SHADOW | WF_CHILD, 3, (uint8_t)mill, 0, 0, 0, 0, 0, 1, 0, 0 };
+    wst[sails] = (wastate){ 2, WAC_RUN, 16, 7 };
+    printf("objmock: hero at (%d, %d), airship (%d, %d), castle (%d, %d), windmill (%d, %d); first town (%d, %d)\n",
+           hx >> 8, hz >> 8, ax >> 8, az >> 8, cx2 >> 8, cz2 >> 8, wx2 >> 8, wz2 >> 8, tx >> 8, tz >> 8);
+    {   /* aim the hero at the castle */
+        int yaw = (int)lrint(atan2(-(double)(cz2 - hz), (double)(cx2 - hx)) * 512 / M_PI) & 1023;
+        wlive[hero].yaw = (uint16_t)yaw;
+    }
+    snprintf(cgp, sizeof cgp, "%s/cgram.bin", dir);
+    write_cgram(cgp);
+    for (sc = 0; sc < 4; sc++) {
+        static const char *sname[4] = { "foot", "ship_low", "ship_high", "ship_clouds" };
+        camera c;
+        char pre[512];
+        int x, y, p, bx0[4], by0[4], bx1[4], by1[4], px[4] = { 0 }, ent[4] = { 0 }, tiles = 0, entries = 0, worst_e = 0, worst_s = 0;
+        if (sc == 0) { wreg.cam_mode = 1; wreg.follow = (uint8_t)hero; wreg.back = 9 * 256; wreg.up = 6 * 256; wreg.pitch = 100; }
+        else {
+            /* the airship flies: up from its mooring, the camera follows it */
+            wlive[ship].flags = (uint8_t)((wlive[ship].flags & ~WF_SITS) | WF_MOVES);
+            wlive[ship].y = (int32_t)(ground8(ax, az) + (sc == 1 ? 40 : 110) * 256);   /* height units over the ground (~3.8 and ~10 cells) */
+            wlive[ship].fwd = 20; wlive[ship].preset = 3;
+            wreg.cam_mode = 1; wreg.follow = (uint8_t)ship;
+            wreg.back = (sc == 1 ? 14 : 22) * 256; wreg.up = (sc == 1 ? 5 : 9) * 256; wreg.pitch = sc == 1 ? 70 : 105;
+        }
+        if (sc == 3) {                                   /* in the clouds: at the puffs' height, a thick patch between it and the camera */
+            int best = -1, bx = 0, bz = 0, baz = 0, gx, gz, a2, k;
+            for (gz = -64; gz <= 64; gz += 4)
+                for (gx = -64; gx <= 64; gx += 4)
+                    for (a2 = 0; a2 < 1024; a2 += 32) {
+                        i64 sx2 = ax + gx * 256, sz2 = az + gz * 256;
+                        double ca = cos(a2 * 2 * M_PI / 1024), sa = sin(a2 * 2 * M_PI / 1024);
+                        int mid = 255, here = cover_at(sx2, sz2), score;
+                        for (k = 9; k <= 13; k++) {          /* the camera 22 cells out: the cover 9-13 cells from the ship */
+                            int cv = cover_at(sx2 + (i64)(k * ca * 256), sz2 - (i64)(k * sa * 256));
+                            if (cv < mid) mid = cv;
+                        }
+                        score = mid - here;                  /* a thick patch in front, clear sky round the ship */
+                        if (cover_at(sx2 + (i64)(22 * ca * 256), sz2 - (i64)(22 * sa * 256)) > 90) continue;   /* the camera itself in the clear */
+                        if (score > best) { best = score; bx = (int)sx2; bz = (int)sz2; baz = a2; }
+                    }
+            wlive[ship].flags = (uint8_t)((wlive[ship].flags & ~WF_SITS) | WF_MOVES);
+            wlive[ship].x = bx; wlive[ship].z = bz; wlive[ship].y = (int32_t)((CLOUD_Y - 8) * 256);
+            wlive[ship].fwd = 0; wlive[ship].yaw = (uint16_t)((baz + 300) & 1023);   /* broadside-ish to the camera */
+            cloud_az = baz;
+            printf("objmock ship_clouds: the ship at (%d, %d), %d height units up; the camera's bearing %d (cover between %d)" "\n", bx >> 8, bz >> 8, CLOUD_Y - 8, baz, best);
+        }
+        for (f = 0; f < 40; f++) w_step();               /* under way: the walk and the rock mid-cycle */
+        sun_tod = 60; sun_frac = 0;
+        w_snapshot(&c);
+        if (sc == 0) {                                   /* on foot: behind the hero, a little to the side, aimed ahead of it */
+            i64 ex = wp[hero].x + (wp[castle].x - wp[hero].x) / 3, ez = wp[hero].z + (wp[castle].z - wp[hero].z) / 3;
+            objmock_cam(&c, ex, ez, wp[hero].h8, OMDIST, OMELEV, (wp[hero].yaw + 512 + OMAZ) & 1023);
+        } else if (sc == 3)                              /* through the cloud, nearly level */
+            objmock_cam(&c, wp[ship].x, wp[ship].z, wp[ship].h8, 22, 4, cloud_az);
+        else                                             /* the airship from three-quarters */
+            objmock_cam(&c, wp[ship].x, wp[ship].z, wp[ship].h8, sc == 1 ? 15 : 26, sc == 1 ? 18 : 34, (wp[ship].yaw + 512 + 170) & 1023);
+        snprintf(pre, sizeof pre, "%s/%s", dir, sname[sc]);
+        frame(&c, 0, -1, pre);
+        /* the accounting, per object: its pixels' box on the sprite layer */
+        for (p = 0; p < 4; p++) { bx0[p] = by0[p] = 9999; bx1[p] = by1[p] = -1; }
+        for (y = 0; y < SH; y++)
+            for (x = 0; x < SW; x++)
+                if (fb_o[y][x]) {
+                    p = (fb_o[y][x] - 16) >> 4;
+                    px[p]++;
+                    if (x < bx0[p]) bx0[p] = x;
+                    if (x > bx1[p]) bx1[p] = x;
+                    if (y < by0[p]) by0[p] = y;
+                    if (y > by1[p]) by1[p] = y;
+                }
+        printf("objmock %s:\n", sname[sc]);
+        for (p = 0; p < 4; p++) {
+            int w, h, cw, ch;
+            if (!px[p]) { printf("  %-8s not on screen\n", names[p]); continue; }
+            w = bx1[p] - bx0[p] + 1; h = by1[p] - by0[p] + 1; cw = (w + 15) / 16; ch = (h + 15) / 16;
+            ent[p] = cw * ch;
+            entries += ent[p]; tiles += ent[p] * 4;
+            printf("  %-8s %3d x %3d px (%4d drawn): %2d 16x16 entries, %3d tiles, %4d B\n", names[p], w, h, px[p], ent[p], ent[p] * 4, ent[p] * 128);
+        }
+        for (y = 0; y < SH; y++) {                       /* the PPU's per-line limits: 32 entries, 34 slivers */
+            int e = 0, sl = 0;
+            for (p = 0; p < 4; p++) {
+                int top, cw;
+                if (!px[p]) continue;
+                top = by0[p]; cw = (bx1[p] - bx0[p] + 16) / 16;
+                if (y >= top && y < top + ((by1[p] - by0[p] + 16) / 16) * 16) { e += cw; sl += cw * 2; }
+            }
+            if (e > worst_e) worst_e = e;
+            if (sl > worst_s) worst_s = sl;
+        }
+        printf("  total: %d entries, %d tiles (%d B a frame); worst line %d entries (of 32), %d slivers (of 34); VRAM %s (88 tiles)\n",
+               entries, tiles, tiles * 32, worst_e, worst_s, tiles <= 88 ? "fits" : "OVER");
+        if (tiles > 88) total_fit = 0;
+        {   /* the picture with the OAM grids */
+            static uint8_t img[SW * SH * 3];
+            char path[600];
+            int k;
+            for (y = 0; y < SH; y++)
+                for (x = 0; x < SW; x++)
+                    for (k = 0; k < 3; k++) {
+                        int o = fb_o[y][x] ? PAL1[fb_o[y][x]][k] + ADD3[fb_l[y][x]][k] : fb_m[y][x] ? PAL1[fb_m[y][x]][k] + ADD3[fb_l[y][x]][k] : 0;
+                        img[(y * SW + x) * 3 + k] = (uint8_t)((o > 31 ? 31 : o) * 255 / 31);
+                    }
+            for (p = 0; p < 4; p++) {
+                int gx, gy, cw, ch;
+                if (!px[p]) continue;
+                cw = (bx1[p] - bx0[p] + 16) / 16; ch = (by1[p] - by0[p] + 16) / 16;
+                for (gy = 0; gy <= ch * 16; gy++)
+                    for (gx = 0; gx <= cw * 16; gx++) {
+                        int X = bx0[p] + gx, Y = by0[p] + gy;
+                        if ((gx % 16 && gy % 16) || X < 0 || X >= SW || Y < 0 || Y >= SH) continue;
+                        img[(Y * SW + X) * 3 + 0] = 255; img[(Y * SW + X) * 3 + 1] = 0; img[(Y * SW + X) * 3 + 2] = 255;
+                    }
+            }
+            snprintf(path, sizeof path, "%s/%s_oam.png", dir, sname[sc]);
+            write_png(path, img, SW, SH, 3);
+        }
+    }
+    return total_fit ? 0 : 1;
 }
 
 /* ---- the check: fog against where each pixel's ray crosses the fog's top ----

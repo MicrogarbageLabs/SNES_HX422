@@ -93,7 +93,31 @@ static const uint8_t B2T[2][2] = { { 2, 10 }, { 14, 6 } };
 #define DTH(i, j) (opt_dither2 ? B2T[(i) & 1][(j) & 1] : BAYER[(i) & 3][(j) & 3])
 
 /* ---- the palette (5-bit RGB): BG1 materials, BG3 light, by adding ---- */
-static uint8_t PAL1[16][3], ADD3[4][3];         /* this frame's (set_palette), from the day's below */
+/* PAL1 16-79: the SNES sprite (OBJ) palettes 4-7 (CGRAM 192-255; 4-7 take colour math, so the light
+ * layer adds to them as to BG1), colour c of OBJ palette P at 16 + (P - 4) x 16 + c (-objmock) */
+static uint8_t PAL1[80][3], ADD3[4][3];         /* this frame's (set_palette), from the day's below */
+static const uint8_t OBJ_DAY[64][3] = {
+    /* 4: the hero: skin, hair, tunic, its trim, boots, trousers, eyes */
+    { 0, 0, 0 }, { 28, 20, 15 }, { 11, 6, 2 }, { 4, 9, 24 }, { 26, 22, 6 }, { 8, 5, 3 }, { 15, 12, 8 }, { 2, 2, 3 },
+    { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 },
+    /* 5: the airship: hull, hull dark, envelope, its stripe, fin, brass, propeller */
+    { 0, 0, 0 }, { 16, 9, 4 }, { 9, 5, 2 }, { 27, 25, 19 }, { 25, 6, 5 }, { 6, 11, 22 }, { 27, 21, 6 }, { 12, 12, 13 },
+    { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 },
+    /* 6: the castle: stone, dark stone, roofs, flag, door, banner */
+    { 0, 0, 0 }, { 21, 21, 23 }, { 13, 13, 16 }, { 6, 8, 23 }, { 29, 26, 4 }, { 8, 5, 3 }, { 25, 4, 6 }, { 0, 0, 0 },
+    { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 },
+    /* 7: the windmill: whitewash, timber, roof, sails, sail frame */
+    { 0, 0, 0 }, { 27, 26, 22 }, { 10, 6, 3 }, { 22, 8, 4 }, { 25, 24, 19 }, { 9, 6, 4 }, { 0, 0, 0 }, { 0, 0, 0 },
+    { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };
+static void obj_palette(int d, int w) {               /* by the day like the ground's: night 1/3, warmed at sunset */
+    int i, k;
+    for (i = 0; i < 64; i++)
+        for (k = 0; k < 3; k++) {
+            int day = OBJ_DAY[i][k], night = day * 85 / 256 + (k == 2), v = (night * (256 - d) + day * d) >> 8;
+            v += k == 0 ? (w * 3) >> 8 : k == 2 ? -((w * 2) >> 8) : 0;
+            PAL1[16 + i][k] = (uint8_t)(v < 0 ? 0 : v > 31 ? 31 : v);
+        }
+}
 static const uint8_t PAL1_DAY[16][3] = {
     { 0, 0, 0 },                                  /* 0: transparent, never drawn (the backdrop) */
     { 2, 5, 14 }, { 3, 10, 18 }, { 22, 20, 12 },   /* deep water, shallow, sand */
@@ -460,7 +484,8 @@ static void set_palette(i64 cam_x) {
     static const uint8_t SKY_N[3] = { 1, 2, 6 }, SKY_S[3] = { 24, 12, 9 }, TOWN_N[3] = { 24, 18, 6 };
     int e, d, w, i, k;
     if (!opt_sun) {
-        memcpy(PAL1, PAL1_DAY, sizeof PAL1); memcpy(ADD3, ADD3_DAY, sizeof ADD3);
+        memcpy(PAL1, PAL1_DAY, sizeof PAL1_DAY); memcpy(ADD3, ADD3_DAY, sizeof ADD3);
+        obj_palette(256, 0);
         day_k = 256; haze_k = opt_haze;
         sun_colour(0);
         return;
@@ -496,6 +521,7 @@ static void set_palette(i64 cam_x) {
             ADD3[i][k] = (uint8_t)clamp31(v);
         }
     sun_colour(w);
+    obj_palette(d, w);
 }
 
 static void tri_ml(int r, int ax, int az, int bx, int bz, int qx, int qz, int cx, int cz, int *m, int *l) {
@@ -690,6 +716,10 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
     t->a = (uint8_t)cur_a; t->pat = (uint8_t)cur_pat; t->terr = (uint8_t)cur_terr; t->shadow = (uint8_t)cur_shadow; t->fine = (uint8_t)cur_fine; t->sea = (uint8_t)cur_sea;
     t->m2 = (uint8_t)((m >> 4) & 15);
     t->f = (uint8_t)(m >> 8);
+    if (m & (1 << 16)) {                                 /* -objmock: a sprite-layer colour, (OBJ palette - 4) in bits 17-18 */
+        t->m = t->m2 = (uint8_t)(16 + ((m >> 17) & 3) * 16 + (m & 15));
+        t->f = 0;
+    }
     for (ty = t->py0 >> 5; ty <= t->py1 >> 5; ty++)
         for (tx = t->px0 >> 5; tx <= t->px1 >> 5; tx++) {
             /* only the tiles it can touch: a tile all of whose corner pixels are
@@ -1317,11 +1347,12 @@ typedef struct {
     int16_t vx, vz, vy;                  /* a frame: Q8 cells, height x 256 */
     int8_t vyaw;                         /* a frame, 1024ths */
     int16_t fwd;                         /* a frame along its heading (its +x), Q8 cells: walk, sail */
+    uint8_t opal;                        /* -objmock: its SNES sprite palette (4-7), 0 BG1 */
 } msprite;
 #define MS_SHOW   1
 #define MS_SHADOW 2
 #define MS_GROUND 4
-static mesh meshes[8];
+static mesh meshes[16];
 static int nmesh;
 static msprite moam[64];
 static int nmoam, opt_sprites = 0, opt_sshadow = 1, opt_sshadowbreak = 0, opt_sshadowfix = 2;   /* 2: march, 1: refine, 0: once */
@@ -1379,6 +1410,34 @@ static void mesh_radius(mesh *m) {
     }
     m->rad = r;                          /* 1/16 cells */
 }
+/* the walker, stride -1, 0 or 1: the left leg that far forward (2/16 cell), the right back, the arms
+   the other way; standing (0) the legs together under it. Built on the 1/16 grid the mesh stores. */
+static void walker_mesh(mesh *m, int stride) {
+    double L = stride * 2 / 16.0;
+    mesh_box(m, -5 / 16.0, 5 / 16.0, 12 / 16.0, 22 / 16.0, -5 / 16.0, 5 / 16.0, 3, 0, 0);    /* the head */
+    mesh_box(m, -3 / 16.0, 3 / 16.0, 5 / 16.0, 12 / 16.0, -4 / 16.0, 4 / 16.0, 14, 0, 0);    /* the body */
+    mesh_box(m, L - 1 / 16.0, L + 1 / 16.0, 0, 5 / 16.0, -3 / 16.0, -1 / 16.0, 9, 0, 0);    /* the legs */
+    mesh_box(m, -L - 1 / 16.0, -L + 1 / 16.0, 0, 5 / 16.0, 1 / 16.0, 3 / 16.0, 9, 0, 0);
+    if (stride) {                                        /* the arms, swinging against the legs */
+        mesh_box(m, -L - 1 / 16.0, -L + 1 / 16.0, 6 / 16.0, 11 / 16.0, -6 / 16.0, -4 / 16.0, 14, 0, 0);
+        mesh_box(m, L - 1 / 16.0, L + 1 / 16.0, 6 / 16.0, 11 / 16.0, 4 / 16.0, 6 / 16.0, 14, 0, 0);
+    } else {
+        mesh_box(m, -1 / 16.0, 1 / 16.0, 6 / 16.0, 11 / 16.0, -6 / 16.0, -4 / 16.0, 14, 0, 0);
+        mesh_box(m, -1 / 16.0, 1 / 16.0, 6 / 16.0, 11 / 16.0, 4 / 16.0, 6 / 16.0, 14, 0, 0);
+    }
+}
+/* the hero (-objmock), the walker's shape in its own palette (4): skin, hair over the crown and back,
+   the tunic, its trim on the arms, boots */
+static void hero_mesh(mesh *m, int stride) {
+    double L = stride * 2 / 16.0;
+    mesh_box(m, -5 / 16.0, 5 / 16.0, 12 / 16.0, 21 / 16.0, -5 / 16.0, 5 / 16.0, 1, 0, 0);    /* the face */
+    mesh_box(m, -6 / 16.0, 3 / 16.0, 19 / 16.0, 23 / 16.0, -6 / 16.0, 6 / 16.0, 2, 0, 0);    /* the hair */
+    mesh_box(m, -3 / 16.0, 3 / 16.0, 5 / 16.0, 12 / 16.0, -4 / 16.0, 4 / 16.0, 3, 0, 0);     /* the tunic */
+    mesh_box(m, L - 1 / 16.0, L + 1 / 16.0, 0, 5 / 16.0, -3 / 16.0, -1 / 16.0, 5, 0, 0);    /* the boots */
+    mesh_box(m, -L - 1 / 16.0, -L + 1 / 16.0, 0, 5 / 16.0, 1 / 16.0, 3 / 16.0, 5, 0, 0);
+    mesh_box(m, -L - 1 / 16.0, -L + 1 / 16.0, 6 / 16.0, 11 / 16.0, -6 / 16.0, -4 / 16.0, 4, 0, 0);   /* the arms */
+    mesh_box(m, L - 1 / 16.0, L + 1 / 16.0, 6 / 16.0, 11 / 16.0, 4 / 16.0, 6 / 16.0, 4, 0, 0);
+}
 static void build_meshes(void) {
     mesh *m;
     /* 0: a town, super-deformed: houses with red roofs round a tower, ~5 cells across */
@@ -1389,12 +1448,10 @@ static void build_meshes(void) {
     mesh_box(m, -0.6, 0.6, 0, 0.8, 1.1, 2.2, opt_sky ? 3 : 13, 0.6, 14);
     mesh_box(m, -0.5, 0.7, 0, 0.8, -2.3, -1.1, opt_sky ? 3 : 13, 0.6, 14);
     mesh_radius(m);
-    /* 1: a walker, super-deformed: big head, body, legs (~1.4 cells tall) */
+    /* 1: a walker, super-deformed: big head, body, legs (~1.4 cells tall), facing its heading (+x):
+       the legs side by side across it (it was built turned a quarter, walking sideways) */
     m = &meshes[nmesh++]; memset(m, 0, sizeof *m);
-    mesh_box(m, -0.3, 0.3, 0.75, 1.35, -0.3, 0.3, 3, 0, 0);              /* the head */
-    mesh_box(m, -0.25, 0.25, 0.3, 0.75, -0.18, 0.18, 14, 0, 0);          /* the body */
-    mesh_box(m, -0.2, -0.04, 0, 0.3, -0.1, 0.1, 9, 0, 0);
-    mesh_box(m, 0.04, 0.2, 0, 0.3, -0.1, 0.1, 9, 0, 0);
+    walker_mesh(m, 0);
     mesh_radius(m);
     /* 2: an airship: a hull and an envelope over it (~6 cells long) */
     m = &meshes[nmesh++]; memset(m, 0, sizeof *m);
@@ -1402,6 +1459,51 @@ static void build_meshes(void) {
     mesh_box(m, -2.8, 2.8, 1.3, 2.7, -1.0, 1.0, 12, 0.5, 12);            /* the envelope */
     mesh_box(m, 2.0, 3.2, 1.6, 2.4, -0.25, 0.25, 11, 0, 0);              /* the nose */
     mesh_box(m, -3.6, -2.6, 1.5, 3.0, -0.08, 0.08, 14, 0, 0);            /* the fin */
+    mesh_radius(m);
+    /* 3-6: the walker's stride (the walk animation: the walker's mesh + 2): legs apart, passing,
+       apart the other way, passing (the leg coming through lifted), the arms swinging against them */
+    {
+        int k;
+        for (k = 0; k < 4; k++) {
+            m = &meshes[nmesh++]; memset(m, 0, sizeof *m);
+            walker_mesh(m, k == 0 ? 1 : k == 2 ? -1 : 0);
+            mesh_radius(m);
+        }
+    }
+    /* -objmock's, in SNES sprite palettes (a face's material is the colour in its sprite's palette):
+       7 the hero standing, 8-11 its stride (the hero's walk: its mesh + 1), 12 the airship, 13 a
+       castle, 14 a windmill, 15 the windmill's sails (a child, spun by its roll) */
+    {
+        int k;
+        m = &meshes[nmesh++]; memset(m, 0, sizeof *m); hero_mesh(m, 0); mesh_radius(m);
+        for (k = 0; k < 4; k++) { m = &meshes[nmesh++]; memset(m, 0, sizeof *m); hero_mesh(m, k == 0 ? 1 : k == 2 ? -1 : 0); mesh_radius(m); }
+    }
+    m = &meshes[nmesh++]; memset(m, 0, sizeof *m);       /* 12: the airship */
+    mesh_box(m, -1.6, 1.6, 0.2, 0.7, -0.6, 0.6, 1, 0, 0);                 /* the hull */
+    mesh_box(m, -1.1, 1.1, 0, 0.2, -0.3, 0.3, 2, 0, 0);                   /* the keel */
+    mesh_box(m, -2.8, 2.8, 1.3, 2.5, -1.0, 1.0, 3, 0.5, 4);               /* the envelope, its red crown */
+    mesh_box(m, 2.6, 3.3, 1.6, 2.2, -0.25, 0.25, 6, 0, 0);                /* the brass nose */
+    mesh_box(m, -3.6, -2.6, 1.5, 3.0, -0.08, 0.08, 5, 0, 0);              /* the fin */
+    mesh_box(m, -2.1, -1.8, 0.1, 0.9, -0.5, 0.5, 7, 0, 0);                /* the propeller */
+    mesh_radius(m);
+    m = &meshes[nmesh++]; memset(m, 0, sizeof *m);       /* 13: a castle, ~4 cells across */
+    mesh_box(m, -0.9, 0.9, 0, 2.0, -0.9, 0.9, 1, 1.0, 3);                 /* the keep */
+    mesh_box(m, 1.2, 1.8, 0, 2.6, 1.2, 1.8, 2, 0.8, 3);                   /* the towers */
+    mesh_box(m, -1.8, -1.2, 0, 2.6, 1.2, 1.8, 2, 0.8, 3);
+    mesh_box(m, 1.2, 1.8, 0, 2.6, -1.8, -1.2, 2, 0.8, 3);
+    mesh_box(m, -1.8, -1.2, 0, 2.6, -1.8, -1.2, 2, 0.8, 3);
+    mesh_box(m, 0.9, 1.0, 0, 0.7, -0.3, 0.3, 5, 0, 0);                    /* the door */
+    mesh_box(m, -0.05, 0.05, 3.0, 3.6, 0, 0.5, 4, 0, 0);                  /* the flag */
+    mesh_radius(m);
+    m = &meshes[nmesh++]; memset(m, 0, sizeof *m);       /* 14: a windmill (its sails turn on +z's side) */
+    mesh_box(m, -0.6, 0.6, 0, 2.4, -0.6, 0.6, 1, 0.8, 3);                 /* the tower, its roof */
+    mesh_box(m, -0.25, 0.25, 0, 0.7, 0.6, 0.7, 2, 0, 0);                  /* the door */
+    mesh_box(m, -0.8, 0.8, 0, 0.15, -0.8, 0.8, 2, 0, 0);                  /* the footing */
+    mesh_radius(m);
+    m = &meshes[nmesh++]; memset(m, 0, sizeof *m);       /* 15: the sails, about their own centre */
+    mesh_box(m, -1.7, 1.7, -0.18, 0.18, -0.06, 0.06, 4, 0, 0);
+    mesh_box(m, -0.18, 0.18, -1.7, 1.7, -0.06, 0.06, 4, 0, 0);
+    mesh_box(m, -0.2, 0.2, -0.2, 0.2, -0.12, 0.12, 5, 0, 0);
     mesh_radius(m);
 }
 
@@ -1550,7 +1652,7 @@ static void sprite_draw(const camera *c, const msprite *s, const double *sun, st
             l += plight((wx[a0] + wx[a1] + wx[a2]) / 3, (wz[a0] + wz[a1] + wz[a2]) / 3, (wh[a0] + wh[a1] + wh[a2]) / 3);
         }
         if (l > 48) l = 48;
-        if (show) triangle(&v[m->f[i][0]], &v[m->f[i][2]], &v[m->f[i][1]], m->fm[i], l, st);
+        if (show) triangle(&v[m->f[i][0]], &v[m->f[i][2]], &v[m->f[i][1]], s->opal >= 4 ? (1 << 16) | (s->opal - 4) << 17 | (m->fm[i] & 15) : m->fm[i], l, st);
         if (nswtri < 8192 && (s->flags & MS_SHADOW)) {  /* (kept for the shadow check: the casters) */
             for (k = 0; k < 3; k++) {
                 int vi = m->f[i][k];
@@ -1945,6 +2047,7 @@ static void gather(const camera *c, stats *st) {
 }
 
 /* ============================================================ raster */
+static uint8_t fb_o[SH][SW];                              /* -objmock: the sprite layer's colour (16-79), 0 none */
 static uint8_t fb_m[SH][SW], fb_l[SH][SW], fb_cov[SH][SW];   /* fb_cov: inside a terrain triangle (the holes check) */
 static uint8_t fb_sm[SH][SW], fb_tw[SH][SW], fb_fine[SH][SW];                  /* for the checks: a model's shadow marked; a terrain triangle won */
 static uint16_t fb_z[SH][SW];                                 /* and the depth */
@@ -1974,9 +2077,8 @@ static int level_of(int s, int x, int y) {
 #define SKY     15
 /* -sky: the sun, the moon and the stars, drawn in the sky's pixels only (so terrain, clouds and mist
  * hide them). A body's direction is projected as a point at infinity through the camera's rotation.
- * The sun: a disc of SUN_R pixels, the snow colour at full light (white at noon; the palette warms
- * it at sunset), the sky round it a level brighter out to SUN_GLOW. The moon: a paler disc, the sun's
- * hour + MOON_LAG. The stars: a fixed catalogue on the celestial sphere (right ascension, declination,
+ * The sun: a disc of SUN_R pixels in colour 13 (the sun's: warm white, orange setting), the sky round
+ * it a level brighter out to SUN_GLOW. The moon: its own clock and phases (moon_draw). The stars: a fixed catalogue on the celestial sphere (right ascension, declination,
  * brightness 1-3), turned by the local hour and tilted by the latitude like the sun (so each hemisphere
  * has its own sky and it wheels through the night), one pixel each, fading in as the daylight goes.
  * Per frame: ~400 rotations and the plots. Procedural: no skybox to store or send. */
@@ -1984,8 +2086,6 @@ static int opt_sky = 1, sky_cam_ok = 0;                   /* -nosky: no sun, moo
 static camera sky_camv;
 #define SUN_R    5
 #define SUN_GLOW 12
-#define MOON_R   3
-#define MOON_LAG 549                                     /* 1024ths: a little short of opposite */
 #define NSTARS   400
 static double star_ra[NSTARS], star_dec[NSTARS];
 static int star_lv[NSTARS], stars_made = 0;
@@ -2016,6 +2116,48 @@ static int sky_project(const double *w, double *sx, double *sy) {   /* a world d
     *sx = 120 + opt_focal * x1 / czv; *sy = 96 - opt_focal * cyv / czv;
     return 1;
 }
+/* The moon on its own clock: its elongation (how far it has moved east of the sun, 1024ths of a turn)
+ * grows a whole turn every opt_moondays days, so it rises later each day and goes through its phases:
+ * new (0, with the sun), first quarter (256, up in the afternoon and evening), full (512, opposite: up
+ * all night), last quarter (768, up after midnight into the morning). In the core a register the game
+ * writes like the time (it doesn't advance itself); the model's flights advance it with their clock.
+ * Its declination swings with it (the sun's at new moon, the opposite at full). The lit side faces the
+ * sun: each disc pixel is a point on the moon's sphere, lit if it faces the sun, so crescents and
+ * gibbous phases fall out. Dark side: the sky, but no stars through it. By day it is only a pale patch
+ * (its lit pixels the sky a level brighter), through dusk too; white once the sky is dark. */
+#define MOON_R 4
+static int sky_shade(int y);
+static int opt_moonbreak = 0;
+static double opt_moon = 475, opt_moondays = 8, moon_elapsed = 0;   /* -moon E (1024ths), -moondays D; elapsed: 1024ths of days */
+static double moon_el(void) { return fmod(opt_moon + moon_elapsed / opt_moondays, 1024); }
+static void moon_draw(uint8_t sky[SH][SW], double hour) {
+    double el = moon_el(), m[3], s[3], px, py, qx, qy, tx, ty, tl, cpsi, spsi, dot;
+    int x, y, day = day_k > 8, lv = day_k > 0 ? 1 : 2;   /* white only once the sky is dark: colour 13 is warm while any sun lights it */
+    sky_dir(hour - el, opt_tilt * cos(el * 2 * M_PI / 1024), m);
+    sky_dir(hour, opt_tilt, s);
+    if (m[1] <= -0.05 || !sky_project(m, &px, &py)) return;
+    /* the sun's direction on the screen from the moon: project a point a little toward the sun */
+    dot = s[0] * m[0] + s[1] * m[1] + s[2] * m[2];
+    {
+        double q[3] = { m[0] + 0.01 * (s[0] - dot * m[0]), m[1] + 0.01 * (s[1] - dot * m[1]), m[2] + 0.01 * (s[2] - dot * m[2]) };
+        if (!sky_project(q, &qx, &qy)) { qx = px + 1; qy = py; }
+    }
+    tx = qx - px; ty = qy - py; tl = hypot(tx, ty);
+    if (tl < 1e-9) { tx = 1; ty = 0; } else { tx /= tl; ty /= tl; }
+    cpsi = -dot;                                         /* the phase angle: between the viewer and the sun, seen from the moon */
+    spsi = sqrt(fmax(0, 1 - cpsi * cpsi));
+    for (y = (int)floor(py) - MOON_R; y <= (int)floor(py) + MOON_R; y++)
+        for (x = (int)floor(px) - MOON_R; x <= (int)floor(px) + MOON_R; x++) {
+            double dx = (x + 0.5 - px) / MOON_R, dy = (y + 0.5 - py) / MOON_R, r2 = dx * dx + dy * dy, u, nz;
+            if (x < 0 || x >= SW || y < 0 || y >= SH || !sky[y][x] || r2 > 1) continue;
+            u = (dx * tx + dy * ty) * (opt_moonbreak ? -1 : 1);   /* toward the sun on the screen (-moonbreak: away) */
+            nz = sqrt(1 - r2);                           /* toward the viewer */
+            if (u * spsi + nz * cpsi > 0) {              /* lit */
+                if (day) { int l0 = level_of(sky_shade(y), x, y); fb_m[y][x] = SKY; fb_l[y][x] = (uint8_t)(l0 < 3 ? l0 + 1 : 3); }
+                else { fb_m[y][x] = 13; fb_l[y][x] = (uint8_t)lv; }
+            } else if (!day) { fb_m[y][x] = SKY; fb_l[y][x] = (uint8_t)level_of(sky_shade(y), x, y); }   /* the dark side hides the stars */
+        }
+}
 static void sky_bodies(uint8_t sky[SH][SW]) {
     double hour = cam_hour(sky_camv.x), sv[3], px, py;
     int i, x, y;
@@ -2040,23 +2182,17 @@ static void sky_bodies(uint8_t sky[SH][SW]) {
         if (x < 0 || x >= SW || y < 0 || y >= SH || !sky[y][x]) continue;
         fb_m[y][x] = 13; fb_l[y][x] = (uint8_t)(lv > 3 ? 3 : lv);   /* the sun's colour: white at night (the snow went dim) */
     }
-    /* the moon */
-    sky_dir(hour + MOON_LAG, opt_tilt * 0.5, sv);
-    if (sv[1] > -0.05 && sky_project(sv, &px, &py))
-        for (y = (int)py - MOON_R; y <= (int)py + MOON_R; y++)
-            for (x = (int)px - MOON_R; x <= (int)px + MOON_R; x++)
-                if (x >= 0 && x < SW && y >= 0 && y < SH && sky[y][x] && (x - px) * (x - px) + (y - py) * (y - py) <= MOON_R * MOON_R) {
-                    fb_m[y][x] = 13; fb_l[y][x] = 1;
-                }
+    moon_draw(sky, hour);
     /* the sun and its glow */
     sky_dir(hour, opt_tilt, sv);
     if (getenv("SKYDBG")) {
         double mv[3], mx = -1, my = -1, sx = -1, sy2 = -1;
         int sp = sky_project(sv, &sx, &sy2), mp;
-        sky_dir(hour + MOON_LAG, opt_tilt * 0.5, mv);
+        sky_dir(hour - moon_el(), opt_tilt * cos(moon_el() * 2 * M_PI / 1024), mv);
         mp = sky_project(mv, &mx, &my);
         fprintf(stderr, "sky: sun dir (%.2f, %.2f, %.2f) yaw to face it %d, on screen %d (%.0f, %.0f); moon up %.2f on screen %d (%.0f, %.0f); daylight %d\n",
                 sv[0], sv[1], sv[2], (int)lrint(atan2(sv[0], sv[2]) * 512 / M_PI) & 1023, sp, sx, sy2, mv[1], mp, mx, my, day_k);
+        fprintf(stderr, "moonaim %d %d\n", (int)lrint(atan2(mv[0], mv[2]) * 512 / M_PI) & 1023, (int)lrint(-asin(mv[1]) * 512 / M_PI));
     }
     if (sv[1] > -0.05 && sky_project(sv, &px, &py))
         for (y = (int)py - SUN_GLOW; y <= (int)py + SUN_GLOW; y++)
@@ -2068,14 +2204,31 @@ static void sky_bodies(uint8_t sky[SH][SW]) {
             }
 }
 
+/* the sky's shade by elevation, not screen row: each row's ray (the centre column's; there is no roll)
+ * through the camera's pitch, its elevation's tangent put back on the row a level camera would see it
+ * on, so a level camera keeps the old picture exactly (29 degrees up the darkest, 8 down the
+ * horizon's), and looking up shows the dark zenith, not the horizon's band. -skyrows: by row. */
+static int opt_skyrows = 0;
+static int sky_shade(int y) {
+    double sp, cp, t, w1, z1, y0;
+    if (opt_skyrows || !sky_cam_ok || sky_camv.pitch == 0) return y * 48 / 120;
+    sp = SIN[sky_camv.pitch & 1023] / 16384.0; cp = SIN[(sky_camv.pitch + 256) & 1023] / 16384.0;
+    t = (96 - y) / (double)opt_focal;
+    w1 = t * cp - sp; z1 = t * sp + cp;                  /* the ray's up and level parts (sky_project inverted) */
+    if (z1 <= 1e-6) return w1 > 0 ? 0 : 47;              /* past straight up or down */
+    y0 = 96 - opt_focal * (w1 / z1);
+    if (y0 < 0) return 0;
+    if (y0 > 119) return 47;
+    return (int)floor(y0 * 48 / 120 + 1e-6);
+}
 static void sky_fill(void) {
     static uint8_t sky[SH][SW];
     int x, y;
     for (y = 0; y < SH; y++) {
-        int s = y * 48 / 120;
+        int s = sky_shade(y);
         for (x = 0; x < SW; x++) {
-            sky[y][x] = !fb_m[y][x];
-            if (!fb_m[y][x]) { fb_m[y][x] = SKY; fb_l[y][x] = (uint8_t)level_of(s > 47 ? 47 : s, x, y); }
+            sky[y][x] = !fb_m[y][x] && !fb_o[y][x];
+            if (sky[y][x]) { fb_m[y][x] = SKY; fb_l[y][x] = (uint8_t)level_of(s > 47 ? 47 : s, x, y); }
         }
     }
     if (opt_sky && sky_cam_ok) sky_bodies(sky);
@@ -2106,7 +2259,7 @@ static void raster(stats *st) {
             for (k = 0; k < RT; k++) {
                 int x;
                 if (y0 + k >= SH) break;
-                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_cov[y0 + k][x] = 0; }
+                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_cov[y0 + k][x] = 0; fb_o[y0 + k][x] = 0; }
             }
             memset(fs, 0, sizeof fs); memset(smask, 0, sizeof smask);
             for (k = 0; k < nbin[b]; k++) {
@@ -2144,6 +2297,8 @@ static void raster(stats *st) {
                             fb_m[y][x] = w > DTH(x, y) * 256 + 128 ? t->m2 : t->m;
                         } else
                             fb_m[y][x] = t->f > DTH(x, y) ? t->m2 : t->m;   /* transposed: not in step with the light's */
+                        if (fb_m[y][x] >= 16) { fb_o[y][x] = fb_m[y][x]; fb_m[y][x] = 0; }   /* a sprite-layer pixel: BG1 clear under it */
+                        else fb_o[y][x] = 0;
                         if (t->gplane) {                         /* -gouraud: the light's plane at the pixel */
                             i64 lv = (t->lt0 + ((t->la16 * (px - t->x[0]) + t->lb16 * (py - t->y[0])) >> 16) + 128) >> 8;
                             fs[y - y0][x - x0] = (uint8_t)(lv < 0 ? 0 : lv > 48 ? 48 : lv);
@@ -2272,7 +2427,9 @@ static int preview(int parity, uint8_t *rgb) {
             int k, o;
             uint8_t col[3];
             if (m != fb_m[y][x] || l != fb_l[y][x]) bad++;
-            if (m == 0) col[0] = col[1] = col[2] = 0;      /* the backdrop, black */
+            if (fb_o[y][x])                              /* the sprite layer over BG1, the light added (palettes 4-7) */
+                for (k = 0; k < 3; k++) { o = PAL1[fb_o[y][x]][k] + ADD3[l][k]; col[k] = (uint8_t)(o > 31 ? 31 : o); }
+            else if (m == 0) col[0] = col[1] = col[2] = 0;      /* the backdrop, black */
             else
                 for (k = 0; k < 3; k++) { o = PAL1[m][k] + ADD3[l][k]; col[k] = (uint8_t)(o > 31 ? 31 : o); }
             for (k = 0; k < 3; k++) rgb[(y * SW + x) * 3 + k] = (uint8_t)(col[k] * 255 / 31);
@@ -2599,6 +2756,11 @@ static int usage(void) {
                     "      -globe (latitude: z pole to pole) -zeq Z (the equator's z) -sky (sun, moon and stars)\n"
                     "      -noglobe -nosky (both on by default) -worldc C (the world's circumference in cells, 8192; pole to pole C / 2)\n"
                     "      -skyk K (the stars turn at K of the true rate as you travel, 0.125; 1 a true planet)\n"
+                    "      -skyrows (the sky's shade by screen row, not elevation) -moon E (the moon's elongation, 1024ths, 475)\n"
+                    "      -moondays D (a lunar month in days, 8)\n"
+                    "       r3d_ref [opts] mooncheck (the moon's phases and clock; -moonbreak fails it)\n"
+                    "       r3d_ref [opts] animcheck (mesh sprite animation against a tick-by-tick reference; -worldbreak 4 fails it)\n"
+                    "       r3d_ref [opts] objmock dir (hero, airship, landmarks on the SNES sprite layer: pictures, OAM grids, VRAM)\n"
                     "       r3d_ref [opts] skywalk dir n pace heading (a straight walk under the night sky; the stars' drift)\n"
                     "       r3d_ref [opts] globecheck (the globe's sun and stars against the sky's rules; -globebreak fails it)\n"
                     "       (pops/mpops/kpops/fly: POPALT=cells puts the camera that high over the ground: walking)\n"
@@ -2638,6 +2800,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-sky")) { opt_sky = 1; a++; continue; }
         if (!strcmp(argv[a], "-noglobe")) { opt_globe = 0; a++; continue; }
         if (!strcmp(argv[a], "-nosky")) { opt_sky = 0; a++; continue; }
+        if (!strcmp(argv[a], "-skyrows")) { opt_skyrows = 1; a++; continue; }
+        if (!strcmp(argv[a], "-moonbreak")) { opt_moonbreak = 1; a++; continue; }
         if (!strcmp(argv[a], "-globebreak")) { opt_globebreak = 1; a++; continue; }
         if (!strcmp(argv[a], "-gouraud")) { opt_gouraud = 1; a++; continue; }
         if (!strcmp(argv[a], "-mbswitch")) { opt_mbswitch = 1; a++; continue; }
@@ -2675,6 +2839,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "-zeq")) opt_zeq = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-worldc")) opt_worldc = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-skyk")) opt_skyk = atof(argv[a + 1]);
+        else if (!strcmp(argv[a], "-moon")) opt_moon = atof(argv[a + 1]);
+        else if (!strcmp(argv[a], "-moondays")) opt_moondays = atof(argv[a + 1]);
         else if (!strcmp(argv[a], "-near")) { opt_near = atoi(argv[a + 1]) & ~3; RING_IN[0] = opt_near; }   /* (a multiple of 4: the rings' step) */
         else if (!strcmp(argv[a], "-fpitch")) opt_fpitch = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-rings")) {   /* -rings A,B: step 1 to A cells, step 2 to B, step 4 to 128 */
@@ -2733,6 +2899,64 @@ int main(int argc, char **argv) {
                opt_focal * 2 * M_PI / opt_worldc * pace);
         return 0;
     }
+    if (!strcmp(argv[a], "mooncheck")) {
+        /* the moon's phases: elongations round the month, times round the day, latitudes; with the moon
+           up, the camera aimed at it, a dark sky: the lit share of the disc against (1 + cos phase angle) / 2,
+           and the lit side's centre toward the sun on the screen (a crescent or quarter's, where it shows).
+           Then its clock: a day later it has moved 1024 / moondays east of the sun. -moonbreak fails it. */
+        static uint8_t skym[SH][SW];
+        int fails = 0, n = 0, wrongside = 0, sided = 0, ei, ti, la;
+        double worst = 0;
+        memset(skym, 1, sizeof skym);
+        opt_sky = 1; sky_cam_ok = 1;
+        for (la = -60; la <= 60; la += 30)
+            for (ei = 0; ei < 1024; ei += 37)
+                for (ti = 0; ti < 1024; ti += 64) {
+                    double m[3], s[3], dot, want, lit = 0, all = 0, cx = 0, cy = 0, px, py, qx, qy, el;
+                    int x, y;
+                    opt_moon = ei; moon_elapsed = 0; sun_tod = ti; sun_frac = 0;
+                    cam_zq = (i64)((opt_zeq - la * (opt_worldc / 4.0) / 90) * 256);
+                    el = moon_el();
+                    sky_dir(cam_hour(128 * 256) - el, opt_tilt * cos(el * 2 * M_PI / 1024), m);
+                    sky_dir(cam_hour(128 * 256), opt_tilt, s);
+                    if (m[1] < 0.1) continue;
+                    sky_camv.x = 128 * 256; sky_camv.z = cam_zq; sky_camv.y = 0;
+                    sky_camv.yaw = (int)lrint(atan2(m[0], m[2]) * 512 / M_PI) & 1023;
+                    sky_camv.pitch = (int)lrint(-asin(m[1]) * 512 / M_PI);
+                    if (sky_camv.pitch < -200) continue;     /* the camera's pitch limit */
+                    sky_camv.pitch &= 1023;
+                    day_k = 0;
+                    for (y = 0; y < SH; y++) for (x = 0; x < SW; x++) { fb_m[y][x] = SKY; fb_l[y][x] = 0; }
+                    moon_draw(skym, cam_hour(128 * 256));
+                    if (!sky_project(m, &px, &py)) continue;
+                    for (y = 0; y < SH; y++)
+                        for (x = 0; x < SW; x++) {
+                            double dx = x + 0.5 - px, dy = y + 0.5 - py;
+                            if (dx * dx + dy * dy > MOON_R * MOON_R) continue;
+                            all++;
+                            if (fb_m[y][x] == 13) { lit++; cx += dx; cy += dy; }
+                        }
+                    dot = s[0] * m[0] + s[1] * m[1] + s[2] * m[2];
+                    want = (1 - dot) / 2;
+                    worst = fmax(worst, fabs(lit / all - want));
+                    n++;
+                    if (lit > 0 && want < 0.75 && want > 0.1) {   /* a sided phase: which side */
+                        double q[3] = { m[0] + 0.01 * (s[0] - dot * m[0]), m[1] + 0.01 * (s[1] - dot * m[1]), m[2] + 0.01 * (s[2] - dot * m[2]) };
+                        if (sky_project(q, &qx, &qy)) { sided++; if (cx * (qx - px) + cy * (qy - py) <= 0) wrongside++; }
+                    }
+                }
+        printf("moon: %d views, the lit share of the disc within %.3f of (1 + cos phase) / 2; the lit side away from the sun in %d of %d crescents and quarters\n",
+               n, worst, wrongside, sided);
+        if (n < 50 || worst > 0.2 || wrongside || sided < 20) fails++;
+        {   /* its clock: a day on, the elongation 1024 / moondays more (it rises later each day) */
+            double e0, e1;
+            opt_moon = 100; moon_elapsed = 0; e0 = moon_el(); moon_elapsed = 1024; e1 = moon_el();
+            printf("moon: a day later it is %.1f / 1024 further east of the sun (%.0f days a month: %.1f)\n", e1 - e0, opt_moondays, 1024 / opt_moondays);
+            if (fabs(e1 - e0 - 1024 / opt_moondays) > 1e-9) fails++;
+        }
+        printf("%s moon\n", fails ? "FAIL" : "PASS");
+        return fails ? 1 : 0;
+    }
     if (!strcmp(argv[a], "globecheck")) {
         /* the globe's sun against the sky's rules: at the equator the flat world's sun; at the north
            pole a constant height, the declination; at noon 90 - |latitude - declination| up; and the
@@ -2780,6 +3004,8 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(argv[a], "world")) return world_test();
     if (!strcmp(argv[a], "fogcheck")) return fog_test();
+    if (!strcmp(argv[a], "animcheck")) return anim_test();
+    if (!strcmp(argv[a], "objmock") && argc - a == 2) return objmock(argv[a + 1]);
     if (!strcmp(argv[a], "wfly") && argc - a == 3) return world_fly(argv[a + 1], atoi(argv[a + 2]));
     if (!strcmp(argv[a], "sshadows") && argc - a == 1) {
         /* the models' shadows against a ray cast: cameras round each town at
@@ -3238,6 +3464,7 @@ int main(int argc, char **argv) {
             snprintf(pre, sizeof pre, "%s/f%03d", argv[a + 1], f);
             snprintf(what, sizeof what, "f%03d", f);
             if (opt_sun) sun_tod = (int)((opt_time + (i64)f * 1024 * opt_days / n) & 1023);   /* the day turns over the flight */
+            moon_elapsed = (double)f * 1024 * opt_days / n;
             wind_x = (i64)f * opt_wind; wind_z = (i64)f * opt_wind / 2;   /* the clouds drift */
             if (opt_sprites) {                             /* the core steps the sprites; the game places the ship */
                 if (!f) fly_sprites_init(); else moam_step();
