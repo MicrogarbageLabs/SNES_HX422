@@ -66,7 +66,7 @@ module hx_mix_tb;
     .mx_ack(mx_ack), .mx_rdata(mx_rdata),
     .mv_req(1'b0), .mv_addr(19'd0), .mv_data(8'd0), .mv_ack(),
     .fs_req(1'b0), .fs_addr(19'd0), .fs_ack(), .fs_rdata(),
-    .ae_req(1'b0), .ae_addr(19'd0), .ae_ack(), .ae_rdata(),
+    .ae_req(1'b0), .ae_addr(19'd0), .ae_ack(), .ae_rdata(), .ae_we(1'b0), .ae_wdata(8'd0),
     .ram_addr(ram_addr), .ram_dout(ram_dout), .ram_drive(ram_drive),
     .ram_we_n(ram_we_n), .ram_oe_n(ram_oe_n), .ram_din(dq));
 

@@ -205,7 +205,7 @@ int main(void) {
     setup();
     P(0) = 1;                            /* FRAME DONE: the tables are the game's */
 
-    st = hx_fmv_start("r3dlive.hxv", HX_FMV_SUBS_OFF, 0);
+    st = hx_fmv_start_core("r3dlive.hxv", HX_3D_RENDER);   /* the core fills the ring itself */
     if (st) stop_here("R3DLIVE.HXV", st);
 
     low = 0xFFFF; still = 0;

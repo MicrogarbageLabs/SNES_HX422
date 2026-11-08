@@ -58,7 +58,7 @@ module hx_ae_if_tb;
     .mx_req(mx_req), .mx_addr(mx_addr), .mx_we(1'b0), .mx_wdata(8'd0), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
     .mv_req(mv_req), .mv_addr(mv_addr), .mv_data(mv_data), .mv_ack(mv_ack),
     .fs_req(1'b0), .fs_addr(19'd0), .fs_ack(), .fs_rdata(),
-    .ae_req(ae_req), .ae_addr(ae_addr), .ae_ack(ae_ack), .ae_rdata(ae_rdata),
+    .ae_req(ae_req), .ae_addr(ae_addr), .ae_ack(ae_ack), .ae_rdata(ae_rdata), .ae_we(1'b0), .ae_wdata(8'd0),
     .ram_addr(ram_addr), .ram_dout(ram_dout), .ram_drive(ram_drive),
     .ram_we_n(ram_we_n), .ram_oe_n(ram_oe_n), .ram_din(dq));
 

@@ -136,6 +136,8 @@ module hx_sram2 #(
   // ---- the actor engine (T14, rev 0.34): the same handshake ----
   input             ae_req,
   input      [18:0] ae_addr,
+  input             ae_we,        // the 3D core (HX_CORE3D) writes its frame records through this port;
+  input       [7:0] ae_wdata,     // the actor engine only reads (tied 0). The byte is taken at the grant
   output reg        ae_ack = 1'b0,
   output reg  [7:0] ae_rdata = 8'd0,
 
@@ -334,8 +336,9 @@ module hx_sram2 #(
         x_addr <= fs_addr;
       end else if (g_ae) begin
         x_who  <= C_AE;
-        x_we   <= 1'b0;
+        x_we   <= ae_we;
         x_addr <= ae_addr;
+        x_data <= ae_wdata;
       end else if (g_bi) begin
         x_who  <= C_BI;
         x_we   <= (st == S_WRITE);

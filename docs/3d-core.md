@@ -1173,4 +1173,33 @@ from the PC emulator's core by `emu/r3d_flight.c`, `bkg.wav` under it) has it on
 3. **The RTL, stage by stage, bit-exact to the model**: transform, bin, raster and Z, shade and
    dither, encode, output. Each with its bench and negative controls, as the mixer has.
 4. **The 3D core build** and the swap at a zone change.
+   **Step 1 built 2026-11-08: the shell.** `build-fpga -Core3D` (`HX_CORE3D`) is the lean core with
+   the actor engine replaced by the spec's windows (`hx_3d_if.v`: the table, the page, its upper
+   half at `$3CF0` as the emulator has it, the game's tables at `$32:6000`, the results), and
+   `$2808-$2809` reading '3' 'D' (interface 0.1). Bench `tb/hx_3d_if_tb.v`: every byte of every
+   window, the halves apart, what must not answer; three planted faults fail it. Fit: **7,018 LE
+   (46%), 26 of 56 M9K, 16 of 112 multipliers**, worst slack +0.143 ns at 96 MHz, so 8,390 LE and
+   30 M9K for the renderer and the engine (the renderer's estimate: ~29 M9K, tight; the windows'
+   6 could be packed tighter). Cart test `snes/c3_core` (`hx422_c3.sfc`): swap in, the mark, every
+   window written and read back, the multiplier, the mixer and the ARM on the 3D core, swap back;
+   ALL OK in the PC emulator, the cart to run.
+   C3 passed on the cart (2026-11-08).
+   Step 2, built: the core delivers frames itself. `hx_3d_gen.v` writes records in the 192hq
+   player's layout into the ring on the second bus, through the actor port, which can now write
+   (`hx_sram2` `ae_we`/`ae_wdata`; the 2D core ties it to read). The delivery registers:
+   `$3CFA` bit 0 on, bit 1 the test pattern; `$3CFB-$3CFD` the ring's base; `$3CFE` its slots.
+   While on, the core is the other end of the player's mailbox in the ARM's place: it snoops the
+   count the player writes at `$2BC0-$2BC1` (taken at the high byte) and answers `$2BCC-$2BCD`
+   (frames written), `$2BCE` (0) and `$2BCF` (1, running); the command block's read of those
+   four bytes is gated off. A frame starts while written − used < slots. The pattern's
+   specification is `emu/r3d_pattern.h` (diagonal bands moving a tile a frame, the frame number
+   in binary along the top-left 16 tiles); `tb/hx_3d_gen_tb.v` checks the arbiter's SRAM against
+   it byte for byte, under mixer and mover traffic (208,929 checks; planted faults in parity,
+   room and the row multiply all fail). SNES side: `hx_fmv_start_core(path, HX_3D_PATTERN or
+   HX_3D_RENDER)`; the header (`r3dlive.hxv`) supplies the layout and a silent soundtrack.
+   Test ROM C4 (`hx422_c4.sfc`): 30 s of the pattern, pass at 570+ shown and no faults;
+   passed on the cart (2026-11-08).
+   7,452 LE (48%), 26/56 M9K, slack +0.147 ns. The PC emulator follows the same protocol, so
+   its rendered frames (`HX_3D_RENDER`) arrive the way the RTL renderer's will; the ARM no
+   longer has a live-clip path. Next, step 3: the renderer's stages replace the pattern.
 5. **Terrain streaming** and LOD.

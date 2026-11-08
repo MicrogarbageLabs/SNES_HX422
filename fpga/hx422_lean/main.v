@@ -238,6 +238,24 @@ always @* begin
   endcase
 end
 
+// the 3D core's mark: $2808-$280F (A22 = 0) read '3' 'D', then its interface's
+// revision (0, 1); on the 2D core nothing drives them (open bus)
+`ifdef HX_CORE3D
+wire ID3_HIT = ({ADDR_q[22], ADDR_q[15:3]} == {1'b0, 13'h0501});
+`else
+wire ID3_HIT = 1'b0;
+`endif
+reg [7:0] ID3_DATA;
+always @* begin
+  case (ADDR_q[2:0])
+    3'd0:    ID3_DATA = 8'h33;          // '3'
+    3'd1:    ID3_DATA = 8'h44;          // 'D'
+    3'd2:    ID3_DATA = 8'h00;          // interface rev 0.1: the windows only
+    3'd3:    ID3_DATA = 8'h01;
+    default: ID3_DATA = 8'h00;
+  endcase
+end
+
 // ---- SPI + MCU command interface -------------------------------------------
 wire [7:0]  spi_cmd_data;
 wire [7:0]  spi_param_data;
@@ -577,6 +595,9 @@ wire [7:0] MX_RDATA;
 wire       AE_B2_REQ, AE_B2_ACK;
 wire [18:0] AE_B2_ADDR;
 wire [7:0] AE_B2_RDATA;
+wire       AE_B2_WE;                      // the 3D core writes through the actor engine's port
+wire [7:0] AE_B2_WDATA;
+wire       MB_OVR;                        // the 3D core answers the player's mailbox ($2BCC-$2BCF)
 wire       FS_B2_REQ, FS_B2_ACK;
 wire [18:0] FS_B2_ADDR;
 wire [7:0] FS_B2_RDATA;
@@ -613,6 +634,8 @@ hx_sram2 #(.BRINGUP(BRINGUP_ON)) sram2 (
   .ae_addr(AE_B2_ADDR),
   .ae_ack(AE_B2_ACK),
   .ae_rdata(AE_B2_RDATA),
+  .ae_we(AE_B2_WE),
+  .ae_wdata(AE_B2_WDATA),
   .ram_addr(RAM_ADDR),
   .ram_dout(SR2_DOUT),
   .ram_drive(SR2_DRIVE),
@@ -641,6 +664,28 @@ localparam AE_MODES = 1;
 localparam AE_MODES = 0;
 `endif
 
+`ifdef HX_CORE3D
+// ---- the 3D core (build-fpga -Core3D): its windows in the actor engine's place
+// (hx_3d_if.v, docs/3d-core.md); the engine and renderer come later ------------
+hx_3d_if w3d (
+  .clk(CLK2),
+  .addr_q(ADDR_q),
+  .addr_lo(SNES_ADDR[10:0]),
+  .wr_end(SNES_WR_end),
+  .din(SNES_DATA),
+  .hit(AE_HIT),
+  .dout(ae_dout),
+  .mb_ovr(MB_OVR),
+  .b2_req(AE_B2_REQ),                     // the frame records, written into the player's ring
+  .b2_addr(AE_B2_ADDR),
+  .b2_wdata(AE_B2_WDATA),
+  .b2_ack(AE_B2_ACK)
+);
+assign AE_B2_WE = 1'b1;
+`else
+assign MB_OVR = 1'b0;
+assign AE_B2_WE = 1'b0;
+assign AE_B2_WDATA = 8'd0;
 hx_ae_if #(.COLLIDE(AE_COLLIDE), .MODES(AE_MODES)) actor (
   .clk(CLK2),
   .addr_q(ADDR_q),
@@ -654,6 +699,7 @@ hx_ae_if #(.COLLIDE(AE_COLLIDE), .MODES(AE_MODES)) actor (
   .b2_ack(AE_B2_ACK),
   .b2_rdata(AE_B2_RDATA)
 );
+`endif
 
 // ---- the FMV stream port (rev 0.36): the two-layer FMV's ring, read in order --
 // Data port $33:6000-$7FFF (any read pops the next byte), registers
@@ -757,10 +803,11 @@ hx_dac dac (
 // SD DMA owns PSRAM. The windows don't overlap, so the read is an AND-OR of
 // them, not a priority chain (rev 0.56), with one exception kept: a built-in
 // mode 7 unit's $3CC0-$3CDF covers the window register at $3CD0, and wins.
-wire       ANY_HIT = SIG_HIT | CMD_HIT | SYS_HIT | VEC_HIT | MV_REG_HIT | SR2_REG_HIT | MIX_HIT
+wire       ANY_HIT = SIG_HIT | ID3_HIT | CMD_HIT | SYS_HIT | VEC_HIT | MV_REG_HIT | SR2_REG_HIT | MIX_HIT
                    | AE_HIT | MUL_HIT | M7_HIT | WIN_HIT | FS_HIT | FS_REG_HIT;
 wire [7:0] RD_DATA = ({8{SIG_HIT}}               & SIG_DATA)
-                   | ({8{CMD_HIT}}               & snescmd_dout)
+                   | ({8{ID3_HIT}}               & ID3_DATA)
+                   | ({8{CMD_HIT & ~MB_OVR}}     & snescmd_dout)
                    | ({8{SYS_HIT | VEC_HIT}}     & sys_dout)
                    | ({8{MV_REG_HIT}}            & mv_dout)
                    | ({8{SR2_REG_HIT}}           & sr2_dout)
@@ -775,7 +822,7 @@ assign SNES_DATA = ~SNES_READ ? RD_DATA : 8'bZ;
 
 // transceiver enable (active low): on for cartridge accesses and our
 // register windows, off otherwise so we never fight WRAM or the PPU
-assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | SYS_HIT | MV_REG_HIT | SR2_REG_HIT | MIX_HIT | AE_HIT | WIN_HIT | MUL_HIT | M7_HIT | FS_HIT | FS_REG_HIT) & ReadOrWrite_r) ? 1'b0
+assign SNES_DATABUS_OE = ((CMD_HIT | SIG_HIT | ID3_HIT | SYS_HIT | MV_REG_HIT | SR2_REG_HIT | MIX_HIT | AE_HIT | WIN_HIT | MUL_HIT | M7_HIT | FS_HIT | FS_REG_HIT) & ReadOrWrite_r) ? 1'b0
                        : (SNES_ROMSEL | (SNES_READ & SNES_WRITE));
 // direction: 1 = FPGA -> SNES, only while the SNES reads
 assign SNES_DATABUS_DIR = ~SNES_READ;

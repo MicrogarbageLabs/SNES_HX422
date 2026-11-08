@@ -50,7 +50,7 @@ module hx_fstream_tb;
     .mx_req(mx_req), .mx_addr(mx_addr), .mx_we(1'b0), .mx_wdata(8'd0), .mx_ack(mx_ack), .mx_rdata(mx_rdata),
     .mv_req(1'b0), .mv_addr(19'd0), .mv_data(8'd0), .mv_ack(),
     .fs_req(b2_req), .fs_addr(b2_addr), .fs_ack(b2_ack), .fs_rdata(b2_rdata),
-    .ae_req(1'b0), .ae_addr(19'd0), .ae_ack(), .ae_rdata(),
+    .ae_req(1'b0), .ae_addr(19'd0), .ae_ack(), .ae_rdata(), .ae_we(1'b0), .ae_wdata(8'd0),
     .ram_addr(ram_addr), .ram_dout(ram_dout), .ram_drive(ram_drive),
     .ram_we_n(ram_we_n), .ram_oe_n(ram_oe_n), .ram_din(dq));
 

@@ -346,7 +346,16 @@ static int bus_read(uint32_t addr, uint8_t *d, int side) {
             *d = sig[off & 7];
             return 1;
         }
-        if (off >= 0x2A00 && off < 0x3000) { *d = E.cmd[off & 0x3FF]; return 1; }
+        if (off >= 0x2A00 && off < 0x3000) {
+            if (E.core == CORE_3D && r3d_mbox_read(off, d)) return 1;   /* the core answers the player's mailbox */
+            *d = E.cmd[off & 0x3FF];
+            return 1;
+        }
+        if (off < 0x2810 && E.core == CORE_3D) {             /* the 3D core's mark (main.v ID3): '3' 'D', its interface 0.1 */
+            static const uint8_t id[8] = { '3', 'D', 0, 1, 0, 0, 0, 0 };
+            *d = id[off & 7];
+            return 1;
+        }
         if (off < 0x2A00) return 0;
         if (off < 0x3400) { *d = E.isr[off & 0x3FF]; return 1; }
         if (off < 0x3C00) {
@@ -410,7 +419,11 @@ HX422EMU_API void hx422emu_write(uint32_t addr, uint8_t d) {
     TRACE("write %06X <- %02X", addr, d);
 
     if (sys && off >= 0x2800 && off < 0x4000) {
-        if (off >= 0x2A00 && off < 0x3000) { E.cmd[off & 0x3FF] = d; return; }
+        if (off >= 0x2A00 && off < 0x3000) {
+            E.cmd[off & 0x3FF] = d;
+            if (E.core == CORE_3D) r3d_mbox_write(off, d);   /* the player's count, which the core watches */
+            return;
+        }
         if (off >= 0x3000 && off < 0x3400) { E.isr[off & 0x3FF] = d; return; }
         if (off >= 0x3400 && off < 0x3C00) {
             if (E.core == CORE_3D) { r3d_write(off, d); return; }

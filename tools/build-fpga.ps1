@@ -2,6 +2,7 @@
   build-fpga.ps1 -- compile an FPGA core with Quartus and pack it into a .bi3.
 
     .\tools\build-fpga.ps1              # lean HX-422 core (rev 0.2) -> build\sd\sd2snes\fpga_hx422.bi3
+    .\tools\build-fpga.ps1 -Core3D      # the 3D core -> build\sd\hx422\fpga_hx422_3d.bi3 (hx_core_swap loads it)
     .\tools\build-fpga.ps1 -Core ref    # rev 0.1 = stock base + signature -> build\cores\fpga_hx422_ref.bi3
                                         # (known-good fallback: copy it over fpga_hx422.bi3 to use it)
     .\tools\build-fpga.ps1 -Core mini   # stock sd2snes_mini -> build\firmware\verilog\sd2snes_mini\fpga_mini.bi3
@@ -24,6 +25,8 @@ param(
     [switch] $Collide,                 # lean: build the actor engine's collider in (off by default, rev 0.52)
     [switch] $SortModes,               # lean: and its shuffle and direct sorts (off by default)
     [switch] $BringUp,                 # lean: the bring-up tools: second-bus self-test, SD instruments, checksum, clock test (off by default, rev 0.54)
+    [switch] $Core3D,                  # lean: the 3D core (docs/3d-core.md): no actor engine, the 3D windows (hx_3d_if.v)
+                                       #   -> build\sd\hx422\fpga_hx422_3d.bi3, beside the games that swap it in (hx_core_swap)
     [string] $QuartusBin = "C:\altera_lite\25.1std\quartus\bin64"
 )
 $ErrorActionPreference = "Stop"
@@ -48,6 +51,11 @@ switch ($Core) {
     }
 }
 $work = Join-Path $repo "build\fpga\$Core"
+if ($Core3D) {
+    if ($Core -ne "lean") { throw "-Core3D is a build of the lean core" }
+    $work = Join-Path $repo "build\fpga\lean3d"           # its own database: no churn against the 2D core's
+    $bi3  = Join-Path $repo "build\sd\hx422\fpga_hx422_3d.bi3"
+}
 $quartus = Join-Path $QuartusBin "quartus_sh.exe"
 if (-not (Test-Path $quartus)) { throw "Quartus not found at $quartus (pass -QuartusBin)" }
 if (-not (Test-Path (Join-Path $src "main.qsf"))) { throw "no main.qsf in $src (submodule checked out?)" }
@@ -77,6 +85,10 @@ if ($Core -eq "lean") {
     if ($BringUp) {
         Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_BRINGUP=<None>"'
         Step "bring-up tools: built in"
+    }
+    if ($Core3D) {
+        Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_CORE3D=<None>"'
+        Step "the 3D core: the 3D windows in the actor engine's place"
     }
     if ($SortModes) {
         Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_AE_MODES=<None>"'

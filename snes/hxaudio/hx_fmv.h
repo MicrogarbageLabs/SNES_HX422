@@ -108,6 +108,14 @@ u16 hx_fmv_info(const char *path);
  * effects and the kept copies. Then set the screen up again.
  * Needs firmware 20261022131930+. */
 u16  hx_fmv_start(const char *path, u16 sub, u16 audio);   /* HX_OK, or why it couldn't start */
+/* the 3D core's frames, the same way (docs/3d-core.md, step 2): a 192hq header (r3d_hxv -live:
+ * the layout, the static map, a silent soundtrack for the clock), and the core fills the ring
+ * and answers the player's count itself, not the ARM. mode: HX_3D_PATTERN, the core's test
+ * pattern; HX_3D_RENDER, its picture (the PC emulator's for now). HX_ST_CORE: not a 3D core.
+ * Then as hx_fmv_start: hx_fmv_running, hx_fmv_stop. */
+#define HX_3D_RENDER  0x01
+#define HX_3D_PATTERN 0x03
+u16  hx_fmv_start_core(const char *path, u16 mode);
 u16  hx_fmv_running(void);                        /* 1 while it plays */
 void hx_fmv_stop(void);                           /* after the end, or to cut it short */
 void hx_fmv_set_audio(u16 track);                 /* another soundtrack, from the same moment */

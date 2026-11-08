@@ -676,10 +676,8 @@ struct hx_fmv_run {
     uint8_t last_sub, last_aseq;
     tick_t moved;
     uint64_t next_at;                 /* the card's time for the last record */
-    int live;                         /* an `r3d_hxv -live` clip on the 3D core: the core renders the records */
     uint16_t a_used, a_stop, a_sub, a_aseq, a_aoff, a_done;
 };
-#define LIVE_AHEAD 3                  /* a live clip's records: this many past what the player has used, after its prefill */
 static struct hx_fmv_run hx_fmv_fg, hx_fmv_bg;
 
 static void hx_fmv_tracks(uint32_t rec) {
@@ -767,10 +765,8 @@ static uint8_t hx_fmv_open(struct hx_fmv_run *F) {
     fr = f_open(&hx_fmv_fil, hx_path, FA_READ);
     if (fr) return (uint8_t)(HX_ST_FAT | fr);
     hx_fmv_tracks(F->rec);
-    F->live = hx_sbuf[44 + 220] == 'L' && E.core == CORE_3D && F->rec == 38400;
-    hx_log("fmv %s rec@%u x%u, ring %06X x%u of %u B, %u subtitle tracks%s%s", hx_path, F->off, F->total,
-           F->ring, F->nring, F->rec, hx_fmv_trk.nsub, F == &hx_fmv_bg ? ", background" : "",
-           F->live ? ", live: the 3D core renders it" : "");
+    hx_log("fmv %s rec@%u x%u, ring %06X x%u of %u B, %u subtitle tracks%s", hx_path, F->off, F->total,
+           F->ring, F->nring, F->rec, hx_fmv_trk.nsub, F == &hx_fmv_bg ? ", background" : "");
     hx_wr24(0, F->a_done);
     F->last_sub = snescmd_readbyte(F->a_sub);
     F->last_aseq = snescmd_readbyte(F->a_aseq);
@@ -808,18 +804,6 @@ static uint8_t hx_fmv_step(struct hx_fmv_run *F) {
         hx_lane_retarget(0, snescmd_readlong(F->a_aoff));
     }
 
-    if (F->live) {                    /* the 3D core's frames, rendered as the picture needs them */
-        if (F->written < F->total && (F->written < F->nring || F->written - used < LIVE_AHEAD)
-            && F->written - used < F->nring) {
-            static uint8_t rb[38400];
-            if (r3d_live_record(F->written, rb)) {
-                hx_sram2_write(F->ring + (F->written % F->nring) * F->rec, rb, F->rec);
-                F->written++;
-                hx_wr24(F->written, F->a_done);
-            }
-        }
-        return HX_ST_OK;
-    }
     if (F->written < F->total && F->written - used < F->nring && E.passes >= F->next_at) {
         uint32_t dst = F->ring + (F->written % F->nring) * F->rec;
         uint32_t at = F->off + F->written * hx_fmv_trk.fstride;

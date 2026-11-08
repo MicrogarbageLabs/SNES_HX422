@@ -315,10 +315,13 @@ u16 hx_fmv_play(const char *path, u16 sub, u16 audio) {
 #define BG_MBOX(o) (*(volatile u8 *)(0x002BC0 + (o)))   /* op 18's mailbox */
 
 static u16 bg_mode;                      /* the mode playing under the game */
+static u16 bg_core;                      /* the 3D core fills the ring, not the ARM (hx_fmv_start_core) */
 extern u16 hx_fmv_oamlo, hx_fmv_oamhi;   /* fmv.asm: what the window uploads */
 u16 hx_fmv_sprites;                      /* 0 = HX_FMV_SPRITES */
 
-u16 hx_fmv_start(const char *path, u16 sub, u16 audio) {
+#define D3(o) (*(volatile u8 *)(0x003CF0 + (o)))   /* the 3D core's delivery (hx_3d_if.v): +A on, +B-D the ring, +E its slots */
+
+static u16 start(const char *path, u16 sub, u16 audio, u16 core) {
     u16 st, i;
     if (hx_fmvbg_on) return HX_ST_BADSTRM;        /* one at a time */
     fmv_enter();
@@ -346,12 +349,30 @@ u16 hx_fmv_start(const char *path, u16 sub, u16 audio) {
         st = prep200(path, audio, 1);
     }
     if (st) { fmv_leave(); return st; }
-    hx_cmd_submit(HX_OP_FMVBG);                   /* no release: it opens and returns */
-    st = hx_cmd_wait();
-    if (st) { hx_music_stop(); hx_cmd_wait(); fmv_leave(); return st; }
+    bg_core = core;
+    if (core) {
+        /* the 3D core fills the ring and answers the mailbox's count itself: its ring, the
+           player's count 0 (the mailbox above), then on */
+        if (bg_mode != HX_FMV_192HQ) { hx_music_stop(); hx_cmd_wait(); fmv_leave(); return HX_ST_FORMAT; }
+        D3(0xA) = 0;
+        D3(0xB) = (u8)HX_FMV2_RING; D3(0xC) = (u8)(HX_FMV2_RING >> 8); D3(0xD) = (u8)(HX_FMV2_RING >> 16);
+        D3(0xE) = HX_FMV2_RECS;
+        D3(0xA) = (u8)core;
+    } else {
+        hx_cmd_submit(HX_OP_FMVBG);               /* no release: it opens and returns */
+        st = hx_cmd_wait();
+        if (st) { hx_music_stop(); hx_cmd_wait(); fmv_leave(); return st; }
+    }
     if (bg_mode == HX_FMV_192HQ) hx_fv2bg_begin();   /* the IRQs take it from here */
     else hx_fmvbg_begin();
     return HX_OK;
+}
+
+u16 hx_fmv_start(const char *path, u16 sub, u16 audio) { return start(path, sub, audio, 0); }
+
+u16 hx_fmv_start_core(const char *path, u16 mode) {
+    if (REG(0x002808) != '3' || REG(0x002809) != 'D') return HX_ST_CORE;   /* not a 3D core */
+    return start(path, HX_FMV_SUBS_OFF, 0, mode);
 }
 
 u16 hx_fmv_running(void) { return hx_fmvbg_on; }
@@ -361,7 +382,8 @@ void hx_fmv_stop(void) {
     if (bg_mode == HX_FMV_192HQ) {
         hx_fv2bg_end();                           /* at the next window, in its blank */
         hx_fmv2_unmask();
-        BG_MBOX(2) = 1;                           /* the ARM closes the clip */
+        if (bg_core) D3(0xA) = 0;                 /* the 3D core stops; the mailbox is the block's again */
+        else BG_MBOX(2) = 1;                      /* the ARM closes the clip */
         REG(0x003C4D) = 0;                        /* the port: GRANT 0 */
     } else {
         hx_fmvbg_end();                           /* at the next window, in its blank: the engine off, NMI back */

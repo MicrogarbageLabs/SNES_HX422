@@ -55,6 +55,19 @@
 #include <windows.h>
 #include <stdatomic.h>
 #include "hx_emu.h"
+#include "r3d_pattern.h"
+
+/* the delivery (step 2, hx_3d_if.v / hx_3d_gen.v): $3CFA bit 0 on, bit 1 the test pattern;
+   $3CFB-$3CFD the ring's base, $3CFE its slots. While on, the core fills the ring and is the
+   other end of the player's mailbox: the count the player writes at $2BC0-$2BC1 (taken at the
+   high byte), and $2BCC-$2BCF answered here (core.c). The picture: the pattern, or the
+   renderer's frames, rendered as they're needed (at most LIVE_AHEAD past what's used once the
+   first ring is full) */
+#define LIVE_AHEAD 3
+static int d_on, d_pat;
+static uint32_t d_base, d_nring;
+static uint16_t d_used, d_written;
+static uint8_t d_used_lo;
 
 #define STEP_PASSES 780                  /* 46,875 / 60.1 */
 #define CAM_MIN     16.0                 /* cells: the camera's least height over the ground */
@@ -266,7 +279,7 @@ int r3d_read(uint32_t addr, uint8_t *d) {
     uint32_t off = addr & 0xFFFF, bank = (addr >> 16) & 0x3F;
     if (!(addr & 0x400000) && off >= 0x3400 && off < 0x3C00) { *d = E.table[off - 0x3400]; return 1; }
     if (!(addr & 0x400000) && off >= 0x3C20 && off < 0x3C30) {
-        if (off == 0x3C20) *d = (uint8_t)(st_taken | st_late << 1 | st_ready << 2);
+        if (off == 0x3C20) *d = (uint8_t)(0x80 | st_taken | st_late << 1 | st_ready << 2);   /* bit 7: a 3D core (hx_3d_if.v) */
         else *d = page[off - 0x3C20];
         return 1;
     }
@@ -292,9 +305,53 @@ int r3d_write(uint32_t addr, uint8_t d) {
         } else page[off - 0x3C20] = d;
         return 1;
     }
-    if (!(addr & 0x400000) && off >= 0x3CF0 && off < 0x3D00) { page2[off - 0x3CF0] = d; return 1; }
+    if (!(addr & 0x400000) && off >= 0x3CF0 && off < 0x3D00) {
+        page2[off - 0x3CF0] = d;
+        switch (off) {
+        case 0x3CFA:
+            if ((d & 1) && !d_on) d_written = 0;         /* a start: the count from 0 */
+            d_on = d & 1; d_pat = (d >> 1) & 1;
+            if (!d_on && atomic_load(&rw_state) == 2) atomic_store(&rw_state, 0);
+            break;
+        case 0x3CFB: d_base = (d_base & 0x7FF00) | d; break;
+        case 0x3CFC: d_base = (d_base & 0x700FF) | ((uint32_t)d << 8); break;
+        case 0x3CFD: d_base = (d_base & 0x0FFFF) | ((uint32_t)(d & 7) << 16); break;
+        case 0x3CFE: d_nring = d; break;
+        }
+        return 1;
+    }
     if (bank == 0x32 && off >= 0x6000 && off < 0x6800) { w32[off - 0x6000] = d; return 1; }
     return 1;
+}
+
+/* the player's mailbox, while the core delivers (core.c routes $2BC0-$2BCF here) */
+int r3d_mbox_read(uint32_t off, uint8_t *v) {
+    if (!d_on || off < 0x2BCC || off > 0x2BCF) return 0;
+    *v = off == 0x2BCC ? (uint8_t)d_written : off == 0x2BCD ? (uint8_t)(d_written >> 8) : off == 0x2BCF ? 1 : 0;
+    return 1;
+}
+
+void r3d_mbox_write(uint32_t off, uint8_t v) {
+    if (off == 0x2BC0) d_used_lo = v;
+    if (off == 0x2BC1) d_used = (uint16_t)(d_used_lo | v << 8);
+}
+
+/* the ring: frames while there's room (the pattern at once; a rendered frame when it's in) */
+static void deliver(void) {
+    uint8_t *sr = mx_sram();
+    if (!d_on || !d_nring) return;
+    while ((uint16_t)(d_written - d_used) < d_nring) {
+        uint32_t at = d_base + (d_written % d_nring) * R3P_SLOT;
+        if (d_pat) {
+            for (uint32_t b = 0; b < R3P_REC; b++) sr[(at + b) & 0x7FFFF] = r3p_byte(b, d_written);
+        } else {
+            static uint8_t rb[38400];
+            if (d_written >= d_nring && (uint16_t)(d_written - d_used) >= LIVE_AHEAD) return;
+            if (!world_ready || !r3d_live_record(d_written, rb)) return;
+            for (uint32_t b = 0; b < R3P_SLOT; b++) sr[(at + b) & 0x7FFFF] = rb[b];
+        }
+        d_written++;
+    }
 }
 
 /* ---- the core configured ---- */
@@ -318,6 +375,7 @@ void r3d_power(void) {
     atomic_store(&rw_state, 0);
     memset(page, 0, sizeof page); memset(page2, 0, sizeof page2);
     memset(w32, 0, sizeof w32); memset(res, 0, sizeof res);
+    d_on = d_pat = 0; d_base = d_nring = 0; d_used = d_written = 0; d_used_lo = 0;
     page[1] = 0xFE;                      /* the features: all on but the sun's mood, as the world viewer */
     page2[7] = 8;                        /* the stars at 1/32 (r3d-world.bat's -skyk) */
     done_pend = st_taken = st_late = st_ready = 0;
@@ -334,6 +392,7 @@ void r3d_power(void) {
 }
 
 void r3d_tick(void) {
+    if (!(E.passes & 15)) deliver();
     if (!world_ready || E.passes < next_step) return;
     next_step += STEP_PASSES;
     tables_in();
