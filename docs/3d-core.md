@@ -295,9 +295,9 @@ lava. An earlier version put the sun on BG2 too, but one band can hold only one 
   |---|---|---|
   | 8 | dark forest | dark forest and dark rock merged: one dark moss, (4, 7, 4) by day |
   | 11 | dark rock | **hot: the sun and lava's glow**, (31, 22, 6) day and night |
-  | 12 | snow | snow, and the stars (snow plus the light layer, a soft grey-white at night) |
-  | 13 | road, then the sun | **free for lava** (the road merges into dirt; the town's walls are sand) |
-  | 14 | town red (roofs, walkers' bodies, the airship's fin) | **free**: nothing that isn't terrain is drawn in BG1 (below) |
+  | 12 | snow | snow |
+  | 13 | road, then the sun | **lava's body**, (22, 6, 2) day and night (the road merges into dirt; the town's walls are sand) |
+  | 14 | town red (roofs, walkers' bodies, the airship's fin) | **the stars** and the BG1 moon, (24, 24, 27), their own colour again: nothing that isn't terrain is drawn in BG1 (below) |
 
   **John, 2026-11-07: anything that isn't terrain is a sprite with its own palette.** Towns,
   castles, landmarks, the hero and the airship are all OBJ, in palettes 4-7. There are no NPC
@@ -331,6 +331,128 @@ lava. An earlier version put the sun on BG2 too, but one band can hold only one 
   - `r3d_hxv` reads BG2 back through that map, scroll and window every frame against the art, and
     fails if a run touches the moon's map or tiles. `-break 4` (a scroll off by one) fails it.
   - The band itself (the core's way, with its VRAM full) is still to be tried on the cart.
+
+**Forests you walk through** (2026-11-07, modelled: `r3d_ref forestcheck dir`, `forestwalk dir`).
+As in a 2D RPG, you disappear into a forest with the top of your head sticking out. **A forest isn't
+part of the terrain map** (John): the ground stays the ground, and the forest is its own mesh on
+it, in BG1 and the terrain's palette (`forest_mesh`):
+- **The taller forests are pines on trunks** (John: no bulge for the pines, elevated, with small
+  trunks). A forest over 13 units has no body:
+  - Each of its cells within **64 cells** of the camera is a pine (John: 32 was too short). Its crown
+    (a 4-sided pyramid as below) is raised on a brown trunk, a square post 0.3 cells wide in the dirt's
+    colour (9), so the crown starts ~0.9 cells (8-12 units) off the ground.
+  - Past 28 cells the trunk shortens, and from 36 the crown reaches down into the ground. A crown on
+    no trunk would float, and far off it'd hang over sky on a skyline. The far ground is the coarse
+    rings', up to several units under the fine ground, so the crowns sink 2 units at 36 cells and 10
+    at 64.
+  - The tips reach 1.2-1.5 x the forest's height, smaller at its edge. They shrink into the ground over
+    the last 10 cells.
+  - Cost of the longer reach: the forest route goes from 5.49 to 6.06 ms average (worst 9.23 to
+    9.89), and the high flight from 4.36 to 4.65.
+  - The ground under them is the forest's floor, in its green.
+  - The trunks show under the crowns along the forest's edge. Deep inside, the crowns hide the hero
+    completely and the silhouette shows.
+  - `rground8` there is the ground.
+- **A low wood is one rounded object** (the "first forest"; John: large objects, not on a sprite,
+  rounded at the corners, sitting at the terrain's height). Each piece is built per cell near the
+  camera:
+  - **The outline** is the 0.5 contour of the forest's mask, blurred (3x3, twice) and traced by
+    marching squares. So it's smooth with round corners, not the cells' staircase, and stray single
+    cells fall below it and vanish.
+  - **The top** fills the contour at the forest's floor over the ground, so it sits at the terrain's
+    height, in colour 7, the forests' green: (2, 8, 6), deeper and bluer than the grass's.
+  - **The rim is a hedge's** (John: the bulge exaggerated, narrower at the bottom). It hangs from
+    every contour point in five rings:
+
+    | Ring | Out from the outline | Height |
+    |---|---|---|
+    | foot | -0.15 cells (tucked in) | into the ground |
+    | low | 0.45 | 25% |
+    | bulge | 0.8 | 55% |
+    | shoulder | 0.6 | 85% |
+    | top | 0 | the top's edge |
+
+    Each point's outward comes from the field's slope there, so the bulge follows the outline round
+    the corners. The undercut is the dark moss (8) and the rest the forest's green, and the light
+    rounds it.
+  - Seen from above the undercut faces away and is culled, so a **crease** shows it: a dark-moss band
+    on the ground from the foot out to 0.95 cells, under the overhang.
+  - **To the checks**, the top is ground (it takes the model shadows) and the rim is scenery.
+  - `-cellforest` brings back the per-cell lids and walls tried before (straight walls, bulged for
+    low woods; John didn't want flat-walled meshes), and the first try, a raised patch of the height
+    map, read as more terrain.
+- **The trees** stand out of the top within 24 cells, where the cell is well inside the outline of the camera (`-notrees`: none):
+  - One 4-sided pyramid a cell (4 triangles, ~2 drawn), jittered in place, height and width.
+  - Each face is lit by its own slope to the sun, so every tree has a bright side and a dark one, and
+    the forest a ragged skyline.
+  - They shrink into the lid over their last 6 cells, so they don't pop.
+  - A face's corners go clockwise on the screen seen from outside (`setup()` culls the rest). The
+    first trees had them the other way round: the faces toward the camera were culled and the forest
+    was seen from behind.
+- **Range:** the objects are drawn out to 40 cells, rising out of the ground over the last 10 (no
+  popping). Past that, a forest is its green on the ground.
+  - `-flod1` / `-flod2` add 4x4 and 8x8-cell lids further out, but they're built on the fine ground,
+    so they stick up past the coarse rings' skyline in notches: the flight's holes go 23, 9, and 0
+    without them. So they're off.
+- **Low over the forests** (`fly -forestpath`: a loop through the low wood, the biggest middling
+  forest and the biggest pine forest, ~4.5 cells over the treetops, ~25 degrees down; clip
+  `r3d_forest_fly.hxv`): frames average 5.49 ms, the worst 9.2 ms low over the big pine forest
+  (thousands of pine triangles within 32 cells). The camera is needed 149 lines before the first
+  shown line in the worst frame if the whole frame is rendered first, 51 in send order. 5 one-pixel
+  holes, in 3 frames near the end. The pines' range or a coarser pine further out is the lever if
+  that matters.
+- **Cost:** in a 590-frame flight, frames average 4.26 ms (worst 5.00), against 4.16 with no
+  forests, of the 50 ms a 20 fps frame allows. No VRAM bandwidth: the picture is the same tiles.
+- **Walking, the world engine and placement read the ground** (hgtg, `ground8`), so the hero walks
+  under the lid, and the pass map and the `world` check are unchanged. `rground8` is the drawn
+  surface: the lid where there's a forest. Model shadows are laid on it, and test cameras and
+  `cam_clear` keep above it and the trees' tips.
+- **The holes check** counts a crack only where the ground (terrain flag 1) is on both sides. The
+  notches between pine tips on a far skyline are sky between scenery: the high flight had 105 of
+  them, the forest route 6, and every flight now has none. Without forests it's unchanged (0).
+- **To the checks**, the top is ground (it takes the model shadows), and the trees and the rim are
+  scenery (terrain flag 2): solid to the fog and holes checks, but not a shadow's ground for
+  `sshadows`. `sshadows` also leaves out ground in a forest's own shade (its top between it and the
+  sun): a model's shadow stops on the forest's top, and no forest casts a shadow yet.
+- **Disappearing into it is the depth test.** The hero is an OBJ sprite, and wherever the forest is
+  nearer, the renderer clears the sprite pixel.
+- **Each forest's height comes from its size** (the model's defaults; in the real world data, the
+  globe tool paints each forest with its own):
+
+  | Size | Height | Floor (the lid) | Trees' tips | What shows |
+  |---|---|---|---|---|
+  | under 120 cells | 13 | 13 | 13-14.5 | the head (the hair tops out at ~15) |
+  | under 500 cells | 17 | 70% | 1.2-1.5 x | none: the silhouette |
+  | larger | 26 | 70% | 1.2-1.5 x | none: the silhouette |
+
+  A low wood's floor stays at its full height: the hero's head is big, and any lower shows the
+  shoulders between trees. So its trees barely show. The generator makes 28 forests: 20 low, 6
+  middling, 2 tall.
+- **The silhouette.** When less than a tenth of the hero shows, every other hidden pixel of it is
+  drawn in its palette's colour 15, (20, 22, 27). The forest shows between them, so it reads as a
+  ghost of the hero through the trees.
+  - It uses the sprite's own tiles: no extra tile, line or BG1 colour.
+  - The renderer marks the hero's pixels whatever is in front, so it knows which are hidden.
+  - Only the hero gets it.
+- **Still rough:**
+  - Forests cast no shadows yet.
+  - Bounded forests aren't modelled yet: a ring of solid "thick wood" cells in the pass map, with
+    gaps as entrances, each a trigger cell that changes zone behind a fade.
+- **Checked** (`forestcheck`), for the hero (79 pixels at the walk camera):
+
+  | Where | Showing | Silhouette |
+  |---|---|---|
+  | outside | 78 | none |
+  | a low forest's edge | 24 (the top) | none |
+  | deep in a low forest | 12 (the head) | none |
+  | deep in the tall forest | 0 | 40 pixels |
+
+  `-nocanopy` (no forests) and `-nosil` each fail it. All the other checks pass, and the flight has no
+  holes.
+- **Tried and dropped:**
+  - The canopy as a raised patch of the height map, with lumps on every vertex or a 2-cell lattice.
+  - Cone trees made of the grid's own block centres.
+  - All of these read as more hills.
 
 ## The menu
 

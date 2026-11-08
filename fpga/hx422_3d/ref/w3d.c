@@ -178,7 +178,7 @@ static void pass_build(void) {
             int hmax = 0, hmin = 255, water = 0, idx = bz * 128 + bx, wall, inpass = 0;
             for (j = 0; j <= 2; j++)
                 for (i = 0; i <= 2; i++) {
-                    int h = CELL(hgt, bx * 2 + i, bz * 2 + j);
+                    int h = CELL(hgtg, bx * 2 + i, bz * 2 + j);
                     if (h > hmax) hmax = h;
                     if (h < hmin) hmin = h;
                     if (i < 2 && j < 2 && CELL(hraw, bx * 2 + i, bz * 2 + j) < SEA) water = 1;
@@ -530,7 +530,7 @@ static void w_snapshot(camera *cam) {
 static void w_choose_pass(void) {
     int px = 0, pz = 0, top = -1, x, z, a;
     nwpass = 0;
-    for (z = 0; z < GN; z++) for (x = 0; x < GN; x++) if (CELL(hgt, x, z) > top) { top = CELL(hgt, x, z); px = x; pz = z; }
+    for (z = 0; z < GN; z++) for (x = 0; x < GN; x++) if (CELL(hgtg, x, z) > top) { top = CELL(hgtg, x, z); px = x; pz = z; }
     for (a = 0; a < 360; a += 5) {
         double c = cos(a * M_PI / 180), sn = sin(a * M_PI / 180);
         double L = 40 + (a % 3) * 10;                    /* 40, 50 or 60 cells out each way */
@@ -538,11 +538,11 @@ static void w_choose_pass(void) {
         int side, k, highs = 0, low = 1, u, v;
         for (v = -6; v <= 6; v++)                        /* both ends on low ground, 6 cells round */
             for (u = -6; u <= 6; u++)
-                if (CELL(hgt, (int)x0 + u, (int)z0 + v) >= 170 || CELL(hgt, (int)x1 + u, (int)z1 + v) >= 170) low = 0;
+                if (CELL(hgtg, (int)x0 + u, (int)z0 + v) >= 170 || CELL(hgtg, (int)x1 + u, (int)z1 + v) >= 170) low = 0;
         if (!low) continue;
         for (side = -1; side <= 1; side += 2) {
             int high = 0;
-            for (k = 0; k <= (int)(2 * L); k++) if (CELL(hgt, (int)(x0 + c * k - sn * 10 * side), (int)(z0 + sn * k + c * 10 * side)) >= 185) high = 1;
+            for (k = 0; k <= (int)(2 * L); k++) if (CELL(hgtg, (int)(x0 + c * k - sn * 10 * side), (int)(z0 + sn * k + c * 10 * side)) >= 185) high = 1;
             highs += high;
         }
         if (highs < 2) continue;
@@ -1152,7 +1152,7 @@ static int objmock_land(int32_t *x, int32_t *z, double ang, double r0, double r1
         int cx = (int)(*x / 256 + r * cos(ang)), cz = (int)(*z / 256 + r * sin(ang)), u, v, lo = 999, hi = -1, ok = 1;
         for (v = -3; v <= 3; v++)
             for (u = -3; u <= 3; u++) {
-                int h = CELL(hgt, cx + u, cz + v);
+                int h = CELL(hgtg, cx + u, cz + v);
                 if (CELL(hraw, cx + u, cz + v) < SEA + 3) ok = 0;
                 lo = h < lo ? h : lo; hi = h > hi ? h : hi;
             }
@@ -1408,8 +1408,8 @@ static int fog_test(void) {
         do {                                             /* a valley floor: land, lower than its surroundings */
             rs2 = rs2 * 1103515245u + 12345u; cx = (int)(rs2 >> 8) & 255;
             rs2 = rs2 * 1103515245u + 12345u; cz = (int)(rs2 >> 8) & 255;
-            g = CELL(hgt, cx, cz); tries++;
-        } while ((g < SEA + 6 || g > 150 || CELL(hgt, cx + 10, cz) < g + 15) && tries < 100000);
+            g = CELL(hgtg, cx, cz); tries++;
+        } while ((g < SEA + 6 || g > 150 || CELL(hgtg, cx + 10, cz) < g + 15) && tries < 100000);
         nfsnap = 1;
         fsnap[0].x = cx * 256; fsnap[0].z = cz * 256; fsnap[0].top8 = (i64)(g + 40) * 256;
         fsnap[0].radius = 14 + zone * 6; fsnap[0].density = 10 + zone * 3; fsnap[0].on = 1;

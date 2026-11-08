@@ -65,6 +65,23 @@ typedef int64_t i64;
 #define HS      24                      /* a height unit, in 1/256 cells */
 #define SEA     70
 static uint8_t hgt[GN * GN], mat[GN * GN], shd[GN * GN], hraw[GN * GN];   /* hraw: below the sea too */
+/* The forests (-nocanopy: none). John: not part of the terrain map. The ground stays the ground;
+   a forest is its own mesh over it (forest_mesh): a lid at its floor following the ground, walls
+   straight down where it ends (a crisp edge, no slope blending it into the hills), small trees on
+   the lid near the camera, and coarser lids far off. hgtg is a copy of the ground (ground8: walking,
+   the world engine, placement); rground8 is what's drawn there, the forest's lid included. */
+static uint8_t hgtg[GN * GN], fmask[GN * GN];
+static uint16_t fid[GN * GN];                            /* the forest a cell is in, 1.. (0 none) */
+static uint8_t fdist[GN * GN];                           /* steps from it to a cell outside its forest */
+static uint16_t fblk4[(GN / 4) * (GN / 4)], fblk8[(GN / 8) * (GN / 8)];   /* the far blocks' forest, 0 none */
+static float fv[GN * GN];                                /* the forest mask blurred (3 x 3, twice): its 0.5 contour is the outline */
+static int opt_canopy = 1, opt_trees = 1, nforest = 0, opt_cellforest = 0;
+#define MAXFOREST 512
+static int ffloor[MAXFOREST];                            /* its mesh's lid, height units over the ground */
+/* the taller forests are pines (John): no body, each cell a pine on a trunk, its crown raised off
+   the ground; the low woods keep their rounded body (the head pokes out of it) */
+#define FPINE(f) (fheight[f] > 13)
+static int fsize[MAXFOREST], fheight[MAXFOREST], fcx[MAXFOREST], fcz[MAXFOREST], fdeep[MAXFOREST];   /* cells, canopy (height units), its deepest cell */
 #define CELL(a, x, z) a[(((z) & (GN - 1)) * GN) + ((x) & (GN - 1))]
 /* the vertex maps per LOD level (0 = the bake's own, 1 = step 2, 2 = step 4):
  * a level's vertex has the commonest material of the s x s cells round it
@@ -218,12 +235,90 @@ static void bake(void) {
                 else if (slope > 1.1)  m = h > 170 ? DROCK : 10;
                 else if (h < 95)       m = n ? 4 : 5;
                 else if (h < 125)      m = n ? 5 : 6;
-                else if (h < 155)      m = n ? 7 : 8;
+                else if (h < 155)      { m = n ? 7 : 8; CELL(fmask, x, z) = 1; }   /* the forest */
                 else if (h < 195)      m = slope > 0.6 ? DROCK : 10;
                 else                   m = 12;
                 CELL(shd, x, z) = (uint8_t)(m <= 2 ? 22 : (int)(b * 40.0 + 0.5));
                 CELL(mat, x, z) = (uint8_t)m;
             }
+    }
+    memcpy(hgtg, hgt, sizeof hgtg);
+    if (opt_canopy) {
+        /* each forest (4-connected cells) and how deep each cell is in it (steps to a cell outside) */
+        static int stack[GN * GN], dist[GN * GN];
+        int i, sp, q0, q1;
+        nforest = 0;
+        memset(fid, 0, sizeof fid);
+        for (i = 0; i < GN * GN; i++) dist[i] = fmask[i] ? 1 << 20 : 0;
+        q0 = q1 = 0;
+        for (i = 0; i < GN * GN; i++) if (!fmask[i]) stack[q1++] = i;
+        while (q0 < q1) {                                /* breadth-first from every cell outside */
+            int c = stack[q0++], cx = c % GN, cz = c / GN, k;
+            static const int DX[4] = { 1, -1, 0, 0 }, DZ[4] = { 0, 0, 1, -1 };
+            for (k = 0; k < 4; k++) {
+                int nx = (cx + DX[k]) & (GN - 1), nz = (cz + DZ[k]) & (GN - 1), nn = nz * GN + nx;
+                if (dist[nn] > dist[c] + 1) { dist[nn] = dist[c] + 1; stack[q1++] = nn; }
+            }
+        }
+        for (i = 0; i < GN * GN; i++) {
+            if (!fmask[i] || fid[i] || nforest >= MAXFOREST - 1) continue;
+            nforest++;
+            fsize[nforest] = 0; fdeep[nforest] = 0; fcx[nforest] = i % GN; fcz[nforest] = i / GN;
+            sp = 0; stack[sp++] = i; fid[i] = (uint16_t)nforest;
+            while (sp) {
+                int c = stack[--sp], cx = c % GN, cz = c / GN, k;
+                static const int DX[4] = { 1, -1, 0, 0 }, DZ[4] = { 0, 0, 1, -1 };
+                fsize[nforest]++;
+                if (dist[c] > fdeep[nforest]) { fdeep[nforest] = dist[c]; fcx[nforest] = cx; fcz[nforest] = cz; }
+                for (k = 0; k < 4; k++) {
+                    int nn = ((cz + DZ[k]) & (GN - 1)) * GN + ((cx + DX[k]) & (GN - 1));
+                    if (fmask[nn] && !fid[nn]) { fid[nn] = (uint16_t)nforest; stack[sp++] = nn; }
+                }
+            }
+            /* its height by its size: small woods to the hero's hair (the head pokes out), middling
+               ones just over it, big old forests well over (the hero's silhouette shows) */
+            fheight[nforest] = fsize[nforest] < 120 ? 13 : fsize[nforest] < 500 ? 17 : 26;
+        }
+        for (i = 0; i < GN * GN; i++) fdist[i] = (uint8_t)(dist[i] > 255 ? 255 : dist[i]);
+        /* each forest's floor, the lid of its mesh over the ground: a low wood at the hero's
+           brow (only the head shows), others at 70% of their height, under their trees */
+        for (i = 1; i <= nforest; i++) ffloor[i] = fheight[i] <= 13 ? 13 : fheight[i] * 7 / 10;
+        {   /* the field the objects' outlines are traced in: the mask, blurred twice */
+            static float t0[GN * GN];
+            int pass, x, z;
+            for (i = 0; i < GN * GN; i++) fv[i] = fmask[i] ? 1.0f : 0.0f;
+            for (pass = 0; pass < 2; pass++) {
+                memcpy(t0, fv, sizeof t0);
+                for (z = 0; z < GN; z++)
+                    for (x = 0; x < GN; x++) {
+                        float a = 0;
+                        int u, v;
+                        for (v = -1; v <= 1; v++) for (u = -1; u <= 1; u++) a += CELL(t0, x + u, z + v);
+                        CELL(fv, x, z) = a / 9.0f;
+                    }
+            }
+        }
+        {   /* the far rings' blocks (4 x 4 and 8 x 8 quads): a forest's where half or more is it */
+            int lv;
+            for (lv = 0; lv < 2; lv++) {
+                int B = 4 << lv, nb = GN / B, bx, bz;
+                for (bz = 0; bz < nb; bz++)
+                    for (bx = 0; bx < nb; bx++) {
+                        int cnt[MAXFOREST > 64 ? 64 : MAXFOREST], u, v, best = 0, bf = 0, k;
+                        static int ids[64];
+                        int nid = 0;
+                        for (u = 0; u < B * B; u++) {
+                            int f = CELL(fid, bx * B + u % B, bz * B + u / B);
+                            if (!f) continue;
+                            for (k = 0; k < nid && ids[k] != f; k++) ;
+                            if (k == nid) { if (nid == 64) continue; ids[nid] = f; cnt[nid++] = 0; }
+                            cnt[k]++;
+                        }
+                        for (v = 0; v < nid; v++) if (cnt[v] > best) { best = cnt[v]; bf = ids[v]; }
+                        (lv ? fblk8 : fblk4)[bz * nb + bx] = (uint16_t)(best * 2 >= B * B ? bf : 0);
+                    }
+            }
+        }
     }
 }
 
@@ -484,7 +579,13 @@ static int opt_sky, sky_cam_ok;
 static void sun_colour(int w) {
     static const uint8_t DAY[3] = { 31, 30, 24 }, SET[3] = { 31, 15, 4 };
     int k;
-    if (opt_merge) { static const uint8_t HOT[3] = { 31, 22, 6 }; memcpy(PAL1[SUNC], HOT, 3); return; }   /* the sun's and lava's, day and night */
+    if (opt_merge) {                                     /* fixed, day and night: */
+        static const uint8_t HOT[3] = { 31, 22, 6 }, LAVA[3] = { 22, 6, 2 }, STAR[3] = { 24, 24, 27 };
+        memcpy(PAL1[SUNC], HOT, 3);                      /* 11: the sun's and lava's glow */
+        memcpy(PAL1[13], LAVA, 3);                       /* 13: lava's body (the road's, merged into dirt) */
+        memcpy(PAL1[14], STAR, 3);                       /* 14: the stars and the BG1 moon (the town's red: towns are sprites) */
+        return;
+    }
     if (!opt_sky) return;
     for (k = 0; k < 3; k++) PAL1[SUNC][k] = (uint8_t)((DAY[k] * (256 - w) + SET[k] * w) >> 8);
 }
@@ -724,6 +825,10 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
     t->a = (uint8_t)cur_a; t->pat = (uint8_t)cur_pat; t->terr = (uint8_t)cur_terr; t->shadow = (uint8_t)cur_shadow; t->fine = (uint8_t)cur_fine; t->sea = (uint8_t)cur_sea;
     t->m2 = (uint8_t)((m >> 4) & 15);
     t->f = (uint8_t)(m >> 8);
+    if (opt_merge) {                                     /* BG1 has no town red: a BG1 mesh's 14 is dirt */
+        if (t->m == 14) t->m = 9;
+        if (t->m2 == 14) t->m2 = 9;
+    }
     if (m & (1 << 16)) {                                 /* -objmock: a sprite-layer colour, (OBJ palette - 4) in bits 17-18 */
         t->m = t->m2 = (uint8_t)(16 + ((m >> 17) & 3) * 16 + (m & 15));
         t->f = 0;
@@ -1521,9 +1626,16 @@ static void build_meshes(void) {
 static i64 ground8(i64 xq, i64 zq) {
     int x = (int)(xq >> 8), z = (int)(zq >> 8);
     i64 fx = xq & 255, fz = zq & 255;
-    i64 h0 = CELL(hgt, x, z) * (256 - fx) + CELL(hgt, x + 1, z) * fx;
-    i64 h1 = CELL(hgt, x, z + 1) * (256 - fx) + CELL(hgt, x + 1, z + 1) * fx;
+    i64 h0 = CELL(hgtg, x, z) * (256 - fx) + CELL(hgtg, x + 1, z) * fx;   /* the ground: under a forest's canopy */
+    i64 h1 = CELL(hgtg, x, z + 1) * (256 - fx) + CELL(hgtg, x + 1, z + 1) * fx;
     return (h0 * (256 - fz) + h1 * fz) >> 8;
+}
+static double fvat(double x, double z);
+static int fnear(int x, int z);
+static i64 rground8(i64 xq, i64 zq) {                    /* the drawn surface: a forest's top over the ground */
+    int f = opt_canopy && fvat(xq / 256.0, zq / 256.0) >= 0.5 ? fnear((int)(xq >> 8), (int)(zq >> 8)) : 0;
+    if (f && FPINE(f) && !opt_cellforest) f = 0;         /* a pine forest has no body: its ground */
+    return ground8(xq, zq) + (f ? (i64)ffloor[f] * 256 : 0);
 }
 
 /* the core's per-frame step: velocities, turns, sitting on the ground */
@@ -1560,21 +1672,21 @@ static void shadow_cast(const shadow_ctx *sc, const double *P, i64 *gx, i64 *gz,
             double qx, qy, qz;
             t1 = t0 + dt;
             qx = px - t1 * sc->sx; qy = py - t1 * sc->sy; qz = pz - t1 * sc->sz;
-            if (qy <= ground8((i64)(qx * 256), (i64)(qz * 256)) * HS / 65536.0) hit = 1; else t0 = t1;
+            if (qy <= rground8((i64)(qx * 256), (i64)(qz * 256)) * HS / 65536.0) hit = 1; else t0 = t1;   /* (onto the canopy) */
         }
         for (it = 0; it < 5 && hit; it++) {
             double tm = (t0 + t1) / 2, qx = px - tm * sc->sx, qy = py - tm * sc->sy, qz = pz - tm * sc->sz;
-            if (qy <= ground8((i64)(qx * 256), (i64)(qz * 256)) * HS / 65536.0) t1 = tm; else t0 = tm;
+            if (qy <= rground8((i64)(qx * 256), (i64)(qz * 256)) * HS / 65536.0) t1 = tm; else t0 = tm;
         }
         *gx = (i64)((px - t1 * sc->sx) * 256); *gz = (i64)((pz - t1 * sc->sz) * 256);
-        *g = ground8(*gx, *gz);
+        *g = rground8(*gx, *gz);
         return;
     }
     for (it = 0; it < (opt_sshadowfix ? 4 : 1); it++) {
         double up = (P[1] - (double)*g) * HS / 65536.0;  /* cells above that ground */
         if (up < 0) up = 0;
         *gx = (i64)(P[0] - up * sc->sx / sc->sy * 256); *gz = (i64)(P[2] - up * sc->sz / sc->sy * 256);
-        *g = ground8(*gx, *gz);
+        *g = rground8(*gx, *gz);
     }
 }
 
@@ -1698,6 +1810,430 @@ static void sprite_draw(const camera *c, const msprite *s, const double *sun, st
     }
 }
 
+/* a camera at least a cell over what's drawn under it: the ground, a forest's lid, its trees' tips */
+static void cam_clear(camera *c) {
+    int x = (int)(c->x >> 8), z = (int)(c->z >> 8), i, j;
+    i64 top = 0;
+    for (j = -1; j <= 1; j++)
+        for (i = -1; i <= 1; i++) {
+            int f = opt_canopy ? CELL(fid, x + i, z + j) : 0;
+            i64 h = CELL(hgtg, x + i, z + j);
+            if (f) h += opt_trees ? (fheight[f] <= 13 ? 15 : fheight[f] * 3 / 2) : ffloor[f];
+            if (h > top) top = h;
+        }
+    if (c->y < top * HS + 256) c->y = top * HS + 256;
+}
+
+/* -forestpath (fly): a closed loop low over the forests, for looking at them: through the deepest
+   cells of the low wood, the biggest middling forest and the biggest pine forest (each approached
+   from outside), a Catmull-Rom spline at an even pace, the camera ~4.5 cells over the treetops
+   round it (rising at once, sinking slowly), looking ahead and ~25 degrees down */
+static int opt_forestpath = 0;
+static void forest_route(camera *c, int f, int n) {
+    static double wx[8], wz[8], hcur = -1;
+    static int nw = 0;
+    int k, i0, i, j;
+    double u, t, px, pz, dx, dz, tgt = 0;
+    if (!nw) {
+        int lo = 0, mid = 0, hi = 0, pick[3];
+        for (k = 1; k <= nforest; k++) {
+            if (fheight[k] <= 13 && (!lo || fsize[k] > fsize[lo])) lo = k;
+            if (fheight[k] == 17 && (!mid || fsize[k] > fsize[mid])) mid = k;
+            if (fheight[k] >= 26 && (!hi || fsize[k] > fsize[hi])) hi = k;
+        }
+        pick[0] = lo; pick[1] = mid; pick[2] = hi;
+        for (k = 0; k < 3; k++) {                        /* each: from 14 cells outside to its deepest, and on */
+            int fo = pick[k];
+            double cx, cz, ox, oz, d;
+            if (!fo) continue;
+            cx = fcx[fo] + 0.5; cz = fcz[fo] + 0.5;
+            if (nw) {                                    /* unwrapped next to the last point */
+                cx = wx[nw - 1] + remainder(cx - wx[nw - 1], GN);
+                cz = wz[nw - 1] + remainder(cz - wz[nw - 1], GN);
+            }
+            ox = nw ? cx - wx[nw - 1] : 1; oz = nw ? cz - wz[nw - 1] : 0;
+            d = hypot(ox, oz); if (d < 1e-6) { ox = 1; oz = 0; d = 1; }
+            wx[nw] = cx - ox / d * 14; wz[nw] = cz - oz / d * 14; nw++;
+            wx[nw] = cx; wz[nw] = cz; nw++;
+        }
+        if (nw < 2) { wx[0] = 128; wz[0] = 128; wx[1] = 160; wz[1] = 128; nw = 2; }
+    }
+    u = (double)f / n * nw;                              /* closed: the last point leads back to the first */
+    i0 = (int)floor(u); t = u - i0;
+    {
+        double P[4][2];
+        for (k = 0; k < 4; k++) {
+            int ii = ((i0 - 1 + k) % nw + nw) % nw;
+            P[k][0] = wx[ii]; P[k][1] = wz[ii];
+            if (k) { P[k][0] = P[k - 1][0] + remainder(P[k][0] - P[k - 1][0], GN); P[k][1] = P[k - 1][1] + remainder(P[k][1] - P[k - 1][1], GN); }
+        }
+#define CR(a, b, cc, d, t) (0.5 * ((2 * (b)) + (-(a) + (cc)) * (t) + (2 * (a) - 5 * (b) + 4 * (cc) - (d)) * (t) * (t) + (-(a) + 3 * (b) - 3 * (cc) + (d)) * (t) * (t) * (t)))
+        px = CR(P[0][0], P[1][0], P[2][0], P[3][0], t); pz = CR(P[0][1], P[1][1], P[2][1], P[3][1], t);
+        dx = CR(P[0][0], P[1][0], P[2][0], P[3][0], t + 0.02) - px; dz = CR(P[0][1], P[1][1], P[2][1], P[3][1], t + 0.02) - pz;
+#undef CR
+    }
+    px = fmod(px + GN * 4, GN); pz = fmod(pz + GN * 4, GN);
+    c->x = (i64)(px * 256); c->z = (i64)(pz * 256);
+    for (j = -4; j <= 4; j++)                            /* the highest drawn thing near: ground, top, trees */
+        for (i = -4; i <= 4; i++) {
+            int fo = opt_canopy ? CELL(fid, (int)px + i, (int)pz + j) : 0;
+            double h = CELL(hgtg, (int)px + i, (int)pz + j) + (fo ? (opt_trees ? (fheight[fo] <= 13 ? 15 : fheight[fo] * 3 / 2) : ffloor[fo]) : 0);
+            if (h > tgt) tgt = h;
+        }
+    tgt = tgt * HS / 256.0 + 4.5;                        /* cells */
+    if (hcur < 0 || tgt > hcur) hcur = tgt; else hcur += (tgt - hcur) * 0.04;
+    c->y = (i64)(hcur * 256);
+    c->yaw = (int)lrint(atan2(dx, dz) * 512 / M_PI) & 1023;
+    c->pitch = 72;                                       /* ~25 degrees down */
+}
+
+/* The forests' mesh (-nocanopy: none), in BG1 and the terrain's palette, terrain to the checks:
+ *   lid    the forest's floor over each of its quads, the ground's shape raised by ffloor (colour 7);
+ *   walls  straight down to the ground on every side where the next quad isn't the forest (colour 8,
+ *          the dark moss), so it ends at a crisp edge;
+ *   trees  (-notrees: none) within TREE_R cells, one a quad: a 4-sided pyramid out of the lid,
+ *          jittered in place, height and width, each face lit by its own slope to the sun; shrinking
+ *          into the lid over the last 6 cells. A tall forest's tips at 1.2-1.5 x its height, a low
+ *          wood's just under the hero's hair (13-14.5 units);
+ * out to FOREST_R1 cells, rising out of the ground over the last FOREST_RISE (no popping); past
+ * that a forest is its green on the ground (colour 7, bluer than the grass). -flod1/-flod2: lids
+ * further out, 4 x 4-quad blocks to FOREST_R2, 8 x 8 to FOREST_R3 (a forest's where half or more of
+ * it is); dropped as the default: built on the fine ground, they stick up past the coarse rings'
+ * skyline in notches (the flight's holes: 23, 9, none without). The ground under a lid isn't seen. A face's
+ * corners go clockwise on the screen seen from outside (setup() culls the rest). */
+#define TREE_R    24
+#define FOREST_R1 40                                     /* the lids rise out of the ground over the last FOREST_RISE */
+#define FOREST_LOOP 64                                    /* the mesh's loop: the pines reach PINE_R */
+#define FOREST_RISE 10
+#define FOREST_R2 96
+#define FOREST_R3 104                                    /* inside FALL_R0 (112): past it the world's fall drops the ground away under far blocks */
+static double fsun[3];
+static int opt_flod = 0, opt_nobulge = 0;
+#define PINE_R    64                                     /* the pines' reach (John: 32 was too short); trunks only within PINE_TRUNK_R */
+#define PINE_TRUNK_R 32
+#define PINE_FADE 10
+#define PINE_TRUNK 10                                     /* the trunk under a pine's crown, height units (~0.9 cells) */
+#define FBULGE 0.35                                       /* a low wood's side: how far its middle bulges, cells */                                 /* -flod1/2: far blocks too (they stick up from the coarse rings' skyline: notches, holes) */
+static void fquad(const camera *c, const i64 *qx, const i64 *qz, const int *qh, int m, stats *st) {   /* corners counter-clockwise seen from outside */
+    vtx v[4];
+    double ax = (qx[1] - qx[0]) / 256.0, ay = (qh[1] - qh[0]) * HS / 256.0, az = (qz[1] - qz[0]) / 256.0;
+    double bx = (qx[3] - qx[0]) / 256.0, by = (qh[3] - qh[0]) * HS / 256.0, bz = (qz[3] - qz[0]) / 256.0;
+    double nx = az * by - ay * bz, ny = ax * bz - az * bx, nz = ay * bx - ax * by, nl = sqrt(nx * nx + ny * ny + nz * nz), b;
+    int k, l;
+    if (nl < 1e-9) return;
+    /* (a, b) counter-clockwise from outside: the normal (b x a) points out; the y-up world: flip */
+    nx = -nx; ny = -ny; nz = -nz;
+    b = (nx * fsun[0] + ny * fsun[1] + nz * fsun[2]) / nl;
+    if (b < 0) b = 0;
+    l = AMB + (int)(b * 40 * (opt_sun ? sun_gain / 256.0 : 1.0));
+    if (l > 48) l = 48;
+    for (k = 0; k < 4; k++) v[k] = transform_q(c, qx[k], qz[k], (i64)qh[k] * 256);
+    triangle(&v[0], &v[2], &v[1], m, l, st);
+    triangle(&v[0], &v[3], &v[2], m, l, st);
+}
+/* a triangle (x, z in Q8 cells, h in height units), turned to face out (a direction, x y z) whatever
+   order its corners come in, lit by its slope */
+static void ftri(const camera *c, i64 ax, i64 az, int ah, i64 bx, i64 bz, int bh, i64 cx, i64 cz, int ch,
+                 const double *out, int m, stats *st) {
+    double ux = (bx - ax) / 256.0, uy = (bh - ah) * HS / 256.0, uz = (bz - az) / 256.0;
+    double wx = (cx - ax) / 256.0, wy = (ch - ah) * HS / 256.0, wz = (cz - az) / 256.0;
+    double nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx, nl, b;
+    vtx va, vb, vc;
+    int l;
+    /* (a, b, c) counter-clockwise from outside has its cross product pointing in (this world's
+       axes: a lid counter-clockwise from above gives -y) */
+    if (nx * out[0] + ny * out[1] + nz * out[2] > 0) {
+        i64 tx = bx, tz = bz; int th = bh;
+        bx = cx; bz = cz; bh = ch; cx = tx; cz = tz; ch = th;
+        nx = -nx; ny = -ny; nz = -nz;
+    }
+    nl = sqrt(nx * nx + ny * ny + nz * nz);
+    if (nl < 1e-9) return;
+    b = -(nx * fsun[0] + ny * fsun[1] + nz * fsun[2]) / nl;   /* the outward normal's */
+    if (b < 0) b = 0;
+    l = AMB + (int)(b * 40 * (opt_sun ? sun_gain / 256.0 : 1.0));
+    if (l > 48) l = 48;
+    va = transform_q(c, ax, az, (i64)ah * 256);
+    vb = transform_q(c, bx, bz, (i64)bh * 256);
+    vc = transform_q(c, cx, cz, (i64)ch * 256);
+    triangle(&va, &vc, &vb, m, l, st);                   /* clockwise on the screen from outside */
+}
+
+/* a lid and its walls over the box [x0, x0 + B] x [z0, z0 + B] (quads), the forest f's; nb(dx, dz):
+   the neighbour block's forest. A low wood's walls bulge (John: its middle wider than its top and
+   bottom): two faces out to a ring at half its height, FBULGE cells outside the edge, the lower one
+   facing down and out, the upper up and out, so the light rounds it; an outside corner's gap between
+   two bulges is filled by a wedge */
+static void fblock(const camera *c, int x0, int z0, int B, int f, const int *nbr, double lift, stats *st) {
+    int fl = (int)lrint(ffloor[f] * lift), k;
+    int g00 = CELL(hgtg, x0, z0), g10 = CELL(hgtg, x0 + B, z0), g11 = CELL(hgtg, x0 + B, z0 + B), g01 = CELL(hgtg, x0, z0 + B);
+    int lo = g00, hi = g00;
+    i64 X0 = (i64)x0 * 256, X1 = (i64)(x0 + B) * 256, Z0 = (i64)z0 * 256, Z1 = (i64)(z0 + B) * 256;
+    lo = g10 < lo ? g10 : lo;
+    lo = g11 < lo ? g11 : lo;
+    lo = g01 < lo ? g01 : lo;
+    hi = g10 > hi ? g10 : hi;
+    hi = g11 > hi ? g11 : hi;
+    hi = g01 > hi ? g01 : hi;
+    if (opt_cull && box_out(c, x0, x0 + B, z0, z0 + B, lo - 1, hi + fl)) return;
+    {   /* the lid, up */
+        i64 qx[4] = { X0, X1, X1, X0 }, qz[4] = { Z0, Z0, Z1, Z1 };
+        int qh[4] = { g00 + fl, g10 + fl, g11 + fl, g01 + fl };
+        cur_terr = 1;                                    /* the lid takes the models' shadows: ground to the checks */
+        fquad(c, qx, qz, qh, 7, st);
+    }
+    cur_terr = 2;                                        /* the walls: scenery (solid to fog and holes, not a shadow's ground) */
+    /* the walls reach below the ground: far off the terrain is the coarse rings', lower than the fine
+       ground in places, and a wall stopping at the fine ground would float there, sky under it */
+    {
+        int sink = B == 1 ? 1 : 3 * B;
+        g00 -= sink - 1; g10 -= sink - 1; g11 -= sink - 1; g01 -= sink - 1;
+        fl += sink - 1;                                   /* (the lid's height stays: walls only) */
+    }
+    if (B == 1 && fheight[f] <= 13 && !opt_nobulge) {     /* a low wood's bulging side */
+        static const int CX[4] = { 0, 1, 1, 0 }, CZ[4] = { 0, 0, 1, 1 };   /* the corners SW, SE, NE, NW */
+        static const double OX[4] = { 0, 1, 0, -1 }, OZ[4] = { -1, 0, 1, 0 };   /* the sides' outward: S, E, N, W */
+        int gc[4] = { g00, g10, g11, g01 };
+        for (k = 0; k < 4; k++) {
+            int a = k, b2 = (k + 1) & 3, mid[2];
+            i64 ax = X0 + CX[a] * 256, az = Z0 + CZ[a] * 256, bx = X0 + CX[b2] * 256, bz = Z0 + CZ[b2] * 256;
+            i64 ox = (i64)lrint(OX[k] * FBULGE * 256), oz = (i64)lrint(OZ[k] * FBULGE * 256);
+            double out[3] = { OX[k], 0, OZ[k] }, dn[3] = { OX[k], -0.6, OZ[k] }, up[3] = { OX[k], 0.6, OZ[k] };
+            if (nbr[k]) continue;
+            mid[0] = gc[a] + fl / 2; mid[1] = gc[b2] + fl / 2;
+            /* lower: the ground's edge to the ring */
+            ftri(c, ax, az, gc[a] - 1, bx, bz, gc[b2] - 1, bx + ox, bz + oz, mid[1], dn, 8, st);
+            ftri(c, ax, az, gc[a] - 1, bx + ox, bz + oz, mid[1], ax + ox, az + oz, mid[0], dn, 8, st);
+            /* upper: the ring to the lid's edge */
+            ftri(c, ax + ox, az + oz, mid[0], bx + ox, bz + oz, mid[1], bx, bz, gc[b2] + fl, up, 8, st);
+            ftri(c, ax + ox, az + oz, mid[0], bx, bz, gc[b2] + fl, ax, az, gc[a] + fl, up, 8, st);
+            (void)out;
+        }
+        for (k = 0; k < 4; k++) {                         /* the outside corners: corner k between sides k - 1 and k */
+            int sa = (k + 3) & 3, sb = k, m = gc[k] + fl / 2;
+            i64 px = X0 + CX[k] * 256, pz = Z0 + CZ[k] * 256;
+            i64 ax = px + (i64)lrint(OX[sa] * FBULGE * 256), az = pz + (i64)lrint(OZ[sa] * FBULGE * 256);
+            i64 bx = px + (i64)lrint(OX[sb] * FBULGE * 256), bz = pz + (i64)lrint(OZ[sb] * FBULGE * 256);
+            double dn[3] = { OX[sa] + OX[sb], -0.8, OZ[sa] + OZ[sb] }, up[3] = { OX[sa] + OX[sb], 0.8, OZ[sa] + OZ[sb] };
+            if (nbr[sa] || nbr[sb]) continue;
+            ftri(c, px, pz, gc[k] - 1, ax, az, m, bx, bz, m, dn, 8, st);
+            ftri(c, px, pz, gc[k] + fl, ax, az, m, bx, bz, m, up, 8, st);
+        }
+        return;
+    }
+    for (k = 0; k < 4; k++) {                             /* the walls: south, east, north, west */
+        if (nbr[k]) continue;
+        if (k == 0) { i64 qx[4] = { X0, X1, X1, X0 }, qz[4] = { Z0, Z0, Z0, Z0 }; int qh[4] = { g00 - 1, g10 - 1, g10 + fl, g00 + fl }; fquad(c, qx, qz, qh, 8, st); }
+        if (k == 1) { i64 qx[4] = { X1, X1, X1, X1 }, qz[4] = { Z0, Z1, Z1, Z0 }; int qh[4] = { g10 - 1, g11 - 1, g11 + fl, g10 + fl }; fquad(c, qx, qz, qh, 8, st); }
+        if (k == 2) { i64 qx[4] = { X1, X0, X0, X1 }, qz[4] = { Z1, Z1, Z1, Z1 }; int qh[4] = { g11 - 1, g01 - 1, g01 + fl, g11 + fl }; fquad(c, qx, qz, qh, 8, st); }
+        if (k == 3) { i64 qx[4] = { X0, X0, X0, X0 }, qz[4] = { Z1, Z0, Z0, Z1 }; int qh[4] = { g01 - 1, g00 - 1, g00 + fl, g01 + fl }; fquad(c, qx, qz, qh, 8, st); }
+    }
+}
+static void forest_tree(const camera *c, int x, int z, int f, double r, stats *st) {
+    int pine = FPINE(f) && !opt_cellforest, R = pine ? PINE_R : TREE_R;
+    int H = fheight[f], g = CELL(hgtg, x, z), lid = pine ? g : g + ffloor[f], base, tip, k;
+    double FD = pine ? PINE_FADE : 6, fade = r < R - FD ? 1.0 : (R - r) / FD, jx, jz, jh, w, ox, oz;
+    vtx vb[4], vt;
+    jx = ((hash2(x * 17 + 3, z * 29 + 7) & 255) / 255.0 - 0.5) * 0.5;
+    jz = ((hash2(x * 23 + 5, z * 13 + 1) & 255) / 255.0 - 0.5) * 0.5;
+    jh = (hash2(x * 37 + 11, z * 41 + 9) & 255) / 255.0;
+    tip = H <= 13 ? g + 13 + (int)lrint(1.5 * jh) : g + (int)lrint(H * (1.2 + 0.3 * jh));
+    if (pine) {                                           /* the crown raised on its trunk */
+        /* the trunk's height: full within 28 cells, none past 36 (the crown down to the ground there:
+           a crown on no trunk would float, sky under it on a skyline) */
+        double kt = r < PINE_TRUNK_R - 4 ? 1.0 : r > PINE_TRUNK_R + 4 ? 0.0 : (PINE_TRUNK_R + 4 - r) / 8.0;
+        /* far off the ground is drawn from the coarse rings, up to several units under the fine ground:
+           sunk deeper with the distance (2 units at 36 cells, 10 at 64) so no crown hangs over sky */
+        double sinkp = 2 + (r > PINE_TRUNK_R + 4 ? (r - PINE_TRUNK_R - 4) / (PINE_R - PINE_TRUNK_R - 4) * 8 : 0);
+        base = g + (int)lrint((PINE_TRUNK * (0.8 + 0.4 * jh) * kt - sinkp * (1 - kt)) * fade);
+        tip = g + (int)lrint((tip - g) * fade);
+        if (CELL(fdist, x, z) <= 1) tip = base + (tip - base) * 3 / 4;   /* smaller at the edge */
+        if (tip <= base + 1) return;
+    } else {
+        base = lid - H / 4;                               /* sunk into the low wood's top */
+        if (CELL(fdist, x, z) <= 1) tip = base + (tip - base) * 2 / 3;
+        tip = (int)lrint(lid + (tip - lid) * fade);
+        if (tip <= lid) return;
+    }
+    w = (H <= 13 ? 0.6 : 0.75) * (0.85 + 0.3 * jh);
+    ox = x + 0.5 + jx; oz = z + 0.5 + jz;
+    if (opt_cull && box_out(c, (int)floor(ox - w), (int)ceil(ox + w), (int)floor(oz - w), (int)ceil(oz + w), pine ? g - 1 : base, tip)) return;
+    if (pine && base > g + 1) {                           /* the trunk: a square post, the dirt's brown (gone by 36 cells, see kt) */
+        static const double SX[4] = { -1, 1, 1, -1 }, SZ[4] = { -1, -1, 1, 1 };
+        double tw = 0.15;                                 /* half its width, cells: a few pixels at the walk camera */
+        cur_terr = 2;
+        for (k = 0; k < 4; k++) {
+            int k2 = (k + 1) & 3;
+            double out[3] = { (SX[k] + SX[k2]) / 2, 0, (SZ[k] + SZ[k2]) / 2 };
+            i64 ax = (i64)((ox + SX[k] * tw) * 256), az = (i64)((oz + SZ[k] * tw) * 256);
+            i64 bx = (i64)((ox + SX[k2] * tw) * 256), bz = (i64)((oz + SZ[k2] * tw) * 256);
+            ftri(c, ax, az, g - 1, bx, bz, g - 1, bx, bz, base + 1, out, 9, st);
+            ftri(c, ax, az, g - 1, bx, bz, base + 1, ax, az, base + 1, out, 9, st);
+        }
+    }
+    for (k = 0; k < 4; k++) {
+        static const double SX[4] = { -1, 1, 1, -1 }, SZ[4] = { -1, -1, 1, 1 };
+        vb[k] = transform_q(c, (i64)((ox + SX[k] * w) * 256), (i64)((oz + SZ[k] * w) * 256), (i64)base * 256);
+    }
+    vt = transform_q(c, (i64)(ox * 256), (i64)(oz * 256), (i64)tip * 256);
+    cur_terr = 2;                                        /* scenery: stands out of the lid the shadows are laid on */
+    for (k = 0; k < 4; k++) {
+        static const double SX[4] = { -1, 1, 1, -1 }, SZ[4] = { -1, -1, 1, 1 };
+        int k2 = (k + 1) & 3, l;
+        double ex = (SX[k] + SX[k2]) * 0.5 * w, ez = (SZ[k] + SZ[k2]) * 0.5 * w;
+        double hh = (tip - base) * HS / 256.0, nx = ex * hh, nz = ez * hh, ny = w * w, nl = sqrt(nx * nx + ny * ny + nz * nz), b;
+        b = (nx * fsun[0] + ny * fsun[1] + nz * fsun[2]) / nl;
+        if (b < 0) b = 0;
+        l = AMB + (int)(b * 40 * (opt_sun ? sun_gain / 256.0 : 1.0));
+        if (l > 48) l = 48;
+        triangle(&vb[k2], &vb[k], &vt, 7, l, st);       /* clockwise on the screen from outside */
+    }
+}
+/* ---- the forests as rounded objects (John: large objects, not on a sprite, rounded at the corners,
+ * sitting at the terrain's height): each forest's outline is the 0.5 contour of its blurred mask (fv),
+ * traced by marching squares, so its corners are round, not the cells' staircase. Its top fills the
+ * contour at the forest's floor over the ground; its rim hangs from every contour point in rings, out
+ * to a bulge at mid-height (FBULGE past the outline) and back in to a foot sunk into the ground, each
+ * point's outward from the field's slope there, so the bulge follows the outline round the corners.
+ * The top is ground to the checks (it takes the model shadows), the rim scenery. -cellforest: the
+ * lids and walls of before. */
+static double fvat(double x, double z) {                 /* the field, bilinear, at (x, z) cells */
+    int ix = (int)floor(x), iz = (int)floor(z);
+    double fx = x - ix, fz = z - iz;
+    return (CELL(fv, ix, iz) * (1 - fx) + CELL(fv, ix + 1, iz) * fx) * (1 - fz) + (CELL(fv, ix, iz + 1) * (1 - fx) + CELL(fv, ix + 1, iz + 1) * fx) * fz;
+}
+static int fnear(int x, int z) {                         /* the forest at or nearest a cell (its 5 x 5) */
+    int r, i, j;
+    for (r = 0; r <= 2; r++)
+        for (j = -r; j <= r; j++)
+            for (i = -r; i <= r; i++) if (CELL(fid, x + i, z + j)) return CELL(fid, x + i, z + j);
+    return 0;
+}
+static void fobj_cell(const camera *c, int x, int z, double lift, stats *st) {
+    static const int CX[4] = { 0, 1, 1, 0 }, CZ[4] = { 0, 0, 1, 1 };   /* counter-clockwise from above */
+    double v[4], px[8], pz[8];
+    int inside[4], n = 0, k, f = fnear(x, z), any = 0, ein[8], F;
+    if (!f) return;
+    F = (int)lrint(ffloor[f] * lift);
+    for (k = 0; k < 4; k++) { v[k] = CELL(fv, x + CX[k], z + CZ[k]); inside[k] = v[k] >= 0.5; any |= inside[k]; }
+    if (!any) return;
+    for (k = 0; k < 4; k++) {                             /* the inside polygon, corners and crossings in order */
+        int k2 = (k + 1) & 3;
+        if (inside[k]) { px[n] = x + CX[k]; pz[n] = z + CZ[k]; ein[n] = -1; n++; }
+        if (inside[k] != inside[k2]) {
+            double t = (0.5 - v[k]) / (v[k2] - v[k]);
+            px[n] = x + CX[k] + (CX[k2] - CX[k]) * t; pz[n] = z + CZ[k] + (CZ[k2] - CZ[k]) * t;
+            ein[n] = inside[k] ? 1 : 0;                   /* 1: leaving the inside here, 0: coming back in */
+            n++;
+        }
+    }
+    {   /* the top: a fan, the ground's height plus the floor at each corner */
+        static const double UP[3] = { 0, 1, 0 };
+        int h[8];
+        for (k = 0; k < n; k++) h[k] = (int)lrint(ground8((i64)(px[k] * 256), (i64)(pz[k] * 256)) / 256.0) + F;
+        cur_terr = 1;
+        for (k = 1; k + 1 < n; k++)
+            ftri(c, (i64)(px[0] * 256), (i64)(pz[0] * 256), h[0], (i64)(px[k] * 256), (i64)(pz[k] * 256), h[k],
+                 (i64)(px[k + 1] * 256), (i64)(pz[k + 1] * 256), h[k + 1], UP, 7, st);
+    }
+    cur_terr = 2;
+    for (k = 0; k < n; k++) {                             /* the rim: under each stretch of contour (leave -> come back) */
+        int k2 = (k + 1) % n, r;
+        double a[2], b[2], na[2], nb[2], ga, gb;
+        /* the rings, a hedge's (John: exaggerated, narrower at the bottom): the foot tucked in under the
+           outline, out to a big bulge above the middle, a shoulder, and back to the outline at the top */
+        static const double OUTF[5] = { -0.15, 0.45, 0.8, 0.6, 0.0 }, UPF[5] = { -0.08, 0.25, 0.55, 0.85, 1.0 };
+        static const double OUTY[4] = { -0.9, -0.4, 0.4, 0.9 };   /* each band's facing: under, low, high, over */
+        if (ein[k] != 1 || ein[k2] != 0) continue;
+        a[0] = px[k]; a[1] = pz[k]; b[0] = px[k2]; b[1] = pz[k2];
+        {   /* each end's outward: down the field's slope */
+            int e;
+            for (e = 0; e < 2; e++) {
+                double *q = e ? b : a, *nn = e ? nb : na, gx, gz, gl;
+                gx = fvat(q[0] + 0.25, q[1]) - fvat(q[0] - 0.25, q[1]);
+                gz = fvat(q[0], q[1] + 0.25) - fvat(q[0], q[1] - 0.25);
+                gl = hypot(gx, gz);
+                if (gl < 1e-9) { nn[0] = b[1] - a[1]; nn[1] = a[0] - b[0]; gl = hypot(nn[0], nn[1]); nn[0] /= gl; nn[1] /= gl; }
+                else { nn[0] = -gx / gl; nn[1] = -gz / gl; }
+            }
+        }
+        ga = ground8((i64)(a[0] * 256), (i64)(a[1] * 256)) / 256.0; gb = ground8((i64)(b[0] * 256), (i64)(b[1] * 256)) / 256.0;
+        {   /* the crease under the overhang: a dark band on the ground from the tucked-in foot out past
+               the bulge (seen from above, the undercut itself faces away and is culled) */
+            static const double UPV[3] = { 0, 1, 0 };
+            double l0 = OUTF[0] * (lift > 0.99 ? 1 : lift), l1 = 0.95 * (lift > 0.99 ? 1 : lift);
+            i64 a0x = (i64)((a[0] + na[0] * l0) * 256), a0z = (i64)((a[1] + na[1] * l0) * 256);
+            i64 b0x = (i64)((b[0] + nb[0] * l0) * 256), b0z = (i64)((b[1] + nb[1] * l0) * 256);
+            i64 a1x = (i64)((a[0] + na[0] * l1) * 256), a1z = (i64)((a[1] + na[1] * l1) * 256);
+            i64 b1x = (i64)((b[0] + nb[0] * l1) * 256), b1z = (i64)((b[1] + nb[1] * l1) * 256);
+            int ha0 = (int)lrint(ground8(a0x, a0z) / 256.0) + 1, hb0 = (int)lrint(ground8(b0x, b0z) / 256.0) + 1;
+            int ha1 = (int)lrint(ground8(a1x, a1z) / 256.0) + 1, hb1 = (int)lrint(ground8(b1x, b1z) / 256.0) + 1;
+            ftri(c, a0x, a0z, ha0, b0x, b0z, hb0, b1x, b1z, hb1, UPV, 8, st);
+            ftri(c, a0x, a0z, ha0, b1x, b1z, hb1, a1x, a1z, ha1, UPV, 8, st);
+        }
+        for (r = 0; r < 4; r++) {                         /* the bands between rings r and r + 1 */
+            double out[3] = { (na[0] + nb[0]) / 2, OUTY[r], (na[1] + nb[1]) / 2 };
+            double o0 = OUTF[r] * (lift > 0.99 ? 1 : lift), o1 = OUTF[r + 1] * (lift > 0.99 ? 1 : lift);
+            i64 a0x = (i64)((a[0] + na[0] * o0) * 256), a0z = (i64)((a[1] + na[1] * o0) * 256);
+            i64 b0x = (i64)((b[0] + nb[0] * o0) * 256), b0z = (i64)((b[1] + nb[1] * o0) * 256);
+            i64 a1x = (i64)((a[0] + na[0] * o1) * 256), a1z = (i64)((a[1] + na[1] * o1) * 256);
+            i64 b1x = (i64)((b[0] + nb[0] * o1) * 256), b1z = (i64)((b[1] + nb[1] * o1) * 256);
+            int ha0 = (int)lrint(ga + F * UPF[r] - (r == 0)), hb0 = (int)lrint(gb + F * UPF[r] - (r == 0));
+            int ha1 = (int)lrint(ga + F * UPF[r + 1]), hb1 = (int)lrint(gb + F * UPF[r + 1]);
+            int m = r <= 1 ? 8 : 7;                       /* the undercut dark moss, the rest the forest's green */
+            ftri(c, a0x, a0z, ha0, b0x, b0z, hb0, b1x, b1z, hb1, out, m, st);
+            ftri(c, a0x, a0z, ha0, b1x, b1z, hb1, a1x, a1z, ha1, out, m, st);
+        }
+    }
+}
+static void forest_mesh(const camera *c, stats *st) {
+    int cx = (int)(c->x >> 8), cz = (int)(c->z >> 8), dx, dz, lv;
+    sun_q14(c->x, fsun);
+    cur_terr = 1;                                        /* scenery: terrain to the fog and the holes checks */
+    for (dz = -FOREST_LOOP; dz <= FOREST_LOOP; dz++)      /* near: every quad */
+        for (dx = -FOREST_LOOP; dx <= FOREST_LOOP; dx++) {
+            int x = cx + dx, z = cz + dz, f = CELL(fid, x, z), nbr[4];
+            double r = sqrt((double)(dx * dx + dz * dz)), lift = r < FOREST_R1 - FOREST_RISE ? 1.0 : (FOREST_R1 - r) / FOREST_RISE;
+            if (r > FOREST_LOOP) continue;
+            if (r > FOREST_R1 && !(f && FPINE(f) && !opt_cellforest)) continue;   /* past 40, pines only */
+            if (!opt_cellforest) {                       /* the rounded object's piece in this cell (a low wood's) */
+                int fn = f ? f : fnear(x, z);
+                if (fn && FPINE(fn)) {                    /* a pine forest: its pines, no body */
+                    if (f && opt_trees && r < PINE_R) forest_tree(c, x, z, f, r, st);
+                    continue;
+                }
+                if (opt_cull && CELL(fv, x, z) < 0.5 && CELL(fv, x + 1, z) < 0.5 && CELL(fv, x, z + 1) < 0.5 && CELL(fv, x + 1, z + 1) < 0.5) continue;
+                if (opt_cull) {
+                    int g = CELL(hgtg, x, z), F = f ? ffloor[f] : 26;
+                    if (box_out(c, x - 1, x + 2, z - 1, z + 2, g - 8, g + F + 8)) continue;
+                }
+                fobj_cell(c, x, z, lift, st);
+                if (f && opt_trees && r < TREE_R && CELL(fv, x, z) >= 0.75 && CELL(fv, x + 1, z + 1) >= 0.75) forest_tree(c, x, z, f, r, st);
+                continue;
+            }
+            if (!f) continue;
+            nbr[0] = CELL(fid, x, z - 1) == f; nbr[1] = CELL(fid, x + 1, z) == f;
+            nbr[2] = CELL(fid, x, z + 1) == f; nbr[3] = CELL(fid, x - 1, z) == f;
+            fblock(c, x, z, 1, f, nbr, lift, st);
+            if (opt_trees && r < TREE_R) forest_tree(c, x, z, f, r, st);
+        }
+    for (lv = 0; lv < opt_flod; lv++) {                   /* far: the blocks (-flod N: the levels, 1 = 4 x 4 only) */
+        int B = 4 << lv, nb = GN / B, R = lv ? FOREST_R3 : FOREST_R2, Rin = lv ? FOREST_R2 : FOREST_R1;
+        const uint16_t *tb = lv ? fblk8 : fblk4;
+        int bx0 = (cx - R) / B - 1, bz0 = (cz - R) / B - 1, bx, bz;
+        for (bz = bz0; bz <= bz0 + 2 * R / B + 2; bz++)
+            for (bx = bx0; bx <= bx0 + 2 * R / B + 2; bx++) {
+                int mx = (bx % nb + nb) % nb, mz = (bz % nb + nb) % nb, f = tb[mz * nb + mx], nbr[4];
+                double ddx = bx * B + B / 2.0 - cx, ddz = bz * B + B / 2.0 - cz, r = sqrt(ddx * ddx + ddz * ddz);
+                if (!f || r <= Rin || r > R) continue;
+                nbr[0] = tb[((mz + nb - 1) % nb) * nb + mx] == f; nbr[1] = tb[mz * nb + (mx + 1) % nb] == f;
+                nbr[2] = tb[((mz + 1) % nb) * nb + mx] == f;      nbr[3] = tb[mz * nb + (mx + nb - 1) % nb] == f;
+                fblock(c, bx * B, bz * B, B, f, nbr, 1.0, st);
+            }
+    }
+    cur_terr = 1;
+}
+
 static void mesh_sprites(const camera *c, stats *st) {
     double sun[3];
     int i;
@@ -1718,9 +2254,9 @@ static void fly_sprites_init(void) {
     for (r = 42; r <= 78; r += 36)
         for (a = 0; a < 1024 && n < 8; a += 128) {
             int x = 128 + (int)lrint(r * cos((a + r * 4) * 2 * M_PI / 1024)), z = 128 + (int)lrint(r * sin((a + r * 4) * 2 * M_PI / 1024));
-            int h = CELL(hgt, x, z), ok = h > SEA + 8 && h < 140, i, j, k;
+            int h = CELL(hgtg, x, z), ok = h > SEA + 8 && h < 140, i, j, k;
             for (j = -3; j <= 3 && ok; j++)
-                for (i = -3; i <= 3; i++) if (abs(CELL(hgt, x + i, z + j) - h) > 14 || CELL(hraw, x + i, z + j) < SEA) ok = 0;
+                for (i = -3; i <= 3; i++) if (abs(CELL(hgtg, x + i, z + j) - h) > 14 || CELL(hraw, x + i, z + j) < SEA) ok = 0;
             if (!ok) continue;
             moam[nmoam] = (msprite){ 0, MS_SHOW | MS_SHADOW | MS_GROUND, x * 256, z * 256, 0, (uint16_t)(a * 3 & 1023), 0, 0, 16, 0, 0, 0, 0, 0 };
             nmoam++; n++;
@@ -2052,6 +2588,7 @@ static void gather(const camera *c, stats *st) {
 #undef VIS
     }
     if (opt_clouds) sky_objects(c, st);
+    if (opt_canopy && nforest) forest_mesh(c, st);
     if (opt_sprites && nmoam) mesh_sprites(c, st);
     if (nfsnap) fog_zones(c, st);
 }
@@ -2059,8 +2596,15 @@ static void gather(const camera *c, stats *st) {
 /* ============================================================ raster */
 static uint8_t fb_o[SH][SW];                              /* -objmock: the sprite layer's colour (16-79), 0 none */
 static uint8_t fb_b[SH][SW];                              /* BG2, the sun or moon band: palette x 16 + index (49-95), 0 none */
-static uint8_t fb_m[SH][SW], fb_l[SH][SW], fb_cov[SH][SW];   /* fb_cov: inside a terrain triangle (the holes check) */
-static uint8_t fb_sm[SH][SW], fb_tw[SH][SW], fb_fine[SH][SW];                  /* for the checks: a model's shadow marked; a terrain triangle won */
+/* The hero's silhouette: fb_hm marks the hero's pixels whatever is in front (sil_pal: its OBJ palette
+   - 4, -1 off). When less than a tenth of it shows, every other hidden pixel is drawn in its
+   palette's colour 15 (the silhouette's), the canopy showing through between: a ghost of the hero
+   through a tall forest (or a hill), the sprite's own tiles, no colour of BG1's. */
+static uint8_t fb_hm[SH][SW];
+static int sil_pal = -1, sil_mask, sil_vis, sil_drawn, opt_nosil = 0;
+static const uint8_t SIL_RGB[3] = { 20, 22, 27 };
+static uint8_t fb_m[SH][SW], fb_l[SH][SW], fb_cov[SH][SW];   /* fb_cov: inside a terrain triangle (bit 0) or scenery's, a forest's (bit 1): the holes check */
+static uint8_t fb_sm[SH][SW], fb_tw[SH][SW], fb_fine[SH][SW];                  /* for the checks: a model's shadow marked; a terrain triangle won (2: scenery, a forest's trees and walls) */
 static uint16_t fb_z[SH][SW];                                 /* and the depth */
 static long tile_tested[RTX * RTY];                           /* the raster's work a tile (pixels tested), for `sched` */
 
@@ -2185,7 +2729,7 @@ static void moon_draw(uint8_t sky[SH][SW], double hour) {
             nz = sqrt(1 - r2);                           /* toward the viewer */
             if (u * spsi + nz * cpsi > 0) {              /* lit */
                 if (day) { int l0 = level_of(sky_shade(y), x, y); fb_m[y][x] = SKY; fb_l[y][x] = (uint8_t)(l0 < 3 ? l0 + 1 : 3); }
-                else if (opt_merge) { fb_m[y][x] = 12; fb_l[y][x] = 3; }   /* snow, lit: the night light's colour is lava's */
+                else if (opt_merge) { fb_m[y][x] = 14; fb_l[y][x] = (uint8_t)lv; }   /* the stars' colour */
                 else { fb_m[y][x] = (uint8_t)SUNC; fb_l[y][x] = (uint8_t)lv; }
             } else if (!day) { fb_m[y][x] = SKY; fb_l[y][x] = (uint8_t)level_of(sky_shade(y), x, y); }   /* the dark side hides the stars */
         }
@@ -2344,7 +2888,7 @@ static void sky_bodies(uint8_t sky[SH][SW]) {
         if (sv[1] <= 0 || !sky_project(sv, &px, &py)) continue;
         x = (int)floor(px); y = (int)floor(py);
         if (x < 0 || x >= SW || y < 0 || y >= SH || !sky[y][x]) continue;
-        fb_m[y][x] = (uint8_t)(opt_merge ? 12 : SUNC); fb_l[y][x] = (uint8_t)(lv > 3 ? 3 : lv);
+        fb_m[y][x] = (uint8_t)(opt_merge ? 14 : SUNC); fb_l[y][x] = (uint8_t)(lv > 3 ? 3 : lv);
     }
     /* the moon: BG2's band when any of its disc is in the sky's pixels, else (or -nobg2) BG1's */
     moon_r = opt_bg2 ? B2_MOONR : MOON_R;
@@ -2433,7 +2977,7 @@ static void raster(stats *st) {
             for (k = 0; k < RT; k++) {
                 int x;
                 if (y0 + k >= SH) break;
-                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_cov[y0 + k][x] = 0; fb_o[y0 + k][x] = 0; }
+                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_cov[y0 + k][x] = 0; fb_o[y0 + k][x] = 0; fb_hm[y0 + k][x] = 0; }
             }
             memset(fs, 0, sizeof fs); memset(smask, 0, sizeof smask);
             for (k = 0; k < nbin[b]; k++) {
@@ -2448,7 +2992,7 @@ static void raster(stats *st) {
                         uint16_t *z = &zb[(y - y0) * RT + (x - x0)];
                         st->tested++; tile_tested[b]++;
                         if (!inside(t, px, py)) continue;
-                        if (t->terr) fb_cov[y][x] = 1;
+                        if (t->terr) fb_cov[y][x] |= (uint8_t)(t->terr == 1 ? 1 : 2);
                         /* see-through: drawn on a/16 of the pixels, by the pattern turned and shifted by the cloud's offset */
                         if (t->a < 16 && t->a <= DTH(x + (t->pat >> 2), y + 3 * t->pat + 1)) continue;
                         if (t->aplane) {   /* the opacity across the triangle, one more plane: drawn where it beats the pattern */
@@ -2460,6 +3004,7 @@ static void raster(stats *st) {
                             if (al <= DTH(x + (t->pat >> 2), y + 3 * t->pat + 1) * 256 + 128) continue;
                         }
                         st->inside++;
+                        if (sil_pal >= 0 && t->m >= 16 && ((t->m - 16) >> 4) == sil_pal) fb_hm[y][x] = 1;   /* the hero, in front or not */
                         iz = t->iz0 + ((t->a16 * (px - t->x[0]) + t->b16 * (py - t->y[0])) >> 16);
                         if (iz < 1) iz = 1;
                         if (iz > 65535) iz = 65535;
@@ -2521,6 +3066,25 @@ static void raster(stats *st) {
                 }
             }
         }
+}
+
+/* after the raster: the hero's silhouette where it is hidden (sil_pal >= 0) */
+static void silhouette(void) {
+    int x, y, idx;
+    sil_mask = sil_vis = sil_drawn = 0;
+    if (sil_pal < 0) return;
+    idx = 16 + sil_pal * 16 + 15;
+    for (y = 0; y < SH; y++)
+        for (x = 0; x < SW; x++) {
+            if (!fb_hm[y][x]) continue;
+            sil_mask++;
+            if (fb_o[y][x] && ((fb_o[y][x] - 16) >> 4) == sil_pal) sil_vis++;
+        }
+    if (opt_nosil || !sil_mask || sil_vis * 10 >= sil_mask) return;
+    memcpy(PAL1[idx], SIL_RGB, 3);
+    for (y = 0; y < SH; y++)
+        for (x = 0; x < SW; x++)
+            if (fb_hm[y][x] && !fb_o[y][x] && ((x + y) & 1)) { fb_o[y][x] = (uint8_t)idx; sil_drawn++; }
 }
 
 /* ============================================================ encode, the record, VRAM */
@@ -2730,13 +3294,16 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
     for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
     gather(c, &st);
     raster(&st);
+    silhouette();
     {   /* holes, a crack's signature: sky with ground both sides and ground above
            it in its column (a one-pixel notch in the skyline has only sky above) */
         int x, y, k, ground_above;
         for (y = 1; y < SH - 1; y++)
             for (x = 1; x < SW - 1; x++)
-                if (!fb_cov[y][x] && ((fb_cov[y][x - 1] && fb_cov[y][x + 1]) || (fb_cov[y - 1][x] && fb_cov[y + 1][x]))) {
-                    for (k = 0, ground_above = 0; k < y; k++) ground_above |= fb_cov[k][x] != 0;
+                /* a crack: sky with the ground (not scenery: the notch between two pines' tips on a far
+                   skyline is no crack) both sides */
+                if (!fb_cov[y][x] && (((fb_cov[y][x - 1] & 1) && (fb_cov[y][x + 1] & 1)) || ((fb_cov[y - 1][x] & 1) && (fb_cov[y + 1][x] & 1)))) {
+                    for (k = 0, ground_above = 0; k < y; k++) ground_above |= (fb_cov[k][x] & 1) != 0;
                     st.holes += ground_above;
                 }
         if (getenv("HOLEDIR") && st.holes) {             /* (diagnosis) the picture, the holes magenta */
@@ -2747,7 +3314,7 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
                 for (x = 0; x < SW; x++)
                     for (k = 0; k < 3; k++) {
                         int hole = !fb_cov[y][x] && y > 0 && y < SH - 1 && x > 0 && x < SW - 1 &&
-                                   ((fb_cov[y][x - 1] && fb_cov[y][x + 1]) || (fb_cov[y - 1][x] && fb_cov[y + 1][x]));
+                                   (((fb_cov[y][x - 1] & 1) && (fb_cov[y][x + 1] & 1)) || ((fb_cov[y - 1][x] & 1) && (fb_cov[y + 1][x] & 1)));
                         int o = PAL1[fb_m[y][x]][k] + ADD3[fb_l[y][x]][k];
                         img[(y * SW + x) * 3 + k] = hole ? (k == 1 ? 0 : 255) : (uint8_t)((o > 31 ? 31 : o) * 255 / 31);
                     }
@@ -2846,6 +3413,10 @@ static void init(void) {
     if (opt_merge) {                                      /* dark forest (2,6,3) and dark rock (8,8,8): one dark moss */
         static const uint8_t DARK[3] = { 4, 7, 4 };
         memcpy(PAL1_DAY[8], DARK, 3);
+    }
+    if (opt_canopy) {                                     /* the forests' green: deeper and bluer than the grass's */
+        static const uint8_t CANOPY[3] = { 2, 8, 6 };
+        memcpy(PAL1_DAY[7], CANOPY, 3);
     }
     sun_tod = opt_time;
     set_palette(0);
@@ -3012,6 +3583,14 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-moonbreak")) { opt_moonbreak = 1; a++; continue; }
         if (!strcmp(argv[a], "-nobg2")) { opt_bg2 = 0; a++; continue; }
         if (!strcmp(argv[a], "-nomerge")) { opt_merge = 0; a++; continue; }
+        if (!strcmp(argv[a], "-nocanopy")) { opt_canopy = 0; a++; continue; }
+        if (!strcmp(argv[a], "-notrees")) { opt_trees = 0; a++; continue; }
+        if (!strcmp(argv[a], "-flod0")) { opt_flod = 0; a++; continue; }
+        if (!strcmp(argv[a], "-nobulge")) { opt_nobulge = 1; a++; continue; }
+        if (!strcmp(argv[a], "-cellforest")) { opt_cellforest = 1; a++; continue; }
+        if (!strcmp(argv[a], "-forestpath")) { opt_forestpath = 1; a++; continue; }
+        if (!strcmp(argv[a], "-flod1")) { opt_flod = 1; a++; continue; }
+        if (!strcmp(argv[a], "-nosil")) { opt_nosil = 1; a++; continue; }
         if (!strcmp(argv[a], "-globebreak")) { opt_globebreak = 1; a++; continue; }
         if (!strcmp(argv[a], "-gouraud")) { opt_gouraud = 1; a++; continue; }
         if (!strcmp(argv[a], "-mbswitch")) { opt_mbswitch = 1; a++; continue; }
@@ -3083,7 +3662,7 @@ int main(int argc, char **argv) {
             double dist = f * pace;
             c.x = (i64)((128 + dist * sin(heading * 2 * M_PI / 1024)) * 256);
             c.z = (i64)((128 + dist * cos(heading * 2 * M_PI / 1024)) * 256);
-            c.y = ground8(c.x, c.z) * HS / 256 + 384;    /* 1.5 cells over the ground */
+            c.y = rground8(c.x, c.z) * HS / 256 + 384;   /* 1.5 cells over the ground (a forest's canopy) */
             c.yaw = heading; c.pitch = (-90) & 1023;     /* looking up 32 degrees */
             snprintf(pre, sizeof pre, "%s/f%03d", dir, f);
             s = frame(&c, f & 1, f ? (f - 1) & 1 : -1, pre);
@@ -3144,7 +3723,7 @@ int main(int argc, char **argv) {
                             double dx = x + 0.5 - px, dy = y + 0.5 - py;
                             if (dx * dx + dy * dy > moon_r * moon_r) continue;
                             all++;
-                            if (fb_m[y][x] == (opt_merge ? 12 : SUNC)) { lit++; cx += dx; cy += dy; }   /* the lit side: snow with the merge */
+                            if (fb_m[y][x] == (opt_merge ? 14 : SUNC)) { lit++; cx += dx; cy += dy; }   /* the lit side: the stars' colour with the merge */
                         }
                     dot = s[0] * m[0] + s[1] * m[1] + s[2] * m[2];
                     want = (1 - dot) / 2;
@@ -3248,7 +3827,8 @@ int main(int argc, char **argv) {
                 double sv[3], mv[3], el, best = 1e9, aim[3];
                 int t, bt = -1, pass;
                 c.x = 128 * 256; c.z = 128 * 256; cam_zq = c.z;
-                c.y = ground8(c.x, c.z) * HS / 256 + 384;
+                c.y = rground8(c.x, c.z) * HS / 256 + 384;
+                cam_clear(&c);                               /* over the pines' tips, if it stands in a forest */
                 opt_moon = sc == 2 ? 512 : sc == 3 ? 110 : sc == 4 ? 300 : sc == 5 ? 60 : 475;
                 moon_elapsed = 0;
                 for (t = 0; t < 1024; t++) {                 /* the time that suits the scene */
@@ -3300,6 +3880,139 @@ int main(int argc, char **argv) {
             }
         }
         printf("%s bodycheck\n", fails ? "FAIL" : "PASS");
+        return fails ? 1 : 0;
+    }
+    if (!strcmp(argv[a], "forestwalk") && argc - a == 2) {
+        /* pictures: the hero (OBJ, walking) from a flat cell outside into the deepest part of a low
+           forest, then of the tallest, the walk camera behind it: dir/walk_NNN.png */
+        const char *dir = argv[a + 1];
+        int k, lo = 0, hi = 0, leg, f = 0;
+        for (k = 1; k <= nforest; k++) {
+            if (fheight[k] <= 13 && (!lo || fdeep[k] > fdeep[lo])) lo = k;
+            if (fheight[k] >= 17 && (!hi || fheight[k] > fheight[hi] || (fheight[k] == fheight[hi] && fdeep[k] > fdeep[hi]))) hi = k;
+        }
+        if (!lo || !hi) { printf("no low or tall forest\n"); return 1; }
+        opt_sprites = 1; opt_sun = 1; sun_tod = 0; sun_frac = 0; sil_pal = 0;
+        for (leg = 0; leg < 2; leg++) {
+            int fo = leg ? hi : lo, x, z, best = 1 << 30, ox = -1, oz = -1, n = 56, i;
+            for (z = 0; z < GN; z++)                     /* a flat cell outside, nearest its deepest */
+                for (x = 0; x < GN; x++) {
+                    int dd = (x - fcx[fo]) * (x - fcx[fo]) + (z - fcz[fo]) * (z - fcz[fo]), u, v, flat = 1;
+                    if (CELL(fmask, x, z) || CELL(hraw, x, z) < SEA + 4 || dd >= best) continue;
+                    for (v = -2; v <= 2; v++) for (u = -2; u <= 2; u++) if (CELL(fmask, x + u, z + v) || abs(CELL(hgtg, x + u, z + v) - CELL(hgtg, x, z)) > 6) flat = 0;
+                    if (flat) { best = dd; ox = x; oz = z; }
+                }
+            if (ox < 0) continue;
+            {
+                double dx = fcx[fo] - ox, dz = fcz[fo] - oz, len = hypot(dx, dz);
+                int yaw = (int)lrint(atan2(-dz, dx) * 512 / M_PI) & 1023;
+                printf("walk %d: from (%d, %d) into the %s forest's deepest cell (%d, %d), %.1f cells\n", leg, ox, oz, leg ? "tall" : "low", fcx[fo], fcz[fo], len);
+                for (i = 0; i < n; i++, f++) {
+                    camera c;
+                    char pre[600];
+                    double t = i < n - 8 ? (double)i / (n - 8) : 1;   /* then it stands a moment */
+                    i64 hx = (i64)((ox + 0.5 + dx * t) * 256), hz = (i64)((oz + 0.5 + dz * t) * 256);
+                    nmoam = 1;
+                    moam[0] = (msprite){ (uint8_t)(i < n - 8 ? 8 + (i / 2) % 4 : 7), MS_SHOW | MS_SHADOW | MS_GROUND, (int32_t)hx, (int32_t)hz, 0,
+                                         (uint16_t)yaw, 0, 0, 16, 0, 0, 0, 0, 0, 4 };
+                    objmock_cam(&c, hx, hz, ground8(hx, hz), OMDIST, OMELEV, (yaw + 512) & 1023);
+                    cam_clear(&c);
+                    snprintf(pre, sizeof pre, "%s/walk_%03d", dir, f);
+                    frame(&c, f & 1, f ? (f - 1) & 1 : -1, pre);
+                }
+            }
+        }
+        sil_pal = -1; nmoam = 0;
+        printf("forestwalk: %d frames\n", f);
+        return 0;
+    }
+    if (!strcmp(argv[a], "forestcheck") && argc - a == 2) {
+        /* the forests: their count and heights, then the hero (an OBJ sprite, palette 4) from the
+           walk camera (18 cells back, 36 degrees up) outside a forest, at a low forest's edge, deep in
+           a low forest, deep in a tall one: pixels of the hero in all, showing, and silhouette drawn.
+           Outside: it all shows. Deep in a low forest: only its top (the head pokes out), no
+           silhouette. Deep in a tall forest: under a tenth shows, and the silhouette is drawn.
+           -nocanopy and -nosil each fail it. Pictures to dir. */
+        const char *dir = argv[a + 1];
+        static const char *name[4] = { "outside", "low_edge", "low_deep", "tall_deep" };
+        int fails = 0, k, cls[3] = { 0, 0, 0 }, ccells[3] = { 0, 0, 0 }, lo = 0, hi = 0, sc;
+        int px[4], pz[4];
+        for (k = 1; k <= nforest; k++) {
+            int c = fheight[k] <= 13 ? 0 : fheight[k] == 17 ? 1 : 2;
+            cls[c]++; ccells[c] += fsize[k];
+            if (fheight[k] <= 13 && (!lo || fdeep[k] > fdeep[lo])) lo = k;
+            if (fheight[k] >= 17 && (!hi || fheight[k] > fheight[hi] || (fheight[k] == fheight[hi] && fdeep[k] > fdeep[hi]))) hi = k;
+        }
+        printf("forests: %d (low, 13 units, crowns 13-14: %d, %d cells; middling, 17: %d, %d cells; tall, 26: %d, %d cells); the hero's hair tops out at ~15\n",
+               nforest, cls[0], ccells[0], cls[1], ccells[1], cls[2], ccells[2]);
+        if (!opt_canopy || !lo || !hi) { printf("no %s forest to stand in\n", !lo ? "low" : "tall"); fails++; }
+        else {
+            px[2] = fcx[lo]; pz[2] = fcz[lo];
+            px[3] = fcx[hi]; pz[3] = fcz[hi];
+            px[1] = px[0] = -1;
+            {   /* the low forest's edge (a cell of it beside one outside), and a flat cell outside near it */
+                int x, z, best = 1 << 30;
+                for (z = 0; z < GN; z++)
+                    for (x = 0; x < GN; x++) {
+                        int dd = (x - px[2]) * (x - px[2]) + (z - pz[2]) * (z - pz[2]);
+                        if (CELL(fid, x, z) == lo && dd < best && (!CELL(fmask, x + 1, z) || !CELL(fmask, x - 1, z) || !CELL(fmask, x, z + 1) || !CELL(fmask, x, z - 1))) {
+                            best = dd; px[1] = x; pz[1] = z;
+                        }
+                    }
+                best = 1 << 30;
+                for (z = 0; z < GN; z++)
+                    for (x = 0; x < GN; x++) {
+                        int dd = (x - px[2]) * (x - px[2]) + (z - pz[2]) * (z - pz[2]), i, j, flat = 1;
+                        if (CELL(fmask, x, z) || CELL(hraw, x, z) < SEA + 4 || dd >= best) continue;
+                        for (j = -2; j <= 2; j++) for (i = -2; i <= 2; i++) if (CELL(fmask, x + i, z + j) || abs(CELL(hgtg, x + i, z + j) - CELL(hgtg, x, z)) > 6) flat = 0;
+                        if (flat) { best = dd; px[0] = x; pz[0] = z; }
+                    }
+            }
+            opt_sprites = 1; opt_sun = 1; sun_tod = 0; sun_frac = 0;
+            for (sc = 0; sc < 4; sc++) {
+                camera c;
+                char pre[600];
+                int x, y, top = SH, bot = -1, vbot = -1;
+                i64 hx, hz;
+                if (px[sc] < 0) { printf("forest %s: no such cell\n", name[sc]); fails++; continue; }
+                hx = (i64)px[sc] * 256 + 128; hz = (i64)pz[sc] * 256 + 128;
+                nmoam = 1;
+                moam[0] = (msprite){ 7, MS_SHOW | MS_SHADOW | MS_GROUND, (int32_t)hx, (int32_t)hz, 0, 256, 0, 0, 16, 0, 0, 0, 0, 0, 4 };
+                sil_pal = 0;
+                {   /* the first bearing with a clear view: the camera over the drawn surface, nothing between */
+                    int az, clear = 0;
+                    for (az = 0; az < 1024 && !clear; az += 32) {
+                        int t;
+                        objmock_cam(&c, hx, hz, ground8(hx, hz), OMDIST, OMELEV, az);
+                        clear = 1;
+                        for (t = 0; t <= 16 && clear; t++) {             /* camera to the hero's head (~1.4 cells up) */
+                            double f = t / 20.0;
+                            i64 qx = c.x + (i64)((hx - c.x) * f), qz = c.z + (i64)((hz - c.z) * f);
+                            double qy = c.y + ((ground8(hx, hz) * HS / 256.0 + 360) - c.y) * f;
+                            if (qy < rground8(qx, qz) * HS / 256.0 + 64) clear = 0;
+                        }
+                    }
+                }
+                snprintf(pre, sizeof pre, "%s/forest_%s", dir, name[sc]);
+                frame(&c, 0, -1, pre);
+                for (y = 0; y < SH; y++)
+                    for (x = 0; x < SW; x++) {
+                        if (!fb_hm[y][x]) continue;
+                        if (y < top) top = y;
+                        if (y > bot) bot = y;
+                        if (fb_o[y][x] && fb_o[y][x] != 16 + 15 && y > vbot) vbot = y;
+                    }
+                printf("forest %-9s cell (%3d, %3d), body %2d units over the ground: the hero %3d pixels, %3d showing%s, silhouette %3d drawn\n",
+                       name[sc], px[sc], pz[sc], CELL(fid, px[sc], pz[sc]) && !FPINE(CELL(fid, px[sc], pz[sc])) ? ffloor[CELL(fid, px[sc], pz[sc])] : 0, sil_mask, sil_vis,
+                       sil_vis && bot > top ? (vbot - top) * 100 / (bot - top) <= 45 ? " (its top only)" : "" : "", sil_drawn);
+                if (!sil_mask) fails++;
+                else if (sc == 0 && (sil_vis * 10 < sil_mask * 9 || sil_drawn)) fails++;
+                else if (sc == 2 && (!sil_vis || sil_vis * 100 > sil_mask * 45 || (vbot - top) * 100 > (bot - top) * 45 || sil_drawn)) fails++;
+                else if (sc == 3 && (sil_vis * 10 >= sil_mask || !sil_drawn)) fails++;
+            }
+            sil_pal = -1; nmoam = 0;
+        }
+        printf("%s forest\n", fails ? "FAIL" : "PASS");
         return fails ? 1 : 0;
     }
     if (!strcmp(argv[a], "globecheck")) {
@@ -3378,7 +4091,7 @@ int main(int argc, char **argv) {
                     c.yaw = (yi * 341 + 100) & 1023; c.pitch = 120;
                     c.x = tx[town] - ((12 * 256 * (i64)SIN[c.yaw]) >> 14);
                     c.z = tz[town] - ((12 * 256 * (i64)SIN[(c.yaw + 256) & 1023]) >> 14);
-                    c.y = ground8(c.x, c.z) * HS / 256 + 8 * 256;
+                    c.y = rground8(c.x, c.z) * HS / 256 + 8 * 256;
                     sun_tod = times[ti];
                     fly_ship(&c, 0);
                     memset(&st, 0, sizeof st);
@@ -3394,7 +4107,7 @@ int main(int argc, char **argv) {
                         for (x = 0; x < SW; x++) {
                             double cz, cxx, cyy, z1, dyy, dxx, dzz, P[3];
                             truth[y][x] = -1;
-                            if (!fb_m[y][x] || !fb_tw[y][x] || !fb_z[y][x]) continue;
+                            if (!fb_m[y][x] || fb_tw[y][x] != 1 || !fb_z[y][x]) continue;   /* ground (2: a forest's trees and walls) */
                             cz = 16777216.0 / fb_z[y][x];
                             cxx = ((x * 16 + 8) - CX16) * cz / (opt_focal * 16.0);
                             cyy = (CY16 - (y * 16 + 8)) * cz / (opt_focal * 16.0);
@@ -3403,6 +4116,16 @@ int main(int argc, char **argv) {
                             P[0] = (c.x + dxx) / 256.0; P[2] = (c.z + dzz) / 256.0;
                             P[1] = (c.y + dyy + curve_drop((i64)(dxx * dxx + dzz * dzz))) / 256.0;
                             truth[y][x] = 0;
+                            {   /* in a forest's own shade (its top between it and the sun): left out, as no
+                                   forest casts a shadow yet; the models' shadows stop on the forest's top */
+                                double tt;
+                                for (tt = 0.3; tt < 12 && truth[y][x] == 0; tt += 0.25) {
+                                    double qx = P[0] + sun[0] * tt, qy = P[1] + sun[1] * tt, qz = P[2] + sun[2] * tt;
+                                    i64 top = rground8((i64)(qx * 256), (i64)(qz * 256)), gnd = ground8((i64)(qx * 256), (i64)(qz * 256));
+                                    if (top > gnd && qy < top * HS / 65536.0) truth[y][x] = -1;
+                                }
+                                if (truth[y][x] < 0) continue;
+                            }
                             for (k = 0; k < nswtri && !truth[y][x]; k++) {
                                 const double *A = swtri[k][0], *B = swtri[k][1], *C = swtri[k][2];
                                 double e1[3] = { B[0] - A[0], B[1] - A[1], B[2] - A[2] }, e2[3] = { C[0] - A[0], C[1] - A[1], C[2] - A[2] };
@@ -3567,7 +4290,7 @@ int main(int argc, char **argv) {
             gx = (int)(c.x >> 8); gz = (int)(c.z >> 8);
             for (j = -6; j <= 6; j++) for (i = -6; i <= 6; i++) if (CELL(hgt, gx + i, gz + j) > top) top = CELL(hgt, gx + i, gz + j);
             c.y = (i64)top * HS + (i64)((8 + 3 * sin(th * 3)) * 256);
-            if (getenv("POPALT")) c.y = ground8(c.x, c.z) * HS / 256 + (i64)(atof(getenv("POPALT")) * 256);   /* walking height, cells over the ground */
+            if (getenv("POPALT")) c.y = rground8(c.x, c.z) * HS / 256 + (i64)(atof(getenv("POPALT")) * 256);   /* walking height, cells over the ground */
             c.yaw = (768 - ang) & 1023; c.pitch = 56;
             for (pass = 0; pass < 2; pass++) {
                 if (pass && kp) opt_kshift = -32;
@@ -3694,7 +4417,7 @@ int main(int argc, char **argv) {
             gx = (int)(c.x >> 8); gz = (int)(c.z >> 8);
             for (j = -6; j <= 6; j++) for (i = -6; i <= 6; i++) if (CELL(hgt, gx + i, gz + j) > top) top = CELL(hgt, gx + i, gz + j);
             c.y = (i64)top * HS + (i64)((8 + 3 * sin(th * 3)) * 256);
-            if (getenv("POPALT")) c.y = ground8(c.x, c.z) * HS / 256 + (i64)(atof(getenv("POPALT")) * 256);   /* walking height, cells over the ground */
+            if (getenv("POPALT")) c.y = rground8(c.x, c.z) * HS / 256 + (i64)(atof(getenv("POPALT")) * 256);   /* walking height, cells over the ground */
             c.yaw = (768 - ang) & 1023; c.pitch = 56;
             for (pass = 0; pass < 2; pass++) {
                 memset(&s, 0, sizeof s);
@@ -3803,9 +4526,10 @@ int main(int argc, char **argv) {
             for (j = -6; j <= 6; j++)                     /* clear the ground around */
                 for (i = -6; i <= 6; i++) if (CELL(hgt, gx + i, gz + j) > top) top = CELL(hgt, gx + i, gz + j);
             c.y = (i64)top * HS + (i64)((8 + 3 * sin(th * 3)) * 256);
-            if (getenv("POPALT")) c.y = ground8(c.x, c.z) * HS / 256 + (i64)(atof(getenv("POPALT")) * 256);   /* (walking height) */
+            if (getenv("POPALT")) c.y = rground8(c.x, c.z) * HS / 256 + (i64)(atof(getenv("POPALT")) * 256);   /* (walking height) */
             c.yaw = (768 - ang) & 1023;                    /* along the circle */
             c.pitch = opt_fpitch;
+            if (opt_forestpath) forest_route(&c, f, n);   /* -forestpath: low over the forests instead */
             snprintf(pre, sizeof pre, "%s/f%03d", argv[a + 1], f);
             snprintf(what, sizeof what, "f%03d", f);
             if (opt_sun) sun_tod = (int)((opt_time + (i64)f * 1024 * opt_days / n) & 1023);   /* the day turns over the flight */
