@@ -61,7 +61,10 @@ typedef int64_t i64;
 #define REC_BYTES (NTILE * 48)
 
 /* ---- the terrain ---- */
-#define GN      256                     /* the grid window, cells (wraps) */
+#ifndef GN
+#define GN      256                     /* the grid window, cells (wraps); -DGN=2048: a whole world (r3d_live's full-size test) */
+#endif
+#define BIGWORLD (GN > 256)             /* a whole world, not the window: continents, a windowed shadow sweep */
 #define HS      24                      /* a height unit, in 1/256 cells */
 #define SEA     70
 static uint8_t hgt[GN * GN], mat[GN * GN], shd[GN * GN], hraw[GN * GN];   /* hraw: below the sea too */
@@ -76,7 +79,7 @@ static uint8_t fdist[GN * GN];                           /* steps from it to a c
 static uint16_t fblk4[(GN / 4) * (GN / 4)], fblk8[(GN / 8) * (GN / 8)];   /* the far blocks' forest, 0 none */
 static float fv[GN * GN];                                /* the forest mask blurred (3 x 3, twice): its 0.5 contour is the outline */
 static int opt_canopy = 1, opt_trees = 1, nforest = 0, opt_cellforest = 0;
-#define MAXFOREST 512
+#define MAXFOREST (BIGWORLD ? 16384 : 512)
 static int ffloor[MAXFOREST];                            /* its mesh's lid, height units over the ground */
 /* the taller forests are pines (John): no body, each cell a pine on a trunk, its crown raised off
    the ground; the low woods keep their rounded body (the head pokes out of it) */
@@ -189,6 +192,69 @@ static double vnoise(double x, double z, int period) {
     return (a + (b - a) * sx) * (1 - sz) + (c + (d - c) * sx) * sz;
 }
 
+/* -volcano [X,Z,A]: a volcano baked into the terrain (John, 2026-11-07: lava in a crater, leaking out of
+ * the side). A cone of radius VO_R over the ground, a rim at VO_RIM with a notch toward A degrees (atan2
+ * of z, x) a little lower than the lake, the lake (VO_LAKE) filling the crater, and a flow from the notch
+ * down the flank, winding, carved 3 units into it, widening, out past the foot. Lava is colours 13 (the
+ * crust, (22, 6, 2)) and 11 (the hot glow, (31, 22, 6)), fixed day and night: a lava vertex takes no
+ * light (level 0: the colour as it is), so it glows in the dark and in shadow. The core needs nothing new:
+ * two materials, a light of 0. The game's world tool paints it; here it's placed by hand, in the 256-cell
+ * tile, clear of the towns' rings. */
+static int opt_volcano = 0, vo_x = 220, vo_z = 40;
+static double vo_ang = 219;
+#define VO_R     30.0                                   /* the cone's foot, cells */
+#define VO_RC    7.0                                    /* the rim, cells from the centre */
+#define VO_RIM   222.0
+#define VO_LAKE  204.0
+#define VO_NOTCH 22.0                                   /* the rim's dip toward the flow (below the lake: it spills) */
+#define VO_FLOW  (VO_R + 10.0)                          /* the flow's end, cells from the centre */
+static void vo_polar(int x, int z, double *r, double *a) {   /* (wrapped in the tile) */
+    int dx = ((x - vo_x) % GN + GN + GN / 2) % GN - GN / 2, dz = ((z - vo_z) % GN + GN + GN / 2) % GN - GN / 2;
+    *r = hypot(dx, dz);
+    *a = atan2(dz, dx) - vo_ang * M_PI / 180;
+    while (*a > M_PI) *a -= 2 * M_PI;
+    while (*a < -M_PI) *a += 2 * M_PI;
+}
+/* how far across the flow a cell is (0 the middle, 1 its edge; > 1 outside), and how far along (0..1) */
+static double vo_flow(double r, double a, double *along) {
+    double lat, hw;
+    *along = (r - VO_RC) / (VO_FLOW - VO_RC);
+    if (r < VO_RC - 1 || r > VO_FLOW || cos(a) <= 0) return 9;
+    lat = r * sin(a) - 3.0 * sin(r * 0.33) * (r - VO_RC) / (VO_FLOW - VO_RC);   /* the path winds more as it goes */
+    hw = 1.3 + 0.09 * (r - VO_RC);
+    return fabs(lat) / hw;
+}
+static double vo_height(int x, int z, double h) {
+    double r, a, along, u, rim, f;
+    vo_polar(x, z, &r, &a);
+    if (r >= VO_R && r > VO_FLOW) return h;
+    rim = VO_RIM - VO_NOTCH * pow(fmax(0, cos(a)), 12);  /* the notch */
+    if (r < VO_RC - 2) h = VO_LAKE;                      /* the lake */
+    else if (r < VO_RC) h = VO_LAKE + (rim - VO_LAKE) * (r - (VO_RC - 2)) / 2;   /* the crater's inner wall */
+    else if (r < VO_R) {
+        u = (r - VO_RC) / (VO_R - VO_RC);
+        h = h + (rim - h) * pow(1 - u, 1.6);             /* the cone, down to the ground at its foot */
+    }
+    f = vo_flow(r, a, &along);
+    if (f < 1 && r >= VO_RC - 1) h -= 3 * (1 - f * f);   /* the channel the flow cuts */
+    return h;
+}
+/* the volcano's material for a cell, or -1 for the ground's own */
+static int vo_mat(int x, int z, int h) {
+    double r, a, along, f;
+    uint32_t n = hash2(x * 31 + 7, z * 17 + 3) & 255;
+    vo_polar(x, z, &r, &a);
+    if (r < VO_RC - 2) return n < (r > VO_RC - 3.2 ? 200 : 70) ? 11 : 13;   /* the lake: crust, cracks glowing; hot at its shore */
+    f = vo_flow(r, a, &along);
+    if (f < 1 && h >= SEA) {
+        if (f < 0.45 && (along < 0.55 || n < 90)) return 11;   /* the flow's hot middle, cooling into cracks */
+        return n < 40 ? 11 : 13;
+    }
+    if (r < VO_R) return 10;                             /* the cone: bare rock */
+    return -1;
+}
+static int vo_lava(int x, int z) { return opt_volcano && opt_merge && (CELL(mat, x, z) == 13 || CELL(mat, x, z) == 11); }
+
 static void bake(void) {
     static double hf[GN * GN];
     double lo = 1e9, hi = -1e9;
@@ -203,6 +269,12 @@ static void bake(void) {
                 amp *= 0.5;
             }
             v /= tot;
+            if (BIGWORLD) {                              /* continents: slow noise (GN/4, /8, /16: 512, 256, 128 cells at 2,048) decides land and sea, the window's hills ride on it */
+                double c = 0, ca = 1, ct = 0;
+                for (sp = GN / 4; sp >= GN / 16; sp >>= 1) { c += ca * vnoise((double)x / sp + 17.3, (double)z / sp + 5.1, GN / sp); ct += ca; ca *= 0.55; }
+                c /= ct;
+                v = 0.5 * v + 1.15 * (c - 0.5);
+            }
             hf[z * GN + x] = v;
             if (v < lo) lo = v;
             if (v > hi) hi = v;
@@ -211,6 +283,8 @@ static void bake(void) {
         for (x = 0; x < GN; x++) {
             double v = (hf[z * GN + x] - lo) / (hi - lo);
             int h = (int)(v * v * 255.0 * 1.15);          /* lowlands wider, peaks sharper */
+            if (h > 255) h = 255;
+            if (opt_volcano) h = (int)lrint(vo_height(x, z, h));
             if (h > 255) h = 255;
             CELL(hgt, x, z) = (uint8_t)(h < SEA ? SEA : h);
             CELL(hraw, x, z) = (uint8_t)h;
@@ -238,6 +312,10 @@ static void bake(void) {
                 else if (h < 155)      { m = n ? 7 : 8; CELL(fmask, x, z) = 1; }   /* the forest */
                 else if (h < 195)      m = slope > 0.6 ? DROCK : 10;
                 else                   m = 12;
+                if (opt_volcano && opt_merge) {
+                    int vm = vo_mat(x, z, h);
+                    if (vm >= 0) { m = vm; CELL(fmask, x, z) = 0; }   /* (no forest on the cone) */
+                }
                 CELL(shd, x, z) = (uint8_t)(m <= 2 ? 22 : (int)(b * 40.0 + 0.5));
                 CELL(mat, x, z) = (uint8_t)m;
             }
@@ -388,7 +466,11 @@ static int opt_shadow = 1, opt_soft = 8, opt_shadowbreak = 0;
  * not rounded to the 2-cell step a vertex uses: rounded, the exposure, the palette and the shadows
  * all jumped a step every 2 cells the camera moved, -dither2 showing it as whole areas flipping;
  * the core: the sine table interpolated) */
-static double cam_hour(i64 cam_x) { return sun_tod + sun_frac / 64.0 + cam_x * 4.0 / opt_worldc; }   /* (2048: cam_x / 512) */
+/* -sunk K: the sun answers travel east at K of the true rate, as if the world were C / K round for the
+   sun alone (the stars have their own, -skyk); every hour from longitude goes through sun_c() */
+static double opt_sunk = 1.0;
+static double sun_c(void) { return opt_worldc / opt_sunk; }
+static double cam_hour(i64 cam_x) { return sun_tod + sun_frac / 64.0 + cam_x * 4.0 / sun_c(); }   /* (2048: cam_x / 512) */
 /* -globe: latitude (option 1: world z runs pole to pole, 1,024 cells, half the 2,048-cell way round;
  * it doesn't wrap: the poles' ice is the edge). Latitude = (z - opt_zeq) / 2 1024ths of a turn, so
  * 2 cells a 1024th, clamped at the poles. The sun at hour angle H, latitude phi, declination delta
@@ -397,8 +479,18 @@ static double cam_hour(i64 cam_x) { return sun_tod + sun_frac / 64.0 + cam_x * 4
  * it is the flat world's sun exactly. */
 static int opt_globe = 1, opt_zeq = 128, opt_globebreak = 0;   /* -noglobe: the flat world's sun */
 static i64 cam_zq = 128 * 256;                           /* the camera's z (Q8), for the camera's sun */
+/* -flatmap L: the flat map that wraps both ways (FF8's kind): no poles; the map is C x C/2 and z wraps
+   too. Latitude is a gentle band by z, a sine over the map's height reaching L degrees: the equator at
+   zeq and at zeq + C/4, the coldest south a quarter of the map below zeq, the coldest north a quarter
+   above. Nobody stands on a pole, so the band need only be smooth and wrap. 0: the globe's. */
+static double opt_flatmap = 0;
+static double lat_raw(double zcells) {                   /* latitude, 1024ths of a turn, + south (unclamped) */
+    if (opt_flatmap > 0)
+        return opt_flatmap * 1024.0 / 360 * sin((zcells - opt_zeq) * 2 * M_PI / (BIGWORLD ? GN : opt_worldc / 2.0)) * (opt_globebreak ? -1 : 1);   /* (a whole world: over its own z, which wraps with it) */
+    return (zcells - opt_zeq) * 1024.0 / opt_worldc * (opt_globebreak ? -1 : 1);
+}
 static void sun_at(double hour, double zcells, double *sv) {
-    double phi = opt_globe ? (zcells - opt_zeq) * 1024.0 / opt_worldc * (opt_globebreak ? -1 : 1) : 0, a = hour * 2 * M_PI / 1024, d = opt_tilt * 2 * M_PI / 1024;
+    double phi = opt_globe ? lat_raw(zcells) : 0, a = hour * 2 * M_PI / 1024, d = opt_tilt * 2 * M_PI / 1024;
     double up, east, north;
     if (phi > 256) phi = 256;
     if (phi < -256) phi = -256;
@@ -431,6 +523,32 @@ static void shadow_sweep(i64 cam_x) {
         int dir = maj > 0 ? -1 : 1;                      /* away from the sun */
         i64 k16 = -mnr * 65536 / am;                     /* the minor axis a step, Q16 */
         i64 drop8 = (sy * 256 * 256 / (am * HS)) << opt_shadowbreak;   /* the shadow line's fall a step, height x 256 */
+        if (BIGWORLD) {
+            /* a whole world: only a window round the camera (SW_W cells each way, past the outer ring's 128),
+               each line marched in from 256 cells upstream (as the window's own lead-in); a line is named by
+               its minor coordinate at the window's middle, so the lines' drift across it is covered */
+            const int SW_W = 160, LEAD = 256;
+            int ac = (int)((alongx ? cam_x : cam_zq) >> 8), mc = (int)((alongx ? cam_zq : cam_x) >> 8);
+            int ic = LEAD + SW_W, a0 = ac - dir * ic;
+            for (l = mc - 2 * SW_W; l <= mc + 2 * SW_W; l++) {
+                i64 S8 = -(1 << 30);
+                for (i = 0; i <= ic + SW_W; i++) {
+                    int a = a0 + dir * i;
+                    i64 m16 = (i64)l * 65536 + (i64)(i - ic) * k16;
+                    int m0 = (int)(m16 >> 16), f = (int)(m16 & 0xFFFF), mv = (int)((m16 + 32768) >> 16);
+                    int h0 = alongx ? CELL(hgt, a, m0) : CELL(hgt, m0, a), h1 = alongx ? CELL(hgt, a, m0 + 1) : CELL(hgt, m0 + 1, a);
+                    int hv = alongx ? CELL(hgt, a, mv) : CELL(hgt, mv, a);
+                    i64 h8 = ((i64)h0 * (65536 - f) + (i64)h1 * f) >> 8;
+                    S8 -= drop8;
+                    if (i >= LEAD && mv >= mc - SW_W && mv <= mc + SW_W) {
+                        i64 under = S8 - (i64)hv * 256;
+                        int amt = under <= 0 ? 0 : under >= (i64)opt_soft * 256 ? 16 : (int)(under * 16 / ((i64)opt_soft * 256));
+                        if (alongx) CELL(shad, a, mv) = (uint8_t)amt; else CELL(shad, mv, a) = (uint8_t)amt;
+                    }
+                    if (h8 > S8) S8 = h8;
+                }
+            }
+        } else
         for (l = 0; l < GN; l++) {
             i64 S8 = -(1 << 30);
             for (i = 0; i < 2 * GN; i++) {
@@ -453,8 +571,10 @@ static void shadow_sweep(i64 cam_x) {
     memcpy(shL[0], shad, sizeof shad);
     for (r = 1; r < 3; r++) {
         int sz2 = 1 << r, j, ii;
-        for (z = 0; z < GN; z++)
-            for (x = 0; x < GN; x++) {
+        int zlo = 0, zhi = GN, xlo = 0, xhi = GN;           /* a whole world: the window only */
+        if (BIGWORLD) { zlo = (int)(cam_zq >> 8) - 160; zhi = zlo + 321; xlo = (int)(cam_x >> 8) - 160; xhi = xlo + 321; }
+        for (z = zlo; z < zhi; z++)
+            for (x = xlo; x < xhi; x++) {
                 int sum = 0;
                 for (j = -sz2 / 2; j < sz2 - sz2 / 2; j++)
                     for (ii = -sz2 / 2; ii < sz2 - sz2 / 2; ii++) sum += CELL(shad, x + ii, z + j);
@@ -537,14 +657,14 @@ static int plight(i64 xq, i64 zq, i64 h8) {
 static int vlight(int r, int x, int z, int kind) {
     int s = 1 << r, H = (sun_tod + (x >> 1)) & 1023, hf = sun_frac;   /* x >> 1: 1024 a turn of a 2,048-cell world */
     i64 ct = SIN[(opt_tilt + 256) & 1023], st = SIN[opt_tilt & 1023], sx, sy, sz;
-    if (opt_worldc != 2048) {                            /* another size: the longitude's share of a turn, in 64ths of a 1024th */
-        i64 t64 = (i64)sun_tod * 64 + sun_frac + (i64)x * 65536 / opt_worldc;
+    if (sun_c() != 2048) {                               /* another size: the longitude's share of a turn, in 64ths of a 1024th */
+        i64 t64 = (i64)sun_tod * 64 + sun_frac + (i64)floor(x * 65536.0 / sun_c());
         H = (int)((t64 >> 6) & 1023); hf = (int)(t64 & 63);
     }
     sx = -(((i64)sinq(H, hf) * ct) >> 14); sy = ((i64)sinq(H + 256, hf) * ct) >> 14; sz = -st;
     if (opt_globe) {                                     /* the sun at this vertex's latitude too */
         double sv[3];
-        sun_at(sun_tod + sun_frac / 64.0 + (opt_worldc == 2048 ? (x >> 1) : x * 1024.0 / opt_worldc), z, sv);
+        sun_at(sun_tod + sun_frac / 64.0 + (sun_c() == 2048 ? (x >> 1) : x * 1024.0 / sun_c()), z, sv);
         sx = (i64)lrint(sv[0] * 16384); sy = (i64)lrint(sv[1] * 16384); sz = (i64)lrint(sv[2] * 16384);
     }
     i64 gx = 0, gz = 0, g2, dot, b;
@@ -637,6 +757,7 @@ static void tri_ml(int r, int ax, int az, int bx, int bz, int qx, int qz, int cx
     int ma = CELL(matL[r], ax, az), mb = CELL(matL[r], bx, bz), mq = CELL(matL[r], qx, qz);
     if (!opt_tri) { *m = CELL(mat, cx, cz); *l = CELL(shd, cx, cz); return; }
     *m = (ma == mb || ma == mq) ? ma : (mb == mq ? mb : ma);
+    if (opt_volcano && opt_merge && (*m == 11 || *m == 13)) { *l = 0; return; }   /* lava: no light */
     if (opt_sun) {
         int k = *m <= 2 ? 2 : 0;                         /* the open sea: flat */
         *l = ((vlight(r, ax, az, k) + vlight(r, bx, bz, k) + vlight(r, qx, qz, k)) * 171) >> 9;
@@ -684,6 +805,12 @@ typedef struct { i64 x, y, z; int yaw, pitch; } camera;
  * clamp a vertex. Monotonic in d2, so the culling's box bounds hold. */
 static int opt_fall = 1800;
 static int FALL_R0 = 112;   /* -fallr R */
+/* A true sphere's curve for a world C cells round: drop = d^2 / 2R cells, R = C / 2 pi. In curve_drop's
+   units (d2 in (cells x 256)^2, the drop in 1/256 cells, >> 24) that is k = 65536 pi / C: 8,192 cells
+   25, 2,048 cells 101, 1,024 cells 201. The default k 6 is a planet ~34,000 cells round, gentler than
+   any world we'd make. -curvc takes k from -worldc. */
+#define CURV_K(C)   ((int)lrint(65536.0 * M_PI / (C)))
+static int opt_curvc = 0;
 static i64 curve_drop(i64 d2) {
     i64 t = d2 - (i64)FALL_R0 * FALL_R0 * 65536, drop = (d2 * opt_curv) >> 24;
     if (t > 0) drop += (t * opt_fall) >> 24;
@@ -740,16 +867,45 @@ static vtx cut(const vtx *a, const vtx *b) {
 }
 
 /* ---- stats for one frame ---- */
-typedef struct { long gen, near, clipped, back, off, drawn, bins, tested, inside, written, holes, blocks, bculled, kept, sram; } stats;   /* sram: bytes read besides the vertices (the forest's cells, block bounds) */   /* kept: set up and in a bin (the triangle store) */
-/* Adaptive passes are the design (John, 2026-11-07; -adaptive below). -onepass: the frame in one
-   pass. -bands6: always six. -bands: render the frame in three passes, in the order the SNES takes them (the delivery's thirds):
+typedef struct { long gen, near, clipped, back, off, drawn, bins, tested, inside, written, holes, blocks, bculled, kept, sram, verts; } stats;   /* verts: the kept triangles' distinct vertices (the vertex store) */
+/* the pass's distinct vertices: a vertex shared by several triangles is transformed to the same
+   camera-space point, so a set of those counts what a vertex store would hold */
+#define VSET 32768
+static i64 vset_k[VSET][3];
+static uint8_t vset_u[VSET];
+static int vset_n;
+static void vset_clear(void) { memset(vset_u, 0, sizeof vset_u); vset_n = 0; }
+static int vset_add(const void *vp) {
+    const i64 *q = (const i64 *)vp;                       /* (cx, cy, cz: a vtx's first three) */
+    uint64_t h = (uint64_t)q[0] * 0x9E3779B97F4A7C15ULL ^ (uint64_t)q[1] * 0xC2B2AE3D27D4EB4FULL ^ (uint64_t)q[2] * 0x165667B19E3779F9ULL;
+    unsigned i = (unsigned)(h >> 40) & (VSET - 1);
+    /* full enough: stop counting. A caller that never clears it (fogcheck calls gather and raster
+       itself) filled every slot and then probed for an empty one forever: the check hung for hours
+       (2026-11-08). Only frame() clears it, and only frame()'s counts are read. */
+    if (vset_n >= VSET * 7 / 8) return 0;
+    while (vset_u[i]) {
+        if (vset_k[i][0] == q[0] && vset_k[i][1] == q[1] && vset_k[i][2] == q[2]) return 0;
+        i = (i + 1) & (VSET - 1);
+    }
+    vset_u[i] = 1; vset_k[i][0] = q[0]; vset_k[i][1] = q[1]; vset_k[i][2] = q[2];
+    vset_n++;
+    return 1;
+}   /* sram: bytes read besides the vertices (the forest's cells, block bounds) */   /* kept: set up and in a bin (the triangle store) */
+/* The design is a band renderer (John, 2026-11-07): a Z and colour buffer for one 32-line band on
+   chip, no bins and no triangle or vertex store; six passes, one a band, in the order the SNES needs
+   them, each streaming the geometry (culled to its band) and rastering every triangle as it comes,
+   then encoding the band's tiles. Its pictures are six passes' (identical to one pass); the model
+   draws them that way and times them as the band renderer (opt_bandr). Measured against it and
+   kept as options: -adaptive (tile bins sized by the last frame: its triangle and vertex stores
+   would need ~52 M9K, more than the core has), -bands6 (six passes timed as binned tiles),
+   -onepass (the frame in one pass). -bands: render the frame in three passes, in the order the SNES takes them (the delivery's thirds):
    each pass transforms the geometry again but bins and rasters only its band of render rows, so the
    bins hold a band's triangles, not the frame's. Measured on the forest route: the worst band 7,097
    bin entries against 8,088 in one pass (the first band holds the horizon, where far trees pile up),
    9.53 ms against 6.06, the camera's lead 7.51 ms against 3.69 (the whole first band before its
    first tile, not tile by tile). The pictures are identical. So one pass, in send order, stays the
    default; far trees are thinned instead (forest_tree) */
-static int opt_bands = 6, band_rows = 0, band_y0 = 0, band_y1 = 192;   /* passes (0: one, -onepass); band_rows: this pass's render rows (0: all), band_y0/1 its pixel rows, for box_out */
+static int opt_bands = 6, opt_bandr = 1, band_rows = 0, band_y0 = 0, band_y1 = 192;   /* passes (0: one, -onepass); band_rows: this pass's render rows (0: all), band_y0/1 its pixel rows, for box_out */
 
 #define MAXTRI 65536
 static tri tris[MAXTRI];
@@ -863,7 +1019,7 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
             bin_add(ty * RTX + tx, ntri); st->bins++;
             i = -1;
         }
-    if (i == -1) st->kept++;
+    if (i == -1) { st->kept++; st->verts += vset_add(v0) + vset_add(v1) + vset_add(v2); }
     i = ntri++;
     (void)i;
     st->drawn++;
@@ -1186,6 +1342,7 @@ static int morph_k(const camera *c, int r, int x, int z) {   /* 0..256 */
 }
 
 static int vl(int r, int x, int z, int kind) {
+    if (vo_lava(x, z)) return 0;                         /* lava takes no light: its colour as it is, day and night */
     if (opt_sun) return vlight(r, x, z, kind);
     return (kind == 1 ? 30 : kind == 2 ? 22 : CELL(shdL[r], x, z)) + PLV(x, z);   /* baked: sand and sea flat, as the bake */
 }
@@ -1310,11 +1467,23 @@ static void sun_q14(i64 cam_x, double *sv) {
     }
 }
 
+#define PUFF_NEAR0 4.0                                  /* a puff's vertex this near the camera (cells): clear */
+#define PUFF_NEAR1 16.0                                 /* this far: as it was */
+#define PUFF_SKIN  6.0                                  /* the camera this near the puff's skin: thinning; at it or inside: gone */
 static void puff(const camera *c, double px, double pz, double py, double R, int seed, int a0, int pat, const double *sun, stats *st) {
     /* px, pz Q8 cells; py height units; R cells */
     double vx[26], vy[26], vz[26];
     int i, j, n = 0, f[48][3], nf = 0;
     static const double LAT[3] = { -0.6, 0.0, 0.7 };
+    double near_k;
+    {   /* John, 2026-11-07: a puff thins away as the camera nears it, gone with the camera inside or at its
+           skin (the on-foot camera, 16 cells over high ground, can be at the puffs' height): each vertex by
+           its own distance (PUFF_NEAR0..PUFF_NEAR1 cells), the whole puff by the camera's depth into it */
+        double dx = px / 256.0 - c->x / 256.0, dz = pz / 256.0 - c->z / 256.0, dy = py * HS / 256.0 - c->y / 256.0;
+        double skin = sqrt(dx * dx + dy * dy / 0.36 + dz * dz) - R;   /* (the ball's flattened: y at 0.6) */
+        near_k = skin <= 0 ? 0 : skin >= PUFF_SKIN ? 1 : skin / PUFF_SKIN;
+        if (near_k <= 0) return;
+    }
     vx[n] = 0; vy[n] = -1; vz[n] = 0; n++;
     for (j = 0; j < 3; j++)
         for (i = 0; i < 8; i++) {
@@ -1360,7 +1529,7 @@ static void puff(const camera *c, double px, double pz, double py, double R, int
         if (b < 0) b = 0;
         l = (int)(14 + 30 * b * (sun_gain / 256.0));
         if (l > 48) l = 48;
-        (void)cv; (void)a;
+        (void)cv; (void)a; (void)vl2;
         cur_a = 16;
         cur_pat = pat;
         for (k = 0; k < 3; k++) {   /* opacity per vertex: thinner where its (ball) normal is edge-on */
@@ -1370,12 +1539,14 @@ static void puff(const camera *c, double px, double pz, double py, double R, int
             double nn = sqrt(vx[vi] * vx[vi] + vy[vi] * vy[vi] / 0.36 + vz[vi] * vz[vi]) + 1e-9;
             double cvv = fabs((vx[vi] * ex + vy[vi] / 0.36 * ey + vz[vi] * ez) / nn / el);
             v[k] = transform_q(c, (i64)(wx * 256), (i64)(wz * 256), (i64)((py + vy[vi] * R * 256.0 / HS) * 256));
-            v[k].al = (int)(a0 * 256 * (0.15 + 0.85 * cvv));
+            v[k].al = (int)(a0 * 256 * (0.15 + 0.85 * cvv) * near_k * (el <= PUFF_NEAR0 ? 0 : el >= PUFF_NEAR1 ? 1 : (el - PUFF_NEAR0) / (PUFF_NEAR1 - PUFF_NEAR0)));
             if (v[k].al > 4095) v[k].al = 4095;
         }
-        /* triangle() wants the screen winding the terrain uses: the faces face out, so the
-           back ones are dropped by its area test */
-        triangle(&v[0], &v[2], &v[1], 12, l, st);
+        /* the face as wound, outward (ord): the one toward the camera survives the area test. It was
+           passed (0, 2, 1) until 2026-11-07, as the models were, keeping the far faces (inside out: over
+           a flight, the kept faces were the camera-facing ones 34% of the time, 65% wound this way, the
+           rest off the screen) */
+        triangle(&v[0], &v[1], &v[2], 12, l, st);
     }
 }
 
@@ -1786,7 +1957,10 @@ static void sprite_draw(const camera *c, const msprite *s, const double *sun, st
             l += plight((wx[a0] + wx[a1] + wx[a2]) / 3, (wz[a0] + wz[a1] + wz[a2]) / 3, (wh[a0] + wh[a1] + wh[a2]) / 3);
         }
         if (l > 48) l = 48;
-        if (show) triangle(&v[m->f[i][0]], &v[m->f[i][2]], &v[m->f[i][1]], s->opal >= 4 ? (1 << 16) | (s->opal - 4) << 17 | (m->fm[i] & 15) : m->fm[i], l, st);
+        /* (a, b, c) as mesh_face wound it, outward: the face toward the camera survives the back-face
+           test. It was passed (a, c, b) until 2026-11-07, which kept the far faces: every model drawn
+           inside out (John saw it in r3d_live; the town showed its walls from inside, not its roofs) */
+        if (show) triangle(&v[m->f[i][0]], &v[m->f[i][1]], &v[m->f[i][2]], s->opal >= 4 ? (1 << 16) | (s->opal - 4) << 17 | (m->fm[i] & 15) : m->fm[i], l, st);
         if (nswtri < 8192 && (s->flags & MS_SHADOW)) {  /* (kept for the shadow check: the casters) */
             for (k = 0; k < 3; k++) {
                 int vi = m->f[i][k];
@@ -2042,6 +2216,7 @@ static void fblock(const camera *c, int x0, int z0, int B, int f, const int *nbr
         if (k == 3) { i64 qx[4] = { X0, X0, X0, X0 }, qz[4] = { Z1, Z0, Z0, Z1 }; int qh[4] = { g01 - 1, g00 - 1, g00 + fl, g01 + fl }; fquad(c, qx, qz, qh, 8, st); }
     }
 }
+static int opt_pinesquare = 0;                           /* -pinesquare: every tree square to the world (before 2026-11-08) */
 static void forest_tree(const camera *c, int x, int z, int f, double r, stats *st) {
     int pine = FPINE(f) && !opt_cellforest, R = pine ? PINE_R : TREE_R;
     int H = fheight[f], g = CELL(hgtg, x, z), lid = pine ? g : g + ffloor[f], base, tip, k;
@@ -2080,7 +2255,7 @@ static void forest_tree(const camera *c, int x, int z, int f, double r, stats *s
     }
     w = (H <= 13 ? 0.6 : 0.75) * (0.85 + 0.3 * jh) * (thin > 2.2 ? 2.2 : thin) * (fade < 1 ? 0.4 + 0.6 * fade : 1);
     ox = x + 0.5 + jx; oz = z + 0.5 + jz;
-    if (opt_cull && box_out(c, (int)floor(ox - w), (int)ceil(ox + w), (int)floor(oz - w), (int)ceil(oz + w), pine ? g - 1 : base, tip)) return;
+    if (opt_cull && box_out(c, (int)floor(ox - w * 1.415), (int)ceil(ox + w * 1.415), (int)floor(oz - w * 1.415), (int)ceil(oz + w * 1.415), pine ? g - 1 : base, tip)) return;   /* (turned: its corners out to w root 2) */
     if (pine && base > g + 1) {                           /* the trunk: a square post, the dirt's brown (gone by 36 cells, see kt) */
         static const double SX[4] = { -1, 1, 1, -1 }, SZ[4] = { -1, -1, 1, 1 };
         double tw = 0.15;                                 /* half its width, cells: a few pixels at the walk camera */
@@ -2094,20 +2269,33 @@ static void forest_tree(const camera *c, int x, int z, int f, double r, stats *s
             ftri(c, ax, az, g - 1, bx, bz, base + 1, ax, az, base + 1, out, 9, st);
         }
     }
-    for (k = 0; k < 4; k++) {
+    /* each pine turned by one of 8 steps of a quarter turn (its cell's hash): with every pyramid square to
+       the world, a face toward one way was lit alike on every tree, and along some views the whole wood
+       was one flat green (John, 2026-11-08). The core: 8 corner-offset sets in a table. -pinesquare: as before */
+    double PX[4], PZ[4];
+    {
         static const double SX[4] = { -1, 1, 1, -1 }, SZ[4] = { -1, -1, 1, 1 };
-        vb[k] = transform_q(c, (i64)((ox + SX[k] * w) * 256), (i64)((oz + SZ[k] * w) * 256), (i64)base * 256);
+        double th = opt_pinesquare ? 0 : (hash2(x * 53 + 7, z * 71 + 3) & 7) * (M_PI / 2) / 8, cs = cos(th), sn = sin(th);
+        for (k = 0; k < 4; k++) { PX[k] = SX[k] * cs - SZ[k] * sn; PZ[k] = SX[k] * sn + SZ[k] * cs; }
     }
+    for (k = 0; k < 4; k++)
+        vb[k] = transform_q(c, (i64)((ox + PX[k] * w) * 256), (i64)((oz + PZ[k] * w) * 256), (i64)base * 256);
     vt = transform_q(c, (i64)(ox * 256), (i64)(oz * 256), (i64)tip * 256);
     cur_terr = 2;                                        /* scenery: stands out of the lid the shadows are laid on */
     for (k = 0; k < 4; k++) {
-        static const double SX[4] = { -1, 1, 1, -1 }, SZ[4] = { -1, -1, 1, 1 };
         int k2 = (k + 1) & 3, l;
-        double ex = (SX[k] + SX[k2]) * 0.5 * w, ez = (SZ[k] + SZ[k2]) * 0.5 * w;
+        double ex = (PX[k] + PX[k2]) * 0.5 * w, ez = (PZ[k] + PZ[k2]) * 0.5 * w;
         double hh = (tip - base) * HS / 256.0, nx = ex * hh, nz = ez * hh, ny = w * w, nl = sqrt(nx * nx + ny * ny + nz * nz), b;
         b = (nx * fsun[0] + ny * fsun[1] + nz * fsun[2]) / nl;
+        /* the light wrapped (John, 2026-11-08: a backlit wood was one flat green, every face seen at 0, the
+           ambient alone): a face a little turned from the sun still takes some, (b + W) / (1 + W), so the
+           faces in shade differ by their turn; and each tree its own small offset, +-3/16 of a level, from
+           its hash. -pinesquare: neither, as before */
+        if (!opt_pinesquare) b = (b + 0.35) / 1.35;
         if (b < 0) b = 0;
         l = AMB + (int)(b * 40 * (opt_sun ? sun_gain / 256.0 : 1.0));
+        if (!opt_pinesquare) l += (int)((hash2(x * 29 + 11, z * 37 + 5) >> 4) % 7) - 3;
+        if (l < 0) l = 0;
         if (l > 48) l = 48;
         triangle(&vb[k2], &vb[k], &vt, 7, l, st);       /* clockwise on the screen from outside */
     }
@@ -2715,7 +2903,7 @@ static int star_lv[NSTARS], stars_made = 0;
 static double opt_skyk = 0.125, sky_k = 1.0;            /* -skyk K; the core's star-rate register, 256ths (32) */
 static double star_hour(i64 cam_x) { return sun_tod + sun_frac / 64.0 + opt_skyk * cam_x * 4.0 / opt_worldc; }
 static void sky_dir(double hour, double dec1024, double *sv) {   /* a body at this hour angle and declination */
-    double phi = opt_globe ? sky_k * (cam_zq / 256.0 - opt_zeq) * 1024.0 / opt_worldc * (opt_globebreak ? -1 : 1) : 0, a = hour * 2 * M_PI / 1024, d = dec1024 * 2 * M_PI / 1024;
+    double phi = opt_globe ? sky_k * lat_raw(cam_zq / 256.0) : 0, a = hour * 2 * M_PI / 1024, d = dec1024 * 2 * M_PI / 1024;
     if (phi > 256) phi = 256;
     if (phi < -256) phi = -256;
     phi = -phi * 2 * M_PI / 1024;
@@ -2747,7 +2935,7 @@ static int sky_shade(int y);
 static int opt_moonbreak = 0;
 static double opt_moon = 475, opt_moondays = 8, moon_elapsed = 0;   /* -moon E (1024ths), -moondays D; elapsed: 1024ths of days */
 static double moon_el(void) { return fmod(opt_moon + moon_elapsed / opt_moondays, 1024); }
-static double moon_r = MOON_R;                           /* the disc's radius: MOON_R, or BG2's moon's (B2_MOONR) with -bg2 */
+static double moon_r = MOON_R;                           /* the disc's radius: MOON_R (-nomerge), else BG2's moon's size (B2_MOONR, 11) */
 /* how far below the true horizon the sun and moon are still drawn (the sine of the elevation). The
    world curves away (curve_drop), so from height the hills' skyline is several degrees below the
    eye line: a fixed cut near 0 (it was -0.05) made the setting sun vanish in open sky above them.
@@ -2779,19 +2967,51 @@ static int moon_view(double hour, double *px, double *py, double *tx, double *ty
     *spsi = sqrt(fmax(0, 1 - *cpsi * *cpsi));
     return 1;
 }
+/* the maria, in the disc's units (x right, y down, radius 1): Imbrium, Serenitatis, Tranquillitatis,
+   Procellarum, Nubium, Fecunditatis, Crisium, Frigoris; edges dithered */
+static const double MARIA[8][3] = {
+    { -0.30, -0.42, 0.30 }, { 0.22, -0.36, 0.20 }, { 0.36, -0.02, 0.24 }, { -0.62, 0.02, 0.34 },
+    { -0.12, 0.46, 0.20 }, { 0.62, 0.30, 0.14 }, { 0.74, -0.30, 0.11 }, { -0.05, -0.80, 0.12 },
+};
+/* a pixel of the disc (u, w: its centre in the disc's units; lx, ly: its place in the disc, for the dither)
+   is mare: as the BG2 art (one mask, 128 B in the core) */
+static int moon_mare(double u, double w, int lx, int ly) {
+    double m = 0;
+    int i;
+    for (i = 0; i < 8; i++) {
+        double e = 1 - hypot(u - MARIA[i][0], w - MARIA[i][1]) / MARIA[i][2];
+        if (e > m) m = e;
+    }
+    return m * 3 > (BAYER[ly & 3][lx & 3] + 0.5) / 16;
+}
+/* is a pixel of the disc lit: exact on the sphere, each pixel its own (the BG2 moon's palettes cut it in
+   7 buckets a half) */
+static int moon_lit(double dx, double dy, double tx, double ty, double cpsi, double spsi) {
+    double u = (dx * tx + dy * ty) * (opt_moonbreak ? -1 : 1);   /* toward the sun on the screen (-moonbreak: away) */
+    return u * spsi + sqrt(fmax(0, 1 - dx * dx - dy * dy)) * cpsi > 0;   /* (the second: toward the viewer) */
+}
+/* The moon in BG1 (the default since 2026-11-07, John: BG2 freed for a text overlay; -bg2 the old way),
+ * drawn by the renderer in the sky's pixels, as the sun: terrain, clouds and sprites in front hide it.
+ * By night the highlands in colour 14 (the stars' fixed (24, 24, 27)) and the maria in snow (12: the
+ * night palette's third, so a darker grey), both at the night's light level; by day the lit highlands
+ * the sky a light level brighter and the maria half that (every other pixel, dithered). The dark side
+ * is the sky, hiding the stars behind it at night. -nomerge: one colour, as before. */
 static void moon_draw(uint8_t sky[SH][SW], double hour) {
     double px, py, tx, ty, cpsi, spsi;
     int x, y, day = day_k > 8, lv = day_k > 0 ? 1 : 2, R = (int)ceil(moon_r);   /* white only once the sky is dark: colour 13 is warm while any sun lights it */
     if (!moon_view(hour, &px, &py, &tx, &ty, &cpsi, &spsi)) return;
     for (y = (int)floor(py) - R; y <= (int)floor(py) + R; y++)
         for (x = (int)floor(px) - R; x <= (int)floor(px) + R; x++) {
-            double dx = (x + 0.5 - px) / moon_r, dy = (y + 0.5 - py) / moon_r, r2 = dx * dx + dy * dy, u, nz;
+            double dx = (x + 0.5 - px) / moon_r, dy = (y + 0.5 - py) / moon_r, r2 = dx * dx + dy * dy;
+            int lx = x - (int)floor(px), ly = y - (int)floor(py), mare;
             if (x < 0 || x >= SW || y < 0 || y >= SH || !sky[y][x] || r2 > 1) continue;
-            u = (dx * tx + dy * ty) * (opt_moonbreak ? -1 : 1);   /* toward the sun on the screen (-moonbreak: away) */
-            nz = sqrt(1 - r2);                           /* toward the viewer */
-            if (u * spsi + nz * cpsi > 0) {              /* lit */
-                if (day) { int l0 = level_of(sky_shade(y), x, y); fb_m[y][x] = SKY; fb_l[y][x] = (uint8_t)(l0 < 3 ? l0 + 1 : 3); }
-                else if (opt_merge) { fb_m[y][x] = 14; fb_l[y][x] = (uint8_t)lv; }   /* the stars' colour */
+            mare = opt_merge && moon_mare(dx, dy, lx, ly);
+            if (moon_lit(dx, dy, tx, ty, cpsi, spsi)) {
+                if (day) {
+                    int l0 = level_of(sky_shade(y), x, y), up = mare ? ((lx + ly) & 1) : 1;
+                    fb_m[y][x] = SKY; fb_l[y][x] = (uint8_t)(l0 + up < 3 ? l0 + up : 3);
+                }
+                else if (opt_merge) { fb_m[y][x] = (uint8_t)(mare ? 12 : 14); fb_l[y][x] = (uint8_t)lv; }   /* the stars' colour; the maria snow's */
                 else { fb_m[y][x] = (uint8_t)SUNC; fb_l[y][x] = (uint8_t)lv; }
             } else if (!day) { fb_m[y][x] = SKY; fb_l[y][x] = (uint8_t)level_of(sky_shade(y), x, y); }   /* the dark side hides the stars */
         }
@@ -2818,17 +3038,11 @@ static void moon_draw(uint8_t sky[SH][SW], double hour) {
 #define B2_BASE   0x8000
 #define B2_BLANK  0xFFE0                                 /* a blank tile in the sprite pool: BG2 tile 1023 */
 #define B2_GLOW   20                                     /* BG1's halo round the sun: the sky a level brighter */
-static int opt_bg2 = 1;
+static int opt_bg2 = 0;                                  /* -bg2: the moon on BG2 (the default until 2026-11-07; BG2 is the text overlay's now) */
 static uint8_t b2m[32][32];                              /* the moon: colour indices 0-14 */
 static uint8_t B2PAL[3][16][3];                          /* palettes 3 (unused), 4, 5 */
 static int b2_body = -1, b2_bx, b2_by, b2_y0, b2_y1;     /* the band's body (1 the moon, -1 none), its box's top-left, its lines */
 static int b2_corner_bad = 0;                            /* (art check) a corner tile not empty */
-/* the maria, in the disc's units (x right, y down, radius 1): Imbrium, Serenitatis, Tranquillitatis,
-   Procellarum, Nubium, Fecunditatis, Crisium, Frigoris; edges dithered */
-static const double MARIA[8][3] = {
-    { -0.30, -0.42, 0.30 }, { 0.22, -0.36, 0.20 }, { 0.36, -0.02, 0.24 }, { -0.62, 0.02, 0.34 },
-    { -0.12, 0.46, 0.20 }, { 0.62, 0.30, 0.14 }, { 0.74, -0.30, 0.11 }, { -0.05, -0.80, 0.12 },
-};
 static void b2_art(void) {
     int x, y, i;
     for (y = 0; y < 32; y++)
@@ -2953,7 +3167,7 @@ static void sky_bodies(uint8_t sky[SH][SW]) {
         fb_m[y][x] = (uint8_t)(opt_merge ? 14 : SUNC); fb_l[y][x] = (uint8_t)(lv > 3 ? 3 : lv);
     }
     /* the moon: BG2's band when any of its disc is in the sky's pixels, else (or -nobg2) BG1's */
-    moon_r = opt_bg2 ? B2_MOONR : MOON_R;
+    moon_r = opt_bg2 || opt_merge ? B2_MOONR : MOON_R;   /* (BG1's moon, with its maria, at BG2's size) */
     if (opt_bg2 && moon_view(hour, &mpx, &mpy, &mtx, &mty, &mc, &ms) && b2_onscreen(mpx, mpy) && sky_count(sky, mpx, mpy, B2_MOONR) > 0) moon_bg2 = 1;
     if (!moon_bg2) moon_draw(sky, hour);
     /* the sun and its glow, BG1's: with the merge a fixed hot colour (lava's), drawn as it is; else
@@ -3354,8 +3568,10 @@ static int band_mask[12], nbands = 0;
    that overflows anyway is thrown away after its geometry and its rows done one a pass. */
 #define BIN_CAP 4250                                     /* bins sized for one row's worst (3,792) and a margin: 6 M9K */
 static double ADAPT_MARGIN = 0.3;                        /* -amargin X */
-static int opt_adaptive = 1, row_bins_prev[RTY], row_bins_ok = 0;
+static int opt_adaptive = 0, row_bins_prev[RTY], row_bins_ok = 0;
 static long ad_hist[7], ad_retries = 0, ad_over = 0, ad_maxbins = 0;
+static int opt_probeband = 0;                            /* -probeband H: count an H-line band renderer's geometry */
+static double probe_geo_clocks(const camera *c, int H, double *lead_lines, int parity);
 static int ad_frame_retry;                               /* this frame threw a pass away */
 static void band_rows_set(int mask) {
     int r, lo = RTY, hi = -1;
@@ -3367,7 +3583,7 @@ static void band_rows_set(int mask) {
 static void stats_add(stats *a, const stats *b) {
     a->gen += b->gen; a->near += b->near; a->clipped += b->clipped; a->back += b->back; a->off += b->off;
     a->drawn += b->drawn; a->bins += b->bins; a->tested += b->tested; a->inside += b->inside; a->written += b->written;
-    a->blocks += b->blocks; a->bculled += b->bculled; a->kept += b->kept; a->sram += b->sram;
+    a->blocks += b->blocks; a->bculled += b->bculled; a->kept += b->kept; a->sram += b->sram; a->verts += b->verts;
 }
 static stats frame(const camera *c, int parity, int prev_parity, const char *prefix) {
     static uint8_t rec[REC_BYTES], rgb[SW * SH * 3];
@@ -3407,6 +3623,7 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
                 long nb_sum = 0;
                 memset(b, 0, sizeof *b);
                 band_rows_set(tries[t]);
+                vset_clear();
                 ntri = 0;
                 for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
                 gather(c, b);
@@ -3447,6 +3664,7 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
         if (opt_adaptive) { int np = 0; for (k = 0; k < nbands; k++) np += band_mask[k] != 0; ad_hist[np > 6 ? 6 : np]++; }
         band_rows_set(0);
     } else {
+        vset_clear();
         ntri = 0;
         for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
         gather(c, &st);
@@ -3584,12 +3802,82 @@ static double sched_bands(int parity) {
         for (i = 0; i < RTX * RTY; i++) if ((band_mask[k] >> (i / RTX)) & 1) ord[no++] = i;
         for (i = 1; i < no; i++)
             for (j = i; j > 0 && need[ord[j]] < need[ord[j - 1]]; j--) { int x = ord[j]; ord[j] = ord[j - 1]; ord[j - 1] = x; }
+        if (opt_bandr)                                   /* the band renderer: every pixel of the band drawn before a tile is final */
+            for (i = 0; i < no; i++) cum += tile_tested[ord[i]];
         for (i = 0; i < no; i++) {
-            cum += tile_tested[ord[i]] + (ord[i] % RTX == RTX - 1 ? 8 : 16) * 48 * 5.0;
+            cum += (opt_bandr ? 0 : tile_tested[ord[i]]) + (ord[i] % RTX == RTX - 1 ? 8 : 16) * 48 * 5.0;
             if (cum / clk_line - need[ord[i]] > worst) worst = cum / clk_line - need[ord[i]];
         }
     }
     return worst;
+}
+/* A band renderer: a Z and colour buffer for H lines on chip, no bins and no triangle or vertex
+   store; each band a pass that streams the geometry (culled to its lines) and rasters each triangle
+   as it comes, then encodes its tiles. Here only its geometry is counted (gather into a scratch
+   pass, nothing kept); its pixels are the frame's, a band's share of tile_tested. The lead: the
+   bands in the order the SNES needs them (the render rows' order, top half first), each done when
+   all the passes before it are; it must be done by its first tile's need. */
+static double probe_geo_clocks(const camera *c, int H, double *lead_lines, int parity) {
+    int nbnd = 192 / H, k, i, save_rows = band_rows, save_y0 = band_y0, save_y1 = band_y1;
+    double total = 0, cum = 0, worst = -1e9, clk_line = LINE_US * 96.0, need[RTX * RTY];
+    static long save_tt[RTX * RTY];
+    int order[12], no = 0;
+    memcpy(save_tt, tile_tested, sizeof save_tt);
+    for (i = 0; i < RTX * RTY; i++) need[i] = 1e9;
+    {   /* the tiles' needs, as sched */
+        int n;
+        for (n = 0; n < NTILE; n++) {
+            int shared = parity ? n < NSHARE : n >= 512, b = ((n / TCOL) / 4) * RTX + (n % TCOL) / 4;
+            double l1, l3, l;
+            if (shared) {
+                int kk = parity ? n : n - 512;
+                l1 = 716 + kk * 32 / 165.0;
+                l3 = 716 + NSHARE * 32 / 165.0 + kk * 16 / 165.0;
+            } else {
+                int kk = parity ? n - NSHARE : n;
+                if (kk < 256) { l3 = kk * 16 / 24.0; l1 = 192 + kk * 32 / 165.0; }
+                else { l3 = 262 + (kk - 256) * 16 / 24.0; l1 = 454 + (kk - 256) * 32 / 165.0; }
+            }
+            l = (l1 < l3 ? l1 : l3) - MARGIN_LINES;
+            if (l < need[b]) need[b] = l;
+        }
+    }
+    for (k = 0; k < nbnd; k++) {                         /* the bands in need order: rows' order, within a row top first */
+        int row = (k * H) / RT, j;
+        (void)j;
+        order[no++] = k;
+        (void)row;
+    }
+    if (parity & 1) {                                    /* odd: row 0's bands go last */
+        int per = RT / H < 1 ? 1 : RT / H, m;
+        int tmp[12], nt = 0;
+        for (m = per; m < nbnd; m++) tmp[nt++] = m;
+        for (m = 0; m < per; m++) tmp[nt++] = m;
+        for (m = 0; m < nbnd; m++) order[m] = tmp[m];
+    }
+    for (k = 0; k < nbnd; k++) {
+        stats b;
+        int bi = order[k], y0 = bi * H, y1 = y0 + H, row = y0 / RT, t;
+        double geo, mn = 1e9;
+        memset(&b, 0, sizeof b);
+        band_rows = 1 << row; band_y0 = y0; band_y1 = y1;
+        vset_clear();
+        ntri = 0;
+        for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
+        gather(c, &b);
+        geo = 16.0 * b.drawn + 15.0 * (b.gen / 2 + b.gen / 4) + 12.0 * b.blocks + 5.0 * b.sram;
+        total += geo;
+        cum += geo;
+        for (t = row * RTX; t < row * RTX + RTX; t++) {   /* its pixels: its share of the row's, then its tiles encoded */
+            cum += save_tt[t] * (double)H / RT + (t % RTX == RTX - 1 ? 8 : 16) * 48 * 5.0 * H / RT;
+            if (need[t] < mn) mn = need[t];
+        }
+        if (cum / clk_line - mn > worst) worst = cum / clk_line - mn;
+    }
+    band_rows = save_rows; band_y0 = save_y0; band_y1 = save_y1;
+    memcpy(tile_tested, save_tt, sizeof save_tt);
+    *lead_lines = worst;
+    return total;
 }
 /* (a block's test: 2 bytes fetched, 8 corners through the pipelined rotation, the compares: ~12) */
 
@@ -3710,7 +3998,7 @@ static int usage(void) {
                     "       r3d_ref [opts] pops <n>   (the rings' pop: colour change when they move a step)\n"
                     "       r3d_ref [opts] cull <n>   (block culling: n random cameras, culled == unculled)\n"
                     "opts: -seed N -nodither -noclip -nolodmat -notri -nowater -nomix -nocull -cullbreak\n"
-                    "      -rings A,B -snap N -curv K -haze K -focal F -scale S\n"
+                    "      -rings A,B -snap N -curv K -curvc (K from -worldc: a true sphere's) -haze K -focal F -scale S\n"
                     "      -sun (light by the sun, a palette by the time of day) -time T (1024ths of a day,\n"
                     "      0 = noon at x = 0) -days D (fly: days over the flight, 1) -tilt T (the sun off the zenith at noon)\n"
                     "      -nomorph (no geomorphing) -fall K -fallr R (the fall past the horizon from R cells; K 0: off)\n"
@@ -3732,6 +4020,9 @@ static int usage(void) {
                     "      -globe (latitude: z pole to pole) -zeq Z (the equator's z) -sky (sun, moon and stars)\n"
                     "      -noglobe -nosky (both on by default) -worldc C (the world's circumference in cells, 8192; pole to pole C / 2)\n"
                     "      -skyk K (the stars turn at K of the true rate as you travel, 0.125; 1 a true planet)\n"
+                    "      -sunk K (the sun's hour answers travel east at K of the true rate, 1)\n"
+                    "      -volcano [X,Z,A] (a volcano: a crater's lava lake leaking down its side toward A degrees; 220,40,219)\n"
+                    "      -flatmap L (a flat map wrapping both ways, C x C/2; latitude a sine band by z to L degrees; 0 the globe)\n"
                     "      -skyrows (the sky's shade by screen row, not elevation) -moon E (the moon's elongation, 1024ths, 475)\n"
                     "      -moondays D (a lunar month in days, 8)\n"
                     "       r3d_ref [opts] mooncheck (the moon's phases and clock; -moonbreak fails it)\n"
@@ -3748,6 +4039,9 @@ static int usage(void) {
     return 2;
 }
 
+#ifdef R3D_LIVE
+static int live_main(int argc, char **argv);
+#endif
 int main(int argc, char **argv) {
     int a = 1;
     while (a < argc && argv[a][0] == '-') {
@@ -3772,6 +4066,16 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-nodither2")) { opt_dither2 = 0; a++; continue; }
         if (!strcmp(argv[a], "-nomatblend")) { opt_matblend = 0; a++; continue; }
         if (!strcmp(argv[a], "-nearfine")) { opt_nearfine = 1; a++; continue; }
+        if (!strcmp(argv[a], "-curvc")) { opt_curvc = 1; a++; continue; }
+        if (!strcmp(argv[a], "-pinesquare")) { opt_pinesquare = 1; a++; continue; }
+        if (!strcmp(argv[a], "-volcano")) {              /* -volcano, or -volcano X,Z,A (cells, cells, the flow's heading in degrees) */
+            opt_volcano = 1;
+            if (a + 1 < argc && sscanf(argv[a + 1], "%d,%d,%lf", &vo_x, &vo_z, &vo_ang) == 3) a += 2;
+            else a++;
+            continue;
+        }
+        if (!strcmp(argv[a], "-flatmap") && a + 1 < argc) { opt_flatmap = atof(argv[a + 1]); a += 2; continue; }
+        if (!strcmp(argv[a], "-sunk") && a + 1 < argc) { opt_sunk = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-globe")) { opt_globe = 1; a++; continue; }
         if (!strcmp(argv[a], "-sky")) { opt_sky = 1; a++; continue; }
         if (!strcmp(argv[a], "-noglobe")) { opt_globe = 0; a++; continue; }
@@ -3779,6 +4083,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-skyrows")) { opt_skyrows = 1; a++; continue; }
         if (!strcmp(argv[a], "-moonbreak")) { opt_moonbreak = 1; a++; continue; }
         if (!strcmp(argv[a], "-nobg2")) { opt_bg2 = 0; a++; continue; }
+        if (!strcmp(argv[a], "-bg2")) { opt_bg2 = 1; a++; continue; }
         if (!strcmp(argv[a], "-nomerge")) { opt_merge = 0; a++; continue; }
         if (!strcmp(argv[a], "-nocanopy")) { opt_canopy = 0; a++; continue; }
         if (!strcmp(argv[a], "-notrees")) { opt_trees = 0; a++; continue; }
@@ -3786,10 +4091,11 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-nobulge")) { opt_nobulge = 1; a++; continue; }
         if (!strcmp(argv[a], "-cellforest")) { opt_cellforest = 1; a++; continue; }
         if (!strcmp(argv[a], "-forestpath")) { opt_forestpath = 1; a++; continue; }
-        if (!strcmp(argv[a], "-onepass")) { opt_bands = 0; opt_adaptive = 0; a++; continue; }
-        if (!strcmp(argv[a], "-bands")) { opt_bands = 3; opt_adaptive = 0; a++; continue; }
-        if (!strcmp(argv[a], "-bands6")) { opt_bands = 6; opt_adaptive = 0; a++; continue; }
-        if (!strcmp(argv[a], "-adaptive")) { opt_bands = 6; opt_adaptive = 1; a++; continue; }
+        if (!strcmp(argv[a], "-probeband") && a + 1 < argc) { opt_probeband = atoi(argv[a + 1]); a += 2; continue; }
+        if (!strcmp(argv[a], "-onepass")) { opt_bands = 0; opt_adaptive = 0; opt_bandr = 0; a++; continue; }
+        if (!strcmp(argv[a], "-bands")) { opt_bands = 3; opt_adaptive = 0; opt_bandr = 0; a++; continue; }
+        if (!strcmp(argv[a], "-bands6")) { opt_bands = 6; opt_adaptive = 0; opt_bandr = 0; a++; continue; }
+        if (!strcmp(argv[a], "-adaptive")) { opt_bands = 6; opt_adaptive = 1; opt_bandr = 0; a++; continue; }
         if (!strcmp(argv[a], "-amargin") && a + 1 < argc) { ADAPT_MARGIN = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-flod1")) { opt_flod = 1; a++; continue; }
         if (!strcmp(argv[a], "-nosil")) { opt_nosil = 1; a++; continue; }
@@ -3842,7 +4148,11 @@ int main(int argc, char **argv) {
         a += 2;
     }
     if (a >= argc) return usage();
+    if (opt_curvc) opt_curv = CURV_K(opt_worldc);       /* the true sphere's curve for this world */
     init();
+#ifdef R3D_LIVE
+    if (!strcmp(argv[a], "live")) return live_main(argc - a, argv + a);   /* r3d_live.c: walk it in a window */
+#endif
     if (!strcmp(argv[a], "test")) return test_clip(2000);
     if (!strcmp(argv[a], "skywalk") && argc - a == 5) {
         /* a walk under the night sky: the camera at walking height goes straight along a heading at a
@@ -3925,7 +4235,7 @@ int main(int argc, char **argv) {
                             double dx = x + 0.5 - px, dy = y + 0.5 - py;
                             if (dx * dx + dy * dy > moon_r * moon_r) continue;
                             all++;
-                            if (fb_m[y][x] == (opt_merge ? 14 : SUNC)) { lit++; cx += dx; cy += dy; }   /* the lit side: the stars' colour with the merge */
+                            if (opt_merge ? fb_m[y][x] == 14 || fb_m[y][x] == 12 : fb_m[y][x] == SUNC) { lit++; cx += dx; cy += dy; }   /* the lit side: the stars' colour with the merge, its maria snow's */
                         }
                     dot = s[0] * m[0] + s[1] * m[1] + s[2] * m[2];
                     want = (1 - dot) / 2;
@@ -4064,7 +4374,7 @@ int main(int argc, char **argv) {
                     char pre[600];
                     int shown = 0, hid = 0;
                     opt_bg2 = !pass;
-                    snprintf(pre, sizeof pre, "%s/%s%s", dir, name[sc], pass ? "_old" : "");
+                    snprintf(pre, sizeof pre, "%s/%s%s", dir, name[sc], pass ? "" : "_bg2");   /* (the BG1 moon, the default, plain) */
                     frame(&c, 0, -1, pre);
                     if (pass) continue;
                     for (y = 0; y < SH; y++)
@@ -4078,8 +4388,39 @@ int main(int argc, char **argv) {
                     if (b2_body != 1 && sc >= 2 && sc <= 4) fails++;   /* the moon scenes */
                     {   char cgf[620]; snprintf(cgf, sizeof cgf, "%s.cg", pre); write_cgram(cgf); }
                 }
-                opt_bg2 = 1;
+                opt_bg2 = 0;
             }
+        }
+        {   /* (4) the BG1 moon (the default): every phase both ways, the lit share against the sphere's
+               (1 + cos phase) / 2 and each pixel against the sphere (exact: 0 different); the maria a
+               sixth to a half of the disc */
+            int ph, sgn, n = 0, nm = 0, worst = 0;
+            double ws = 0, R = B2_MOONR;
+            for (y = -12; y <= 12; y++)
+                for (x = -12; x <= 12; x++) {
+                    double dx = (x + 0.5) / R, dy = (y + 0.5) / R;
+                    if (dx * dx + dy * dy > 1) continue;
+                    n++; nm += moon_mare(dx, dy, x, y);
+                }
+            for (sgn = -1; sgn <= 1; sgn += 2)
+                for (ph = 0; ph <= 64; ph++) {
+                    double psi = ph * M_PI / 64, cpsi = cos(psi), spsi = sin(psi), lit = 0, all = 0;
+                    int bad = 0;
+                    for (y = -12; y <= 12; y++)
+                        for (x = -12; x <= 12; x++) {
+                            double dx = (x + 0.5) / R, dy = (y + 0.5) / R, r2 = dx * dx + dy * dy;
+                            int bl, ex;
+                            if (r2 > 1) continue;
+                            bl = moon_lit(dx, dy, sgn, 0, cpsi, spsi);
+                            ex = sgn * dx * spsi + sqrt(1 - r2) * cpsi > 0;
+                            all++; lit += bl; bad += bl != ex;
+                        }
+                    if (bad > worst) worst = bad;
+                    ws = fmax(ws, fabs(lit / all - (1 + cpsi) / 2));
+                }
+            printf("bg1 moon: %d pixels, %d of them maria; every phase both ways: %d lit differently from the sphere, the lit share within %.3f of (1 + cos phase) / 2\n",
+                   n, nm, worst, ws);
+            if (worst || ws > 0.05 || nm < n / 6 || nm > n / 2) fails++;
         }
         printf("%s bodycheck\n", fails ? "FAIL" : "PASS");
         return fails ? 1 : 0;
@@ -4209,7 +4550,9 @@ int main(int argc, char **argv) {
                        sil_vis && bot > top ? (vbot - top) * 100 / (bot - top) <= 45 ? " (its top only)" : "" : "", sil_drawn);
                 if (!sil_mask) fails++;
                 else if (sc == 0 && (sil_vis * 10 < sil_mask * 9 || sil_drawn)) fails++;
-                else if (sc == 2 && (!sil_vis || sil_vis * 100 > sil_mask * 45 || (vbot - top) * 100 > (bot - top) * 45 || sil_drawn)) fails++;
+                /* (the pixel share's bound was 45% while the models were drawn inside out; drawn right, the
+                   big head's near faces show 37 of 79 pixels, 47%: 50% now. Its top only is the height test) */
+                else if (sc == 2 && (!sil_vis || sil_vis * 100 > sil_mask * 50 || (vbot - top) * 100 > (bot - top) * 45 || sil_drawn)) fails++;
                 else if (sc == 3 && (sil_vis * 10 >= sil_mask || !sil_drawn)) fails++;
             }
             sil_pal = -1; nmoam = 0;
@@ -4714,6 +5057,8 @@ int main(int argc, char **argv) {
         double lw_sum = 0, lo_sum = 0, lw_max = -1e9, lo_max = -1e9, lb_sum = 0, lb_max = -1e9;
         long bmax[12] = { 0 }, kmax[12] = { 0 }, fbins_max = 0, fkept_max = 0, rd_max = 0;
         double rd_sum = 0, lb_clean = -1e9;
+        long pk_max = 0, pv_max = 0, pb_max = 0, pkv_k = 0, pkv_v = 0;
+        double pr_sum = 0, pr_max = 0, pl_sum = 0, pl_max = -1e9;
         char cgp[512];
         snprintf(cgp, sizeof cgp, "%s/cgram.bin", argv[a + 1]);
         write_cgram(cgp);
@@ -4771,6 +5116,25 @@ int main(int argc, char **argv) {
             }
             report(what, &s);
             rd_sum += sram_read(&s); if (sram_read(&s) > rd_max) rd_max = sram_read(&s);
+            if (opt_probeband) {
+                double ll, g = probe_geo_clocks(&c, opt_probeband, &ll, f & 1), t = g + s.tested + 5.0 * REC_BYTES;
+                pr_sum += t; if (t > pr_max) pr_max = t;
+                pl_sum += ll; if (ll > pl_max) pl_max = ll;
+            }
+            if (opt_bands) {
+                int k;
+                for (k = 0; k < nbands; k++) {
+                    if (!band_mask[k]) continue;
+                    if (band_st[k].kept > pk_max) { pk_max = band_st[k].kept; pkv_k = band_st[k].verts; }
+                    if (band_st[k].verts > pv_max) pv_max = band_st[k].verts;
+                    if (band_st[k].bins > pb_max) pb_max = band_st[k].bins;
+                }
+            } else {
+                if (s.kept > pk_max) { pk_max = s.kept; pkv_k = s.verts; }
+                if (s.verts > pv_max) pv_max = s.verts;
+                if (s.bins > pb_max) pb_max = s.bins;
+            }
+            (void)pkv_v;
             if (clocks(&s) > cmax) cmax = clocks(&s);
             csum += clocks(&s);
             holes += s.holes;
@@ -4800,6 +5164,11 @@ int main(int argc, char **argv) {
         if (n > 0) printf("fly: the camera needed before the first shown line: whole frame first %.1f lines avg, %.1f worst (%.2f ms); "
                           "tiles in the order they're sent %.1f avg, %.1f worst (%.2f ms)\n",
                           lw_sum / n, lw_max, lw_max * LINE_US / 1000, lo_sum / n, lo_max, lo_max * LINE_US / 1000);
+        if (n > 0 && opt_probeband)
+            printf("fly: a band renderer, %d-line bands (%d passes): %.2f ms avg, %.2f ms worst; the camera needed %.1f lines avg, %.1f worst (%.2f ms)\n",
+                   opt_probeband, 192 / opt_probeband, pr_sum / n / 96000.0, pr_max / 96000.0, pl_sum / n, pl_max, pl_max * LINE_US / 1000);
+        if (n > 0)
+            printf("fly: a pass at most: %ld triangles kept (with %ld vertices), %ld distinct vertices, %ld bin entries\n", pk_max, pkv_k, pv_max, pb_max);
         if (n > 0)
             printf("fly: SRAM reads a frame %.0f KB avg, %.0f KB worst (%.2f MB/s at 20 fps worst), plus the record's %d KB written; "
                    "the bus at 5 clocks a byte: %.1f ms of the 50 worst\n",
@@ -4812,7 +5181,10 @@ int main(int argc, char **argv) {
                    "%.1f worst (%.2f ms) of the frames with none thrown away\n",
                    ad_retries, ad_over, ad_maxbins, lb_sum / n, lb_max, lb_max * LINE_US / 1000, lb_clean, lb_clean * LINE_US / 1000);
         }
-        if (n > 0 && opt_bands && !opt_adaptive) {
+        if (n > 0 && opt_bandr)
+            printf("fly: the band renderer (6 bands of 32 lines, the SNES's order): the camera needed %.1f lines avg, %.1f worst (%.2f ms) before the first shown line\n",
+                   lb_sum / n, lb_max, lb_max * LINE_US / 1000);
+        if (n > 0 && opt_bands && !opt_adaptive && !opt_bandr) {
             int k;
             long w = 0;
             printf("fly: in %d bands (the SNES's order): the most bin entries a band", nbands);

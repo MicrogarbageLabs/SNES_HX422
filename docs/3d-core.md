@@ -65,17 +65,19 @@ effects' delay lines are already in SRAM. LE and multipliers are estimates.
    outwards, sized so a triangle stays a few pixels across), through the view matrix on the
    multipliers. **Curvature** is one multiply-add a vertex: y -= k(dx^2 + dz^2). Perspective is
    1/z from a table and one refining step. Triangles behind the near plane are clipped.
-4. **Bin.** Each triangle goes into the lists of the 32 x 32 render tiles it touches
-   (8 x 6 = 48 of them; the last column is half a tile). Transformed vertices and the bins stay in
-   block RAM, so SRAM isn't read again for every tile. **In adaptive passes** (decided
-   2026-11-07; the forest section has the measurements): the six render rows are taken in the
-   order the SNES needs them, grouped into as few passes as the last frame's bin counts say fit
-   4,250 entries. Each pass fetches and transforms again, culling to its rows, then bins and
-   rasters only its rows' tiles. A pass that fills the bins anyway stops and its rows go one a
-   pass. Usually two or three passes.
-5. **Raster, with Z on-chip.** One 32 x 32 tile at a time: every triangle in its bin, one pixel a
-   clock, a 16-bit Z test. The Z buffer is the tile's own, in block RAM (2 M9K). A full-screen Z
-   in SRAM would need ~14 MB/s at 2.5x overdraw, most of the second bus.
+4. **Bands** (decided 2026-11-07, John; it replaced tile bins the same day). The screen is six
+   bands of 32 lines, taken in the order the SNES needs them (even frames top to bottom; odd
+   frames the second band first and the top one last). Each band is a pass: the geometry is
+   fetched and transformed again, culled to the band's lines (a block whose box can't reach them
+   is skipped), and every triangle that reaches the band is set up and rastered at once. Nothing
+   is stored between the transform and the raster: no bins, no triangle store, no vertex store,
+   so a busy scene can never overflow anything; it only takes longer. (Tile bins would have
+   needed ~52 M9K for the worst pass's 3,343 triangles and 4,645 vertices, more than the core has:
+   the forest section.)
+5. **Raster, with Z on-chip.** Into the band's own buffers in block RAM: 240 x 32 pixels, a
+   16-bit Z test, one pixel a clock. When the band's geometry is done, its tiles are encoded
+   (step 7) and the next band starts. A full-screen Z in SRAM would need ~14 MB/s at 2.5x
+   overdraw, most of the second bus.
 6. **Shade.** A triangle's material gives the 4-bit BG1 index. Its light (the sun on the face,
    haze with distance) is a fraction from 0 to 3 in steps finer than one level; it becomes the
    2-bit BG3 level, dithered or not (below).
@@ -118,27 +120,29 @@ FPGA, a frame of ~5,000 visible triangles at 240 x 192:
 | CHR into SRAM, 34.6 KB at 5 clocks a byte | ~175k |
 | **Total** | **~470k, about 5 ms** of the 50 ms a frame has |
 
-The renderer could run at well over 100 fps; at 20 it idles most of the time, so it can afford
-the simplest structures: one raster unit, no caches beyond the bins. As in the 2D zones, only the
-FPGA reads the second bus.
+(That table is the first estimate, for one pass. As bands, measured in the model with forests:
+16.9 ms worst, 12.0 avg, on the forest route; 10.7 worst on the high flight.)
 
-Logic: roughly 4,000-4,500 LE (setup and transform ~1,500, raster and Z ~800, binning ~400, shade
-and dither ~100, encode ~400, the output and DMA list ~300, registers and control ~500), against
-~8,000 free.
+The renderer could run at well over 100 fps; at 20 it idles most of the time, so it can afford
+the simplest structures: one raster unit, no bins, the geometry fetched six times. As in the 2D
+zones, only the FPGA reads the second bus.
+
+Logic: roughly 3,600-4,100 LE (setup and transform ~1,500, raster and Z ~800, the band cull and
+pass control ~100, shade and dither ~100, encode ~400, the output and DMA list ~300, registers and
+control ~500), against ~8,000 free.
 
 Block RAM, of ~36 M9K free:
 
 | | M9K |
 |---|---|
-| Z, one 32 x 32 tile, 16 bit | 2 |
-| Colour, two tiles (one being rastered, one encoded) | 2 |
-| Transformed vertices, ~2,000 | ~11 |
-| Bins, 4,250 entries (adaptive passes; one pass needed ~8,500, 12 M9K) | ~6 |
+| Z, one band, 240 x 32 at 16 bit | 15 |
+| Colour, one band at 12 bit (material 4, light 6, shadow mark, the hero's mask) | 12 |
 | 1/z table, the materials, the dither table | ~2 |
-| **Total** | **~23, ~13 spare** |
+| **Total** | **~29, ~7 spare** |
 
-The vertex store is still sized for one pass; a pass keeps at most 3,343 triangles (one pass
-5,546), so it should shrink too, to be measured.
+Fixed, whatever the scene. 16-line bands would need ~16 M9K but twelve passes: 24.1 ms worst and
+the camera 11.0 ms ahead, so 32 it is. The encoder reads the band's colour while the next band's
+geometry starts; its raster waits for the encode, ~0.3 ms a band.
 
 SNES: the 65816 sets up DMAs, flips, and runs the game; most of its time is the game's.
 
@@ -252,6 +256,10 @@ picture is 240 of the 256 pixels wide: the PPU's window hides BG1 and BG3 outsid
 blank tile needed). Vertically the map's row 0 is the first line under the top letterbox (with
 the usual BGnVOFS -1). While the menu is up the renderer is paused and the menu has VRAM to
 itself.
+
+**Superseded 2026-11-08: the moon is BG1's again, with its maria, and BG2 is the place labels'
+layer** (see "The world and its objects" below; `-bg2` keeps what follows, and `bodycheck` still
+checks it).
 
 **The moon on BG2, the sun in BG1** (2026-11-07, modelled: `r3d_ref bodycheck dir`). The moon is
 a 32x32 BG2 body with its own maria, in a band of lines. It has static tiles and BG2's own palettes,
@@ -431,9 +439,10 @@ it, in BG1 and the terrain's palette (`forest_mesh`):
   under the lid, and the pass map and the `world` check are unchanged. `rground8` is the drawn
   surface: the lid where there's a forest. Model shadows are laid on it, and test cameras and
   `cam_clear` keep above it and the trees' tips.
-- **What limits the pines' reach is the bins, not time.** Rendering takes 6-10 ms of the 50, but the
-  core holds ~8,500 bin entries (12 M9K), and every far pine is a triangle or two. Low over the pines
-  the worst frame already took 8,088 with pines to 64 cells, every cell. Two ways round it:
+- **What limited the pines' reach was memory, not time.** Rendering takes 6-10 ms of the 50, but
+  tile bins hold ~8,500 entries (12 M9K), and every far pine is a triangle or two. Low over the
+  pines the worst frame already took 8,088 with pines to 64 cells, every cell. Ways round it, in
+  the order they were tried (the band renderer, last, is the design):
   - **Thin the far pines** (above), which is what's used.
   - **Render in passes of render rows**, in the order the SNES needs them (even frames rows 0-5;
     odd frames 1-5, then 0). Each pass fetches and transforms the geometry again, but culls its
@@ -467,12 +476,31 @@ it, in BG1 and the terrain's palette (`forest_mesh`):
   running, so the audio keeps its share; the renderer's peak, 161 KB within ~18 ms of work, is
   ~9 MB/s. It fits, with the reads as estimated here.
 
-  **So: adaptive passes, bins of 4,250 (decided, John 2026-11-07; the model's default, `-onepass`
-  for the old way).** It halves the bins (6 M9K freed, ~13 spare of the 36, more once the vertex
-  store is sized per pass),
-  the camera's lead is one pass's on an ordinary frame and ~1.5 ms more when the view swings, and
-  the scene can roughly double before a single row fills a pass. Not modelled: the transformed
-  vertex store per pass (a pass keeps at most 3,343 triangles, against 5,546 in one).
+  Adaptive passes were adopted, then dropped the same day: **a bin entry points at a triangle, and
+  the triangles and their vertices have to be stored too**, which the first estimate left out.
+  Counted per pass (distinct camera-space vertices of the kept triangles):
+
+  | Worst pass, forest route | Count | Bits each | M9K |
+  |---|---|---|---|
+  | Vertices (screen x, y, Z, light) | 4,645 (pines share few) | ~50 | ~26 |
+  | Triangles (3 vertex numbers, material, light, flags) | 3,343 | ~70 | ~26 |
+  | Bins | 4,250 | 12 | ~6 |
+
+  ~58 M9K against 36, before Z and colour (one pass: 7,230 vertices, 5,546 triangles, far more).
+  High flight, adaptive's biggest pass: 2,741 triangles, 2,419 vertices.
+
+  **So: the band renderer** (decided, John 2026-11-07; the model's default, `-adaptive`,
+  `-bands6`, `-onepass` and `-probeband H` for the others). Its pictures are the six passes'; its
+  time is six passes', the band drawn whole before its tiles are encoded:
+
+  | | Band renderer, 32 lines | 16 lines (`-probeband 16`) |
+  |---|---|---|
+  | Block RAM | ~29 of 36, fixed | ~16 |
+  | FPGA, worst / avg (forest route) | 16.9 / 12.0 ms | 24.1 / 17.4 ms |
+  | Camera before line 0, worst (forest; high flight) | 6.9 ms; 2.8 ms | 11.0 ms; 5.2 ms (estimated whole-band) |
+  | SRAM read a frame, worst (forest; high flight) | 140 KB; 90 KB | about twice |
+
+  Nothing to overflow: a denser scene costs time only, and there's ~33 ms of it spare.
 - **The holes check** counts a crack only where the ground (terrain flag 1) is on both sides. The
   notches between pine tips on a far skyline are sky between scenery: the high flight had 105 of
   them, the forest route 6, and every flight now has none. Without forests it's unchanged (0).
@@ -664,9 +692,9 @@ plus its clearance; neither may overlap a SOLID shape. A blocked move tries x al
 ground's height, CHILD slots their parent's frame, the follow camera its sprite. Contacts by
 bounding circles, then shape against shape. About 0.3-0.4 ms of the 16.7.
 
-**A snapshot** (20 Hz): at the renderer's deadline (with adaptive passes about 6 ms before the
-cycle's first line, 8.2 ms when the view swings and a pass is thrown away: modelled on the
-forest route, 2026-11-07; around line 660-690 of the 786, in the third TV frame's picture), if a FRAME DONE has come since the last snapshot, the core copies the live table, the
+**A snapshot** (20 Hz): at the renderer's deadline (as bands, about 6.9 ms before the cycle's
+first line at worst, 2.8 on the high flight: modelled, 2026-11-07; around line 677 of the 786, in
+the third TV frame's picture), if a FRAME DONE has come since the last snapshot, the core copies the live table, the
 lights, the registers and the camera it worked out (about 1.3 KB, ~15 us) and renders from the
 copy; else it renders the last one again and sets LATE. The game can write the live table at
 any time; FRAME DONE marks it consistent.
@@ -676,11 +704,91 @@ scripted sprites, one to three loads of results, FRAME DONE: about 10-30 us. In 
 are arrays pinned at their addresses, written by constant slot or a global index (816-tcc folds
 a constant slot into one `sta.l`; a pointer costs about six instructions), as `hx_act`.
 
+## The world and its objects (John, 2026-11-07 and 08)
+
+Decided while flying the model's worlds on the PC (the live viewers, below).
+
+- **A flat map that wraps both ways** (FF8's kind), not a globe: no poles, no edge. Latitude is a
+  gentle sine band by z (`-flatmap L`, to L degrees), so the north can still feel northern; the
+  day line still sweeps east-west, so flying east outruns the sun. The sun's response to travel has
+  its own rate (`-sunk K`), as the stars' has (`-skyk`).
+- **Its size: about 2,048 cells round** for ~40 places, mostly reached by airship (1,024 also
+  built and flown). At 1,024, 40 places fit ~112 cells apart; at 2,048, ~190.
+- **The curvature comes from the size**: a true sphere's, `CURV_K(C)` = 65,536 pi / C (`-curvc`:
+  2,048 gives 101, 1,024 gives 201; the old 6 was a planet ~34,000 cells round). On foot it is a
+  quarter of that, blended to the full curve by the airship's height. The core: a register.
+- **The airship** (the game's preset, data, not the core): 30 cells a second, 60 with boost (B),
+  its side-step boosted too (the core's pad rule now boosts the strafe); it climbs and sinks 240
+  height units a second, so boarding reaches cruising height in under a second and landing takes
+  as long. **Cruising is over every mountain** (the walls' top, 255, plus its clearance): a wall
+  in the pass map used to block a flyer at any height, which on a whole world made every range a
+  wall; now a wall is as high as the land goes. The hero walks at ~9.4 cells a second, ~14 running.
+- **The camera** follows the airship exactly (it lifts and drops with it); it eases (~0.5 s) only
+  after a landing, as the hero steps off beside the ship. On foot it keeps the landed ship's view
+  and **never comes lower than 16 cells over the ground** (the higher of the ground under the hero
+  and under itself), tilting down as it rises: from `r3d_live probe`, walking right up to the
+  moored airship from every side with a castle and windmill near, the sprite layer's worst is 58 of
+  a set's 67 tiles and 93 of 120 lines at 16 (87 tiles at the old 6.9; 12 the least that fits, with
+  no margin).
+- **Hybrid objects:** anything that can be drawn in BG1's own colours (towns, and likely bridges,
+  ruins, docks) is a 3D mesh in the terrain layer, costing no sprite tiles or lines; only what needs
+  its own colours is a sprite (the hero, the airship, castles). The airship stays a sprite.
+- **Mesh objects and cloud puffs were drawn inside out** until 2026-11-07: their faces went to the
+  rasteriser wound the other way, so the back-face test kept the far faces (towns showed their walls
+  from inside, not their roofs; over a flight the kept puff faces were the camera-facing ones 34% of
+  the time). Fixed; the trees and pines were wound right and are unchanged.
+- **Clouds fade near the camera**: a puff's vertex thins from 16 cells to clear at 4, and the whole
+  puff goes with the camera within 6 cells of its skin (the on-foot camera, 16 cells over high
+  ground, can be at the puffs' height). Only the opacity the puffs already carry.
+- **Pines are turned**, each by one of 8 steps of a quarter turn from its cell's hash (a table of
+  8 corner sets), with the light wrapped ((b + 0.35) / 1.35) and a per-tree offset of up to 3/16 of
+  a level: square to the world, every tree lit alike and a wood looked one flat green along some
+  views, and wholly so backlit. `-pinesquare` the old.
+- **Lava** (`-volcano [X,Z,A]`): a cone with a crater lake spilling through a notch in its rim and
+  down its side, colours 13 (crust) and 11 (glow) at light 0, so it keeps its colour by night and in
+  shade; lava is no footing. Two materials and a light of 0: nothing new in the core.
+- **The moon is BG1's** again, drawn by the renderer as the sun is: radius 11, the highlands in
+  colour 14 (the stars' fixed white), the maria in snow (12, a third by night), the same 8 maria
+  (a 128 B mask); by day the sky a level brighter and the maria half that, dithered. Each pixel lit
+  or not on the sphere (the crescent now tilts toward the sun; BG2's palettes cut 7 buckets a half
+  and only left or right). `bodycheck`: 0 pixels off the sphere at every phase, both ways.
+- **The sprite rule, said exactly:** 120 is screen lines with sprites on them; a picture's sprites
+  are the same in all three TV frames (OAM goes up at the flip only), so each such line loses its
+  siphon H-blank in all three: 72 B a frame a line.
+
+**Place labels on BG2, pre-rendered** (modelled in the world viewer). Walking up to a place shows
+its name over it; A enters it.
+- The world tool draws each name once in a small proportional font (5 lines, capitals) with a
+  one-pixel dark outline, a strip 7 lines tall, cut into 8 x 8 tiles that don't follow the letters,
+  kept with the area's data. No font in VRAM.
+- Touching the place, the game copies its strip into BG2's tiles in a window (32 B a tile) and
+  points BG2's band at it (scroll over the place, window 2 to its width, the priority bit over
+  BG1). No sprites, no siphon line lost.
+- The slot is the BG2 moon's old block, the tilemap's rows 24-31: one map row and **14 tiles, a
+  strip 112 pixels wide** (~26 characters at this size). The model's 40 names: the widest 75 pixels,
+  10 tiles, 320 B.
+- **Touching:** the core's zone (the pass map, 2 x 2-cell blocks, a 3.6-cell ring) says which place;
+  the game then checks the hero's distance from that place's footprint box, turned with it, within
+  0.75 cells of its walls. Walking straight at every place from 16 sides until its walls stop the
+  hero, the label shows every time (524 of 524 at 1,024, 552 of 552 at 2,048). (`pass_zone` judged
+  a block by one corner cell, so on two sides of a place blocks 3 cells off were left out; fixed.)
+
+**The live viewers** (`fpga/hx422_3d/ref/r3d_live.c`, Win32): the model's world engine, renderer
+and VRAM read-back in a window at 20 fps, keys for the pad (WASD, arrows, Shift, Space to board or
+land, E/Q, T, C, L, V to the volcano, Enter for A), the sprite layer's cost in the title bar.
+`tools/r3d-live.bat` (the 256-cell window, 1,024 round), `r3d-live-2048.bat`, and the whole
+worlds built with `-DGN=1024` / `-DGN=2048` (`r3d-world-1024.bat`, `r3d-world.bat`): continents
+from slow noise, 40 places streamed into the engine's 64 slots near the camera, the shadow sweep
+windowed round the camera, a map and a sheet of the labels written to `build/`. ~3 s to start,
+5-7 ms a frame on the PC.
+
 ## Open items
 
 - **The colour-math palette:** 16 materials x 4 light levels that read well added together, and
   how dithering looks on it (the reference model's viewer can show both).
-- How fast the terrain window can be refilled at the airship's top speed.
+- How fast the terrain window can be refilled at the airship's top speed (now 60 cells a second
+  with boost: 3 cells of new ground a picture).
+- The low woods rise out of the ground near the edge of their range (John, 2026-11-08): look at.
 
 ## Build order
 

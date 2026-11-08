@@ -153,8 +153,9 @@ static void ws_unpack(const uint8_t *b, wsprite *s) {
 }
 
 /* ---- the pass map: 2 B per 2 x 2 cells of the 256-cell window ---- */
-static uint8_t pblock[128 * 128], pflag[128 * 128];
-#define PIDX(x, z) (((((z) >> 1)) & 127) * 128 + ((((x) >> 1)) & 127))   /* x, z: cells (arithmetic shift: floor) */
+#define PN (GN / 2)                                       /* the pass map's side, 2 x 2-cell blocks (128 for the 256-cell window) */
+static uint8_t pblock[PN * PN], pflag[PN * PN];
+#define PIDX(x, z) (((((z) >> 1)) & (PN - 1)) * PN + ((((x) >> 1)) & (PN - 1)))   /* x, z: cells (arithmetic shift: floor) */
 #define PF_WALK 0x80
 #define PF_LAND 0x40
 typedef struct { double x0, z0, x1, z1, w; } corridor;
@@ -173,9 +174,9 @@ static double seg_dist(double px, double pz, const corridor *c) {
  * the cut passes, where the block height is the ground's own */
 static void pass_build(void) {
     int bx, bz, i, j, k;
-    for (bz = 0; bz < 128; bz++)
-        for (bx = 0; bx < 128; bx++) {
-            int hmax = 0, hmin = 255, water = 0, idx = bz * 128 + bx, wall, inpass = 0;
+    for (bz = 0; bz < PN; bz++)
+        for (bx = 0; bx < PN; bx++) {
+            int hmax = 0, hmin = 255, water = 0, idx = bz * PN + bx, wall, inpass = 0;
             for (j = 0; j <= 2; j++)
                 for (i = 0; i <= 2; i++) {
                     int h = CELL(hgtg, bx * 2 + i, bz * 2 + j);
@@ -186,15 +187,23 @@ static void pass_build(void) {
             for (k = 0; k < nwpass; k++) if (seg_dist(bx * 2 + 1, bz * 2 + 1, &wpass[k]) < wpass[k].w) inpass = 1;
             wall = hmax >= 185 && !inpass;
             pblock[idx] = (uint8_t)(wall ? 255 : hmax > 254 ? 254 : hmax);
+            for (j = 0; j < 2; j++)                      /* lava is no footing (-volcano) */
+                for (i = 0; i < 2; i++) if (vo_lava(bx * 2 + i, bz * 2 + j)) water = 1;
             pflag[idx] = (uint8_t)((!water && hmax - hmin <= 12 && hmax < 170 ? PF_WALK : 0) | (!water && hmax - hmin <= 5 ? PF_LAND : 0));
         }
 }
-static void pass_zone(int32_t x, int32_t z, double radius, int zone) {   /* cells within radius of (x, z) Q8 */
-    int bx, bz;
-    for (bz = -(int)radius / 2 - 1; bz <= (int)radius / 2 + 1; bz++)
-        for (bx = -(int)radius / 2 - 1; bx <= (int)radius / 2 + 1; bx++) {
-            int cx = (x >> 8) + bx * 2, cz = (z >> 8) + bz * 2;
-            if (hypot(cx - x / 256.0, cz - z / 256.0) <= radius) pflag[PIDX(cx, cz)] = (uint8_t)((pflag[PIDX(cx, cz)] & 0xC0) | (zone & 63));
+/* the 2 x 2-cell blocks any part of which is within radius of (x, z) Q8. (It tested the distance from one
+   cell's corner, stepping from the centre's cell, not the block: on one side of a place a block 3 cells
+   off was judged 4.5 and left out; walking up to a place's walls, 21% of the touches showed no zone.) */
+static void pass_zone(int32_t x, int32_t z, double radius, int zone) {
+    int bx, bz, b0x = (int)floor((x / 256.0 - radius) / 2), b1x = (int)floor((x / 256.0 + radius) / 2);
+    int b0z = (int)floor((z / 256.0 - radius) / 2), b1z = (int)floor((z / 256.0 + radius) / 2);
+    for (bz = b0z; bz <= b1z; bz++)
+        for (bx = b0x; bx <= b1x; bx++) {
+            double px = x / 256.0, pz = z / 256.0;
+            double nx = px < bx * 2 ? bx * 2 : px > bx * 2 + 2 ? bx * 2 + 2 : px;   /* the block's nearest point */
+            double nz = pz < bz * 2 ? bz * 2 : pz > bz * 2 + 2 ? bz * 2 + 2 : pz;
+            if (hypot(nx - px, nz - pz) <= radius) pflag[PIDX(bx * 2, bz * 2)] = (uint8_t)((pflag[PIDX(bx * 2, bz * 2)] & 0xC0) | (zone & 63));
         }
 }
 
@@ -328,7 +337,10 @@ static int move_ok(int s, i64 x, i64 z, i64 h8, int yaw, i64 ox, i64 oz) {
         for (i = 0; i < np; i++) {
             int cx = (int)floor(px[i]), cz = (int)floor(pz[i]), b = pblock[PIDX(cx, cz)];
             if (opt_worldbreak == 2) continue;
-            if (b == 255 || h8 < (i64)(b + p->clear) * 256) return 0;
+            /* a wall (255) is as high as the land goes: a flyer clears it over 255 + its clearance (it was
+               endless: on the 256-cell window that was the pass's test; over a whole world every range was a
+               wall the airship could never cross, John 2026-11-07) */
+            if (h8 < (i64)(b + p->clear) * 256) return 0;
         }
     }
     for (j = 0; j < 64; j++) {                           /* the solid shapes */
@@ -400,6 +412,7 @@ static void w_step(void) {
             w->fwd = (int16_t)fwd;
             strafe = (pad & PAD_R ? 1 : 0) - (pad & PAD_L ? 1 : 0);
             lat = p->top / 2;
+            if (pad & PAD_B) lat = lat * p->boost / 16;   /* boost the side-step too (John, 2026-11-07: the airship's strafe at boost) */
             yaw = (w->yaw + vyaw) & 1023;
             cy0 = SIN[(yaw + 256) & 1023]; sy0 = SIN[yaw & 1023];
             vx += (int)((strafe * lat * -sy0) >> 14);       /* right: (-sin, -cos) */
@@ -676,7 +689,7 @@ static int world_test(void) {
     pass_build();
     {
         int nw = 0, nl = 0, nwall = 0;
-        for (i = 0; i < 128 * 128; i++) { nw += (pflag[i] & PF_WALK) != 0; nl += (pflag[i] & PF_LAND) != 0; nwall += pblock[i] == 255; }
+        for (i = 0; i < PN * PN; i++) { nw += (pflag[i] & PF_WALK) != 0; nl += (pflag[i] & PF_LAND) != 0; nwall += pblock[i] == 255; }
         printf("pass map: %.0f%% walkable, %.0f%% landing, %.0f%% wall", 100.0 * nw / 16384, 100.0 * nl / 16384, 100.0 * nwall / 16384);
         if (nwpass) printf("; a cut pass from (%.0f, %.0f) to (%.0f, %.0f)\n", wpass[0].x0, wpass[0].z0, wpass[0].x1, wpass[0].z1);
         else printf("; no cut pass found on this terrain\n");
@@ -729,24 +742,24 @@ static int world_test(void) {
     }
     printf("walkers: %ld steps, %ld bumped (slid along a wall or the water, or turned at one), %ld of them stuck, %ld on ground they may not walk\n", walk_steps, walk_bumps, walk_stuck, walk_bad);
     if (getenv("WDEBUG")) {   /* how big is each walker's walkable patch (flood fill of WALK blocks), and how far did it go */
-        static int comp[128 * 128], stack[128 * 128];
+        static int comp[PN * PN], stack[PN * PN];
         int nc = 0, q;
         memset(comp, 0, sizeof comp);
-        for (q = 0; q < 128 * 128; q++)
+        for (q = 0; q < PN * PN; q++)
             if ((pflag[q] & PF_WALK) && !comp[q]) {
                 int sp = 0;
                 nc++; comp[q] = nc; stack[sp++] = q;
                 while (sp) {
-                    int c = stack[--sp], cx = c % 128, cz = c / 128, d;
+                    int c = stack[--sp], cx = c % PN, cz = c / PN, d;
                     for (d = 0; d < 4; d++) {
-                        int nx2 = (cx + (d == 0) - (d == 1)) & 127, nz2 = (cz + (d == 2) - (d == 3)) & 127, nq = nz2 * 128 + nx2;
+                        int nx2 = (cx + (d == 0) - (d == 1)) & (PN - 1), nz2 = (cz + (d == 2) - (d == 3)) & (PN - 1), nq = nz2 * PN + nx2;
                         if ((pflag[nq] & PF_WALK) && !comp[nq]) { comp[nq] = nc; stack[sp++] = nq; }
                     }
                 }
             }
         for (s = 0; s < 40; s++) {
             int c = comp[PIDX((int)(wlive[s].x >> 8), (int)(wlive[s].z >> 8))], size = 0;
-            for (q = 0; q < 128 * 128; q++) size += comp[q] == c;
+            for (q = 0; q < PN * PN; q++) size += comp[q] == c;
             if (s < 12) printf("  walker %d: patch of %d blocks, now at (%.1f, %.1f), stuck %d\n", s, size, wlive[s].x / 256.0, wlive[s].z / 256.0,
                                (wres[s].status & WR_BLOCKED) != 0);
         }
@@ -779,7 +792,7 @@ static int world_test(void) {
                     double px = me[k].cx + sx * me[k].hx * me[k].ux - sz * me[k].hz * me[k].uz;
                     double pz = me[k].cz + sx * me[k].hx * me[k].uz + sz * me[k].hz * me[k].ux;
                     int b = pblock[PIDX((int)floor(px), (int)floor(pz))];
-                    if (b == 255 || wp[s].h8 < (i64)(b + 20) * 256) {
+                    if (wp[s].h8 < (i64)(b + 20) * 256) {   /* (a wall, 255, is the land's top: under it + 20, bad) */
                         if (!fly_bad && getenv("WDEBUG"))
                             printf("  flyer %d step %d at (%.2f, %.2f) h %lld, point (%.2f, %.2f) block %d; move_ok here %d; status %d\n", s, t,
                                    wp[s].x / 256.0, wp[s].z / 256.0, (long long)(wp[s].h8 >> 8), px, pz, b,
@@ -1413,11 +1426,13 @@ static int fog_test(void) {
         nfsnap = 1;
         fsnap[0].x = cx * 256; fsnap[0].z = cz * 256; fsnap[0].top8 = (i64)(g + 40) * 256;
         fsnap[0].radius = 14 + zone * 6; fsnap[0].density = 10 + zone * 3; fsnap[0].on = 1;
+        if (getenv("FOGDBG")) fprintf(stderr, "fog zone %d: (%d, %d) after %d tries\n", zone, cx, cz, tries);
         for (view = 0; view < 6; view++) {
             camera c;
             stats st;
             double sy, cy, sp, cp;
             int i, pass;
+            if (getenv("FOGDBG")) fprintf(stderr, "  view %d\n", view);
             c.yaw = (view * 171 + zone * 50) & 1023;
             c.pitch = view < 4 ? 90 + view * 20 : 30;
             c.x = (i64)cx * 256 - ((22 * 256 * (i64)SIN[c.yaw]) >> 14);
