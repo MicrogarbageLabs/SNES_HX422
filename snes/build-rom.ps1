@@ -29,6 +29,7 @@
     .\snes\build-rom.ps1 -Project vc1_live    # live voice control: volume, pan, pitch every frame (+ g2bloop, g2bone)
     .\snes\build-rom.ps1 -Project fs1_stream  # the FMV stream port, core rev 0.36
     .\snes\build-rom.ps1 -Project fs2_engine  # the two-layer FMV loop on known data, core rev 0.36
+    .\snes\build-rom.ps1 -Project r3d_game    # the 3D core live: walk, board the airship, fly (PC emulator for now: emu/)
     .\snes\build-rom.ps1 -Project menu        # every test ROM from one menu; RESET comes back to it
 
   Produces build\sd\hx422\hx422_<project>.sfc (HiROM, map $31, carttype
@@ -49,7 +50,7 @@
   INTERNAL_PHASE_1 while the same command worked from a shell.
 #>
 param(
-    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort", "a2_flicker", "a3_collide", "m71_floor", "m1_mul", "mv1_mover", "sw1_swap", "ps1_alloc", "sf1_handles", "fx1_effects", "vc1_live", "vq1_budget", "fs1_stream", "fs2_engine", "fmv_demo", "fmv_game", "r3d_play", "menu")]
+    [ValidateSet("t1_ping", "t2_load", "t3_files", "t4_vblank", "g0_sram2", "g1_sdload", "g2_mix", "g2b_formats", "g3_stream", "g3b_burst", "g4_full", "ex_sfx", "ex_music", "ex_voice", "ex_fmv", "game_skeleton", "a1_sort", "a2_flicker", "a3_collide", "m71_floor", "m1_mul", "mv1_mover", "sw1_swap", "ps1_alloc", "sf1_handles", "fx1_effects", "vc1_live", "vq1_budget", "fs1_stream", "fs2_engine", "fmv_demo", "fmv_game", "r3d_play", "r3d_game", "menu")]
     [string] $Project = "t2_load",
     [string] $PvsneslibHome = $(if ($env:PVSNESLIB_HOME) { $env:PVSNESLIB_HOME } else { Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "pvsneslib_450_64b_windows\pvsneslib" }),
     [string] $Tcc,
@@ -155,7 +156,7 @@ try {
     # map alone: the project's hdr.asm, with the ROM header, goes in once.
     $lib = "snes\hxaudio"
     $cfiles = @(@{ c = "$src\main.c"; name = "main"; hdr = $src })
-    if ($Project -like "ex_*" -or $Project -like "a?_*" -or $Project -eq "game_skeleton" -or $Project -eq "fs2_engine" -or $Project -eq "fmv_demo" -or $Project -eq "fmv_game" -or $Project -eq "r3d_play" -or $Project -eq "sf1_handles" -or $Project -eq "fx1_effects" -or $Project -eq "vc1_live" -or $Project -eq "ps1_alloc" -or $Project -eq "sw1_swap") {
+    if ($Project -like "ex_*" -or $Project -like "a?_*" -or $Project -eq "game_skeleton" -or $Project -eq "fs2_engine" -or $Project -eq "fmv_demo" -or $Project -eq "fmv_game" -or $Project -eq "r3d_play" -or $Project -eq "r3d_game" -or $Project -eq "sf1_handles" -or $Project -eq "fx1_effects" -or $Project -eq "vc1_live" -or $Project -eq "ps1_alloc" -or $Project -eq "sw1_swap") {
         foreach ($l in @("hx_cmd", "hx_bank", "hx_sfx", "hx_stream", "hx_frame", "hx_fmv", "hx_fmv2", "hx_fx", "hx_map", "hx_box")) {
             $cfiles += @{ c = "$lib\$l.c"; name = $l; hdr = "$lib\asmhdr" }
         }
@@ -195,7 +196,7 @@ try {
     $lines = @("[objects]") + $objs + @("$obj\libtcc.obj")
     [IO.File]::WriteAllLines((Join-Path $repo $linkfile), [string[]]$lines, [Text.Encoding]::ASCII)
     # Short, stable ROM names: the card already carries hx422_t1.sfc.
-    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "ex_fmv" = "hx422_exfmv"; "game_skeleton" = "hx422_game"; "a1_sort" = "hx422_a1"; "a2_flicker" = "hx422_a2"; "a3_collide" = "hx422_a3"; "m71_floor" = "hx422_m71"; "m1_mul" = "hx422_m1"; "vq1_budget" = "hx422_vq1"; "mv1_mover" = "hx422_mv1"; "sw1_swap" = "hx422_sw1"; "ps1_alloc" = "hx422_ps1"; "sf1_handles" = "hx422_sf1"; "fx1_effects" = "hx422_fx1"; "vc1_live" = "hx422_vc1"; "fs1_stream" = "hx422_fs1"; "fs2_engine" = "hx422_fs2"; "fmv_demo" = "hx422_fmvdemo"; "fmv_game" = "hx422_fmvgame"; "r3d_play" = "hx422_r3d"; "menu" = "hx422_menu" }[$Project]
+    $romname = @{ "t1_ping" = "hx422_t1"; "t2_load" = "hx422_t2"; "t3_files" = "hx422_t3"; "t4_vblank" = "hx422_t4"; "g0_sram2" = "hx422_g0"; "g1_sdload" = "hx422_g1"; "g2_mix" = "hx422_g2"; "g2b_formats" = "hx422_g2b"; "g3_stream" = "hx422_g3"; "g3b_burst" = "hx422_g3b"; "g4_full" = "hx422_g4"; "ex_sfx" = "hx422_exsfx"; "ex_music" = "hx422_exmus"; "ex_voice" = "hx422_exvoi"; "ex_fmv" = "hx422_exfmv"; "game_skeleton" = "hx422_game"; "a1_sort" = "hx422_a1"; "a2_flicker" = "hx422_a2"; "a3_collide" = "hx422_a3"; "m71_floor" = "hx422_m71"; "m1_mul" = "hx422_m1"; "vq1_budget" = "hx422_vq1"; "mv1_mover" = "hx422_mv1"; "sw1_swap" = "hx422_sw1"; "ps1_alloc" = "hx422_ps1"; "sf1_handles" = "hx422_sf1"; "fx1_effects" = "hx422_fx1"; "vc1_live" = "hx422_vc1"; "fs1_stream" = "hx422_fs1"; "fs2_engine" = "hx422_fs2"; "fmv_demo" = "hx422_fmvdemo"; "fmv_game" = "hx422_fmvgame"; "r3d_play" = "hx422_r3d"; "r3d_game" = "hx422_r3dg"; "menu" = "hx422_menu" }[$Project]
     $out = "$sd\$romname.sfc"
     Step "linking $romname.sfc"
     Invoke-Tool $link @("-d", "-s", "-v", "-A", "-c", $linkfile, $out) "wlalink"

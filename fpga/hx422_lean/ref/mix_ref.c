@@ -654,6 +654,9 @@ static void steer(int v) {
     st_last = 0;
 }
 
+/* MIX_REF_LIB: the model above, without the scenes and main below. The PC
+ * emulator (emu/mixer.c) includes this file so its mixer IS the spec. */
+#ifndef MIX_REF_LIB
 /* ---- scenes: register writes at frame boundaries --------------------------
  * Every write here goes through the same register file the 65816 uses, and
  * cmds.txt replays them into the RTL at the same frame. */
@@ -1397,3 +1400,4 @@ int main(int argc, char **argv) {
     (void)lat_on; (void)lat_off;
     return 0;
 }
+#endif /* MIX_REF_LIB */

@@ -23,6 +23,7 @@
  *    E Q        airship climb, descend T       (held) time runs fast
  *    C          curvature: by height / always flying's / always walking's
  *    L          lanterns               V       to the volcano (with -volcano)
+ *    G          the ground's light flat, or lit (-flatground starts it flat)
  *    Esc        quit
  *
  *  Boarding: the airship appears where the hero stands and rises on its own
@@ -64,6 +65,7 @@ static LRESULT CALLBACK lv_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == VK_ESCAPE) lv_quit = 1;
         else if (w == VK_SPACE) lv_space = 1;
         else if (w == 'L') lv_lights ^= 1;
+        else if (w == 'G') opt_flatground ^= 1;          /* the ground's light flat, or lit (-flatground) */
         else if (w == 'C') lv_cmode = (lv_cmode + 1) % 3;
         else if (w == 'V') lv_tovolcano = 1;
         else if (w == VK_RETURN) lv_enter = 1;
@@ -801,8 +803,8 @@ static int live_main(int argc, char **argv) {
             if (msg_t > 0 && --msg_t == 0) msg[0] = 0;
             lv_obj o;
             lv_objcost(&o);
-            snprintf(title, sizeof title, "r3d live  %s  height %.0f  camera %.2f up  k %d (%s)  %02d:%02d  (%.0f, %.0f)  OBJ ship %dt/%dl, all %d/67 tiles %d/120 lines  PC %.1f ms, FPGA %.1f ms%s",
-                     mname[mode], alt, (c.y - (double)ground8(wp[wreg.follow & 63].x, wp[wreg.follow & 63].z) * HS / 256) / 256.0,
+            snprintf(title, sizeof title, "r3d live  %s%s  height %.0f  camera %.2f up  k %d (%s)  %02d:%02d  (%.0f, %.0f)  OBJ ship %dt/%dl, all %d/67 tiles %d/120 lines  PC %.1f ms, FPGA %.1f ms%s",
+                     mname[mode], opt_flatground ? "  FLAT GROUND" : "", alt, (c.y - (double)ground8(wp[wreg.follow & 63].x, wp[wreg.follow & 63].z) * HS / 256) / 256.0,
                      opt_curv, cname[lv_cmode], (int)hour, (int)((hour - (int)hour) * 60),
                      c.x / 256.0, c.z / 256.0, o.tiles[5], o.lines[5], o.all_tiles, o.all_lines, ms, clocks(&st) / 96000.0, msg);
             SetWindowTextA(lv_wnd, title);

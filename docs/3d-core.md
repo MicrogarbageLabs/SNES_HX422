@@ -782,12 +782,28 @@ from slow noise, 40 places streamed into the engine's 64 slots near the camera, 
 windowed round the camera, a map and a sheet of the labels written to `build/`. ~3 s to start,
 5-7 ms a frame on the PC.
 
+**Flat ground, an experiment (John, 2026-11-08: the grassland shimmers under its light).**
+`-flatground` (G in the viewers, START in the emulator's demo, `$3C2F` bit 0 there):
+- the land and sand one light, 32/16 (two levels exactly: no dither), no slope, no terrain
+  shadow, no haze. Haze alone over a flat level made a hard line at a fixed distance (`-dither2`'s
+  half-level step), so the land is on the 4 x 4 dither and then lost its haze too;
+- rock, dark rock and snow keep a dull shading: their light pulled halfway to the flat level;
+- the low woods' tops matte (24 + 12 x the sun's cosine, sixteenths) and mottled: a world-fixed
+  noise blends the dark forest green into the canopy's in patches ~3 cells across, a second one
+  moves the light +-4/16. Their rims, the pines, the sea, lava and objects keep their light.
+Off, the pictures are byte-identical to before. The cart test flight (`r3d.hxv`, 3 min, recorded
+from the PC emulator's core by `emu/r3d_flight.c`, `bkg.wav` under it) has it on.
+
 ## Open items
 
 - **The colour-math palette:** 16 materials x 4 light levels that read well added together, and
   how dithering looks on it (the reference model's viewer can show both).
 - How fast the terrain window can be refilled at the airship's top speed (now 60 cells a second
   with boost: 3 cells of new ground a picture).
+- **The register page overlaps the multiplier** (found 2026-11-08, writing the PC emulator):
+  `$3C30-$3C39` above (yaw, pitch, the pad, its slot, the star rate, the moon) is the multiplier's
+  `$3C30-$3C3B`, which "The core" keeps. The emulator moves those ten bytes to `$3CF0-$3CF9`
+  (docs/emulator.md); to settle before the RTL.
 - ~~The low woods rise out of the ground near the edge of their range~~ (John, 2026-11-08): their
   bodies were drawn only within 40 cells, rising over the last 10, and the 16-cell camera sees far
   past that. Now 96, rising over the last 20 (`-forestr R[,RISE]`; `40,10` the old): the forest

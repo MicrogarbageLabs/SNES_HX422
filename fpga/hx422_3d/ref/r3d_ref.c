@@ -165,6 +165,16 @@ static const uint8_t ADD3_DAY[4][3] = { { 0, 0, 0 }, { 2, 2, 3 }, { 5, 5, 6 }, {
  * day's palette, as before. */
 static int opt_worldc = 8192;                             /* -worldc C: the world's circumference, cells (pole to pole C / 2); the world data's, from the globe tool */
 static int opt_sun = 0, opt_time = 0, opt_tilt = 70;   /* time: 1024ths of a day, 0 = noon at x = 0; tilt ~25 deg */
+/* -flatground [-flatlevel L] (John, 2026-11-08: the grassland shimmers under its light): the
+ * land and the sand take one light, L 16ths (32: exactly two levels, so no dither at all), no
+ * slope, no terrain shadow, no haze; lanterns still add. The low woods' flat tops too (their
+ * rims, the pines, the sea, lava and every object keep their own). */
+static int opt_flatground = 0, opt_flatlevel = 32;
+/* ... but the mountains keep a dull shading (John, 2026-11-08): rock, dark rock (merged into 8) and
+   snow take their usual light pulled halfway to the flat level, on the fine dither, so a slope
+   reads without stepping a whole level */
+#define FG_DULL(m)    ((m) == 10 || (m) == 12 || (m) == DROCK)
+#define FG_DULLED(l)  (opt_flatlevel + ((l) - opt_flatlevel) / 2)
 static int opt_days = 1;                                /* fly -sun: days over the flight */
 static int sun_tod, day_k = 256, haze_k, sun_gain = 256;    /* this frame's time, daylight at the camera (0..256), haze, exposure (Q8) */
 /* the time register is 16 bits, 1/65536 of a day: sun_tod the 1024ths, sun_frac the 64ths of one, so a
@@ -758,12 +768,16 @@ static void tri_ml(int r, int ax, int az, int bx, int bz, int qx, int qz, int cx
     if (!opt_tri) { *m = CELL(mat, cx, cz); *l = CELL(shd, cx, cz); return; }
     *m = (ma == mb || ma == mq) ? ma : (mb == mq ? mb : ma);
     if (opt_volcano && opt_merge && (*m == 11 || *m == 13)) { *l = 0; return; }   /* lava: no light */
+    if (opt_flatground && *m > 2 && !FG_DULL(*m)) {     /* -flatground: the land's one light (the sea keeps its own) */
+        *l = opt_flatlevel + ((PLV(ax, az) + PLV(bx, bz) + PLV(qx, qz)) * 171 >> 9);
+        return;
+    }
     if (opt_sun) {
         int k = *m <= 2 ? 2 : 0;                         /* the open sea: flat */
         *l = ((vlight(r, ax, az, k) + vlight(r, bx, bz, k) + vlight(r, qx, qz, k)) * 171) >> 9;
-        return;
-    }
-    *l = ((CELL(shdL[r], ax, az) + PLV(ax, az) + CELL(shdL[r], bx, bz) + PLV(bx, bz) + CELL(shdL[r], qx, qz) + PLV(qx, qz)) * 171) >> 9;
+    } else
+        *l = ((CELL(shdL[r], ax, az) + PLV(ax, az) + CELL(shdL[r], bx, bz) + PLV(bx, bz) + CELL(shdL[r], qx, qz) + PLV(qx, qz)) * 171) >> 9;
+    if (opt_flatground && *m > 2) *l = FG_DULLED(*l);   /* rock and snow: their shading, dulled */
 }
 
 static i64 recip30(i64 z) {
@@ -984,10 +998,16 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
         t->lt0 = (int)l0; t->la16 = (qa * rD) >> 14; t->lb16 = (qb * rD) >> 14;
     }
     haze = (int)((((v0->cz + v1->cz + v2->cz) >> 8) * haze_k) >> 8);   /* haze_k: opt_haze, less by night */
+    if (opt_flatground && (cur_terr == 1 || cur_terr == 3) && !cur_sea) haze = 0;   /* -flatground: no haze on the land or a wood's top (John, 2026-11-08): one solid level */
     s += haze;
     t->s = (uint8_t)(s > 48 ? 48 : s);
     t->m = (uint8_t)(m & 15);           /* m packs m | m2 << 4 | f << 8 */
-    t->a = (uint8_t)cur_a; t->pat = (uint8_t)cur_pat; t->terr = (uint8_t)cur_terr; t->shadow = (uint8_t)cur_shadow; t->fine = (uint8_t)cur_fine; t->sea = (uint8_t)cur_sea;
+    t->a = (uint8_t)cur_a; t->pat = (uint8_t)cur_pat; t->terr = (uint8_t)cur_terr; t->shadow = (uint8_t)cur_shadow; t->sea = (uint8_t)cur_sea;
+    /* -flatground: the land keeps the 4 x 4 dither. Its light is one level plus the haze, and -dither2's
+       half-level steps turned the haze's one step (32 + haze crossing 36: solid to checkerboard) into a
+       hard line at a fixed distance that travelled with the camera (John, 2026-11-08); the 4 x 4 steps a
+       sixteenth, a gradient */
+    t->fine = (uint8_t)(cur_fine || (opt_flatground && (cur_terr == 1 || cur_terr == 3) && !cur_sea));
     t->m2 = (uint8_t)((m >> 4) & 15);
     t->f = (uint8_t)(m >> 8);
     if (opt_merge) {                                     /* BG1 has no town red: a BG1 mesh's 14 is dirt */
@@ -1341,10 +1361,18 @@ static int morph_k(const camera *c, int r, int x, int z) {   /* 0..256 */
     return (int)((d - start) * 256 / (full - start));
 }
 
-static int vl(int r, int x, int z, int kind) {
-    if (vo_lava(x, z)) return 0;                         /* lava takes no light: its colour as it is, day and night */
+static int vl_lit(int r, int x, int z, int kind) {
     if (opt_sun) return vlight(r, x, z, kind);
     return (kind == 1 ? 30 : kind == 2 ? 22 : CELL(shdL[r], x, z)) + PLV(x, z);   /* baked: sand and sea flat, as the bake */
+}
+
+static int vl(int r, int x, int z, int kind) {
+    if (vo_lava(x, z)) return 0;                         /* lava takes no light: its colour as it is, day and night */
+    if (opt_flatground && kind != 2) {
+        if (kind == 0 && FG_DULL(CELL(matL[r], x, z))) return FG_DULLED(vl_lit(r, x, z, kind));
+        return opt_flatlevel + PLV(x, z);
+    }
+    return vl_lit(r, x, z, kind);
 }
 
 /* a vertex at level r slid k/256 of the way to level r + 1: its height x 256 and light */
@@ -2125,6 +2153,25 @@ static void fquad(const camera *c, const i64 *qx, const i64 *qz, const int *qh, 
 }
 /* a triangle (x, z in Q8 cells, h in height units), turned to face out (a direction, x y z) whatever
    order its corners come in, lit by its slope */
+/* -flatground's low wood tops: light WOOD_L0 + WOOD_LR x the sun's cosine (16ths), and two smooth
+   noises fixed in the world, value noise on a lattice `period` cells apart, smoothstepped */
+#define WOOD_L0 24
+#define WOOD_LR 12
+static double wood_noise(double x, double z, int seed, double period) {
+    double u = x / period, v = z / period, fu, fv;
+    int iu = (int)floor(u), iv = (int)floor(v), k;
+    double c[4];
+    for (k = 0; k < 4; k++) c[k] = (hash2((iu + (k & 1)) * 131 + seed * 7919, (iv + (k >> 1)) * 173 + seed) & 1023) / 1023.0;
+    fu = u - iu; fv = v - iv;
+    fu = fu * fu * (3 - 2 * fu); fv = fv * fv * (3 - 2 * fv);
+    return (c[0] * (1 - fu) + c[1] * fu) * (1 - fv) + (c[2] * (1 - fu) + c[3] * fu) * fv;
+}
+static int wood_share(double x, double z) {              /* the dark green's share, 0-4096 (the blend's): 0 to 60% in patches */
+    double n = (wood_noise(x, z, 3, 3.0) - 0.35) / 0.4;
+    n = n < 0 ? 0 : n > 1 ? 1 : n;
+    return (int)lrint(n * 0.6 * 4096);
+}
+
 static void ftri(const camera *c, i64 ax, i64 az, int ah, i64 bx, i64 bz, int bh, i64 cx, i64 cz, int ch,
                  const double *out, int m, stats *st) {
     double ux = (bx - ax) / 256.0, uy = (bh - ah) * HS / 256.0, uz = (bz - az) / 256.0;
@@ -2148,6 +2195,20 @@ static void ftri(const camera *c, i64 ax, i64 az, int ah, i64 bx, i64 bz, int bh
     va = transform_q(c, ax, az, (i64)ah * 256);
     vb = transform_q(c, bx, bz, (i64)bh * 256);
     vc = transform_q(c, cx, cz, (i64)ch * 256);
+    if (opt_flatground && cur_terr == 3 && m == 7) {     /* -flatground: a low wood's top, matte and mottled (John, 2026-11-08) */
+        /* lit, but dull: a quarter of the usual range over a floor, so its slopes shade it a little and
+           never step a whole level (the fine dither: a gradient); a world-fixed light noise on top */
+        double gx = (ax + bx + cx) / 768.0, gz = (az + bz + cz) / 768.0;
+        l = WOOD_L0 + (int)(b * WOOD_LR) + (int)lrint((wood_noise(gx, gz, 11, 2.0) - 0.5) * 8);
+        if (l < 0) l = 0;
+        if (l > 48) l = 48;
+        /* the canopy's own green with the dark forest green blended in, in patches a few cells across:
+           the material blend's per-vertex share, from a noise fixed in the world (it never crawls) */
+        va.mw = wood_share(ax / 256.0, az / 256.0);
+        vb.mw = wood_share(bx / 256.0, bz / 256.0);
+        vc.mw = wood_share(cx / 256.0, cz / 256.0);
+        m = 7 | 8 << 4;
+    }
     triangle(&va, &vc, &vb, m, l, st);                   /* clockwise on the screen from outside */
 }
 
@@ -3483,11 +3544,9 @@ static int preview(int parity, uint8_t *rgb) {
 /* CGRAM as the SNES loads it (256 B, colours 0-127, BGR555): colour 0 black
  * (the backdrop and the masked side columns), BG3's palette 2 the light
  * (colours 8-11, 8 transparent), BG1's palette 2 the materials (32-47) */
-static void write_cgram(const char *path) {
-    uint8_t cg[256];
+static void make_cgram(uint8_t *cg) {
     int i;
-    FILE *f;
-    memset(cg, 0, sizeof cg);
+    memset(cg, 0, 256);
     for (i = 1; i < 4; i++) {
         int v = ADD3[i][0] | ADD3[i][1] << 5 | ADD3[i][2] << 10;
         cg[2 * (PAL * 4 + i)] = (uint8_t)v; cg[2 * (PAL * 4 + i) + 1] = (uint8_t)(v >> 8);
@@ -3504,6 +3563,12 @@ static void write_cgram(const char *path) {
                 cg[2 * c] = (uint8_t)v; cg[2 * c + 1] = (uint8_t)(v >> 8);
             }
     }
+}
+
+static void write_cgram(const char *path) {
+    uint8_t cg[256];
+    FILE *f;
+    make_cgram(cg);
     f = fopen(path, "wb");
     if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
     fwrite(cg, 1, sizeof cg, f);
@@ -4073,6 +4138,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-nearfine")) { opt_nearfine = 1; a++; continue; }
         if (!strcmp(argv[a], "-curvc")) { opt_curvc = 1; a++; continue; }
         if (!strcmp(argv[a], "-pinesquare")) { opt_pinesquare = 1; a++; continue; }
+        if (!strcmp(argv[a], "-flatground")) { opt_flatground = 1; a++; continue; }
         if (!strcmp(argv[a], "-forestr") && a + 1 < argc) {
             if (sscanf(argv[a + 1], "%lf,%lf", &opt_forest_r, &opt_forest_rise) < 2) opt_forest_rise = FOREST_RISE;
             a += 2; continue;
@@ -4131,6 +4197,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "-time")) { opt_time = atoi(argv[a + 1]) & 1023; opt_sun = 1; }
         else if (!strcmp(argv[a], "-days")) { opt_days = atoi(argv[a + 1]); opt_sun = 1; }
         else if (!strcmp(argv[a], "-tilt")) opt_tilt = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-flatlevel")) opt_flatlevel = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-fall")) opt_fall = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-fallr")) FALL_R0 = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-soft")) opt_soft = atoi(argv[a + 1]);
@@ -4161,6 +4228,9 @@ int main(int argc, char **argv) {
     init();
 #ifdef R3D_LIVE
     if (!strcmp(argv[a], "live")) return live_main(argc - a, argv + a);   /* r3d_live.c: walk it in a window */
+#endif
+#ifdef R3D_EMU
+    if (!strcmp(argv[a], "emu")) return 0;              /* emu/r3d.c: the options set and the world baked; it drives the rest */
 #endif
     if (!strcmp(argv[a], "test")) return test_clip(2000);
     if (!strcmp(argv[a], "skywalk") && argc - a == 5) {

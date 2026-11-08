@@ -56,8 +56,17 @@
  *  read back through its map, scroll and window 2 every frame against the
  *  art, and no run may write its map or tiles; -break 4 shifts BG2VOFS.
  *
+ *  -live: a clip for the PC emulator's 3D core (emu/r3d.c), which renders
+ *  its records as the game plays: the header marked live (+220 = 'L') and
+ *  65,000 frames long, the soundtrack two seconds of silence at least (the
+ *  player's clock runs on into silence past its end), and the flight's
+ *  records kept only as the check's.
+ *
  *  Build: gcc -std=c11 -Wall -O2 tools/r3d_hxv.c -o build/r3d_hxv.exe
- *  Usage: r3d_hxv [-wav in.wav] [-break K] <flydir> <frames> <out.hxv>
+ *  -wav: a WAV with a loop in its smpl chunk (tools/music-wav.ps1) plays its intro once, then the
+ *  loop over and over, to the clip's length; without one, the whole file repeats.
+ *
+ *  Usage: r3d_hxv [-live] [-wav in.wav] [-break K] <flydir> <frames> <out.hxv>
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -171,8 +180,9 @@ static void mark(int nba12, int nba34, int sc) {
 
 int main(int argc, char **argv) {
     const char *wavp = NULL;
-    int brk = 0, a = 1;
+    int brk = 0, a = 1, live = 0;
     while (a < argc && argv[a][0] == '-') {
+        if (!strcmp(argv[a], "-live")) { live = 1; a++; continue; }
         if (a + 1 >= argc) break;
         if (!strcmp(argv[a], "-wav")) wavp = argv[a + 1];
         else if (!strcmp(argv[a], "-break")) brk = atoi(argv[a + 1]);
@@ -206,25 +216,38 @@ int main(int argc, char **argv) {
     uint8_t *cg = readall(path, &n);
     if (!cg || n != 256) die("no cgram.bin (256 B) in the flight's directory");
 
-    /* the soundtrack: silence, or the WAVE's PCM looped to length */
-    const uint32_t alen = nframes * SPF * 4;
+    /* the soundtrack: silence, or the WAVE's PCM looped to length. -live: two
+     * seconds at least, so the stream lane opens past the player's head */
+    const uint32_t alen = (live && nframes * SPF < 2 * RATE) ? 2 * RATE * 4 : nframes * SPF * 4;
     uint8_t *aud = calloc(alen, 1);
     if (!aud) die("out of memory");
     if (wavp) {
         uint8_t *wv = readall(wavp, &n);
         long o = 12, pcm = -1, plen = 0;
         int fmt_ok = 0;
+        uint32_t ls = 0, le = 0, nfr;          /* the smpl chunk's loop, frames (tools/music-wav.ps1 writes it) */
+        int has_loop = 0;
         if (!wv || n < 44 || memcmp(wv, "RIFF", 4) || memcmp(wv + 8, "WAVE", 4)) die("-wav: not a WAVE");
         while (o + 8 <= n) {
             uint32_t cl = rd32(wv + o + 4);
             if (!memcmp(wv + o, "fmt ", 4))
                 fmt_ok = rd16(wv + o + 8) == 1 && rd16(wv + o + 10) == 2 && rd32(wv + o + 12) == RATE && rd16(wv + o + 22) == 16;
-            if (!memcmp(wv + o, "data", 4)) { pcm = o + 8; plen = (long)cl; if (pcm + plen > n) plen = n - pcm; break; }
+            if (!memcmp(wv + o, "data", 4)) { pcm = o + 8; plen = (long)cl; if (pcm + plen > n) plen = n - pcm; }
+            if (!memcmp(wv + o, "smpl", 4) && cl >= 60 && o + 8 + 60 <= n && rd32(wv + o + 8 + 28)) {
+                ls = rd32(wv + o + 8 + 44); le = rd32(wv + o + 8 + 48); has_loop = 1;
+            }
             o += 8 + cl + (cl & 1);
         }
         if (!fmt_ok || pcm < 0 || plen < 4) die("-wav: needs 44.1 kHz stereo 16-bit PCM");
         plen &= ~3L;
-        for (uint32_t i = 0; i < alen; i++) aud[i] = wv[pcm + (long)(i % (uint32_t)plen)];
+        nfr = (uint32_t)(plen / 4);
+        if (has_loop && (le >= nfr || ls >= le)) die("-wav: its smpl loop doesn't fit the audio");
+        /* the intro once, then the loop over and over (a smpl loop); without one, the whole track again */
+        for (uint32_t f = 0; f < alen / 4; f++) {
+            uint32_t s = !has_loop ? f % nfr : f <= le ? f : ls + (f - ls) % (le - ls + 1);
+            memcpy(aud + 4 * f, wv + pcm + 4 * (long)s, 4);
+        }
+        if (has_loop) printf("r3d_hxv: the soundtrack: %s, the intro to frame %u, then frames %u-%u looped\n", wavp, ls, ls, le);
         free(wv);
     }
 
@@ -265,6 +288,10 @@ int main(int argc, char **argv) {
     }
     hd[218] = (uint8_t)boxn;               /* no subtitle box; the moon's bytes */
     hd[219] = (uint8_t)moon;
+    if (live) {                            /* the 3D core makes the records (emu/r3d.c): its frames, as many as it plays */
+        if (moon) die("-live: no moon (a clip under a game can't have BG2's)");
+        hd[220] = 'L';
+    }
     hd[224] = 1; hd[225] = 1;              /* one (empty) subtitle track, one soundtrack */
     put16(hd + 226, REC / SECTOR);
     put32(hd + 228, REC);
@@ -412,6 +439,7 @@ int main(int argc, char **argv) {
     if (bad) { fprintf(stderr, "r3d_hxv: FAIL, %ld faults; nothing written\n", bad); return 1; }
     if (brk) { fprintf(stderr, "r3d_hxv: -break %d went unnoticed\n", brk); return 1; }
 
+    if (live) put32(hd + 16, 65000);       /* the player's length; the file keeps the checked records it was made from */
     FILE *o = fopen(outp, "wb");
     if (!o) die("can't write the output");
     uint8_t b[64];

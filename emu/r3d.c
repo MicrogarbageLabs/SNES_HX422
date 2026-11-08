@@ -1,0 +1,365 @@
+/* ============================================================
+ *  r3d.c -- the 3D core (docs/3d-core.md, "The 65816 interface") in the
+ *  PC emulator: the reference model itself (fpga/hx422_3d/ref/r3d_ref.c
+ *  and its world engine w3d.c, included below) behind the spec's windows.
+ *
+ *  The world is r3d-world.bat's: 2,048 cells round (-DGN=2048), clouds, the
+ *  volcano, true curvature, the flat wrapping map, the sun and the stars
+ *  at that file's rates. It's baked the first time a 3D core is loaded
+ *  (op 20 with a core file named *_3d*), a few seconds; the cart's world
+ *  data in SRAM has no file format yet, so the emulator makes its own.
+ *
+ *  The 65816's side, as the spec lays it out:
+ *    $3400-$3BFF  the live mesh sprite table, 64 x 32 B
+ *    $3C20-$3C2F  the register page: $3C20 W FRAME DONE / CLEAR, R TAKEN
+ *                 / LATE / RESULTS READY; $3C21 features; $3C22-23 time
+ *                 of day; $3C24 camera mode; $3C25 followed slot;
+ *                 $3C26-2E free camera x, z, y, or follow back, up;
+ *                 $3C2F bit 0 an experiment: the ground's light flat (r3d_ref -flatground)
+ *    $3CF0-$3CF9  the spec's $3C30-$3C39 (yaw, pitch, the pad word, the
+ *                 pad's slot, the star rate, the moon), MOVED: $3C30-$3C3B
+ *                 is the multiplier, which the 3D core keeps (the spec's
+ *                 "The core"). A provisional choice, for John to settle.
+ *    $32:6000-65FF  presets, lights, fog zones, shapes, animations, the
+ *                 slots' animation state; $32:6800-69FF the results, as at
+ *                 the last snapshot
+ *
+ *  Time. The core steps the world at 60 Hz (every 780 mixer passes),
+ *  reading the tables and writing back what it moves (x, z, y, yaw, the
+ *  forward speed, an animation's RESTART bit cleared). A snapshot is taken
+ *  when the picture needs its next frame (the live clip's records, below):
+ *  the follow camera, the curvature by the followed sprite's height (the
+ *  live viewer's rule: k/4 on the ground to k flying) and the camera's
+ *  least height (16 cells, the sprite budget's) are the core's; then the
+ *  frame renders on a worker thread while the steps go on.
+ *
+ *  The picture. Until the SNES side has its own 3D delivery loop, the
+ *  frames go through the 192hq FMV player running under the game
+ *  (hx_fmv_start): a clip made with `r3d_hxv -live` is a header and
+ *  silence; the ARM opens it as any background clip, and while a 3D core
+ *  is loaded its records come from here (arm.c, hx_fmv_step), rendered as
+ *  they're needed, at most a few ahead of the picture. That player has no
+ *  sprite layer, so mesh sprites draw in BG1 (anim state byte 3 = 0; 4-7
+ *  would be the OBJ palettes, not shown).
+ *
+ *  Public domain (CC0). No warranty.
+ * ============================================================ */
+#define R3D_EMU 1
+#ifndef GN
+#define GN 2048
+#endif
+#define main r3d_ref_main
+#include "../fpga/hx422_3d/ref/r3d_ref.c"
+#undef main
+
+#include <windows.h>
+#include <stdatomic.h>
+#include "hx_emu.h"
+
+#define STEP_PASSES 780                  /* 46,875 / 60.1 */
+#define CAM_MIN     16.0                 /* cells: the camera's least height over the ground */
+#define LV_CRUISE   110                  /* the live viewer's cruising height, for the curvature's blend */
+
+static int world_ready;
+static uint8_t page[16];                 /* $3C20-$3C2F (page[0] the status, read side) */
+static uint8_t page2[16];                /* $3CF0-$3CFF */
+static uint8_t w32[0x800];               /* $32:6000-67FF, the game's */
+static uint8_t res[0x200];               /* $32:6800-69FF, as at the last snapshot */
+static int done_pend, st_taken, st_late, st_ready;
+static uint64_t next_step;
+static int kfly, kwalk;
+
+/* the renderer's worker */
+static HANDLE rw_h, rw_ev;
+static atomic_int rw_state;              /* 0 idle, 1 rendering, 2 done */
+static atomic_int rw_run;
+static struct { camera c; int parity, prev; uint32_t n; } job;
+static uint8_t rw_out[38400];
+static double rw_ms;
+
+/* ---- the frame: the model's record and palette into the player's record ---- */
+static void pack_record(const uint8_t *rec, const uint8_t *cg, uint8_t *out) {
+    static const struct { uint32_t src, len; } run[6] = {
+        { 16384, 4096 }, { 0, 8192 }, { 20480, 4096 }, { 8192, 8192 },   /* S0 V1 S1 V2 */
+        { 24576, 6656 }, { 31232, 3328 },                                /* V0: BG1, BG3 shared */
+    };
+    uint32_t at = 0;
+    int k;
+    memset(out, 0, 38400);
+    for (k = 0; k < 6; k++) { memcpy(out + at, rec + run[k].src, run[k].len); at += run[k].len; }
+    memcpy(out + at, cg, 256);           /* V0: CGRAM */
+}
+
+static DWORD WINAPI render_worker(LPVOID arg) {
+    static uint8_t rec[REC_BYTES];
+    uint8_t cg[256];
+    LARGE_INTEGER q0, q1, qf;
+    (void)arg;
+    while (atomic_load(&rw_run)) {
+        WaitForSingleObject(rw_ev, 50);
+        if (atomic_load(&rw_state) != 1) continue;
+        QueryPerformanceFrequency(&qf);
+        QueryPerformanceCounter(&q0);
+        {   /* the live viewer's lv_render: one pass, the band renderer's picture */
+            stats st;
+            int i;
+            memset(&st, 0, sizeof st);
+            band_rows_set(0);
+            vset_clear();
+            ntri = 0;
+            for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
+            gather(&job.c, &st);
+            raster(&st);
+            silhouette();
+            sky_fill();
+            encode();
+            record(job.parity, rec, job.prev);
+        }
+        make_cgram(cg);
+        pack_record(rec, cg, rw_out);
+        QueryPerformanceCounter(&q1);
+        rw_ms = (q1.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart;
+        atomic_store(&rw_state, 2);
+    }
+    return 0;
+}
+
+/* ---- the tables, between the spec's bytes and the world engine ---- */
+static void tables_in(void) {
+    int s, i;
+    for (s = 0; s < 64; s++) ws_unpack(E.table + 32 * s, &wlive[s]);
+    for (i = 0; i < 16; i++) {
+        const uint8_t *b = w32 + 16 * i;
+        wpre[i] = (wpreset){ b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8] };
+    }
+    for (i = 0; i < 8; i++) {
+        const uint8_t *b = w32 + 0x100 + 16 * i;
+        wlt[i] = (wlight){ get24(b), get24(b + 3), get16w(b + 6), b[8], b[9], b[10], b[11] };
+    }
+    for (i = 0; i < 8; i++) {
+        const uint8_t *b = w32 + 0x180 + 16 * i;
+        wfz[i] = (wfog){ get24(b), get24(b + 3), b[6], b[7], get16w(b + 8), b[10] };
+    }
+    for (i = 0; i < 64; i++) {
+        const uint8_t *b = w32 + 0x200 + 8 * i;
+        wsh[i] = (wshape){ b[0], b[1], b[2], b[3], b[4], (int8_t)b[5], (int8_t)b[6] };
+    }
+    for (i = 0; i < 16; i++) {
+        const uint8_t *b = w32 + 0x400 + 16 * i;
+        wan[i] = (wanim){ b[0], b[1], b[2], b[3], (int8_t)b[4], (int8_t)b[5], b[6], b[7], b[8], b[9] };
+    }
+    for (s = 0; s < 64; s++) {
+        const uint8_t *b = w32 + 0x500 + 4 * s;
+        wst[s] = (wastate){ b[0], b[1], b[2], b[3] };
+    }
+    wreg.cam_mode = page[4];
+    wreg.follow = page[5];
+    if (wreg.cam_mode == 1) {
+        wreg.back = get16w(page + 6);
+        wreg.up = get16w(page + 8);
+    } else {
+        wreg.cx = get24(page + 6); wreg.cz = get24(page + 9); wreg.cy = get24(page + 12);
+    }
+    wreg.yaw = (uint16_t)get16w(page2 + 0);
+    wreg.pitch = (uint16_t)get16w(page2 + 2);
+    wreg.pad = (uint16_t)get16w(page2 + 4);
+    wreg.padslot = page2[6];
+}
+
+static void tables_out(void) {           /* what the core moves, back into the game's bytes */
+    int s;
+    for (s = 0; s < 64; s++) {
+        uint8_t *b = E.table + 32 * s;
+        const wsprite *w = &wlive[s];
+        put24(b + 0, w->x); put24(b + 3, w->z); put24(b + 6, w->y);
+        put16w(b + 9, w->yaw); put16w(b + 26, w->fwd);
+        w32[0x500 + 4 * s + 1] = wst[s].ctrl;          /* RESTART, cleared */
+    }
+}
+
+static void results_snapshot(void) {
+    int s, k;
+    memset(res, 0, sizeof res);
+    for (s = 0; s < 64; s++) {
+        res[4 * s] = wres[s].status; res[4 * s + 1] = wres[s].zone;
+        res[4 * s + 2] = (uint8_t)wres[s].ground; res[4 * s + 3] = (uint8_t)(wres[s].ground >> 8);
+    }
+    res[0x100] = (uint8_t)nwcontact;
+    for (k = 0; k < nwcontact && k < 64; k++) { res[0x101 + 2 * k] = wcontact[k][0]; res[0x102 + 2 * k] = wcontact[k][1]; }
+    for (s = 0; s < 64; s++) res[0x181 + s] = wfrm[s];
+}
+
+/* the feature switches, the clock, the sky: applied at a snapshot, with the renderer idle */
+static void settings_apply(void) {
+    uint8_t f = page[1];
+    uint16_t tod = (uint16_t)get16w(page + 2);
+    opt_sun = f & 1;
+    opt_shadow = (f >> 1) & 1;
+    opt_clouds = (f >> 2) & 1;
+    opt_mist = (f >> 3) & 1;
+    opt_sshadow = (f >> 4) & 1;
+    opt_dither = (f >> 5) & 1;
+    opt_haze = (f & 0x40) ? 13 : 0;
+    opt_morph = (f >> 7) & 1;
+    opt_flatground = page[15] & 1;       /* $3C2F bit 0, an experiment (not in the spec): the ground's light flat */
+    sun_tod = tod >> 6;
+    sun_frac = tod & 63;
+    opt_skyk = page2[7] / 256.0;
+}
+
+static void snapshot(camera *c) {
+    const wpose *q;
+    i64 g1, g2, fy, floor_y;
+    double alt, t;
+    int f = wreg.follow & 63;
+    settings_apply();
+    w_snapshot(c);
+    results_snapshot();
+    /* the curvature by the followed sprite's height (the live viewer's blend) */
+    q = &wp[f];
+    alt = q->h8 / 256.0 - (double)(ground8(q->x, q->z) >> 8);
+    {
+        double clear = wpre[wlive[f].preset & 15].clear;
+        t = (alt - clear) / (LV_CRUISE - clear);
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+    }
+    opt_curv = (int)lrint(kwalk + (kfly - kwalk) * t);
+    /* the camera's least height over the ground under it and under what it follows */
+    if (wreg.cam_mode == 1) {
+        g1 = ground8(q->x, q->z); g2 = ground8(c->x, c->z); fy = q->h8 * HS / 256;
+        floor_y = (g1 > g2 ? g1 : g2) * HS / 256 + (i64)lrint(CAM_MIN * 256);
+        if (c->y < floor_y) {
+            double a0 = atan2((double)(c->y - fy), (double)wreg.back), a1 = atan2((double)(floor_y - fy), (double)wreg.back);
+            c->y = floor_y;
+            c->pitch = (c->pitch + (int)lrint((a1 - a0) * 512 / M_PI)) & 1023;
+        }
+    }
+    wind_x = (i64)(E.passes / 2344) * opt_wind; wind_z = wind_x / 2;
+}
+
+/* ---- the live clip's records (arm.c): 1 when record n is in out ---- */
+int r3d_live_record(uint32_t n, uint8_t *out) {
+    int s = atomic_load(&rw_state);
+    if (!world_ready) return 0;
+    if (s == 2 && job.n == n) {
+        memcpy(out, rw_out, 38400);
+        atomic_store(&rw_state, 0);
+        return 1;
+    }
+    if (s == 1) return 0;                /* rendering */
+    /* the snapshot for frame n: TAKEN if the game said FRAME DONE since the last, else LATE */
+    if (done_pend) { st_taken = 1; st_late = 0; done_pend = 0; }
+    else st_late = 1;
+    tables_in();
+    snapshot(&job.c);
+    st_ready = 1;
+    job.parity = (int)(n & 1);
+    job.prev = n ? (int)((n - 1) & 1) : -1;
+    job.n = n;
+    atomic_store(&rw_state, 1);
+    SetEvent(rw_ev);
+    return 0;
+}
+
+/* ---- the 65816's side ---- */
+int r3d_read(uint32_t addr, uint8_t *d) {
+    uint32_t off = addr & 0xFFFF, bank = (addr >> 16) & 0x3F;
+    if (!(addr & 0x400000) && off >= 0x3400 && off < 0x3C00) { *d = E.table[off - 0x3400]; return 1; }
+    if (!(addr & 0x400000) && off >= 0x3C20 && off < 0x3C30) {
+        if (off == 0x3C20) *d = (uint8_t)(st_taken | st_late << 1 | st_ready << 2);
+        else *d = page[off - 0x3C20];
+        return 1;
+    }
+    if (!(addr & 0x400000) && off >= 0x3CF0 && off < 0x3D00) { *d = page2[off - 0x3CF0]; return 1; }
+    if (bank == 0x32 && off >= 0x6000 && off < 0x6800) { *d = w32[off - 0x6000]; return 1; }
+    if (bank == 0x32 && off >= 0x6800 && off < 0x6A00) { *d = res[off - 0x6800]; return 1; }
+    if (bank == 0x32 && off >= 0x6A00 && off < 0x8000) { *d = 0; return 1; }
+    return 0;
+}
+
+int r3d_write(uint32_t addr, uint8_t d) {
+    uint32_t off = addr & 0xFFFF, bank = (addr >> 16) & 0x3F;
+    if (!(addr & 0x400000) && off >= 0x3400 && off < 0x3C00) { E.table[off - 0x3400] = d; return 1; }
+    if (!(addr & 0x400000) && off >= 0x3C20 && off < 0x3C30) {
+        if (off == 0x3C20) {
+            if (d & 1) { done_pend = 1; st_taken = 0; }
+            if (d & 2) {                 /* CLEAR: every slot off, the results cleared */
+                int s;
+                for (s = 0; s < 64; s++) E.table[32 * s + 17] = 0;
+                memset(res, 0, sizeof res);
+                st_ready = 0;
+            }
+        } else page[off - 0x3C20] = d;
+        return 1;
+    }
+    if (!(addr & 0x400000) && off >= 0x3CF0 && off < 0x3D00) { page2[off - 0x3CF0] = d; return 1; }
+    if (bank == 0x32 && off >= 0x6000 && off < 0x6800) { w32[off - 0x6000] = d; return 1; }
+    return 1;
+}
+
+/* ---- the core configured ---- */
+static void world_bake(void) {
+    char *argv[] = { "r3d", "-clouds", "-volcano", "-worldc", "2048", "-curvc", "-flatmap", "60",
+                     "-sunk", "0.25", "-skyk", "0.03125", "emu", NULL };
+    DWORD t0 = GetTickCount();
+    r3d_ref_main(13, argv);
+    opt_bands = 0; opt_adaptive = 0; opt_sprites = 1;   /* as the live viewer renders */
+    kfly = opt_curv; kwalk = kfly / 4;
+    w_reset();
+    w_choose_pass();
+    pass_build();
+    world_ready = 1;
+    hx_log("3D core: the world baked (%d x %d cells, curvature k %d flying, %d on foot) in %lu ms",
+           GN, GN, kfly, kwalk, (unsigned long)(GetTickCount() - t0));
+}
+
+void r3d_power(void) {
+    if (atomic_load(&rw_state) == 1) while (atomic_load(&rw_state) == 1) Sleep(1);
+    atomic_store(&rw_state, 0);
+    memset(page, 0, sizeof page); memset(page2, 0, sizeof page2);
+    memset(w32, 0, sizeof w32); memset(res, 0, sizeof res);
+    page[1] = 0xFE;                      /* the features: all on but the sun's mood, as the world viewer */
+    page2[7] = 8;                        /* the stars at 1/32 (r3d-world.bat's -skyk) */
+    done_pend = st_taken = st_late = st_ready = 0;
+    next_step = E.passes + STEP_PASSES;
+    if (E.core != CORE_3D) return;
+    if (!world_ready) world_bake();
+    w_reset();
+    memset(wpre, 0, sizeof wpre); memset(wsh, 0, sizeof wsh); memset(wan, 0, sizeof wan);
+    if (!rw_h) {
+        rw_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        atomic_store(&rw_run, 1);
+        rw_h = CreateThread(NULL, 0, render_worker, NULL, 0, NULL);
+    }
+}
+
+void r3d_tick(void) {
+    if (!world_ready || E.passes < next_step) return;
+    next_step += STEP_PASSES;
+    tables_in();
+    w_step();
+    tables_out();
+}
+
+/* a walkable start by the volcano's flow, facing it (the live viewer's V key): for tests and
+   to give the demo ROM its constants */
+int emu_find_start(int32_t *x, int32_t *z, int *yaw) {
+    double A = vo_ang * M_PI / 180, d = VO_FLOW + 10;
+    int32_t tx = (int32_t)((vo_x + d * cos(A) + 0.5) * 256), tz = (int32_t)((vo_z + d * sin(A) + 0.5) * 256);
+    int rr, sx, sz;
+    if (!world_ready) return 0;
+    for (rr = 0; rr < 16; rr++)
+        for (sz = -rr; sz <= rr; sz++)
+            for (sx = -rr; sx <= rr; sx++)
+                if (pflag[PIDX((tx >> 8) + sx, (tz >> 8) + sz)] & PF_WALK) {
+                    *x = tx + sx * 256; *z = tz + sz * 256;
+                    *yaw = (int)lrint(atan2(sin(A), -cos(A)) * 512 / M_PI) & 1023;
+                    return 1;
+                }
+    return 0;
+}
+
+void r3d_status(char *buf, int n) {
+    if (E.core != CORE_3D) { snprintf(buf, n, "-"); return; }
+    snprintf(buf, n, "3D: render %.1f ms, k %d, taken %d late %d", rw_ms, opt_curv, st_taken, st_late);
+}
