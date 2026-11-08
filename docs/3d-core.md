@@ -49,7 +49,10 @@ Swapped in, so it carries only what the 3D world needs:
 | System block, command block, multiplier | the runtime |
 
 Dropped: the actor engine and whatever else only the 2D zones use. That leaves roughly **8,000 LE,
-33 M9K (about 33 KB) and 90 of the 112 multipliers** for the renderer (estimates from 0.60's fit).
+36 M9K (about 36 KB) and 90 of the 112 multipliers** for the renderer. The M9K are counted from
+0.60's fit report: of its 37, the actor engine has 17; what stays has 20 (the mixer 9, its control
+engine 4, the effects 3, the stream port 2, the system block 1, the SNES command buffer 1). The
+effects' delay lines are already in SRAM. LE and multipliers are estimates.
 
 ## The pipeline
 
@@ -64,7 +67,12 @@ Dropped: the actor engine and whatever else only the 2D zones use. That leaves r
    1/z from a table and one refining step. Triangles behind the near plane are clipped.
 4. **Bin.** Each triangle goes into the lists of the 32 x 32 render tiles it touches
    (8 x 6 = 48 of them; the last column is half a tile). Transformed vertices and the bins stay in
-   block RAM, so SRAM isn't read again for every tile.
+   block RAM, so SRAM isn't read again for every tile. **In adaptive passes** (decided
+   2026-11-07; the forest section has the measurements): the six render rows are taken in the
+   order the SNES needs them, grouped into as few passes as the last frame's bin counts say fit
+   4,250 entries. Each pass fetches and transforms again, culling to its rows, then bins and
+   rasters only its rows' tiles. A pass that fills the bins anyway stops and its rows go one a
+   pass. Usually two or three passes.
 5. **Raster, with Z on-chip.** One 32 x 32 tile at a time: every triangle in its bin, one pixel a
    clock, a 16-bit Z test. The Z buffer is the tile's own, in block RAM (2 M9K). A full-screen Z
    in SRAM would need ~14 MB/s at 2.5x overdraw, most of the second bus.
@@ -118,16 +126,19 @@ Logic: roughly 4,000-4,500 LE (setup and transform ~1,500, raster and Z ~800, bi
 and dither ~100, encode ~400, the output and DMA list ~300, registers and control ~500), against
 ~8,000 free.
 
-Block RAM, of ~33 M9K free:
+Block RAM, of ~36 M9K free:
 
 | | M9K |
 |---|---|
 | Z, one 32 x 32 tile, 16 bit | 2 |
 | Colour, two tiles (one being rastered, one encoded) | 2 |
 | Transformed vertices, ~2,000 | ~11 |
-| Bins, ~8,500 entries | ~12 |
+| Bins, 4,250 entries (adaptive passes; one pass needed ~8,500, 12 M9K) | ~6 |
 | 1/z table, the materials, the dither table | ~2 |
-| **Total** | **~29** |
+| **Total** | **~23, ~13 spare** |
+
+The vertex store is still sized for one pass; a pass keeps at most 3,343 triangles (one pass
+5,546), so it should shrink too, to be measured.
 
 SNES: the 65816 sets up DMAs, flips, and runs the game; most of its time is the game's.
 
@@ -338,7 +349,12 @@ part of the terrain map** (John): the ground stays the ground, and the forest is
 it, in BG1 and the terrain's palette (`forest_mesh`):
 - **The taller forests are pines on trunks** (John: no bulge for the pines, elevated, with small
   trunks). A forest over 13 units has no body:
-  - Each of its cells within **64 cells** of the camera is a pine (John: 32 was too short). Its crown
+  - Each of its cells within **40 cells** of the camera is a pine. Past that there are fewer:
+    (40 / r)^2 of them, wider to cover the gaps, out to **104 cells**, near the horizon (the ground
+    falls away past 112). Each pine has a rank, its own hash. It stays while the density is over its
+    rank, and shrinks away over a short stretch as the density passes it, so none pops. That's 104
+    cells for what 64 cost: the forest route's worst frame 8,075 bin entries against 8,088, 9.88 ms
+    against 9.89. (John: 32 was too short, then: as far as it goes.) Its crown
     (a 4-sided pyramid as below) is raised on a brown trunk, a square post 0.3 cells wide in the dirt's
     colour (9), so the crown starts ~0.9 cells (8-12 units) off the ground.
   - Past 28 cells the trunk shortens, and from 36 the crown reaches down into the ground. A crown on
@@ -375,8 +391,16 @@ it, in BG1 and the terrain's palette (`forest_mesh`):
     Each point's outward comes from the field's slope there, so the bulge follows the outline round
     the corners. The undercut is the dark moss (8) and the rest the forest's green, and the light
     rounds it.
-  - Seen from above the undercut faces away and is culled, so a **crease** shows it: a dark-moss band
-    on the ground from the foot out to 0.95 cells, under the overhang.
+  - Seen from above the undercut faces away and is culled, so a **crease** shows it: a shadow on the
+    ground from the foot out to 0.95 cells, under the overhang.
+    - It's drawn by the shadow pass, as a model's shadow is: the ground keeps its own colour and loses
+      the sun's part of its light. A band of dark moss there read as a solid brown base round the wood
+      (John).
+    - It marks shadow bit 2, so the shadows check's marks (bit 1) are the models' only.
+    - It darkens only plain terrain (flag 1). A wood's top is flag 3: ground to the shadows check, but
+      near the crease in depth at its far edge, where it was shaded in a streak.
+    - The rim's band from the foot to the bulge is the forest's green, darkened by the light (it faces
+      down). The tucked-in foot, hidden, is the dark moss.
   - **To the checks**, the top is ground (it takes the model shadows) and the rim is scenery.
   - `-cellforest` brings back the per-cell lids and walls tried before (straight walls, bulged for
     low woods; John didn't want flat-walled meshes), and the first try, a raised patch of the height
@@ -407,6 +431,48 @@ it, in BG1 and the terrain's palette (`forest_mesh`):
   under the lid, and the pass map and the `world` check are unchanged. `rground8` is the drawn
   surface: the lid where there's a forest. Model shadows are laid on it, and test cameras and
   `cam_clear` keep above it and the trees' tips.
+- **What limits the pines' reach is the bins, not time.** Rendering takes 6-10 ms of the 50, but the
+  core holds ~8,500 bin entries (12 M9K), and every far pine is a triangle or two. Low over the pines
+  the worst frame already took 8,088 with pines to 64 cells, every cell. Two ways round it:
+  - **Thin the far pines** (above), which is what's used.
+  - **Render in passes of render rows**, in the order the SNES needs them (even frames rows 0-5;
+    odd frames 1-5, then 0). Each pass fetches and transforms the geometry again, but culls its
+    blocks against its own rows (`box_out` with the pass's pixel rows), and bins and rasters only
+    its rows' tiles, streaming each out as the SNES will take it. The pictures are the same as one
+    pass, every frame.
+    - Three passes, the delivery's thirds (`-bands`): little gain, since the horizon (where far
+      trees pile up) falls in one third: worst pass 7,084 entries.
+    - Six, one a row (`-bands6`): worst pass 3,792 entries, so bins of 4,250 (6 M9K, not 12).
+    - **Adaptive** (`-adaptive`): rows grouped into as few passes as the last frame's counts say fit
+      the 4,250 (with 30% to spare, `-amargin`). If a pass fills the bins anyway (the view swung:
+      a fast turn, a cut), it stops there and its rows go one a pass.
+
+  Measured, the forest route (low over the pines) and the high flight, 590 frames each. The SRAM
+  reads count the vertices (3 B, ~3/4 of a vertex a triangle) and the forest's cells (a presence
+  bit per 8 x 8 block in block RAM; a block in view: 2 B of bounds, 64 cells of 4 B).
+
+  | | One pass | Six passes | Adaptive |
+  |---|---|---|---|
+  | Bin entries, worst pass | 8,075 (95% of 8,500) | 3,792 | 3,792 (of 4,250) |
+  | FPGA, worst (of 50 ms) | 10.3 ms | 16.9 ms | 18.1 ms (8.6 avg) |
+  | Camera before line 0, avg / worst | 2.97 / 4.74 ms | 2.32 / 6.17 ms | 2.83 / 6.02 ms; 8.20 ms on 2 frames that threw a pass away |
+  | SRAM read a frame, avg / worst | 37 / 51 KB | 106 / 140 KB | 65 / 161 KB |
+  | High flight: camera worst, SRAM worst | 2.65 ms, 31 KB | | 2.51 ms, 68 KB |
+
+  The adaptive passes on the forest route: 1 pass on 15 frames, 2 on 244, 3 on 244, 4 on 82, 5-6
+  on 5. On the high flight, 1-3 passes, nothing thrown away.
+
+  **The bus.** The worst frame reads 161 KB and writes the 33 KB record: ~3.9 MB/s at 20 fps, or
+  10.4 ms of the 50 at 5 clocks a byte. The mover measured 13.17 MB/s with all 16 mixer voices
+  running, so the audio keeps its share; the renderer's peak, 161 KB within ~18 ms of work, is
+  ~9 MB/s. It fits, with the reads as estimated here.
+
+  **So: adaptive passes, bins of 4,250 (decided, John 2026-11-07; the model's default, `-onepass`
+  for the old way).** It halves the bins (6 M9K freed, ~13 spare of the 36, more once the vertex
+  store is sized per pass),
+  the camera's lead is one pass's on an ordinary frame and ~1.5 ms more when the view swings, and
+  the scene can roughly double before a single row fills a pass. Not modelled: the transformed
+  vertex store per pass (a pass keeps at most 3,343 triangles, against 5,546 in one).
 - **The holes check** counts a crack only where the ground (terrain flag 1) is on both sides. The
   notches between pine tips on a far skyline are sky between scenery: the high flight had 105 of
   them, the forest route 6, and every flight now has none. Without forests it's unchanged (0).
@@ -598,8 +664,9 @@ plus its clearance; neither may overlap a SOLID shape. A blocked move tries x al
 ground's height, CHILD slots their parent's frame, the follow camera its sprite. Contacts by
 bounding circles, then shape against shape. About 0.3-0.4 ms of the 16.7.
 
-**A snapshot** (20 Hz): at the renderer's deadline (about 3 ms before the cycle's first line,
-measured), if a FRAME DONE has come since the last snapshot, the core copies the live table, the
+**A snapshot** (20 Hz): at the renderer's deadline (with adaptive passes about 6 ms before the
+cycle's first line, 8.2 ms when the view swings and a pass is thrown away: modelled on the
+forest route, 2026-11-07; around line 660-690 of the 786, in the third TV frame's picture), if a FRAME DONE has come since the last snapshot, the core copies the live table, the
 lights, the registers and the camera it worked out (about 1.3 KB, ~15 us) and renders from the
 copy; else it renders the last one again and sets LATE. The game can write the live table at
 any time; FRAME DONE marks it consistent.

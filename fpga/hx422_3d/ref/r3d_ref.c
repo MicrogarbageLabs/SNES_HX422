@@ -740,7 +740,16 @@ static vtx cut(const vtx *a, const vtx *b) {
 }
 
 /* ---- stats for one frame ---- */
-typedef struct { long gen, near, clipped, back, off, drawn, bins, tested, inside, written, holes, blocks, bculled; } stats;
+typedef struct { long gen, near, clipped, back, off, drawn, bins, tested, inside, written, holes, blocks, bculled, kept, sram; } stats;   /* sram: bytes read besides the vertices (the forest's cells, block bounds) */   /* kept: set up and in a bin (the triangle store) */
+/* Adaptive passes are the design (John, 2026-11-07; -adaptive below). -onepass: the frame in one
+   pass. -bands6: always six. -bands: render the frame in three passes, in the order the SNES takes them (the delivery's thirds):
+   each pass transforms the geometry again but bins and rasters only its band of render rows, so the
+   bins hold a band's triangles, not the frame's. Measured on the forest route: the worst band 7,097
+   bin entries against 8,088 in one pass (the first band holds the horizon, where far trees pile up),
+   9.53 ms against 6.06, the camera's lead 7.51 ms against 3.69 (the whole first band before its
+   first tile, not tile by tile). The pictures are identical. So one pass, in send order, stays the
+   default; far trees are thinned instead (forest_tree) */
+static int opt_bands = 6, band_rows = 0, band_y0 = 0, band_y1 = 192;   /* passes (0: one, -onepass); band_rows: this pass's render rows (0: all), band_y0/1 its pixel rows, for box_out */
 
 #define MAXTRI 65536
 static tri tris[MAXTRI];
@@ -765,7 +774,7 @@ static void bin_add(int b, int t) {
 static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, stats *st) {   /* projected */
     tri *t;
     i64 D, mnx, mxx, mny, mxy, na, nb, rD;
-    int haze, tx, ty, i;
+    int haze, tx, ty, i = 0;
     D = (v1->x - v0->x) * (v2->y - v0->y) - (v2->x - v0->x) * (v1->y - v0->y);
     if (D < 16) { st->back++; return; }                       /* facing away, or a sliver */
     mnx = v0->x; if (v1->x < mnx) mnx = v1->x; if (v2->x < mnx) mnx = v2->x;
@@ -850,8 +859,11 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
 #undef EDGE
             }
             if (out) continue;
+            if (band_rows && !((band_rows >> ty) & 1)) continue;   /* another band's tile */
             bin_add(ty * RTX + tx, ntri); st->bins++;
+            i = -1;
         }
+    if (i == -1) st->kept++;
     i = ntri++;
     (void)i;
     st->drawn++;
@@ -1269,8 +1281,8 @@ static int box_out(const camera *c, int X0, int X1, int Z0, int Z1, int lo, int 
         out_n &= vz < ZNEAR - M;
         out_r &= vx * f - 121 * vz > M * (f + 121);    /* past x = 240 (a pixel's margin) */
         out_l &= -vx * f - 121 * vz > M * (f + 121);
-        out_t &= vy * f - 97 * vz > M * (f + 97);      /* above y = 0 */
-        out_b &= -vy * f - 97 * vz > M * (f + 97);
+        out_t &= vy * f - (97 - band_y0) * vz > M * (f + 97);      /* above y = 0 (a pass: above its first row) */
+        out_b &= -vy * f - (band_y1 - 95) * vz > M * (f + 97);     /* below 192 (a pass: below its last) */
     }
     return out_n | out_r | out_l | out_t | out_b;
 }
@@ -1903,15 +1915,16 @@ static void forest_route(camera *c, int f, int n) {
  * corners go clockwise on the screen seen from outside (setup() culls the rest). */
 #define TREE_R    24
 #define FOREST_R1 40                                     /* the lids rise out of the ground over the last FOREST_RISE */
-#define FOREST_LOOP 64                                    /* the mesh's loop: the pines reach PINE_R */
+#define FOREST_LOOP 104                                   /* the mesh's loop: the pines reach PINE_R */
 #define FOREST_RISE 10
 #define FOREST_R2 96
 #define FOREST_R3 104                                    /* inside FALL_R0 (112): past it the world's fall drops the ground away under far blocks */
 static double fsun[3];
 static int opt_flod = 0, opt_nobulge = 0;
-#define PINE_R    64                                     /* the pines' reach (John: 32 was too short); trunks only within PINE_TRUNK_R */
-#define PINE_TRUNK_R 32
-#define PINE_FADE 10
+#define PINE_R    104                                    /* the pines' reach (John: as far as it goes; the ground falls away past 112) */
+#define PINE_TRUNK_R 32                                   /* trunks only within (the crowns hide them further) */
+#define PINE_FADE 12
+#define PINE_DENSE 40                                     /* every cell a pine within; past it fewer, wider, (40 / r)^2 of them */
 #define PINE_TRUNK 10                                     /* the trunk under a pine's crown, height units (~0.9 cells) */
 #define FBULGE 0.35                                       /* a low wood's side: how far its middle bulges, cells */                                 /* -flod1/2: far blocks too (they stick up from the coarse rings' skyline: notches, holes) */
 static void fquad(const camera *c, const i64 *qx, const i64 *qz, const int *qh, int m, stats *st) {   /* corners counter-clockwise seen from outside */
@@ -2032,12 +2045,22 @@ static void fblock(const camera *c, int x0, int z0, int B, int f, const int *nbr
 static void forest_tree(const camera *c, int x, int z, int f, double r, stats *st) {
     int pine = FPINE(f) && !opt_cellforest, R = pine ? PINE_R : TREE_R;
     int H = fheight[f], g = CELL(hgtg, x, z), lid = pine ? g : g + ffloor[f], base, tip, k;
-    double FD = pine ? PINE_FADE : 6, fade = r < R - FD ? 1.0 : (R - r) / FD, jx, jz, jh, w, ox, oz;
+    double FD = pine ? PINE_FADE : 6, fade = r < R - FD ? 1.0 : (R - r) / FD, jx, jz, jh, w, ox, oz, thin = 1;
     vtx vb[4], vt;
     jx = ((hash2(x * 17 + 3, z * 29 + 7) & 255) / 255.0 - 0.5) * 0.5;
     jz = ((hash2(x * 23 + 5, z * 13 + 1) & 255) / 255.0 - 0.5) * 0.5;
     jh = (hash2(x * 37 + 11, z * 41 + 9) & 255) / 255.0;
     tip = H <= 13 ? g + 13 + (int)lrint(1.5 * jh) : g + (int)lrint(H * (1.2 + 0.3 * jh));
+    if (pine && r > PINE_DENSE) {
+        /* thinned past PINE_DENSE: a pine stays while its rank (its own hash) is under the density, the
+           few that are left growing wider to fill the gaps; one going shrinks away over a short
+           stretch as the density passes its rank, so none pops */
+        double dens = (PINE_DENSE / r) * (PINE_DENSE / r), rank = (hash2(x * 59 + 7, z * 83 + 29) & 1023) / 1024.0, keep;
+        if (rank >= dens) return;
+        keep = (dens - rank) / (0.08 * dens);
+        if (keep < 1) fade *= keep;                       /* (shrinks it, below) */
+        thin = 1 / sqrt(dens);                            /* how much wider, to cover */
+    }
     if (pine) {                                           /* the crown raised on its trunk */
         /* the trunk's height: full within 28 cells, none past 36 (the crown down to the ground there:
            a crown on no trunk would float, sky under it on a skyline) */
@@ -2055,7 +2078,7 @@ static void forest_tree(const camera *c, int x, int z, int f, double r, stats *s
         tip = (int)lrint(lid + (tip - lid) * fade);
         if (tip <= lid) return;
     }
-    w = (H <= 13 ? 0.6 : 0.75) * (0.85 + 0.3 * jh);
+    w = (H <= 13 ? 0.6 : 0.75) * (0.85 + 0.3 * jh) * (thin > 2.2 ? 2.2 : thin) * (fade < 1 ? 0.4 + 0.6 * fade : 1);
     ox = x + 0.5 + jx; oz = z + 0.5 + jz;
     if (opt_cull && box_out(c, (int)floor(ox - w), (int)ceil(ox + w), (int)floor(oz - w), (int)ceil(oz + w), pine ? g - 1 : base, tip)) return;
     if (pine && base > g + 1) {                           /* the trunk: a square post, the dirt's brown (gone by 36 cells, see kt) */
@@ -2131,7 +2154,7 @@ static void fobj_cell(const camera *c, int x, int z, double lift, stats *st) {
         static const double UP[3] = { 0, 1, 0 };
         int h[8];
         for (k = 0; k < n; k++) h[k] = (int)lrint(ground8((i64)(px[k] * 256), (i64)(pz[k] * 256)) / 256.0) + F;
-        cur_terr = 1;
+        cur_terr = 3;                                    /* a wood's top: takes the models' shadows, not its own crease */
         for (k = 1; k + 1 < n; k++)
             ftri(c, (i64)(px[0] * 256), (i64)(pz[0] * 256), h[0], (i64)(px[k] * 256), (i64)(pz[k] * 256), h[k],
                  (i64)(px[k + 1] * 256), (i64)(pz[k + 1] * 256), h[k + 1], UP, 7, st);
@@ -2158,8 +2181,10 @@ static void fobj_cell(const camera *c, int x, int z, double lift, stats *st) {
             }
         }
         ga = ground8((i64)(a[0] * 256), (i64)(a[1] * 256)) / 256.0; gb = ground8((i64)(b[0] * 256), (i64)(b[1] * 256)) / 256.0;
-        {   /* the crease under the overhang: a dark band on the ground from the tucked-in foot out past
-               the bulge (seen from above, the undercut itself faces away and is culled) */
+        {   /* the crease under the overhang: a shadow on the ground from the tucked-in foot out past the
+               bulge (seen from above, the undercut faces away and is culled). A shadow, not a colour: the
+               ground keeps its own and loses the sun's part of its light, as under a model; a band of
+               dark moss looked like a solid brown base round the wood (John) */
             static const double UPV[3] = { 0, 1, 0 };
             double l0 = OUTF[0] * (lift > 0.99 ? 1 : lift), l1 = 0.95 * (lift > 0.99 ? 1 : lift);
             i64 a0x = (i64)((a[0] + na[0] * l0) * 256), a0z = (i64)((a[1] + na[1] * l0) * 256);
@@ -2168,8 +2193,10 @@ static void fobj_cell(const camera *c, int x, int z, double lift, stats *st) {
             i64 b1x = (i64)((b[0] + nb[0] * l1) * 256), b1z = (i64)((b[1] + nb[1] * l1) * 256);
             int ha0 = (int)lrint(ground8(a0x, a0z) / 256.0) + 1, hb0 = (int)lrint(ground8(b0x, b0z) / 256.0) + 1;
             int ha1 = (int)lrint(ground8(a1x, a1z) / 256.0) + 1, hb1 = (int)lrint(ground8(b1x, b1z) / 256.0) + 1;
+            cur_shadow = 2;
             ftri(c, a0x, a0z, ha0, b0x, b0z, hb0, b1x, b1z, hb1, UPV, 8, st);
             ftri(c, a0x, a0z, ha0, b1x, b1z, hb1, a1x, a1z, ha1, UPV, 8, st);
+            cur_shadow = 0;
         }
         for (r = 0; r < 4; r++) {                         /* the bands between rings r and r + 1 */
             double out[3] = { (na[0] + nb[0]) / 2, OUTY[r], (na[1] + nb[1]) / 2 };
@@ -2180,15 +2207,50 @@ static void fobj_cell(const camera *c, int x, int z, double lift, stats *st) {
             i64 b1x = (i64)((b[0] + nb[0] * o1) * 256), b1z = (i64)((b[1] + nb[1] * o1) * 256);
             int ha0 = (int)lrint(ga + F * UPF[r] - (r == 0)), hb0 = (int)lrint(gb + F * UPF[r] - (r == 0));
             int ha1 = (int)lrint(ga + F * UPF[r + 1]), hb1 = (int)lrint(gb + F * UPF[r + 1]);
-            int m = r <= 1 ? 8 : 7;                       /* the undercut dark moss, the rest the forest's green */
+            int m = r == 0 ? 8 : 7;                       /* the foot dark moss (hidden under the bulge), the rest the forest's green: the light darkens the underside */
             ftri(c, a0x, a0z, ha0, b0x, b0z, hb0, b1x, b1z, hb1, out, m, st);
             ftri(c, a0x, a0z, ha0, b1x, b1z, hb1, a1x, a1z, ha1, out, m, st);
         }
     }
 }
+/* What the core reads of the forest each pass (counted, not drawn from): the 8 x 8 blocks in the
+   loop's reach with any forest (a presence bit each, in block RAM), each tested as a box (its ground's
+   bounds and the tallest canopy, 2 B), and a visible block's 64 cells read (id 2 B, ground, cover:
+   4 B a cell). The cells' own tests then pick what's drawn, as below. */
+static uint8_t fbo_lo[(GN / 8) * (GN / 8)], fbo_hi[(GN / 8) * (GN / 8)], fbo_any[(GN / 8) * (GN / 8)], fbo_made = 0;
+static void forest_scan_cost(const camera *c, int cx, int cz, stats *st) {
+    int bx, bz, R = FOREST_LOOP, nb = GN / 8;
+    if (!fbo_made) {
+        int x, z;
+        for (bz = 0; bz < nb; bz++)
+            for (bx = 0; bx < nb; bx++) {
+                int lo = 255, hi = 0, any = 0, top = 0;
+                for (z = bz * 8; z < bz * 8 + 8; z++)
+                    for (x = bx * 8; x < bx * 8 + 8; x++) {
+                        int g = CELL(hgtg, x, z), f = CELL(fid, x, z), t = f ? g + (FPINE(f) ? fheight[f] : ffloor[f]) : g;
+                        if (g < lo) lo = g;
+                        if (t > top) top = t;
+                        any |= f != 0 || fnear(x, z) != 0;
+                    }
+                hi = top > 255 ? 255 : top;
+                fbo_lo[bz * nb + bx] = (uint8_t)lo; fbo_hi[bz * nb + bx] = (uint8_t)hi; fbo_any[bz * nb + bx] = (uint8_t)any;
+            }
+        fbo_made = 1;
+    }
+    for (bz = (cz - R) >> 3; bz <= (cz + R) >> 3; bz++)
+        for (bx = (cx - R) >> 3; bx <= (cx + R) >> 3; bx++) {
+            int k = (bz & (nb - 1)) * nb + (bx & (nb - 1));
+            double ddx = bx * 8 + 4 - cx, ddz = bz * 8 + 4 - cz;
+            if (!fbo_any[k] || sqrt(ddx * ddx + ddz * ddz) > R + 6) continue;
+            st->blocks++; st->sram += 2;
+            if (opt_cull && box_out(c, bx * 8, bx * 8 + 8, bz * 8, bz * 8 + 8, fbo_lo[k] - 8, fbo_hi[k] + 8)) continue;
+            st->sram += 64 * 4;
+        }
+}
 static void forest_mesh(const camera *c, stats *st) {
     int cx = (int)(c->x >> 8), cz = (int)(c->z >> 8), dx, dz, lv;
     sun_q14(c->x, fsun);
+    forest_scan_cost(c, cx, cz, st);
     cur_terr = 1;                                        /* scenery: terrain to the fog and the holes checks */
     for (dz = -FOREST_LOOP; dz <= FOREST_LOOP; dz++)      /* near: every quad */
         for (dx = -FOREST_LOOP; dx <= FOREST_LOOP; dx++) {
@@ -2554,7 +2616,7 @@ static void gather(const camera *c, stats *st) {
                 for (bx = vbx; bx <= (x1 - 1) >> sh; bx++) {
                     int X0 = bx * w, Z0 = bz * w, k = (bz & (nb - 1)) * nb + (bx & (nb - 1));
                     if (X0 >= cx - ri && X0 + w <= cx + ri && Z0 >= cz - ri && Z0 + w <= cz + ri) { vis[bz - vbz][bx - vbx] = 0; continue; }
-                    st->blocks += opt_cull;
+                    st->blocks += opt_cull; st->sram += 2 * opt_cull;   /* (its bounds, 2 B) */
                     vis[bz - vbz][bx - vbx] = !(opt_cull && box_out(c, X0, X0 + w, Z0, Z0 + w, bmin[r][k], bmax[r][k]));
                     st->bculled += !vis[bz - vbz][bx - vbx];
                 }
@@ -2604,7 +2666,7 @@ static uint8_t fb_hm[SH][SW];
 static int sil_pal = -1, sil_mask, sil_vis, sil_drawn, opt_nosil = 0;
 static const uint8_t SIL_RGB[3] = { 20, 22, 27 };
 static uint8_t fb_m[SH][SW], fb_l[SH][SW], fb_cov[SH][SW];   /* fb_cov: inside a terrain triangle (bit 0) or scenery's, a forest's (bit 1): the holes check */
-static uint8_t fb_sm[SH][SW], fb_tw[SH][SW], fb_fine[SH][SW];                  /* for the checks: a model's shadow marked; a terrain triangle won (2: scenery, a forest's trees and walls) */
+static uint8_t fb_sm[SH][SW], fb_tw[SH][SW], fb_fine[SH][SW];                  /* for the checks: a model's shadow marked; a terrain triangle won (2: scenery, trees and rims; 3: a low wood's top) */
 static uint16_t fb_z[SH][SW];                                 /* and the depth */
 static long tile_tested[RTX * RTY];                           /* the raster's work a tile (pixels tested), for `sched` */
 
@@ -2968,11 +3030,12 @@ static int inside(const tri *t, i64 px, i64 py) {
 static void raster(stats *st) {
     static uint8_t fs[RT][RT], smask[RT][RT];          /* the tile's light (16ths, before the dither) and shadow marks */
     static uint16_t zb[RT * RT];
-    memset(tile_tested, 0, sizeof tile_tested);
+    if (!band_rows) memset(tile_tested, 0, sizeof tile_tested);   /* (a band pass clears its own rows' in frame) */
     int tx, ty, k;
     for (ty = 0; ty < RTY; ty++)
         for (tx = 0; tx < RTX; tx++) {
             int x0 = tx * RT, y0 = ty * RT, b = ty * RTX + tx;
+            if (band_rows && !((band_rows >> ty) & 1)) continue;   /* another band's: drawn in its pass */
             memset(zb, 0, sizeof zb);
             for (k = 0; k < RT; k++) {
                 int x;
@@ -3044,14 +3107,15 @@ static void raster(stats *st) {
                         st->tested++; tile_tested[b]++;
                         if (!zp || !inside(t, px, py)) continue;
                         iz = t->iz0 + ((t->a16 * (px - t->x[0]) + t->b16 * (py - t->y[0])) >> 16);
-                        if (zp <= iz + (iz >> opt_swf) + 2 && zp >= iz - (iz >> opt_swb) - 2) smask[y - y0][x - x0] = 1;
+                        if (t->shadow == 2 && fb_tw[y][x] != 1) continue;   /* a crease darkens the plain ground only (a wood's own top is near it in depth at its far edge) */
+                        if (zp <= iz + (iz >> opt_swf) + 2 && zp >= iz - (iz >> opt_swb) - 2) smask[y - y0][x - x0] |= t->shadow;   /* 1 a model's, 2 a forest's crease */
                     }
             }
             for (k = 0; k < RT && y0 + k < SH; k++) {
                 int x;
                 for (x = x0; x < x0 + RT && x < SW; x++) {
                     int s = fs[k][x - x0];
-                    fb_sm[y0 + k][x] = smask[k][x - x0];
+                    fb_sm[y0 + k][x] = smask[k][x - x0] & 1;    /* (the check: models' shadows only) */
                     fb_z[y0 + k][x] = zb[k * RT + (x - x0)];
                     if (!fb_m[y0 + k][x]) continue;
                     if (smask[k][x - x0] && s > AMB) s = AMB + ((s - AMB) * 6 >> 4);   /* the sun's part, mostly gone */
@@ -3283,6 +3347,28 @@ static void write_png(const char *path, const uint8_t *rgb, int w, int h, int sc
 }
 
 /* ============================================================ a frame */
+static stats band_st[12];                                /* the last frame's passes */
+static int band_mask[12], nbands = 0;
+/* -adaptive: the passes chosen each frame from the last frame's bin entries a row: rows in the
+   order the SNES needs them, grouped while the prediction (plus ADAPT_MARGIN) fits BIN_CAP. A pass
+   that overflows anyway is thrown away after its geometry and its rows done one a pass. */
+#define BIN_CAP 4250                                     /* bins sized for one row's worst (3,792) and a margin: 6 M9K */
+static double ADAPT_MARGIN = 0.3;                        /* -amargin X */
+static int opt_adaptive = 1, row_bins_prev[RTY], row_bins_ok = 0;
+static long ad_hist[7], ad_retries = 0, ad_over = 0, ad_maxbins = 0;
+static int ad_frame_retry;                               /* this frame threw a pass away */
+static void band_rows_set(int mask) {
+    int r, lo = RTY, hi = -1;
+    band_rows = mask;
+    for (r = 0; r < RTY; r++) if ((mask >> r) & 1) { if (r < lo) lo = r; if (r > hi) hi = r; }
+    band_y0 = mask ? lo * RT : 0; band_y1 = mask ? (hi + 1) * RT : 192;
+    if (band_y1 > 192) band_y1 = 192;
+}
+static void stats_add(stats *a, const stats *b) {
+    a->gen += b->gen; a->near += b->near; a->clipped += b->clipped; a->back += b->back; a->off += b->off;
+    a->drawn += b->drawn; a->bins += b->bins; a->tested += b->tested; a->inside += b->inside; a->written += b->written;
+    a->blocks += b->blocks; a->bculled += b->bculled; a->kept += b->kept; a->sram += b->sram;
+}
 static stats frame(const camera *c, int parity, int prev_parity, const char *prefix) {
     static uint8_t rec[REC_BYTES], rgb[SW * SH * 3];
     stats st;
@@ -3290,10 +3376,82 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
     int i, n, bad;
     FILE *f;
     memset(&st, 0, sizeof st);
-    ntri = 0;
-    for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
-    gather(c, &st);
-    raster(&st);
+    if (opt_bands) {
+        /* the bands in the order the SNES takes them: even frames rows 0-2 (TV frame 1), 3-4 (2), 5
+           (3's window); odd frames 1-3, 4-5, 0 */
+        /* -bands: 3 (the delivery's thirds) or -bands6: one a render row, in the order needed */
+        static const int MASK3[2][3] = { { 0x07, 0x18, 0x20 }, { 0x0E, 0x30, 0x01 } };
+        static const int MASK6[2][6] = { { 0x01, 0x02, 0x04, 0x08, 0x10, 0x20 }, { 0x02, 0x04, 0x08, 0x10, 0x20, 0x01 } };
+        int k, groups[6], ng = 0;
+        ad_frame_retry = 0;
+        memset(tile_tested, 0, sizeof tile_tested);
+        if (opt_adaptive) {                                /* group the rows by the last frame's counts */
+            int j, acc = 0, cur = 0;
+            for (j = 0; j < 6; j++) {
+                int row = parity & 1 ? (j + 1) % 6 : j, pred = row_bins_ok ? row_bins_prev[row] : BIN_CAP;
+                int brk = (parity & 1) && row == 0;      /* (odd: row 0 is last and apart, not joined to 5) */
+                if (cur && (brk || (acc + pred) * (1 + ADAPT_MARGIN) > BIN_CAP)) { groups[ng++] = cur; cur = 0; acc = 0; }
+                cur |= 1 << row; acc += pred;
+            }
+            if (cur) groups[ng++] = cur;
+        } else {
+            ng = opt_bands;
+            for (k = 0; k < ng; k++) groups[k] = ng == 6 ? MASK6[parity & 1][k] : MASK3[parity & 1][k];
+        }
+        nbands = 0;
+        for (k = 0; k < ng; k++) {
+            int tries[8], nt = 0, t, r;
+            tries[nt++] = groups[k];
+            for (t = 0; t < nt; t++) {
+                stats *b = &band_st[nbands];
+                long nb_sum = 0;
+                memset(b, 0, sizeof *b);
+                band_rows_set(tries[t]);
+                ntri = 0;
+                for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
+                gather(c, b);
+                for (i = 0; i < RTX * RTY; i++) nb_sum += nbin[i];
+                if (opt_adaptive && nb_sum > BIN_CAP) {
+                    int single = !(tries[t] & (tries[t] - 1));
+                    if (!single) {
+                        /* overflowed: the pass stops when the bins fill (about BIN_CAP / its entries of the
+                           way through its geometry), then its rows go one a pass */
+                        double fr = (double)BIN_CAP / nb_sum;
+                        b->gen = (long)(b->gen * fr); b->drawn = (long)(b->drawn * fr); b->blocks = (long)(b->blocks * fr);
+                        b->sram = (long)(b->sram * fr); b->bins = BIN_CAP; b->kept = 0; b->tested = 0;
+                        band_mask[nbands++] = 0;
+                        stats_add(&st, b); ad_retries++; ad_frame_retry = 1;
+                        for (r = 0; r < RTY; r++) if ((tries[t] >> r) & 1) tries[nt++] = 1 << r;
+                        if ((parity & 1) && (tries[t] & 1)) {   /* keep the need order: row 0 last on odd frames */
+                            int q, z0 = -1;
+                            for (q = t + 1; q < nt; q++) if (tries[q] == 1) z0 = q;
+                            if (z0 >= 0) { for (q = z0; q < nt - 1; q++) tries[q] = tries[q + 1]; tries[nt - 1] = 1; }
+                        }
+                        continue;
+                    }
+                    ad_over++;                           /* one row past the cap: the core would drop triangles */
+                }
+                if (nb_sum > ad_maxbins) ad_maxbins = nb_sum;
+                for (r = 0; r < RTY; r++) {
+                    long rb = 0;
+                    if (!((tries[t] >> r) & 1)) continue;
+                    for (i = r * RTX; i < r * RTX + RTX; i++) rb += nbin[i];
+                    row_bins_prev[r] = (int)rb;
+                }
+                raster(b);
+                band_mask[nbands++] = tries[t];
+                stats_add(&st, b);
+            }
+        }
+        row_bins_ok = 1;
+        if (opt_adaptive) { int np = 0; for (k = 0; k < nbands; k++) np += band_mask[k] != 0; ad_hist[np > 6 ? 6 : np]++; }
+        band_rows_set(0);
+    } else {
+        ntri = 0;
+        for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
+        gather(c, &st);
+        raster(&st);
+    }
     silhouette();
     {   /* holes, a crack's signature: sky with ground both sides and ground above
            it in its column (a one-pixel notch in the skyline has only sky above) */
@@ -3340,7 +3498,10 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
 /* the FPGA's clocks for a frame, by the doc's estimate: setup 16 a
  * triangle, a pixel tested a clock, 3 bytes a vertex fetched at 5 clocks,
  * the record written at 5 clocks a byte */
-static long clocks(const stats *s) { return 16 * s->drawn + s->tested + 5 * 3 * (s->gen / 2 + s->gen / 4) + 5L * REC_BYTES + 12 * s->blocks; }
+static long clocks(const stats *s) { return 16 * s->drawn + s->tested + 5 * 3 * (s->gen / 2 + s->gen / 4) + 5L * REC_BYTES + 12 * s->blocks + 5 * s->sram; }
+/* the second bus a frame: the renderer's reads (3 B a vertex, about 3/4 of a vertex a triangle generated,
+   and the extra) and its writes (the frame record) */
+static long sram_read(const stats *s) { return 3L * (s->gen / 2 + s->gen / 4) + s->sram; }
 
 /* ---- when the frame is needed: the delivery's timeline ----
  * In lines from the first shown line of the cycle's first TV frame (63.56
@@ -3376,7 +3537,7 @@ static void sched(const stats *s, int parity, double *lead_whole, double *lead_o
         l = (l1 < l3 ? l1 : l3) - MARGIN_LINES;
         if (l < need[b]) need[b] = l;
     }
-    geo = 16.0 * s->drawn + 15.0 * (s->gen / 2 + s->gen / 4) + 12.0 * s->blocks;
+    geo = 16.0 * s->drawn + 15.0 * (s->gen / 2 + s->gen / 4) + 12.0 * s->blocks + 5.0 * s->sram;
     total = geo;
     for (i = 0; i < RTX * RTY; i++) {
         cost[i] = tile_tested[i] + (i % RTX == RTX - 1 ? 8 : 16) * 48 * 5.0;   /* the last column is half a tile */
@@ -3393,6 +3554,42 @@ static void sched(const stats *s, int parity, double *lead_whole, double *lead_o
         if (t / clk_line - need[ord[i]] > worst) worst = t / clk_line - need[ord[i]];
     }
     *lead_ordered = worst;
+}
+/* the bands' timing: band k is done when the passes so far are (each its geometry again, then its
+   tiles); the camera must arrive early enough that every band is done by the first moment any of its
+   tiles is needed. The lead, in lines before line 0, is the worst of the three. */
+static double sched_bands(int parity) {
+    double need[RTX * RTY], cum = 0, worst = -1e9, clk_line = LINE_US * 96.0;
+    int n, k, i;
+    for (i = 0; i < RTX * RTY; i++) need[i] = 1e9;
+    for (n = 0; n < NTILE; n++) {                        /* (as sched) */
+        int shared = parity ? n < NSHARE : n >= 512, b = ((n / TCOL) / 4) * RTX + (n % TCOL) / 4;
+        double l1, l3, l;
+        if (shared) {
+            int kk = parity ? n : n - 512;
+            l1 = 716 + kk * 32 / 165.0;
+            l3 = 716 + NSHARE * 32 / 165.0 + kk * 16 / 165.0;
+        } else {
+            int kk = parity ? n - NSHARE : n;
+            if (kk < 256) { l3 = kk * 16 / 24.0; l1 = 192 + kk * 32 / 165.0; }
+            else { l3 = 262 + (kk - 256) * 16 / 24.0; l1 = 454 + (kk - 256) * 32 / 165.0; }
+        }
+        l = (l1 < l3 ? l1 : l3) - MARGIN_LINES;
+        if (l < need[b]) need[b] = l;
+    }
+    for (k = 0; k < nbands; k++) {                       /* a band: its geometry, then its tiles in the order needed */
+        const stats *s = &band_st[k];
+        int ord[RTX * RTY], no = 0, j;
+        cum += 16.0 * s->drawn + 15.0 * (s->gen / 2 + s->gen / 4) + 12.0 * s->blocks + 5.0 * s->sram;
+        for (i = 0; i < RTX * RTY; i++) if ((band_mask[k] >> (i / RTX)) & 1) ord[no++] = i;
+        for (i = 1; i < no; i++)
+            for (j = i; j > 0 && need[ord[j]] < need[ord[j - 1]]; j--) { int x = ord[j]; ord[j] = ord[j - 1]; ord[j - 1] = x; }
+        for (i = 0; i < no; i++) {
+            cum += tile_tested[ord[i]] + (ord[i] % RTX == RTX - 1 ? 8 : 16) * 48 * 5.0;
+            if (cum / clk_line - need[ord[i]] > worst) worst = cum / clk_line - need[ord[i]];
+        }
+    }
+    return worst;
 }
 /* (a block's test: 2 bytes fetched, 8 corners through the pipelined rotation, the compares: ~12) */
 
@@ -3589,6 +3786,11 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-nobulge")) { opt_nobulge = 1; a++; continue; }
         if (!strcmp(argv[a], "-cellforest")) { opt_cellforest = 1; a++; continue; }
         if (!strcmp(argv[a], "-forestpath")) { opt_forestpath = 1; a++; continue; }
+        if (!strcmp(argv[a], "-onepass")) { opt_bands = 0; opt_adaptive = 0; a++; continue; }
+        if (!strcmp(argv[a], "-bands")) { opt_bands = 3; opt_adaptive = 0; a++; continue; }
+        if (!strcmp(argv[a], "-bands6")) { opt_bands = 6; opt_adaptive = 0; a++; continue; }
+        if (!strcmp(argv[a], "-adaptive")) { opt_bands = 6; opt_adaptive = 1; a++; continue; }
+        if (!strcmp(argv[a], "-amargin") && a + 1 < argc) { ADAPT_MARGIN = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-flod1")) { opt_flod = 1; a++; continue; }
         if (!strcmp(argv[a], "-nosil")) { opt_nosil = 1; a++; continue; }
         if (!strcmp(argv[a], "-globebreak")) { opt_globebreak = 1; a++; continue; }
@@ -4107,7 +4309,7 @@ int main(int argc, char **argv) {
                         for (x = 0; x < SW; x++) {
                             double cz, cxx, cyy, z1, dyy, dxx, dzz, P[3];
                             truth[y][x] = -1;
-                            if (!fb_m[y][x] || fb_tw[y][x] != 1 || !fb_z[y][x]) continue;   /* ground (2: a forest's trees and walls) */
+                            if (!fb_m[y][x] || (fb_tw[y][x] != 1 && fb_tw[y][x] != 3) || !fb_z[y][x]) continue;   /* ground: 1, or 3 a low wood's top (2: scenery) */
                             cz = 16777216.0 / fb_z[y][x];
                             cxx = ((x * 16 + 8) - CX16) * cz / (opt_focal * 16.0);
                             cyy = (CY16 - (y * 16 + 8)) * cz / (opt_focal * 16.0);
@@ -4509,7 +4711,9 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[a], "fly") && argc - a == 3) {
         int n = atoi(argv[a + 2]), f;
         long cmax = 0, csum = 0, holes = 0;
-        double lw_sum = 0, lo_sum = 0, lw_max = -1e9, lo_max = -1e9;
+        double lw_sum = 0, lo_sum = 0, lw_max = -1e9, lo_max = -1e9, lb_sum = 0, lb_max = -1e9;
+        long bmax[12] = { 0 }, kmax[12] = { 0 }, fbins_max = 0, fkept_max = 0, rd_max = 0;
+        double rd_sum = 0, lb_clean = -1e9;
         char cgp[512];
         snprintf(cgp, sizeof cgp, "%s/cgram.bin", argv[a + 1]);
         write_cgram(cgp);
@@ -4566,6 +4770,7 @@ int main(int argc, char **argv) {
                 fclose(bo);
             }
             report(what, &s);
+            rd_sum += sram_read(&s); if (sram_read(&s) > rd_max) rd_max = sram_read(&s);
             if (clocks(&s) > cmax) cmax = clocks(&s);
             csum += clocks(&s);
             holes += s.holes;
@@ -4576,12 +4781,48 @@ int main(int argc, char **argv) {
                 if (lw > lw_max) lw_max = lw;
                 if (lo > lo_max) lo_max = lo;
             }
+            if (opt_bands) {
+                int k;
+                double lb = sched_bands(f & 1);
+                lb_sum += lb; if (lb > lb_max) lb_max = lb;
+                if (!ad_frame_retry && lb > lb_clean) lb_clean = lb;
+                for (k = 0; k < nbands && !opt_adaptive; k++) {
+                    if (band_st[k].bins > bmax[k]) bmax[k] = band_st[k].bins;
+                    if (band_st[k].kept > kmax[k]) kmax[k] = band_st[k].kept;
+                }
+            } else {
+                if (s.bins > fbins_max) fbins_max = s.bins;
+                if (s.kept > fkept_max) fkept_max = s.kept;
+            }
         }
         if (n > 0) printf("fly: %d frames, layout round trip OK every frame; clocks avg %.2f ms, worst %.2f ms of 50; %ld holes\n",
                           n, csum / (double)n / 96000.0, cmax / 96000.0, holes);
         if (n > 0) printf("fly: the camera needed before the first shown line: whole frame first %.1f lines avg, %.1f worst (%.2f ms); "
                           "tiles in the order they're sent %.1f avg, %.1f worst (%.2f ms)\n",
                           lw_sum / n, lw_max, lw_max * LINE_US / 1000, lo_sum / n, lo_max, lo_max * LINE_US / 1000);
+        if (n > 0)
+            printf("fly: SRAM reads a frame %.0f KB avg, %.0f KB worst (%.2f MB/s at 20 fps worst), plus the record's %d KB written; "
+                   "the bus at 5 clocks a byte: %.1f ms of the 50 worst\n",
+                   rd_sum / n / 1024, rd_max / 1024.0, rd_max * 20 / 1e6, REC_BYTES / 1024, (rd_max + REC_BYTES) * 5 / 96000.0);
+        if (n > 0 && opt_adaptive) {
+            int k;
+            printf("fly: adaptive (bins %d): frames by passes", BIN_CAP);
+            for (k = 1; k <= 6; k++) printf(" %d:%ld", k, ad_hist[k]);
+            printf("; passes thrown away %ld, rows past the cap %ld, the most bins a pass %ld; the camera needed %.1f lines avg, %.1f worst (%.2f ms), "
+                   "%.1f worst (%.2f ms) of the frames with none thrown away\n",
+                   ad_retries, ad_over, ad_maxbins, lb_sum / n, lb_max, lb_max * LINE_US / 1000, lb_clean, lb_clean * LINE_US / 1000);
+        }
+        if (n > 0 && opt_bands && !opt_adaptive) {
+            int k;
+            long w = 0;
+            printf("fly: in %d bands (the SNES's order): the most bin entries a band", nbands);
+            for (k = 0; k < nbands; k++) { printf(" %ld", bmax[k]); if (bmax[k] > w) w = bmax[k]; }
+            printf(" (the worst %ld, of ~8,500); triangles kept", w);
+            for (k = 0; k < nbands; k++) printf(" %ld", kmax[k]);
+            printf("; the camera needed %.1f lines avg, %.1f worst (%.2f ms) before the first shown line\n", lb_sum / n, lb_max, lb_max * LINE_US / 1000);
+        }
+        if (n > 0 && !opt_bands)
+            printf("fly: in one pass: the most bin entries %ld (of ~8,500), triangles kept %ld\n", fbins_max, fkept_max);
         return 0;
     }
     return usage();
