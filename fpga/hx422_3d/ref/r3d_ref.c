@@ -2091,6 +2091,11 @@ static void forest_route(camera *c, int f, int n) {
 #define FOREST_R1 40                                     /* the lids rise out of the ground over the last FOREST_RISE */
 #define FOREST_LOOP 104                                   /* the mesh's loop: the pines reach PINE_R */
 #define FOREST_RISE 10
+/* -forestr R[,RISE]: the low woods' bodies' reach. 96, rising over the last 20, since 2026-11-08 (John: at
+   40 they rose out of the ground and sank back in plain view, the 16-cell camera seeing well past 40; the
+   pines already reach 104). The forest route: no holes either way, its worst frame 16.88 -> 16.98 ms.
+   -forestr 40,10: as before */
+static double opt_forest_r = 96, opt_forest_rise = 20;
 #define FOREST_R2 96
 #define FOREST_R3 104                                    /* inside FALL_R0 (112): past it the world's fall drops the ground away under far blocks */
 static double fsun[3];
@@ -2443,9 +2448,9 @@ static void forest_mesh(const camera *c, stats *st) {
     for (dz = -FOREST_LOOP; dz <= FOREST_LOOP; dz++)      /* near: every quad */
         for (dx = -FOREST_LOOP; dx <= FOREST_LOOP; dx++) {
             int x = cx + dx, z = cz + dz, f = CELL(fid, x, z), nbr[4];
-            double r = sqrt((double)(dx * dx + dz * dz)), lift = r < FOREST_R1 - FOREST_RISE ? 1.0 : (FOREST_R1 - r) / FOREST_RISE;
+            double r = sqrt((double)(dx * dx + dz * dz)), lift = r < opt_forest_r - opt_forest_rise ? 1.0 : (opt_forest_r - r) / opt_forest_rise;
             if (r > FOREST_LOOP) continue;
-            if (r > FOREST_R1 && !(f && FPINE(f) && !opt_cellforest)) continue;   /* past 40, pines only */
+            if (r > opt_forest_r && !(f && FPINE(f) && !opt_cellforest)) continue;   /* past the low woods' reach, pines only */
             if (!opt_cellforest) {                       /* the rounded object's piece in this cell (a low wood's) */
                 int fn = f ? f : fnear(x, z);
                 if (fn && FPINE(fn)) {                    /* a pine forest: its pines, no body */
@@ -4068,6 +4073,10 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-nearfine")) { opt_nearfine = 1; a++; continue; }
         if (!strcmp(argv[a], "-curvc")) { opt_curvc = 1; a++; continue; }
         if (!strcmp(argv[a], "-pinesquare")) { opt_pinesquare = 1; a++; continue; }
+        if (!strcmp(argv[a], "-forestr") && a + 1 < argc) {
+            if (sscanf(argv[a + 1], "%lf,%lf", &opt_forest_r, &opt_forest_rise) < 2) opt_forest_rise = FOREST_RISE;
+            a += 2; continue;
+        }
         if (!strcmp(argv[a], "-volcano")) {              /* -volcano, or -volcano X,Z,A (cells, cells, the flow's heading in degrees) */
             opt_volcano = 1;
             if (a + 1 < argc && sscanf(argv[a + 1], "%d,%d,%lf", &vo_x, &vo_z, &vo_ang) == 3) a += 2;

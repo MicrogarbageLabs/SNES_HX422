@@ -788,7 +788,10 @@ windowed round the camera, a map and a sheet of the labels written to `build/`. 
   how dithering looks on it (the reference model's viewer can show both).
 - How fast the terrain window can be refilled at the airship's top speed (now 60 cells a second
   with boost: 3 cells of new ground a picture).
-- The low woods rise out of the ground near the edge of their range (John, 2026-11-08): look at.
+- ~~The low woods rise out of the ground near the edge of their range~~ (John, 2026-11-08): their
+  bodies were drawn only within 40 cells, rising over the last 10, and the 16-cell camera sees far
+  past that. Now 96, rising over the last 20 (`-forestr R[,RISE]`; `40,10` the old): the forest
+  route has no holes either way, its worst frame 16.88 -> 16.98 ms.
 
 ## Build order
 
