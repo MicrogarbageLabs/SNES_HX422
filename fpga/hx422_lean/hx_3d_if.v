@@ -17,7 +17,8 @@
 //                         multiplier, which the 3D core keeps (an open item in the spec;
 //                         the PC emulator does the same)
 //    $32:6000-$67FF  R/W  presets, lights, fog zones, shapes, animations, animation state
-//    $32:6800-$69FF  R    the results (0 until the engine writes them)
+//    $32:6800-$69FF  R    the results (0 until the engine writes them); $69F0-$69F3 for now the back
+//                         end's last and longest frame (step 3a), 1024 clocks a unit
 //    $32:6A00-$7FFF  R    0
 //  Also at $B2.
 //
@@ -36,11 +37,13 @@ module hx_3d_if (
   output reg  [7:0] dout,
   output            mb_ovr,       // step 2: the core answers the player's mailbox (main.v: not the command block)
 
-  // the second bus: the frame records (hx_sram2's actor port, writing)
+  // the second bus (hx_sram2's actor port): the scene read, the frame records written
   output            b2_req,
+  output            b2_we,
   output     [18:0] b2_addr,
   output      [7:0] b2_wdata,
-  input             b2_ack
+  input             b2_ack,
+  input       [7:0] b2_rdata
 );
 
   wire sysbank = ~addr_q[22];
@@ -52,27 +55,31 @@ module hx_3d_if (
   wire in_hit  = b32 & (a[12:11] == 2'b00);               // $6000-$67FF
   wire res_hit = b32 & (a[12:9] == 4'b0100);              // $6800-$69FF
 
-  // ---- step 2: the delivery. $3CFA bit 0 on, bit 1 the test pattern; $3CFB-$3CFD the ring's
-  // base on the second bus, $3CFE its slots. While on, the core fills the ring (hx_3d_gen.v) and
-  // is the other end of the player's mailbox at $2BC0 (the ARM's for a file, hx_fmv.c): it reads
-  // the count the player writes at $2BC0-$2BC1 (taken at the high byte), and answers $2BCC-$2BCD
-  // (the frames written), $2BCE (0) and $2BCF (1: running) itself ----
-  reg        d_on = 1'b0, d_pat = 1'b0;
+  // ---- step 2: the delivery. $3CFA bit 0 on, bit 1 the test pattern, bit 2 (step 3a) the scene;
+  // $3CFB-$3CFD the ring's base on the second bus, $3CFE its slots, $3CFF the scene's address in
+  // 2 KB units. While on, the core fills the ring (hx_3d_gen.v: the pattern; hx_3d_rast.v: the
+  // scene rendered) and is the other end of the player's mailbox at $2BC0 (the ARM's for a file,
+  // hx_fmv.c): it reads the count the player writes at $2BC0-$2BC1 (taken at the high byte), and
+  // answers $2BCC-$2BCD (the frames written), $2BCE (0) and $2BCF (1: running) itself ----
+  reg        d_on = 1'b0, d_pat = 1'b0, d_scene = 1'b0;
   reg [18:0] d_base = 19'd0;
-  reg  [7:0] d_nring = 8'd0;
+  reg  [7:0] d_nring = 8'd0, d_scene_hi = 8'd0;
   reg  [7:0] used_lo = 8'd0;
   reg [15:0] used = 16'd0;
-  wire [15:0] written;
+  wire [15:0] g_written, r_written, t_last, t_max;
+  wire on_pat = d_on & d_pat, on_scene = d_on & d_scene & ~d_pat;
+  wire [15:0] written = on_scene ? r_written : g_written;
   wire mb_rng = sysbank & (a[15:2] == 14'h0AF3);         // $2BCC-$2BCF
   assign mb_ovr = d_on & mb_rng;
   always @(posedge clk) begin
     if (wr_end & pg2_hit) begin
       case (a[3:0])
-        4'hA: begin d_on <= din[0]; d_pat <= din[1]; end
+        4'hA: begin d_on <= din[0]; d_pat <= din[1]; d_scene <= din[2]; end
         4'hB: d_base[7:0]   <= din;
         4'hC: d_base[15:8]  <= din;
         4'hD: d_base[18:16] <= din[2:0];
         4'hE: d_nring <= din;
+        4'hF: d_scene_hi <= din;
         default: ;
       endcase
     end
@@ -80,10 +87,23 @@ module hx_3d_if (
     if (wr_end & sysbank & (a == 16'h2BC1)) used <= {din, used_lo};
   end
 
+  wire        g_req, r_req, r_we;
+  wire [18:0] g_addr, r_addr;
+  wire  [7:0] g_wdata, r_wdata;
   hx_3d_gen gen (
-    .clk(clk), .on(d_on & d_pat), .base(d_base), .nring(d_nring), .used(used), .written(written),
-    .b2_req(b2_req), .b2_addr(b2_addr), .b2_wdata(b2_wdata), .b2_ack(b2_ack)
+    .clk(clk), .on(on_pat), .base(d_base), .nring(d_nring), .used(used), .written(g_written),
+    .b2_req(g_req), .b2_addr(g_addr), .b2_wdata(g_wdata), .b2_ack(b2_ack & on_pat)
   );
+  hx_3d_rast rast (
+    .clk(clk), .on(on_scene), .base(d_base), .nring(d_nring), .used(used), .scene_hi(d_scene_hi),
+    .written(r_written), .t_last(t_last), .t_max(t_max),
+    .b2_req(r_req), .b2_we(r_we), .b2_addr(r_addr), .b2_wdata(r_wdata), .b2_ack(b2_ack & on_scene), .b2_rdata(b2_rdata)
+  );
+  // (one is on at a time; off, each drops its request at once)
+  assign b2_req   = on_scene ? r_req : g_req;
+  assign b2_we    = on_scene ? r_we : 1'b1;
+  assign b2_addr  = on_scene ? r_addr : g_addr;
+  assign b2_wdata = on_scene ? r_wdata : g_wdata;
 
   assign hit = tbl_hit | pg_hit | pg2_hit | b32 | mb_ovr;
 
@@ -134,6 +154,11 @@ module hx_3d_if (
     else if (pg_hit & (a[3:0] == 4'h0))   dout = status;
     else if (pg_hit | pg2_hit)            dout = pg_q;
     else if (in_hit)                      dout = inp_q;
+    else if (res_hit & (a[8:2] == 7'h7C)) // $32:69F0-69F3: the back end's frame times (step 3a), 1024 clocks a unit
+      case (a[1:0])
+        2'd0: dout = t_last[7:0]; 2'd1: dout = t_last[15:8];
+        2'd2: dout = t_max[7:0];  default: dout = t_max[15:8];
+      endcase
     else if (res_hit)                     dout = res_q;
     else                                  dout = 8'h00;
   end

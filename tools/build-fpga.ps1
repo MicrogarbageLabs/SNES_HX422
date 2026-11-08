@@ -27,6 +27,7 @@ param(
     [switch] $BringUp,                 # lean: the bring-up tools: second-bus self-test, SD instruments, checksum, clock test (off by default, rev 0.54)
     [switch] $Core3D,                  # lean: the 3D core (docs/3d-core.md): no actor engine, the 3D windows (hx_3d_if.v)
                                        #   -> build\sd\hx422\fpga_hx422_3d.bi3, beside the games that swap it in (hx_core_swap)
+    [int] $Seed = 0,                   # a fitter seed for this build only (0: main.qsf's); when timing misses by a hair
     [string] $QuartusBin = "C:\altera_lite\25.1std\quartus\bin64"
 )
 $ErrorActionPreference = "Stop"
@@ -94,6 +95,11 @@ if ($Core -eq "lean") {
         Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_AE_MODES=<None>"'
         Step "actor shuffle and direct sorts: built in"
     }
+}
+if ($Seed -gt 0) {
+    $qsf = Join-Path $work "main.qsf"
+    (Get-Content $qsf) -replace '^set_global_assignment -name SEED .*$', "set_global_assignment -name SEED $Seed" | Set-Content $qsf -Encoding ascii
+    Step "fitter seed $Seed"
 }
 Step "staged $src -> $work"
 

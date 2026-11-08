@@ -115,7 +115,11 @@ u16  hx_fmv_start(const char *path, u16 sub, u16 audio);   /* HX_OK, or why it c
  * Then as hx_fmv_start: hx_fmv_running, hx_fmv_stop. */
 #define HX_3D_RENDER  0x01
 #define HX_3D_PATTERN 0x03
+#define HX_3D_SCENE   0x05      /* step 3a: the back end renders the scene hx_3d_scene_load put on the bus */
 u16  hx_fmv_start_core(const char *path, u16 mode);
+/* a scene (r3d_ref -tridump's .tri: a frame of set-up triangles) onto the second bus at `at` (a 2 KB
+ * boundary, HX_3D_FREE or above) for HX_3D_SCENE. Before hx_fmv_start_core. */
+u16  hx_3d_scene_load(const char *path, u32 at);
 u16  hx_fmv_running(void);                        /* 1 while it plays */
 void hx_fmv_stop(void);                           /* after the end, or to cut it short */
 void hx_fmv_set_audio(u16 track);                 /* another soundtrack, from the same moment */

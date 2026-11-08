@@ -676,12 +676,13 @@ hx_3d_if w3d (
   .hit(AE_HIT),
   .dout(ae_dout),
   .mb_ovr(MB_OVR),
-  .b2_req(AE_B2_REQ),                     // the frame records, written into the player's ring
+  .b2_req(AE_B2_REQ),                     // the scene read, the frame records written into the player's ring
+  .b2_we(AE_B2_WE),
   .b2_addr(AE_B2_ADDR),
   .b2_wdata(AE_B2_WDATA),
-  .b2_ack(AE_B2_ACK)
+  .b2_ack(AE_B2_ACK),
+  .b2_rdata(AE_B2_RDATA)
 );
-assign AE_B2_WE = 1'b1;
 `else
 assign MB_OVR = 1'b0;
 assign AE_B2_WE = 1'b0;

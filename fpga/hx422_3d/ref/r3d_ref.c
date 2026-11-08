@@ -3655,6 +3655,111 @@ static void stats_add(stats *a, const stats *b) {
     a->drawn += b->drawn; a->bins += b->bins; a->tested += b->tested; a->inside += b->inside; a->written += b->written;
     a->blocks += b->blocks; a->bculled += b->bculled; a->kept += b->kept; a->sram += b->sram; a->verts += b->verts;
 }
+/* -tridump: the RTL's step 3a (docs/3d-core.md). Each frame also writes <prefix>.tri, the frame's set-up
+   triangles as the back end (raster, Z, shade, dither, encode) takes them, and <prefix>.prec, the record
+   the frame is, in the 192hq player's layout (emu/r3d_back.h, which renders a .tri, must equal it; so
+   must the core). The triangles are gathered again in one pass (the bands' are the same triangles in
+   the same order, each band's culled). The .tri, little-endian:
+     [0]    "R3T1"
+     [4]    u16 the triangles that draw, [6] u16 the shadow casters, [8] the parity
+     [16]   192 B: the sky's light a row (16ths, 0-47; the gradient, no bodies: -nosky)
+     [256]  256 B: CGRAM, colours 0-127
+     [512]  the triangles, then the casters, 48 B each:
+            0 px0, 1 px1, 2 py0, 3 py1 (pixel bounds); 4-21 x0 y0 x1 y1 x2 y2 (Q4, s24);
+            22 iz0 (u16); 24 a16, 28 b16 (s32: the Z plane); 32 mw0 (s16); 34 ma16, 38 mb16 (s32: the blend
+            plane, or the opacity plane's al0q, aa16, ab16); 42 m | m2 << 4; 43 f; 44 s; 45 a; 46 pat;
+            47 terr | shadow << 2 | fine << 4 | mwplane << 5 | aplane << 6
+   What the back end doesn't do yet refuses the dump: a triangle with both planes, the light plane
+   (-gouraud), -alpersp, the sprite layer, the hero's silhouette, -seabias, the sky's bodies (-nosky). */
+static int opt_tridump = 0;
+#define TRI_B 48
+static void put_le(uint8_t *p, i64 v, int n) { int i; for (i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+static int fits(i64 v, int bits) { return v >= -((i64)1 << (bits - 1)) && v < ((i64)1 << (bits - 1)); }
+/* a screen tile's bytes in a player record: BG1 (32 B) and BG3 (16 B) */
+static void prec_at(int parity, int p, int *o1, int *o3) {
+    int shared = parity ? p < NSHARE : p >= 512, k = parity ? p - NSHARE : p, s = parity ? p : p - 512;
+    if (shared) { *o1 = 24576 + 32 * s; *o3 = 31232 + 16 * s; }
+    else if (k < 256) { *o1 = 4096 + 32 * k; *o3 = 16 * k; }
+    else { *o1 = 16384 + 32 * (k - 256); *o3 = 12288 + 16 * (k - 256); }
+}
+static void tridump(const camera *c, int parity, const char *prefix) {
+    static uint8_t prec[34816], hd[512];
+    stats st;
+    char path[512];
+    int i, y, p, pass, n[2] = { 0, 0 };
+    FILE *f;
+    if (opt_sky) { fprintf(stderr, "-tridump: the sky's bodies aren't the back end's yet: add -nosky\n"); exit(1); }
+    if (sil_pal >= 0 && sil_mask) { fprintf(stderr, "-tridump: the hero's silhouette isn't the back end's yet\n"); exit(1); }
+    if (opt_dither != 1 || opt_dither2 != 1 || !opt_water4 || opt_swf != 4 || opt_swb != 3) {
+        fprintf(stderr, "-tridump: the back end has the default dither and shadow window only\n"); exit(1);
+    }
+    /* the record first: the frame as drawn */
+    for (p = 0; p < NTILE; p++) {
+        int o1, o3;
+        prec_at(parity, p, &o1, &o3);
+        memcpy(prec + o1, chr1[p], 32); memcpy(prec + o3, chr3[p], 16);
+    }
+    make_cgram(prec + 34560);
+    snprintf(path, sizeof path, "%s.prec", prefix);
+    f = fopen(path, "wb");
+    if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
+    fwrite(prec, 1, sizeof prec, f);
+    fclose(f);
+    /* the triangles, gathered again in one pass */
+    memset(&st, 0, sizeof st);
+    band_rows_set(0); vset_clear(); ntri = 0;
+    for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
+    gather(c, &st);
+    memset(hd, 0, sizeof hd);
+    memcpy(hd, "R3T1", 4);
+    hd[8] = (uint8_t)parity;
+    for (y = 0; y < SH; y++) { int s = sky_shade(y); hd[16 + y] = (uint8_t)(s > 47 ? 47 : s); }
+    make_cgram(hd + 256);
+    snprintf(path, sizeof path, "%s.tri", prefix);
+    f = fopen(path, "wb");
+    if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
+    fwrite(hd, 1, sizeof hd, f);
+    for (pass = 0; pass < 2; pass++)
+        for (i = 0; i < ntri; i++) {
+            const tri *t = &tris[i];
+            uint8_t b[TRI_B];
+            int k;
+            if (!t->shadow != !pass) continue;
+            if ((t->aplane && (t->mwplane || opt_alpersp)) || t->gplane || t->m >= 16 || t->m2 >= 16 || (t->sea && opt_seabias)) {
+                fprintf(stderr, "-tridump: triangle %d has what the back end doesn't do yet (aplane %d gplane %d m %d sea %d)\n",
+                        i, t->aplane, t->gplane, t->m, t->sea && opt_seabias);
+                exit(1);
+            }
+            for (k = 0; k < 3; k++)
+                if (!fits(t->x[k], 24) || !fits(t->y[k], 24)) { fprintf(stderr, "-tridump: a vertex past 24 bits\n"); exit(1); }
+            if (!fits(t->a16, 32) || !fits(t->b16, 32) || !fits(t->ma16, 32) || !fits(t->mb16, 32) || !fits(t->mw0, 16)
+                || t->iz0 < 0 || t->iz0 > 65535) {
+                fprintf(stderr, "-tridump: triangle %d's planes past their fields (a16 %lld b16 %lld mw0 %d ma16 %lld mb16 %lld iz0 %d)\n",
+                        i, (long long)t->a16, (long long)t->b16, t->mw0, (long long)t->ma16, (long long)t->mb16, t->iz0);
+                exit(1);
+            }
+            memset(b, 0, sizeof b);
+            b[0] = (uint8_t)t->px0; b[1] = (uint8_t)t->px1; b[2] = (uint8_t)t->py0; b[3] = (uint8_t)t->py1;
+            for (k = 0; k < 3; k++) { put_le(b + 4 + 6 * k, t->x[k], 3); put_le(b + 7 + 6 * k, t->y[k], 3); }
+            put_le(b + 22, t->iz0, 2); put_le(b + 24, t->a16, 4); put_le(b + 28, t->b16, 4);
+            if (t->aplane && (!fits(t->al0q, 16) || !fits(t->aa16, 32) || !fits(t->ab16, 32))) {
+                fprintf(stderr, "-tridump: triangle %d's opacity plane past its fields\n", i); exit(1);
+            }
+            /* the blend plane, or the opacity plane in its place (never both) */
+            put_le(b + 32, t->mwplane ? t->mw0 : t->aplane ? t->al0q : 0, 2);
+            put_le(b + 34, t->mwplane ? t->ma16 : t->aplane ? t->aa16 : 0, 4);
+            put_le(b + 38, t->mwplane ? t->mb16 : t->aplane ? t->ab16 : 0, 4);
+            b[42] = (uint8_t)(t->m | t->m2 << 4); b[43] = t->f; b[44] = t->s; b[45] = t->a; b[46] = t->pat;
+            b[47] = (uint8_t)(t->terr | t->shadow << 2 | t->fine << 4 | t->mwplane << 5 | t->aplane << 6);
+            fwrite(b, 1, sizeof b, f);
+            n[pass]++;
+        }
+    fseek(f, 4, SEEK_SET);
+    put_le(hd + 4, n[0], 2); put_le(hd + 6, n[1], 2);
+    fwrite(hd + 4, 1, 4, f);
+    fclose(f);
+}
+
 static stats frame(const camera *c, int parity, int prev_parity, const char *prefix) {
     static uint8_t rec[REC_BYTES], rgb[SW * SH * 3];
     stats st;
@@ -3780,6 +3885,7 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
     fclose(f);
     snprintf(path, sizeof path, "%s.png", prefix);
     write_png(path, rgb, SW, SH, opt_scale);
+    if (opt_tridump) tridump(c, parity, prefix);
     return st;
 }
 
@@ -4155,6 +4261,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-sky")) { opt_sky = 1; a++; continue; }
         if (!strcmp(argv[a], "-noglobe")) { opt_globe = 0; a++; continue; }
         if (!strcmp(argv[a], "-nosky")) { opt_sky = 0; a++; continue; }
+        if (!strcmp(argv[a], "-tridump")) { opt_tridump = 1; a++; continue; }
         if (!strcmp(argv[a], "-skyrows")) { opt_skyrows = 1; a++; continue; }
         if (!strcmp(argv[a], "-moonbreak")) { opt_moonbreak = 1; a++; continue; }
         if (!strcmp(argv[a], "-nobg2")) { opt_bg2 = 0; a++; continue; }

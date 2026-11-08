@@ -56,6 +56,7 @@
 #include <stdatomic.h>
 #include "hx_emu.h"
 #include "r3d_pattern.h"
+#include "r3d_back.h"
 
 /* the delivery (step 2, hx_3d_if.v / hx_3d_gen.v): $3CFA bit 0 on, bit 1 the test pattern;
    $3CFB-$3CFD the ring's base, $3CFE its slots. While on, the core fills the ring and is the
@@ -64,8 +65,8 @@
    renderer's frames, rendered as they're needed (at most LIVE_AHEAD past what's used once the
    first ring is full) */
 #define LIVE_AHEAD 3
-static int d_on, d_pat;
-static uint32_t d_base, d_nring;
+static int d_on, d_pat, d_scene;      /* d_scene: step 3a, the back end renders the scene at d_scene_hi x 2 KB */
+static uint32_t d_base, d_nring, d_scene_hi;
 static uint16_t d_used, d_written;
 static uint8_t d_used_lo;
 
@@ -310,13 +311,14 @@ int r3d_write(uint32_t addr, uint8_t d) {
         switch (off) {
         case 0x3CFA:
             if ((d & 1) && !d_on) d_written = 0;         /* a start: the count from 0 */
-            d_on = d & 1; d_pat = (d >> 1) & 1;
+            d_on = d & 1; d_pat = (d >> 1) & 1; d_scene = (d >> 2) & 1;
             if (!d_on && atomic_load(&rw_state) == 2) atomic_store(&rw_state, 0);
             break;
         case 0x3CFB: d_base = (d_base & 0x7FF00) | d; break;
         case 0x3CFC: d_base = (d_base & 0x700FF) | ((uint32_t)d << 8); break;
         case 0x3CFD: d_base = (d_base & 0x0FFFF) | ((uint32_t)(d & 7) << 16); break;
         case 0x3CFE: d_nring = d; break;
+        case 0x3CFF: d_scene_hi = d; break;
         }
         return 1;
     }
@@ -344,6 +346,15 @@ static void deliver(void) {
         uint32_t at = d_base + (d_written % d_nring) * R3P_SLOT;
         if (d_pat) {
             for (uint32_t b = 0; b < R3P_REC; b++) sr[(at + b) & 0x7FFFF] = r3p_byte(b, d_written);
+        } else if (d_scene) {                            /* the scene, as hx_3d_rast.v: the frame's parity */
+            static uint8_t rb[R3B_REC];
+            uint32_t sa = (d_scene_hi << 11) & 0x7FFFF;
+            if (r3b_render(sr + sa, 0x80000 - sa, rb, d_written & 1)) {
+                hx_log("r3d: no scene at %05X", sa);
+                d_on = 0;
+                return;
+            }
+            for (uint32_t b = 0; b < R3B_REC; b++) sr[(at + b) & 0x7FFFF] = rb[b];
         } else {
             static uint8_t rb[38400];
             if (d_written >= d_nring && (uint16_t)(d_written - d_used) >= LIVE_AHEAD) return;
@@ -375,7 +386,7 @@ void r3d_power(void) {
     atomic_store(&rw_state, 0);
     memset(page, 0, sizeof page); memset(page2, 0, sizeof page2);
     memset(w32, 0, sizeof w32); memset(res, 0, sizeof res);
-    d_on = d_pat = 0; d_base = d_nring = 0; d_used = d_written = 0; d_used_lo = 0;
+    d_on = d_pat = d_scene = 0; d_base = d_nring = d_scene_hi = 0; d_used = d_written = 0; d_used_lo = 0;
     page[1] = 0xFE;                      /* the features: all on but the sun's mood, as the world viewer */
     page2[7] = 8;                        /* the stars at 1/32 (r3d-world.bat's -skyk) */
     done_pend = st_taken = st_late = st_ready = 0;

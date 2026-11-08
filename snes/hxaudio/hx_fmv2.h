@@ -84,6 +84,9 @@ extern u16 hx_fv2_wins;               /* under a game: windows run, one a frame 
 
 /* what the last play did (hxrt/fmv2.asm) */
 extern u16 hx_fv2_frames, hx_fv2_spf, hx_fv2_keys, hx_fv2_nring, hx_fv2_prefill;
+extern u16 hx_fv2_recs_want;            /* the next prep's ring records, 0: HX_FMV2_RECS */
+#define HX_3D_RECS     3                /* the 3D core's ring: $28000-$44200, the bus above it the core's */
+#define HX_3D_FREE     0x44800UL        /* the first 2 KB boundary above it (a scene, step 3a) */
 extern u16 hx_fv2_test, hx_fv2_stride, hx_fv2_tmon;
 extern u16 hx_fv2_box;                /* the box drawn (when the file has one): 1, set from hx_fmv2_nobox; SELECT toggles it */
 extern u16 hx_fv2_moon;               /* 1 = a 3D clip's moon on BG2 (tools/r3d_hxv.c); not under a game */

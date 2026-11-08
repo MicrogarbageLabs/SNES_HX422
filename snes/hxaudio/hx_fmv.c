@@ -338,7 +338,9 @@ static u16 start(const char *path, u16 sub, u16 audio, u16 core) {
     BG_MBOX(15) = 0;
     bg_mode = hx_fmv_mode;
     if (bg_mode == HX_FMV_192HQ) {
+        hx_fv2_recs_want = core ? HX_3D_RECS : 0;
         st = hx_fmv2_prep(path, sub, audio);
+        hx_fv2_recs_want = 0;
         BG_MBOX(3) = (u8)hx_fv2_sub;              /* the ARM swaps in this subtitle track */
         if (!st && hx_fv2_moon) st = HX_ST_FORMAT;   /* a 3D clip's moon takes VRAM a game owns */
     } else {
@@ -356,7 +358,7 @@ static u16 start(const char *path, u16 sub, u16 audio, u16 core) {
         if (bg_mode != HX_FMV_192HQ) { hx_music_stop(); hx_cmd_wait(); fmv_leave(); return HX_ST_FORMAT; }
         D3(0xA) = 0;
         D3(0xB) = (u8)HX_FMV2_RING; D3(0xC) = (u8)(HX_FMV2_RING >> 8); D3(0xD) = (u8)(HX_FMV2_RING >> 16);
-        D3(0xE) = HX_FMV2_RECS;
+        D3(0xE) = HX_3D_RECS;
         D3(0xA) = (u8)core;
     } else {
         hx_cmd_submit(HX_OP_FMVBG);               /* no release: it opens and returns */
@@ -373,6 +375,22 @@ u16 hx_fmv_start(const char *path, u16 sub, u16 audio) { return start(path, sub,
 u16 hx_fmv_start_core(const char *path, u16 mode) {
     if (REG(0x002808) != '3' || REG(0x002809) != 'D') return HX_ST_CORE;   /* not a 3D core */
     return start(path, HX_FMV_SUBS_OFF, 0, mode);
+}
+
+u16 hx_3d_scene_load(const char *path, u32 at) {
+    u16 st;
+    if (at & 0x7FF) return HX_ST_RANGE;           /* 2 KB units */
+    hx_cmd_wait();
+    hx_cmd_path(path);
+    HX_BLK(20) = 1;                               /* buffered: any file offset */
+    hx_cmd_put32(4, 0);
+    hx_cmd_put24(8, at);
+    hx_cmd_put24(11, 0x80000UL - at);             /* to the bus's end: the ARM stops at the file's */
+    hx_cmd_submit(HX_OP_LOAD2);
+    st = hx_cmd_wait();
+    if (st && st != HX_ST_SHORT) return st;
+    D3(0xF) = (u8)(at >> 11);
+    return HX_OK;
 }
 
 u16 hx_fmv_running(void) { return hx_fmvbg_on; }

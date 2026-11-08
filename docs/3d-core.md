@@ -1202,4 +1202,45 @@ from the PC emulator's core by `emu/r3d_flight.c`, `bkg.wav` under it) has it on
    7,452 LE (48%), 26/56 M9K, slack +0.147 ns. The PC emulator follows the same protocol, so
    its rendered frames (`HX_3D_RENDER`) arrive the way the RTL renderer's will; the ARM no
    longer has a live-clip path. Next, step 3: the renderer's stages replace the pattern.
+   **Step 3a, built: the back end** (raster and Z, shade and dither, encode), back to front so it
+   meets step 2's delivery at once. Its input is a *scene*: a frame of set-up triangles, the seam
+   between the setup and the raster, which `r3d_ref -tridump` writes (`fNNN.tri`, with the record
+   the model drew as `fNNN.prec` in the player's layout). The format is in the model's `tridump`
+   comment: 48 B a triangle (bounds, three Q4 vertices, the Z plane, the blend or opacity plane,
+   material, light, see-through, flags), the shadow casters after the triangles that draw, the
+   sky's light a row and the CGRAM in a 512 B header. The specification is `emu/r3d_back.h`,
+   written the way the RTL works (six bands of 32 lines in the SNES's order; two passes a band;
+   the band's tiles encoded), and `r3d_backcheck` checks it against the model: 40-frame flights
+   plain, `-forestpath`, `-sun -sprites`, `-clouds` and all four together, every record byte for
+   byte; four planted faults (tie order, the crease rule, the sky's dither, the shadow window)
+   each fail it. Not yet in the back end (the dump refuses them): the sky's bodies (`-nosky`), the
+   light plane (`-gouraud`), the sprite layer and the hero's silhouette, `-seabias`.
+   `hx_3d_rast.v`: a pixel a clock in a two-stage pipeline from running sums (three edge
+   functions with the top-left rule, Z with iz0 folded in, the blend/opacity plane), Z and colour
+   in block RAM addressed {row, x} (8,192 x 16 and 8,192 x 10: material, the lit and shadowed
+   levels already dithered, plain ground, the mark), setup on one pipelined multiplier (ten
+   products, the operands and two half-products registered for 96 MHz), the encoder 8 pixels read
+   and 6 bytes written a tile row. A triangle that misses the band costs its 4 bound bytes.
+   Registers: `$3CFA` bit 2 the scene, `$3CFF` its address in 2 KB units; the frame times at
+   `$32:69F0-69F3` (last, longest; 1024 clocks a unit). The core's ring is 3 records
+   (`HX_3D_RECS`, `$28000-$44200`) so the scene fits above it (`HX_3D_FREE` `$44800`, up to
+   ~4,890 triangles); `hx_3d_scene_load` puts a .tri there (LOAD2), `hx_fmv_start_core(...,
+   HX_3D_SCENE)` renders it every frame. Bench `tb/hx_3d_rast_tb.v`: two of the forest flight's
+   frames (5,813 and ~5,900 triangles with clouds and shadow casters), even then odd, through the
+   real arbiter under mixer and mover traffic, byte for byte; `r3d_scenecut` makes smaller scenes
+   (the mirror writes their records) for quick runs. Test ROM C5 (`hx422_c5.sfc` + `r3dscene.tri`,
+   which `emu/build.ps1` makes: the airship over the coast, 2,700 triangles): 30 s, the counters
+   and the render times; ALL OK in the emulator (2026-11-08), and the scene right on the cart
+   (2026-11-08), **RENDER MS 23, max 24** (access length 5). Its scene takes 28.8 ms a frame on
+   the bench at `+cart` (access length 6, the SRAM model's shortest; the cart runs 5, light
+   traffic): ~258,000 bus accesses at ~9 clocks dominate (each triangle's 4 bound bytes six times,
+   the overlapping ones' 48, the record's 34,816 written); the pixels are ~10%. Planted faults
+   in the RTL, on the full forest frames: tie order, the top-left rule, the crease rule, the sky's
+   dither and the shared slots' boundary each fail it. Fit: **11,903 LE (77%), 52/56 M9K, 24
+   multiplier elements, slack +0.141 ns at fitter seed 3** (`build-fpga -Core3D -Seed 3`; seed 2
+   missed by 0.018 ns in the mixer). The setup's multiplier is pipelined (operands, two
+   half-products, sum): unpipelined it missed 96 MHz by 4.2 ns.
+   The triangle list is a test harness: the real front end streams geometry from the terrain per
+   band and never stores triangles. Next, 3b: the setup (camera-space vertices to these triangles),
+   then the transform, then the terrain and the block cull.
 5. **Terrain streaming** and LOD.

@@ -252,8 +252,10 @@ u16 hx_fmv2_info(const char *path) { return header(path); }
  * tables, the PPU and the port, the soundtrack cued, and the command
  * block's clip fields. Either way: the loop (hx_fmv2_play) or under a game
  * (hx_fmv_start). */
+u16 hx_fv2_recs_want;                    /* the ring's records, 0: HX_FMV2_RECS (hx_fmv_start_core sets it) */
+
 u16 hx_fmv2_prep(const char *path, u16 sub, u16 audio) {
-    u16 st;
+    u16 st, recs;
     u32 frames, recoff, msrc, track;
     u8 *hd0, *hd;
 
@@ -330,11 +332,14 @@ u16 hx_fmv2_prep(const char *path, u16 sub, u16 audio) {
     st = hx_cmd_wait();                  /* the open, with its ring filled */
     if (st) { hx_music_stop(); return st; }
 
-    hx_fmv2_port(HX_FMV2_RING, HX_FMV2_RECS, (u16)HX_FMV2_REC, payload);
+    /* the ring: 9 records for a file; fewer when the 3D core renders into it (hx_fmv_start_core:
+       it leaves the second bus above the ring for the core's own data) */
+    recs = hx_fv2_recs_want ? hx_fv2_recs_want : HX_FMV2_RECS;
+    hx_fmv2_port(HX_FMV2_RING, recs, (u16)HX_FMV2_REC, payload);
     hx_fv2_ring = HX_FMV2_RING;
-    hx_fv2_nring = HX_FMV2_RECS;
+    hx_fv2_nring = recs;
     hx_fv2_stride = (u16)HX_FMV2_REC;
-    hx_fv2_prefill = HX_FMV2_RECS;       /* a full ring before frame 0 */
+    hx_fv2_prefill = recs;               /* a full ring before frame 0 */
     if (hx_fv2_prefill > hx_fv2_frames) hx_fv2_prefill = hx_fv2_frames;
     hx_fv2_keys = hx_music_keys();
     hx_fv2_test = 0;
@@ -343,7 +348,7 @@ u16 hx_fmv2_prep(const char *path, u16 sub, u16 audio) {
     hx_cmd_put32(4, recoff);
     hx_cmd_put24(8, HX_FMV2_RING);
     hx_cmd_put24(11, HX_FMV2_REC);
-    HX_BLK(19) = HX_FMV2_RECS;
+    HX_BLK(19) = (u8)recs;
     HX_BLK(20) = (u8)sub;                /* the ARM swaps in this subtitle track */
     HX_BLK(21) = 0;                      /* the soundtrack switch count */
     hx_cmd_put32(24, frames);

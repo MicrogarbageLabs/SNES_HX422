@@ -3,7 +3,7 @@
 // writing through the real second-bus arbiter (hx_sram2.v) into a timed SRAM, with the mixer
 // and the mover competing for the bus. Against emu/r3d_pattern.h, byte for byte.
 //   gcc -o gen_expect gen_expect.c && ./gen_expect 5 > gen_expect.hex
-//   iverilog -g2012 -o hx_3d_gen_sim hx_3d_gen_tb.v ../hx_3d_if.v ../hx_3d_gen.v ../hx_sram2.v sram_model.v
+//   iverilog -g2012 -o hx_3d_gen_sim hx_3d_gen_tb.v ../hx_3d_if.v ../hx_3d_gen.v ../hx_3d_rast.v ../hx_sram2.v sram_model.v
 //   vvp -n hx_3d_gen_sim
 //
 // A 3-slot ring at $28000: the generator fills it (frames 0-2) and must stop; the player then
@@ -28,7 +28,7 @@ module hx_3d_gen_tb;
 
   hx_3d_if dut (.clk(clk), .addr_q(addr), .addr_lo(addr[10:0]), .wr_end(wr_end), .din(din),
                 .hit(hit), .dout(dout), .mb_ovr(mb_ovr),
-                .b2_req(b2_req), .b2_addr(b2_addr), .b2_wdata(b2_wdata), .b2_ack(b2_ack));
+                .b2_req(b2_req), .b2_we(), .b2_addr(b2_addr), .b2_wdata(b2_wdata), .b2_ack(b2_ack), .b2_rdata(8'd0));
 
   // ---- the second bus: the real arbiter, a timed SRAM, the mixer and the mover asking at random ----
   reg         mx_req = 0, mv_req = 0;

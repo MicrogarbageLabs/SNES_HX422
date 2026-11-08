@@ -50,6 +50,23 @@ if (-not (Test-Path $live)) {
         if ($LASTEXITCODE) { throw "r3dlive.hxv didn't build" }
     } finally { Pop-Location }
 }
+
+# the scene test ROM C5 (snes/c5_scene) renders on the core: one frame of the model's set-up triangles
+# (r3d_ref -tridump; the airship over the coast, its shadow, clouds), and the model's picture of it
+$scene = Join-Path $repo "build\sd\hx422\r3dscene.tri"
+if (-not (Test-Path $scene)) {
+    Write-Host "r3dscene.tri ..."
+    Push-Location $repo
+    try {
+        & gcc -O2 -w -o build/r3d_ref.exe fpga/hx422_3d/ref/r3d_ref.c -lm
+        $d = "build\emu\scene"
+        New-Item -ItemType Directory -Force $d | Out-Null
+        & .\build\r3d_ref.exe -tridump -nosky -sun -time 700 -sprites -clouds fly build/emu/scene 40 | Out-Null
+        if ($LASTEXITCODE) { throw "r3dscene.tri didn't build" }
+        Copy-Item "$d\f010.tri" $scene -Force
+        Copy-Item "$d\f010.png" (Join-Path $repo "build\sd\hx422\r3dscene.png") -Force
+    } finally { Pop-Location }
+}
 if ($NoBsnes) { return }
 
 $tree = Join-Path $Bsnes "bsnes"
