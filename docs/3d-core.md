@@ -1416,8 +1416,19 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   - **Unchanged elsewhere:** the fraction is 0 unless a flight sets it (`FLY_CAM`), so other pictures
     are byte-identical; the full-day flight's 600 records and palettes were checked.
   - **For the core:** the camera angles want finer units than 1024ths, the table read with one
-    interpolation, as the sun's already is. The yaw has the same step, 0.35 degrees, about 1 pixel
-    at the screen's edge, for a slow turn.
+    interpolation, as the sun's already is.
+- **The yaw's step too (John, 2026-11-09: "fix the yaw stepping too"):**
+  - **The fraction:** the yaw has one as well (`cam_yf`), used in the transform, the culling, the
+    sky's projection (sun, moon, stars), the BG2 star field's scroll and the ship's place ahead.
+  - **The flight's circle:** it had rounded its angle, so the position and the heading moved in 1 and
+    2 unit steps (1,024 / 600 a frame). It now takes the exact angle, with the heading's fraction.
+  - **`FLY_CAM`:** takes an 8th value, a second yaw, for a pan. `FLY_NOFRAC=1` rounds the angles
+    again, as a check.
+  - **Pan check:** a 60-unit pan over 300 frames, rounded, held and then jumped 2 px every 3-5 frames.
+    With the fraction, no frame jumps.
+  - **Not byte-identical:** the ordinary flight's records change, its camera now moving evenly.
+  - Videos `r3d_pan_smooth.mp4`, and `r3d_sky_dith_flight.mp4` / `r3d_sky_dith.hxv` re-made (now also
+    with `-skyhorizon -skycurve`).
 - **The mountains as `-split` had them: `-splitmtn` (John, 2026-11-09: "the mountains look worse …
   r3d_split.hxv had fixed that"):**
   - The cause: under `-fam`, rock was gray 1-5 and snow gray 3-7. They shared one gray ramp, so the

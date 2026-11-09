@@ -194,6 +194,8 @@ static int sinq(int i, int frac64) { int a = SIN[i & 1023], b = SIN[(i + 1) & 10
    take the sine and cosine between the table's entries. On the core: the angle in finer units, the table read
    with one interpolation (as the sun's already is) */
 static int cam_pf = 0;
+static int cam_yf = 0;                                  /* and the yaw's (John, 2026-11-09: "fix the yaw stepping too"): a slow turn moved */
+                                                         /*   the picture ~a pixel at the sides a step; the flight's circle rounded its angle */
 static int opt_expose = 1, opt_expmax = 1024;
 /* -fixedlight (John, 2026-11-09: no dynamic lighting from the sun at all; shadows only under objects, to
    steer by): every surface lit by one fixed light (the baked one: from the north-west, ~50 degrees up),
@@ -943,7 +945,7 @@ static vtx transform8(const camera *c, int xw, int zw, int h8) {   /* h8: the he
 static vtx transform_q(const camera *c, i64 xq, i64 zq, i64 h8) {   /* x, z in Q8 cells (a model's vertex) */
     vtx v;
     i64 dx = xq - c->x, dz = zq - c->z, dy = ((h8 * HS) >> 8) - c->y;
-    i64 sy = SIN[c->yaw & 1023], cy = SIN[(c->yaw + 256) & 1023];
+    i64 sy = sinq(c->yaw, cam_yf), cy = sinq(c->yaw + 256, cam_yf);
     i64 sp = sinq(c->pitch, cam_pf), cp = sinq(c->pitch + 256, cam_pf);
     i64 x1, z1;
     dy -= curve_drop(dx * dx + dz * dz);                      /* the world's curve, and its fall past the horizon */
@@ -1608,7 +1610,7 @@ static int box_out(const camera *c, int X0, int X1, int Z0, int Z1, int lo, int 
     i64 fx = -dx0 > dx1 ? dx0 : dx1, fz = -dz0 > dz1 ? dz0 : dz1;                         /* the farthest */
     i64 dy0 = (i64)lo * HS - c->y - curve_drop(fx * fx + fz * fz);
     i64 dy1 = (i64)hi * HS - c->y - curve_drop(nx * nx + nz * nz);
-    i64 sy = SIN[c->yaw & 1023], cy = SIN[(c->yaw + 256) & 1023];
+    i64 sy = sinq(c->yaw, cam_yf), cy = sinq(c->yaw + 256, cam_yf);
     i64 sp = sinq(c->pitch, cam_pf), cp = sinq(c->pitch + 256, cam_pf);
     i64 f = opt_focal, M = 64;                         /* a quarter cell for the transform's rounding */
     int k, out_n = 1, out_r = 1, out_l = 1, out_t = 1, out_b = 1;
@@ -2755,8 +2757,8 @@ static void fly_sprites_init(void) {
 }
 static void fly_ship(const camera *c, int f) {   /* the game: the airship 9 cells ahead, 3 down, banking gently */
     msprite *s = &moam[ship_slot];
-    s->x = (int32_t)(c->x + ((9 * 256 * (i64)SIN[c->yaw & 1023]) >> 14));
-    s->z = (int32_t)(c->z + ((9 * 256 * (i64)SIN[(c->yaw + 256) & 1023]) >> 14));
+    s->x = (int32_t)(c->x + ((9 * 256 * (i64)sinq(c->yaw, cam_yf)) >> 14));
+    s->z = (int32_t)(c->z + ((9 * 256 * (i64)sinq(c->yaw + 256, cam_yf)) >> 14));
     s->y = (int32_t)((c->y - 3 * 256) * 256 / HS);
     s->yaw = (uint16_t)((c->yaw - 256) & 1023);
     s->roll = (uint16_t)((int)lrint(14 * sin(f * 0.05)) & 1023);
@@ -3196,7 +3198,7 @@ static void sky_dir(double hour, double dec1024, double *sv) {   /* a body at th
 }
 static int sky_project(const double *w, double *sx, double *sy) {   /* a world direction to the screen; 0 if behind */
     const camera *c = &sky_camv;
-    double syw = SIN[c->yaw & 1023] / 16384.0, cyw = SIN[(c->yaw + 256) & 1023] / 16384.0;
+    double syw = sinq(c->yaw, cam_yf) / 16384.0, cyw = sinq(c->yaw + 256, cam_yf) / 16384.0;
     double sp = sinq(c->pitch, cam_pf) / 16384.0, cp = sinq(c->pitch + 256, cam_pf) / 16384.0;
     double x1 = w[0] * cyw - w[2] * syw, z1 = w[0] * syw + w[2] * cyw;
     double cyv = w[1] * cp + z1 * sp, czv = z1 * cp - w[1] * sp;
@@ -4036,7 +4038,7 @@ static void b2s_frame(void) {
         static double acc_x, acc_y, prev_ra, prev_dec;
         static int have_prev;
         const camera *cv = &sky_camv;
-        double syw = SIN[cv->yaw & 1023] / 16384.0, cyw = SIN[(cv->yaw + 256) & 1023] / 16384.0;
+        double syw = sinq(cv->yaw, cam_yf) / 16384.0, cyw = sinq(cv->yaw + 256, cam_yf) / 16384.0;
         double sp = SIN[cv->pitch & 1023] / 16384.0, cp = SIN[(cv->pitch + 256) & 1023] / 16384.0;
         double w[3], phi, hr = star_hour(cv->x), s, u, dec, ha;
         (void)a; (void)best; (void)bx; (void)by;
@@ -6363,8 +6365,9 @@ int main(int argc, char **argv) {
             camera c;
             stats s;
             char pre[512], what[32];
-            int ang = f * 1024 / (n > 0 ? n : 1);
-            double th = ang * 2 * M_PI / 1024;
+            double angf = (double)f * 1024 / (n > 0 ? n : 1);   /* (exact: the position and the heading move evenly) */
+            int ang = (int)floor(angf);
+            double th = angf * 2 * M_PI / 1024;
             int gx, gz, top = 0, i, j;
             c.x = (i64)((128 + 60 * cos(th)) * 256);
             c.z = (i64)((128 + 60 * sin(th)) * 256);
@@ -6373,16 +6376,19 @@ int main(int argc, char **argv) {
                 for (i = -6; i <= 6; i++) if (CELL(hgt, gx + i, gz + j) > top) top = CELL(hgt, gx + i, gz + j);
             c.y = (i64)top * HS + (i64)((8 + 3 * sin(th * 3)) * 256);
             if (getenv("POPALT")) c.y = rground8(c.x, c.z) * HS / 256 + (i64)(atof(getenv("POPALT")) * 256);   /* (walking height) */
-            c.yaw = (768 - ang) & 1023;                    /* along the circle */
+            c.yaw = ((int)floor(768 - angf)) & 1023;       /* along the circle */
+            cam_yf = (int)((768 - angf - floor(768 - angf)) * 64);
             c.pitch = opt_fpitch;
             if (opt_forestpath) forest_route(&c, f, n);   /* -forestpath: low over the forests instead */
             if (getenv("FLY_CAM")) {                    /* FLY_CAM=x,z,alt,yaw,pitch[,alt2,pitch2]: the camera held still (a time-lapse; alt in */
                 double fx = 0, fz = 0, fa = 8, fa2 = -1; int fyw = 0, fpt = 0, fpt2 = 0;   /* cells over the ground), or going to */
-                int nf = sscanf(getenv("FLY_CAM"), "%lf,%lf,%lf,%d,%d,%lf,%d", &fx, &fz, &fa, &fyw, &fpt, &fa2, &fpt2);   /* alt2, pitch2 */
-                if (nf == 7) {                            /*   and back over the flight (a climb, a look up and down) */
+                int fyw2 = 0, nf = sscanf(getenv("FLY_CAM"), "%lf,%lf,%lf,%d,%d,%lf,%d,%d", &fx, &fz, &fa, &fyw, &fpt, &fa2, &fpt2, &fyw2);   /* alt2, pitch2[, yaw2] */
+                cam_yf = 0; cam_pf = 0;
+                if (nf >= 7) {                            /*   and back over the flight (a climb, a look up and down, a pan) */
                     double u = sin(M_PI * f / (n > 1 ? n - 1 : 1));
-                    double pv = fpt + (fpt2 - fpt) * u;
+                    double pv = fpt + (fpt2 - fpt) * u, yv = fyw + (nf == 8 ? (fyw2 - fyw) * u : 0);
                     fa += (fa2 - fa) * u; fpt = (int)floor(pv); cam_pf = (int)((pv - floor(pv)) * 64);   /* (the pitch's fraction too) */
+                    fyw = (int)floor(yv); cam_yf = (int)((yv - floor(yv)) * 64);                       /* (and the yaw's) */
                 }
                 c.x = (i64)(fx * 256); c.z = (i64)(fz * 256);
                 c.y = rground8(c.x, c.z) * HS / 256 + (i64)(fa * 256);
@@ -6390,6 +6396,7 @@ int main(int argc, char **argv) {
             }
             snprintf(pre, sizeof pre, "%s/f%03d", argv[a + 1], f);
             snprintf(what, sizeof what, "f%03d", f);
+            if (getenv("FLY_NOFRAC")) { cam_pf = 0; cam_yf = 0; }   /* (a check: the angles rounded, as before) */
             {   /* the day turns over the flight; FLY_DAYS: a fraction of a day (0: the time held) */
                 double days = getenv("FLY_DAYS") ? atof(getenv("FLY_DAYS")) : opt_days;
                 if (opt_sun) sun_tod = ((int)floor(opt_time + (double)f * 1024 * days / n) % 1024 + 1024) % 1024;
