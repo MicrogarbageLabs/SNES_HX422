@@ -11,10 +11,11 @@
  *  landing by flags, the pad's slot and the followed slot. The core
  *  moves, collides, follows and renders.
  *
- *  Pad (controls() turns it into the core's pad word):
- *    Up Down     forward, back        Left Right  turn
- *    L R         step aside           A           run / boost
- *    Y B         climb, descend (flying)
+ *  Pad (walk_controls() and controls() turn it into the core's pad word):
+ *    on foot: the d-pad walks the hero that way on the screen (it turns to
+ *    face it), L R turn the camera round it, A runs (John, 2026-11-09)
+ *    flying:  Up Down forward, back; Left Right turn; L R step aside;
+ *    A boost; Y B climb, descend
  *    Y + Up/Down on foot: tilt the camera behind the hero (kept)
  *    X           board the airship / land it (it sinks until it can't)
  *    SELECT      (held) time runs fast
@@ -60,7 +61,7 @@
 
 enum { WALK, RISE, FLY, LAND };
 
-static const u8 preset0[9] = { 1, 40, 6, 6, 0, 6, 0, 1, 24 };      /* the hero: walk, 9.4 cells a second, x1.5 running */
+static const u8 preset0[9] = { 1, 40, 6, 16, 0, 6, 0, 1, 24 };     /* the hero: walk, 9.4 cells a second, x1.5 running; turns 16 a step (HERO_TURN) */
 static const u8 preset1[9] = { 2, 128, 4, 4, 64, 20, 1, 2, 32 };   /* the airship: 30 cells a second, x2 boost */
 static const u8 shapes[21] = { 1, 5, 5, 0, 22, 0, 0,               /* 0 the hero: a cylinder */
                                0, 26, 10, 0, 10, 0, 0,             /* 1 the hull */
@@ -98,19 +99,61 @@ s16 tilt;
 #define TILT_STEP 2
 #define TILT_UP   -160
 #define TILT_DOWN 120
+/* the hero 2x, the camera back so it stands about a third up the screen (John, 2026-11-09: "the hero bigger
+   and the camera maybe back so he's maybe 1/3 up the screen"; was 16ths 16, 14 back, 9 up, pitch 70) */
+#define HERO_SCALE 32
+#define WALK_BACK  18
+#define WALK_UP    11
+#define WALK_PITCH 59
+
+/* on foot the camera orbits (mode 2): its own heading, L/R turn it; the d-pad's direction is the
+   camera's, and the game steers the hero toward it through the core's turn and forward (as a player
+   would): turn while off by more than half a step, walk while within 90 degrees */
+u16 cam_yaw;
+#define CAM_TURN  6                      /* 1024ths a frame: ~127 degrees a second */
+#define HERO_TURN 16                     /* the hero's preset: 1024ths a step */
+
+static void cam_put(void) { Q(0) = (u8)cam_yaw; Q(1) = (u8)(cam_yaw >> 8); }
+
+static u16 walk_controls(u16 held) {
+    u16 c = 0, hy, d;
+    s16 dir = -1, diff;
+    if (held & HX_PAD_L) cam_yaw -= CAM_TURN;
+    if (held & HX_PAD_R) cam_yaw += CAM_TURN;
+    cam_yaw &= 1023;
+    cam_put();
+    if (held & HX_PAD_UP)        dir = (held & HX_PAD_RIGHT) ? 128 : (held & HX_PAD_LEFT) ? 896 : 0;
+    else if (held & HX_PAD_DOWN) dir = (held & HX_PAD_RIGHT) ? 384 : (held & HX_PAD_LEFT) ? 640 : 512;
+    else if (held & HX_PAD_RIGHT) dir = 256;
+    else if (held & HX_PAD_LEFT)  dir = 768;
+    if (dir < 0) return 0;
+    hy = (u16)T(HERO + 9) | ((u16)T(HERO + 10) << 8);
+    d = (u16)(cam_yaw - 256 + (u16)dir - hy + 512) & 1023;   /* the heading to take, less the hero's, + 512 */
+    diff = (s16)d - 512;
+    if (diff > HERO_TURN / 2) c |= HX_PAD_RIGHT;
+    else if (diff < -(HERO_TURN / 2)) c |= HX_PAD_LEFT;
+    if (diff > -256 && diff < 256) c |= HX_PAD_Y;  /* forward */
+    if (held & HX_PAD_A) c |= HX_PAD_B;             /* run */
+    return c;
+}
 
 static void walk_pitch(void) {
-    u16 p = (u16)(70 + tilt) & 1023;
+    u16 p = (u16)(WALK_PITCH + tilt) & 1023;
     Q(2) = (u8)p; Q(3) = (u8)(p >> 8);
 }
 
 static void camera_walk(void) {
-    P(6) = 0x00; P(7) = 14;              /* back 14 cells */
-    P(8) = 0x00; P(9) = 9;               /* up 9 */
+    P(4) = 2;                            /* orbit, starting behind the hero */
+    cam_yaw = (((u16)T(HERO + 9) | ((u16)T(HERO + 10) << 8)) + 256) & 1023;
+    cam_put();
+    P(6) = 0x00; P(7) = WALK_BACK;       /* back (cells) */
+    P(8) = 0x00; P(9) = WALK_UP;         /* up */
     walk_pitch();
 }
 
 static void camera_fly(void) {
+    P(4) = 1;                            /* follow: behind the airship's heading */
+    Q(0) = 0; Q(1) = 0;
     P(6) = 0x00; P(7) = 22;
     P(8) = 0x00; P(9) = 9;
     Q(2) = 105; Q(3) = 0;
@@ -135,15 +178,14 @@ static void setup(void) {
     T(HERO + 0) = START_X0; T(HERO + 1) = START_X1; T(HERO + 2) = START_X2;
     T(HERO + 3) = START_Z0; T(HERO + 4) = START_Z1; T(HERO + 5) = START_Z2;
     T(HERO + 9) = (u8)START_YAW; T(HERO + 10) = (u8)(START_YAW >> 8);
-    T(HERO + 15) = 16; T(HERO + 16) = 7;
+    T(HERO + 15) = HERO_SCALE; T(HERO + 16) = 7;
     T(HERO + 17) = F_SHOWN | F_SHADOW | F_SITS | F_MOVES | F_PAD | F_COLLIDES;
     T(HERO + 18) = 0; T(HERO + 29) = 1;
     T(SHIP + 15) = 16; T(SHIP + 16) = 12; T(SHIP + 18) = 1; T(SHIP + 29) = 1;   /* hidden until boarded */
 
-    P(4) = 1; P(5) = 0;                  /* the camera follows slot 0 */
+    P(5) = 0;                            /* the camera follows slot 0 */
     tilt = 0;
     camera_walk();
-    Q(0) = 0; Q(1) = 0;                  /* yaw: behind it */
     Q(6) = 0;                            /* the pad drives slot 0 */
     P(15) = 1;                           /* the ground flat, the mountains shaded (John, 2026-11-09: "flat works for the grass"; emu: $3C2F bit 0); START toggles */
     tod = 60 * 64;                       /* the live viewer's start */
@@ -219,7 +261,7 @@ int main(void) {
             held &= (u16)~(HX_PAD_UP | HX_PAD_DOWN);   /* tilting, not walking */
             walk_pitch();
         }
-        pad = controls(held);
+        pad = mode == WALK ? walk_controls(held) : controls(held);
         if (hx_pad_new[0] & HX_PAD_START) P(15) ^= 1;   /* the ground: flat or lit */
         if (hx_pad_new[0] & HX_PAD_X) {
             if (mode == WALK) board();

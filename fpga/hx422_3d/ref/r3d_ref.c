@@ -1313,6 +1313,12 @@ static int tri_l(int r, int ax, int az, int bx, int bz, int qx, int qz, int kind
     return ((vl(r, ax, az, kind) + vl(r, bx, bz, kind) + vl(r, qx, qz, kind)) * 171) >> 9;
 }
 static int RING_IN[NLV] = { 0, 20, 56, 128 }, RING_OUT[NLV] = { 20, 56, 128, 256 };
+/* the rings' centre (John, 2026-11-09: a one-cell sand dip popped in two cells ahead of the hero): the rings
+   were on the camera, and with the walking camera 18 cells back ring 0's 20-cell edge ran just in front of the
+   hero, so detail the coarse levels average away appeared beside it. ring_on: on a point the game follows
+   (emu/r3d.c: the followed sprite), so the change happens 20 cells from the hero. Q8 cells */
+static int ring_on = 0;
+static i64 ring_x, ring_z;
 static int nrings = NLV;                                /* -rings3: 3 (ring 2 the last, to 128 cells, centred on 4 cells as before) */
 static int morph_k(const camera *c, int r, int x, int z);
 static void morph_v(const uint8_t *ha, int r, int x, int z, int k, int kind, int *h8, int *l);
@@ -1474,20 +1480,29 @@ static void mix_maps(void) {
         int sz = 1 << r;
         for (z = 0; z < GN; z++)                         /* per vertex: the two commonest and the second's share */
             for (x = 0; x < GN; x++) {
-                int cnt[16] = { 0 }, m1 = CELL(matL[r], x, z), m2 = -1;
+                int cnt[16] = { 0 }, m1 = CELL(matL[r], x, z), m2 = -1, sum = 0, ng = 0;
+                int fgr = opt_grassbake && r <= 1;        /* the near rings: a forest's floor is grass (below) */
                 for (j = -sz / 2; j < sz - sz / 2; j++)
-                    for (i = -sz / 2; i < sz - sz / 2; i++) cnt[CELL(mat, x + i, z + j)]++;
-                if (!r) cnt[m1] = 1;                     /* the finest: the vertex's own cell, as matL[0] */
+                    for (i = -sz / 2; i < sz - sz / 2; i++) {
+                        int cm = CELL(mat, x + i, z + j), sh = CELL(gshare, x + i, z + j);
+                        if (fgr && CELL(fmask, x + i, z + j) && (cm == 7 || cm == 8)) { cm = 4; sh = 12; }
+                        if (opt_grassbake && cm == 4) {      /* -grassbake: a grass cell counts as the nearer of 4 and 5 */
+                            sum += sh; ng++;
+                            if (sh >= 8) cm = 5;
+                        }
+                        cnt[cm]++;
+                    }
+                if (opt_grassbake && (m1 == 4 || (fgr && CELL(fmask, x, z) && (m1 == 7 || m1 == 8)))) m1 = cnt[5] > cnt[4] ? 5 : 4;
+                if (!r) { memset(cnt, 0, sizeof cnt); cnt[m1] = 1; }   /* the finest: the vertex's own cell, as matL[0] */
                 for (k = 0; k < 16; k++) if (k != m1 && cnt[k] && (m2 < 0 || cnt[k] > cnt[m2])) m2 = k;
                 CELL(vm1[r], x, z) = (uint8_t)m1;
                 CELL(vm2[r], x, z) = (uint8_t)(m2 < 0 ? m1 : m2);
                 CELL(vw[r], x, z) = (uint8_t)(m2 < 0 ? 0 : (cnt[m2] * 16 + sz * sz / 2) / (sz * sz));
-                if (opt_grassbake && m1 == 4 && m2 < 0) {   /* -grassbake: all grass here: the pair (4, 5), the block's mean share */
-                    int sum = 0;
-                    for (j = -sz / 2; j < sz - sz / 2; j++)
-                        for (i = -sz / 2; i < sz - sz / 2; i++) sum += CELL(gshare, x + i, z + j);
-                    CELL(vm2[r], x, z) = 5;
-                    CELL(vw[r], x, z) = (uint8_t)((sum + sz * sz / 2) / (sz * sz));
+                if (opt_grassbake && ng == sz * sz) {    /* all grass here: the pair (4, 5), the block's mean share of 5, */
+                    int mean = (sum + sz * sz / 2) / (sz * sz);   /*   the nearer one first: by a forest, whose pair is */
+                    CELL(vm2[r], x, z) = (uint8_t)(m1 == 5 ? 4 : 5);   /* (forest, this one), the grass shows about its */
+                    CELL(vw[r], x, z) = (uint8_t)(m1 == 5 ? 16 - mean : mean);   /* baked shade, not a light strip that came
+                                                    and went with the level (John, 2026-11-09: popping at a forest edge) */
                 }
             }
         if (!r) continue;
@@ -1568,7 +1583,7 @@ static void coarse_tri(int r, int mx, int mz, int *cx, int *cz) {
 
 static int morph_k(const camera *c, int r, int x, int z) {   /* 0..256 */
     int s = 1 << r;
-    i64 dx = (i64)x * 256 - c->x, dz = (i64)z * 256 - c->z, d;
+    i64 dx = (i64)x * 256 - (ring_on ? ring_x : c->x), dz = (i64)z * 256 - (ring_on ? ring_z : c->z), d;
     i64 full = (i64)(RING_OUT[r] - (r == 2 ? 8 : 4) - 2 * s) * 256, start = full - (i64)MORPH_W[r] * 256;
     if (dx < 0) dx = -dx;
     if (dz < 0) dz = -dz;
@@ -2732,7 +2747,7 @@ static void forest_scan_cost(const camera *c, int cx, int cz, stats *st) {
         }
 }
 static void forest_mesh(const camera *c, stats *st) {
-    int cx = (int)(c->x >> 8), cz = (int)(c->z >> 8), dx, dz, lv;
+    int cx = (int)((ring_on ? ring_x : c->x) >> 8), cz = (int)((ring_on ? ring_z : c->z) >> 8), dx, dz, lv;   /* (on the rings' centre) */
     sun_q14(c->x, fsun);
     forest_scan_cost(c, cx, cz, st);
     cur_terr = 1;                                        /* scenery: terrain to the fog and the holes checks */
@@ -3081,7 +3096,7 @@ static camera sky_camv;
 static void sky_dip_set(const camera *c);              /* (-skyhorizon: with the sky) */
 #define VISN 48
 static void gather(const camera *c, stats *st) {
-    int cx = (int)((c->x >> 8) & ~(i64)3) + opt_snap, cz = (int)((c->z >> 8) & ~(i64)3) + opt_snap;
+    int cx = (int)(((ring_on ? ring_x : c->x) >> 8) & ~(i64)3) + opt_snap, cz = (int)(((ring_on ? ring_z : c->z) >> 8) & ~(i64)3) + opt_snap;
     int r, x, z;
     cam_zq = c->z;
     sky_camv = *c; sky_cam_ok = 1;                         /* (the sky's bodies are drawn with the sky, after the raster) */
@@ -6471,6 +6486,14 @@ int main(int argc, char **argv) {
                 c.z = (i64)((fz + st * f * SIN[(fyw + 256) & 1023] / 16384.0) * 256);
                 c.y = rground8(c.x, c.z) * HS / 256 + (i64)(fa * 256);
                 c.yaw = fyw & 1023; c.pitch = fpt & 1023; cam_yf = 0; cam_pf = 0;
+                if (getenv("FLY_HERO")) {                /* FLY_HERO=back: the rings on a hero that far ahead (as emu/r3d.c centres them) */
+                    double hb = 18, hs = 0;              /* FLY_HERO=back[,step]: step cells a frame (a still camera, the rings */
+                    sscanf(getenv("FLY_HERO"), "%lf,%lf", &hb, &hs);   /*   alone moving: only the LOD's pops change the picture) */
+                    hb += hs * f;
+                    ring_on = 1;
+                    ring_x = c.x + (i64)(hb * 256 * SIN[fyw & 1023] / 16384.0);
+                    ring_z = c.z + (i64)(hb * 256 * SIN[(fyw + 256) & 1023] / 16384.0);
+                }
             }
             snprintf(pre, sizeof pre, "%s/f%03d", argv[a + 1], f);
             snprintf(what, sizeof what, "f%03d", f);

@@ -658,7 +658,7 @@ so it follows the day and the night with the palette.
 | `$3C20` | R | bit 0 TAKEN (a snapshot since the last FRAME DONE), bit 1 LATE (the renderer used an older snapshot), bit 2 RESULTS READY |
 | `$3C21` | R/W | feature switches: bit 0 sun, 1 shadows, 2 clouds, 3 mist, 4 model shadows, 5 dither, 6 haze, 7 morphing |
 | `$3C22-$3C23` | R/W | time of day, 1/65536 of a day (16 bits: the top 10 the 1024ths, the low 6 a fraction of one, so a slow day moves the sun a little every frame); the core doesn't advance it. A day/night switch is one write: the time that puts the sun over (or opposite) the player's longitude |
-| `$3C24` | R/W | camera mode: 0 free (the registers below), 1 follow `$3C25` |
+| `$3C24` | R/W | camera mode: 0 free (the registers below), 1 follow `$3C25` (behind it along its heading), 2 orbit `$3C25` (behind it along the yaw register's heading, which is absolute: the game turns the camera, the sprite turns on its own; John, 2026-11-09) |
 | `$3C25` | R/W | followed slot |
 | `$3C26-$3C2E` | R/W | free: x, z (Q8 cells, 3 B each), y (Q8 cells, 3 B); follow: back, up (Q8 cells, 2 B each), height offset |
 | `$3C30-$3C33` | R/W | yaw, pitch (1024ths); follow: added to the sprite's |
@@ -1481,6 +1481,18 @@ fixed colour) and the master brightness, and the layout round trip still checks 
     14% to 8%. What's left is hard edges (shores, treelines) moving.
   - Video `r3d_grassbake_walk.mp4` (left as before, right baked).
   - On the core: nothing new; it is the material blend.
+- **The rings on the hero, and a forest's edge (John, 2026-11-09):**
+  - A one-cell sand dip popped in beside the hero: the rings were on the camera, and with the walking
+    camera 18 cells back ring 0's 20-cell edge ran 2 cells in front of the hero. The terrain's rings and
+    the forest's detail are now centred on what the camera follows (`ring_on`, set by `emu/r3d.c`).
+  - Grass popped at a forest's edge: a triangle touching forest ground took the pair (forest, light grass),
+    so it showed plain light grass, lighter than the baked blend around it, and which triangles touch the
+    forest changes with the level. Now in rings 0 and 1 (to 56 cells) a forest's floor is grass too (share
+    12/16, darker), so the pines stand on grass and the edge triangles blend as the rest. Past 56 cells it
+    is the forest's teal as before. A grass vertex's first material is the nearer of 4 and 5 to its share.
+  - Measured with the camera still and only the rings moving (`FLY_HERO=16,0.47`, a test option: then
+    any change is the LOD's): the changes at the forest's foot fell from 692 to 575 pixels over 15 steps;
+    what's left is the pines' trunks easing with distance (`PINE_TRUNK_R`), which is smooth.
 
 **The player and the PC viewer (2026-11-09):**
 - `tools/r3d_hxv.c`: a flight whose CGRAM has byte 254's bit 7 is a families clip: header +221 = 1,

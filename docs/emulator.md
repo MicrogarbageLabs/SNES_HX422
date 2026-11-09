@@ -31,8 +31,10 @@ Environment, for the bsnes chip:
 It swaps a 3D core in (`hx_core_swap("fpga_hx422_3d.bi3")`: any core file named `*_3d*` loads the
 emulator's 3D core; the file needn't exist), writes the spec's tables as a game would, and walks.
 
-Pad (John, 2026-11-08): the d-pad's Up and Down forward and back, Left and Right turn; L and R step
-aside; A runs (boosts flying); Y and B climb and descend in the air; X boards the airship or lands it;
+Pad (John, 2026-11-08; on foot 2026-11-09): on foot the d-pad walks the hero that way on the screen
+(it turns to face it; diagonals too), L and R turn the camera round it (camera mode 2, orbit), A runs.
+Flying: Up and Down forward and back, Left and Right turn, L and R step aside, A boosts, Y and B
+climb and descend. X boards the airship or lands it;
 SELECT (held) fast time; on foot, Y held turns Up and Down into the camera's tilt behind the hero
 (kept until changed; the pitch register is the game's). The ROM maps these onto the core's own pad word (w3d.c: Y forward, X back,
 Up/Down climb, B boost), as a game would. The game's part

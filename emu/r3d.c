@@ -179,7 +179,7 @@ static void tables_in(void) {
     }
     wreg.cam_mode = page[4];
     wreg.follow = page[5];
-    if (wreg.cam_mode == 1) {
+    if (wreg.cam_mode == 1 || wreg.cam_mode == 2) {   /* follow, orbit */
         wreg.back = get16w(page + 6);
         wreg.up = get16w(page + 8);
     } else {
@@ -249,8 +249,11 @@ static void snapshot(camera *c) {
         t = t < 0 ? 0 : t > 1 ? 1 : t;
     }
     opt_curv = (int)lrint(kwalk + (kfly - kwalk) * t);
+    /* the terrain's rings on what the camera follows (not the camera, 14-22 cells behind it) */
+    ring_on = wreg.cam_mode == 1 || wreg.cam_mode == 2;
+    ring_x = q->x; ring_z = q->z;
     /* the camera's least height over the ground under it and under what it follows */
-    if (wreg.cam_mode == 1) {
+    if (wreg.cam_mode == 1 || wreg.cam_mode == 2) {
         g1 = ground8(q->x, q->z); g2 = ground8(c->x, c->z); fy = q->h8 * HS / 256;
         floor_y = (g1 > g2 ? g1 : g2) * HS / 256 + (i64)lrint(CAM_MIN * 256);
         if (c->y < floor_y) {

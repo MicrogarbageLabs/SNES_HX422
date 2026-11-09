@@ -532,6 +532,15 @@ static void w_snapshot(camera *cam) {
         cam->y = q->h8 * HS / 256 + wreg.up;
         cam->yaw = (q->yaw + 256 + wreg.yaw) & 1023;      /* the camera looks along the sprite's +x */
         cam->pitch = wreg.pitch & 1023;
+    } else if (wreg.cam_mode == 2) {                     /* orbit (John, 2026-11-09: the pad's directions the camera's, L/R turn it): */
+        const wpose *q = &wp[wreg.follow & 63];          /*   behind the sprite along the yaw register's heading, not the sprite's */
+        int hd = (wreg.yaw - 256) & 1023;
+        i64 cy = SIN[(hd + 256) & 1023], sy = SIN[hd];
+        cam->x = q->x - ((wreg.back * cy) >> 14);
+        cam->z = q->z + ((wreg.back * sy) >> 14);
+        cam->y = q->h8 * HS / 256 + wreg.up;
+        cam->yaw = wreg.yaw & 1023;
+        cam->pitch = wreg.pitch & 1023;
     } else {
         cam->x = wreg.cx; cam->z = wreg.cz; cam->y = wreg.cy; cam->yaw = wreg.yaw & 1023; cam->pitch = wreg.pitch & 1023;
     }
