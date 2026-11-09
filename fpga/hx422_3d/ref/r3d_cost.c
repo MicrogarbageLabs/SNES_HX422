@@ -17,35 +17,8 @@
 #include <string.h>
 #include "../../../emu/r3d_geo.h"
 
-/* a projected-corner cache, simulated: a corner in front (cz >= ZNEAR) is projected only if its position
-   (cx, cy, cz) isn't in the cache; the band's calls in order. Direct-mapped and 2-way (LRU) of N entries
-   (a hash of the position for the index: the real one would use a vertex's number) */
-#define NC 10
-static const int CN[NC] = { 32, 64, 128, 256, 512, 32, 64, 128, 256, 512 };   /* the first five direct, the rest 2-way */
-static uint64_t ctag[NC][512][2];
-static uint8_t cval[NC][512][2], clru[NC][512];
-static double cmiss[NC], ccorners, cprojcyc, cprojs;
-static uint64_t ckey(int64_t x, int64_t y, int64_t z) {
-    uint64_t h = (uint64_t)(x & 0xFFFFFF) | (uint64_t)(y & 0xFFFFFF) << 24 | (uint64_t)(z & 0xFFFF) << 48;
-    return h ^ ((uint64_t)(z >> 16) * 0x9E3779B97F4A7C15ULL);
-}
-static void cache_look(uint64_t k) {
-    int c;
-    uint64_t hsh = k * 0xD6E8FEB86659FD93ULL;
-    ccorners++;
-    for (c = 0; c < NC; c++) {
-        int n = CN[c], i = (int)((hsh >> 40) % (uint64_t)(c < 5 ? n : n / 2));
-        if (c < 5) {
-            if (!(cval[c][i][0] && ctag[c][i][0] == k)) { cmiss[c]++; ctag[c][i][0] = k; cval[c][i][0] = 1; }
-        } else {
-            int w;
-            for (w = 0; w < 2; w++) if (cval[c][i][w] && ctag[c][i][w] == k) break;
-            if (w == 2) { cmiss[c]++; w = clru[c][i]; ctag[c][i][w] = k; cval[c][i][w] = 1; }
-            clru[c][i] = (uint8_t)(1 - w);
-        }
-    }
-}
-static void cache_clear(void) { memset(cval, 0, sizeof cval); }
+/* project()'s clocks and calls, and the engine's cache (the reader's tags: emu/r3d_geo.h), summed */
+static double cprojcyc, cprojs, g_hits, g_misses, g_privs;
 
 #define NK 9                     /* the kinds, and the shadow casters (8) */
 static const char *KN[NK] = { "ground", "pine", "trunk", "broadleaf", "wood", "cloud", "sprite", "other", "(casters)" };
@@ -115,7 +88,8 @@ int main(int argc, char **argv) {
         static g_mach m;
         char p[600];
         uint32_t nv, i;
-        uint8_t *sc;
+        uint8_t *sc, *v2;
+        uint32_t n2;
         int nd, ns, hk, f16, j, *reach;
         double tot = fixed;
         snprintf(p, sizeof p, "%s/f%03d.vtx", argv[1], f);
@@ -131,31 +105,24 @@ int main(int argc, char **argv) {
             reach[i] = bands_of(r, hk, f16) | bands_of(s, hk, f16);
             F[i >= (uint32_t)nd ? 8 : (r[7] < 8 ? r[7] : 7)].calls++;
         }
+        if (r3v_to_v2(sc, nv, &v2, &n2)) { fprintf(stderr, "%s: no R3V2\n", p); return 2; }
         g_init(&m);
         g_load_frame(&m, f16, hk);
         for (j = 0; j < 6; j++) {
             int y0 = j * 32, y, x;
             g_load_band(&m, y0, y0 + 31);
-            r3b_clear(); memset(KB, 0, sizeof KB);
-            cache_clear();                              /* (a band's own: the geometry comes again) */
+            r3b_clear(); memset(KB, 0, sizeof KB);      /* (g_load_band empties the cache's tags) */
             for (i = 0; i < (uint32_t)(nd + ns); i++) {
                 const uint8_t *r = sc + R3B_HDR + i * R3V_REC;
                 ctx_t c;
                 if (!((reach[i] >> j) & 1)) continue;
                 c.caster = i >= (uint32_t)nd; c.kind = r[7] < 8 ? r[7] : 7; c.y0 = y0;
                 k = c.caster ? 8 : c.kind;
-                g_load_call(&m, r);
+                g_load_call(&m, v2, r3v2_call(v2, i));
                 m.cycles = 0; m.pcycles = 0; m.projs = 0;
                 g_run(&m, draw_count, &c);
                 F[k].cbands++; F[k].eng += m.cycles;
                 cprojcyc += m.pcycles; cprojs += m.projs;
-                {
-                    int q;
-                    for (q = 0; q < 3; q++) {
-                        int64_t cz = r3b_s(r + 14 + 11 * q, 3);
-                        if (cz >= R3V_ZNEAR) cache_look(ckey(r3b_s(r + 8 + 11 * q, 3), r3b_s(r + 11 + 11 * q, 3), cz));
-                    }
-                }
             }
             for (y = 0; y < 32; y++) for (x = 0; x < R3B_W; x++) if (KB[y][x]) F[KB[y][x] - 1].visible++;
         }
@@ -166,7 +133,8 @@ int main(int argc, char **argv) {
         }
         if (tot > worst) worst = tot;
         frames++;
-        free(reach); free(sc);
+        g_hits += m.hits; g_misses += m.misses; g_privs += m.privs;
+        free(reach); free(sc); free(v2);
     }
     {
         double all = 0;
@@ -185,16 +153,10 @@ int main(int argc, char **argv) {
         printf("  a frame: %.1f ms average, %.1f ms the worst (engine + raster + fixed; no bus reads for geometry)\n",
                all / frames / 96000.0, worst / 96000.0);
         {
-            double pc = cprojs ? cprojcyc / cprojs : 0;     /* a projection's clocks, on average */
-            int c;
-            printf("  projections: %.0f a frame, %.0f clocks each, %.1f%% of the frame; corners in front %.0f a frame\n",
-                   cprojs / frames, pc, 100 * cprojcyc / all, ccorners / frames);
-            printf("  a projected-corner cache (a band's; misses projected, hits not; the average frame then):\n");
-            for (c = 0; c < NC; c++) {
-                double saved = (ccorners - cmiss[c]) * pc;
-                printf("    %s %3d entries: %5.1f%% hits, %.1f ms (saves %.1f%%)\n", c < 5 ? "direct" : "2-way ", CN[c],
-                       100 * (ccorners - cmiss[c]) / ccorners, (all - saved) / frames / 96000.0, 100 * saved / all);
-            }
+            double pc = cprojs ? cprojcyc / cprojs : 0;     /* a project() call's clocks, on average */
+            printf("  project() (a corner, hit or not): %.0f a frame, %.0f clocks each, %.1f%% of the frame; the cache: "
+                   "%.1f%% hits, %.1f%% in a call's own slot\n", cprojs / frames, pc, 100 * cprojcyc / all,
+                   100.0 * g_hits / (g_hits + g_misses + g_privs + 1e-9), 100.0 * g_privs / (g_hits + g_misses + g_privs + 1e-9));
         }
     }
     return 0;

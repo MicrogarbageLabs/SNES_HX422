@@ -53,21 +53,23 @@ if (-not (Test-Path $live)) {
 
 # the scene test ROMs render on the core one frame of the model's (r3d_ref -tridump; the airship over
 # the coast, its shadow, clouds): C5 (snes/c5_scene, step 3a) its set-up triangles, r3dscene.tri; C6
-# (snes/c6_setup, step 3b) its camera-space triangles, r3dvert.vtx (-vtxlean: the calls that touch the
-# screen); and the model's picture of it
+# (snes/c6_setup, step 3b) its camera-space triangles with their corners numbered, r3dvert.vt2 (R3V2,
+# from -vtxlean's .vtx: the calls that touch the screen); and the model's picture of it
 $scene = Join-Path $repo "build\sd\hx422\r3dscene.tri"
-$vert  = Join-Path $repo "build\sd\hx422\r3dvert.vtx"
+$vert  = Join-Path $repo "build\sd\hx422\r3dvert.vt2"
 if (-not (Test-Path $scene) -or -not (Test-Path $vert)) {
-    Write-Host "r3dscene.tri, r3dvert.vtx ..."
+    Write-Host "r3dscene.tri, r3dvert.vt2 ..."
     Push-Location $repo
     try {
         & gcc -O2 -w -o build/r3d_ref.exe fpga/hx422_3d/ref/r3d_ref.c -lm
+        & gcc -O2 -w -o build/r3d_geocheck.exe fpga/hx422_3d/ref/r3d_geocheck.c
         $d = "build\emu\scene"
         New-Item -ItemType Directory -Force $d | Out-Null
         & .\build\r3d_ref.exe -tridump -vtxlean -nosky -sun -time 700 -sprites -clouds fly build/emu/scene 40 | Out-Null
         if ($LASTEXITCODE) { throw "r3dscene.tri didn't build" }
         Copy-Item "$d\f010.tri" $scene -Force
-        Copy-Item "$d\f010.vtx" $vert -Force
+        & .\build\r3d_geocheck.exe -v2 "$d\f010.vtx" $vert | Out-Null
+        if ($LASTEXITCODE) { throw "r3dvert.vt2 didn't build" }
         Copy-Item "$d\f010.png" (Join-Path $repo "build\sd\hx422\r3dscene.png") -Force
         Copy-Item "$d\f010.png" (Join-Path $repo "build\sd\hx422\r3dvert.png") -Force
     } finally { Pop-Location }

@@ -1295,8 +1295,24 @@ from the PC emulator's core by `emu/r3d_flight.c`, `bkg.wav` under it) has it on
      54.6 ms worst, past the 50 ms frame. Projection is 36% (23,421 a frame, ~55 clocks each, half of
      it recip30). A cache of projected corners, a band's, simulated: 32 entries hit 61%, 64 entries
      65% (saves 23.5%: 28.2 ms average), 512 entries 69% (25%): a small cache takes nearly all of it.
-     Next: that cache (a scene format with numbered vertices; the cache in the engine's register file,
-     tagged by vertex number), then recip30's table back in an M9K.
+   - **The cache of projected corners, built (2026-11-08).** The scene is R3V2 (`.vt2`): a vertex
+     table (cx, cy, cz, 9 B each) and 20 B calls naming three vertex numbers, each with its own w
+     (shared corners blend differently); `r3v_to_v2` (emu/r3d_back.h) makes it from an R3V1, corners
+     at the same position one vertex, numbered in first use (`r3d_geocheck -v2`). The engine's RF is
+     512 x 48 (3 M9K): words 128-511 are 64 entries of six words (cx, cy, cz, x, y, iz). The reader
+     keeps 64 tags (a vertex number, valid, in front; one M9K), the number mod 64, emptied each band:
+     per corner a hit, or the vertex's 9 bytes read into its entry and the tag taken; a corner whose
+     entry an earlier corner of the call has goes to the call's own slot. It hands the engine each
+     corner's w, hit, in-front and words (B). The program: `LDX` (an index from ACC) points at a
+     corner's words; `project()` copies x, y, iz on a hit, computes and writes them back on a miss;
+     `cut()` takes its ends' w in WA, WB. 332 words. Exact on every flight (2.1 million calls); the
+     benches pass byte for byte (model frames, random scenes, `+cart`). Hits per band ~68% (0.2% of
+     corners in a call's own slot); the forest route averages **32.2 ms (47.6 worst)** against 36.8
+     (54.6) by `r3d_cost`; at `+cart` the bench's forest frames take 50.4 and 52.9 ms (57.5 and 60.7
+     before), C6's scene 29.6 (35.4). Fit: **11,924 LE (77%), 46/56 M9K, +0.14 ns at seed 1** (seeds
+     2 and 3 missed by ~0.1 ns). C6 loads `r3dvert.vt2` (75 KB against the .vtx's 113).
+     Next: recip30's table back in an M9K (a projection ~55 clocks, half of it the divide), then the
+     setup's cost.
    Test ROM **C6** (`hx422_c6.sfc` + `r3dvert.vtx`, C5's scene as camera-space triangles, 113 KB): ALL
    OK in the emulator (2026-11-08). C5 needs the 3a core (the core no longer reads R3T1).
    Next, 3c: the transform (world to camera space, the curve) in microcode, then the terrain and the

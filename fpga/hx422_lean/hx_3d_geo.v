@@ -5,7 +5,7 @@
 //  call's near-plane clip, projection and setup) for hx_3d_rast.v. The
 //  instruction set, the program and a simulator that is the specification
 //  are emu/r3d_geo.h; r3d_geocheck -hex writes hx_3d_geo_uc.hex (512 x 36,
-//  the microcode) and hx_3d_geo_rf.hex (128 x 48, the register file's
+//  the microcode) and hx_3d_geo_rf.hex (512 x 48, the register file's
 //  constants).
 //
 //  The pipeline, an instruction a clock: D (the microcode RAM's word; the
@@ -31,7 +31,7 @@ module hx_3d_geo (
   input             start,             // run the program from its entry (idle only)
   output reg        busy = 1'b0,
   input             ext_we,            // the caller's RF writes (idle only)
-  input       [6:0] ext_wa,
+  input       [8:0] ext_wa,
   input      [47:0] ext_wd,
   output reg        out_we = 1'b0,     // OUT, OUTA: an output field
   output reg  [4:0] out_f = 5'd0,
@@ -41,13 +41,13 @@ module hx_3d_geo (
 );
   localparam OP_NOP = 5'd0, OP_LD = 5'd1, OP_ADD = 5'd2, OP_SUB = 5'd3, OP_RSB = 5'd4, OP_MIN = 5'd5, OP_MAX = 5'd6,
              OP_MUL = 5'd7, OP_RCP = 5'd8, OP_J = 5'd9, OP_CALL = 5'd10, OP_RET = 5'd11, OP_OUT = 5'd12,
-             OP_OUTA = 5'd13, OP_RAST = 5'd14, OP_DONE = 5'd15, OP_SETX = 5'd16, OP_INCQ = 5'd17;
+             OP_OUTA = 5'd13, OP_RAST = 5'd14, OP_DONE = 5'd15, OP_SETX = 5'd16, OP_INCQ = 5'd17, OP_LDX = 5'd18;
   localparam [8:0] ENTRY = 9'd0;
 
   // ---- the microcode and the register file ----
   reg  [35:0] urom [0:511];
   initial $readmemh("hx_3d_geo_uc.hex", urom);
-  reg  [47:0] rf [0:127];
+  reg  [47:0] rf [0:511];             // 0-127 the program's, 128-511 the cache of projected corners
   initial $readmemh("hx_3d_geo_rf.hex", rf);
 
   wire  [8:0] pa;                        // the address fetched this clock
@@ -60,20 +60,20 @@ module hx_3d_geo (
   reg         rfirst = 1'b0;             // R's first clock: its operand is the RF's output
 
   // D: the operand's address
-  reg   [6:0] xa = 7'd0, xb = 7'd0, xq = 7'd0;
+  reg   [8:0] xa = 9'd0, xb = 9'd0, xq = 9'd0;
   wire  [1:0] d_sm = uw[30:29];
   wire  [6:0] d_sa = uw[28:22];
-  wire  [6:0] ra = d_sa + (d_sm == 2'd1 ? xa : d_sm == 2'd2 ? xb : 7'd0);
+  wire  [8:0] ra = {2'd0, d_sa} + (d_sm == 2'd1 ? xa : d_sm == 2'd2 ? xb : 9'd0);
   reg  [47:0] q = 48'd0;
   wire        e_we;                      // E's write, registered (we_r): it lands a clock after E
-  wire  [6:0] e_wa;
+  wire  [8:0] e_wa;
   wire [47:0] e_wd;
   reg         we_r = 1'b0;
-  reg   [6:0] wa_r = 7'd0;
+  reg   [8:0] wa_r = 9'd0;
   reg  [47:0] wd_r = 48'd0;
   always @(posedge clk) begin we_r <= e_we; wa_r <= e_wa; wd_r <= e_wd; end
   wire        rf_we = we_r | ext_we;     // (the caller writes only while the engine is idle)
-  wire  [6:0] rf_wa = we_r ? wa_r : ext_wa;
+  wire  [8:0] rf_wa = we_r ? wa_r : ext_wa;
   wire [47:0] rf_wd = we_r ? wd_r : ext_wd;
   always @(posedge clk) begin
     q <= rf[ra];
@@ -183,7 +183,7 @@ module hx_3d_geo (
   wire is_alu = e_op == OP_ADD || e_op == OP_SUB || e_op == OP_RSB || e_op == OP_MIN || e_op == OP_MAX;
   assign e_wd = (e_op == OP_LD) ? shr : is_alu ? alu : (e_op == OP_RCP) ? {17'd0, rr} : acc;
   assign e_we = commit && e_wen;
-  assign e_wa = e_da + (e_dm == 2'd1 ? xa : e_dm == 2'd2 ? xb : e_dm == 2'd3 ? xq : 7'd0);
+  assign e_wa = {2'd0, e_da} + (e_dm == 2'd1 ? xa : e_dm == 2'd2 ? xb : e_dm == 2'd3 ? xq : 9'd0);
 
   always @(posedge clk) begin
     out_we <= 1'b0;
@@ -230,12 +230,17 @@ module hx_3d_geo (
             OP_CALL: link <= pc_e + 9'd1;
             OP_OUT:  begin out_we <= 1'b1; out_f <= e_imm[4:0]; out_d <= S48; end
             OP_OUTA: begin out_we <= 1'b1; out_f <= e_imm[4:0]; out_d <= acc; end
-            OP_SETX: case (e_imm[8:7])
-                       2'd0: xa <= e_imm[6:0];
-                       2'd1: xb <= e_imm[6:0];
-                       default: xq <= e_imm[6:0];
+            OP_SETX: case (e_imm[10:9])
+                       2'd0: xa <= e_imm[8:0];
+                       2'd1: xb <= e_imm[8:0];
+                       default: xq <= e_imm[8:0];
                      endcase
-            OP_INCQ: xq <= xq + 7'd8;
+            OP_INCQ: xq <= xq + 9'd8;
+            OP_LDX: case (e_imm[10:9])
+                      2'd0: xa <= acc[8:0];
+                      2'd1: xb <= acc[8:0];
+                      default: xq <= acc[8:0];
+                    endcase
             default: ;
           endcase
         end

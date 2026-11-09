@@ -128,13 +128,13 @@ module hx_3d_rast_tb;
     if ($test$plusargs("nomask")) begin nomask = 1'b1; $display("  +nomask: the band bytes ignored"); end
     if ($value$plusargs("only=%d", only)) $display("  +only=%0d: the first %0d frames", only, only);
     if ($test$plusargs("rand")) begin                 // +rand: the random scenes alone (quicker)
-      frame(0, "r0.vtx", "r0.prec", "random 0");
-      frame(1, "r1.vtx", "r1.prec", "random 1");
+      frame(0, "r0.vt2", "r0.prec", "random 0");
+      frame(1, "r1.vt2", "r1.prec", "random 1");
     end else begin
-      frame(0, "s0.vtx", "s0.prec", "frame 0");
-      if (only < 0 || only > 1) frame(1, "s1.vtx", "s1.prec", "frame 1");
-      if (only < 0 || only > 2) frame(2, "r0.vtx", "r0.prec", "random 0");
-      if (only < 0 || only > 3) frame(3, "r1.vtx", "r1.prec", "random 1");
+      frame(0, "s0.vt2", "s0.prec", "frame 0");
+      if (only < 0 || only > 1) frame(1, "s1.vt2", "s1.prec", "frame 1");
+      if (only < 0 || only > 2) frame(2, "r0.vt2", "r0.prec", "random 0");
+      if (only < 0 || only > 3) frame(3, "r1.vt2", "r1.prec", "random 1");
     end
     $display("hx_3d_rast: %0d checks, %0d failed: %0s", checks, fails, fails ? "FAIL" : "PASS");
     $finish;

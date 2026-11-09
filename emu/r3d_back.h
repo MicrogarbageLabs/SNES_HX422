@@ -33,6 +33,7 @@
 #ifndef R3D_BACK_H
 #define R3D_BACK_H
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define R3B_W      240
@@ -324,17 +325,82 @@ static int r3v_tris(const uint8_t *r, int haze_k, int f16, r3b_tri out[2]) {
     return k;
 }
 
+/* ---- R3V2 (.vt2): the same calls with their corners numbered, for the core's cache of projected
+   corners. The header as R3V1's, [14] u16 nv; [512] nv vertices of 9 B (cx, cy, cz s24, camera
+   space); then the calls, 20 B each: 0-7 as R3V1's (band byte, flags, m | m2 << 4, f, s, a, pat, the
+   kind), 8-13 three u16 vertex numbers, 14-19 three s16 w (a corner's w is the call's: shared corners
+   blend differently). Made from an R3V1 by r3v_to_v2 (corners at the same position are one vertex,
+   numbered in the order the calls first use them) ---- */
+#define R3V2_REC   20
+#define R3V2_VTX   9
+static uint32_t r3v2_nv(const uint8_t *sc) { return (uint32_t)(sc[14] | sc[15] << 8); }
+static const uint8_t *r3v2_call(const uint8_t *sc, uint32_t i) { return sc + R3B_HDR + R3V2_VTX * r3v2_nv(sc) + R3V2_REC * i; }
+/* a call as its R3V1 record (the spec renders that) */
+static void r3v2_expand(const uint8_t *sc, const uint8_t *c, uint8_t *r) {
+    int k;
+    memcpy(r, c, 8);
+    for (k = 0; k < 3; k++) {
+        uint32_t ix = (uint32_t)(c[8 + 2 * k] | c[9 + 2 * k] << 8);
+        memcpy(r + 8 + 11 * k, sc + R3B_HDR + R3V2_VTX * ix, 9);
+        r[17 + 11 * k] = c[14 + 2 * k]; r[18 + 11 * k] = c[15 + 2 * k];
+    }
+}
+/* R3V1 (len bytes) into a new R3V2 (*out, malloc'd; its length); 0, or -1 (not R3V1, or past 65,535
+   vertices) */
+static int r3v_to_v2(const uint8_t *sc, uint32_t len, uint8_t **out, uint32_t *olen) {
+    uint32_t n, i, cap = 1u << 17, nv = 0, *slot;
+    uint8_t *vt, *o;
+    if (len < R3B_HDR || memcmp(sc, "R3V1", 4)) return -1;
+    n = (uint32_t)((sc[4] | sc[5] << 8) + (sc[6] | sc[7] << 8));
+    if (len < R3B_HDR + n * R3V_REC) return -1;
+    slot = (uint32_t *)malloc(sizeof(uint32_t) * cap);
+    vt = (uint8_t *)malloc((size_t)R3V2_VTX * 3 * n + 1);
+    o = (uint8_t *)malloc(R3B_HDR + (size_t)R3V2_VTX * 3 * n + (size_t)R3V2_REC * n);
+    memset(slot, 0xFF, sizeof(uint32_t) * cap);
+    memcpy(o, sc, R3B_HDR);
+    memcpy(o, "R3V2", 4);
+    for (i = 0; i < n; i++) {
+        const uint8_t *r = sc + R3B_HDR + i * R3V_REC;
+        uint8_t *c = o + R3B_HDR + R3V2_REC * i;   /* (moved past the vertices at the end) */
+        int k;
+        memcpy(c, r, 8);
+        for (k = 0; k < 3; k++) {
+            const uint8_t *p = r + 8 + 11 * k;
+            uint32_t h = 2166136261u, j, ix;
+            for (j = 0; j < 9; j++) h = (h ^ p[j]) * 16777619u;
+            for (j = h & (cap - 1); ; j = (j + 1) & (cap - 1)) {
+                if (slot[j] == 0xFFFFFFFFu) {
+                    if (nv == 65535) { free(slot); free(vt); free(o); return -1; }
+                    slot[j] = nv; memcpy(vt + R3V2_VTX * nv, p, 9); ix = nv++;
+                    break;
+                }
+                if (!memcmp(vt + R3V2_VTX * slot[j], p, 9)) { ix = slot[j]; break; }
+            }
+            c[8 + 2 * k] = (uint8_t)ix; c[9 + 2 * k] = (uint8_t)(ix >> 8);
+            c[14 + 2 * k] = r[17 + 11 * k]; c[15 + 2 * k] = r[18 + 11 * k];
+        }
+    }
+    memmove(o + R3B_HDR + R3V2_VTX * nv, o + R3B_HDR, (size_t)R3V2_REC * n);
+    memcpy(o + R3B_HDR, vt, (size_t)R3V2_VTX * nv);
+    o[14] = (uint8_t)nv; o[15] = (uint8_t)(nv >> 8);
+    *out = o; *olen = R3B_HDR + R3V2_VTX * nv + R3V2_REC * n;
+    free(slot); free(vt);
+    return 0;
+}
+
 /* the scene (len bytes) into rec (R3B_REC) in parity par's layout (-1: the scene's own; the core
-   draws a static scene in the layout of the frame it's on); 0, or -1 if it isn't a scene. An R3V1
-   scene's band bytes skip the calls outside a band unless nomask (the picture must be the same) */
+   draws a static scene in the layout of the frame it's on); 0, or -1 if it isn't a scene. An R3V1 or
+   R3V2 scene's band bytes skip the calls outside a band unless nomask (the picture must be the same) */
 static int r3b_render_x(const uint8_t *sc, uint32_t len, uint8_t *rec, int par, int nomask) {
     int nd, ns, parity, j, band, i, v;
     if (len < R3B_HDR) return -1;
     if (!memcmp(sc, "R3T1", 4)) v = 0;
     else if (!memcmp(sc, "R3V1", 4)) v = 1;
+    else if (!memcmp(sc, "R3V2", 4)) v = 2;
     else return -1;
     nd = sc[4] | sc[5] << 8; ns = sc[6] | sc[7] << 8; parity = par < 0 ? sc[8] & 1 : par & 1;
-    if (len < R3B_HDR + (uint32_t)(nd + ns) * (v ? R3V_REC : R3B_TRI)) return -1;
+    if (len < R3B_HDR + (uint32_t)(nd + ns) * (v == 2 ? R3V2_REC : v ? R3V_REC : R3B_TRI)
+              + (v == 2 ? R3V2_VTX * r3v2_nv(sc) : 0)) return -1;
     for (j = 0; j < 6; j++) {
         band = parity ? (j + 1) % 6 : j;
         r3b_clear();
@@ -345,8 +411,10 @@ static int r3b_render_x(const uint8_t *sc, uint32_t len, uint8_t *rec, int par, 
                 r3b_draw(&t, i >= nd, band * R3B_BAND);
             } else {
                 const uint8_t *r = sc + R3B_HDR + (uint32_t)i * R3V_REC;
+                uint8_t ex[R3V_REC];
                 r3b_tri t[2];
                 int k, n;
+                if (v == 2) { r3v2_expand(sc, r3v2_call(sc, (uint32_t)i), ex); r = ex; }
                 if (!nomask && !((r[0] >> band) & 1)) continue;
                 n = r3v_tris(r, sc[10] | sc[11] << 8, sc[12] | sc[13] << 8, t);
                 for (k = 0; k < n; k++) r3b_draw(&t[k], i >= nd, band * R3B_BAND);

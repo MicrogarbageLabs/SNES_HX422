@@ -1,6 +1,6 @@
 /* ============================================================
  *  hx422_c6 -- C6: the 3D core, step 3b (docs/3d-core.md): the setup on the
- *  cart. It swaps the 3D core in, loads a scene (r3dvert.vtx: a frame of the
+ *  cart. It swaps the 3D core in, loads a scene (r3dvert.vt2: a frame of the
  *  model's triangles in camera space, as its triangle() takes them) onto the
  *  second bus, and the core renders it into the player's ring every frame
  *  (hx_fmv_start_core, HX_3D_SCENE): the near-plane clip, the projection,
@@ -20,7 +20,7 @@
  *  fault 0.
  *
  *  Needs: the 3D core of step 3b (build-fpga -Core3D), r3dlive.hxv and
- *  r3dvert.vtx beside this ROM (emu\build.ps1 makes both).
+ *  r3dvert.vt2 beside this ROM (emu\build.ps1 makes both).
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -86,8 +86,8 @@ int main(void) {
 
     /* the scene above the 3-record ring ($44800 on; the start touches only the ring, the music
        ring below it and the core's registers), then the start */
-    st = hx_3d_scene_load("r3dvert.vtx", HX_3D_FREE);
-    if (st) stop_here("NO SCENE: R3DVERT.VTX?", st);
+    st = hx_3d_scene_load("r3dvert.vt2", HX_3D_FREE);
+    if (st) stop_here("NO SCENE: R3DVERT.VT2?", st);
     st = hx_fmv_start_core("r3dlive.hxv", HX_3D_SCENE);
     if (st) { text_screen(); hx_text_screen_on(); stop_here("COULDN'T START: R3DLIVE.HXV?", st); }
     for (t = 0; t < 1800 && hx_fmv_running(); t++) {

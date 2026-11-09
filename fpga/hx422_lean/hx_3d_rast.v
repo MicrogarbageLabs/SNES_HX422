@@ -1,8 +1,10 @@
 `timescale 1 ns / 1 ns
 // ============================================================
 //  hx_3d_rast.v -- the 3D core's renderer, steps 3a and 3b (docs/3d-core.md):
-//  a scene of camera-space triangles on the second bus (r3d_ref -tridump's
-//  .vtx, R3V1) clipped at the near plane, projected and set up by the
+//  a scene of camera-space triangles on the second bus (R3V2: r3d_ref
+//  -tridump's .vtx with its corners numbered, r3d_geocheck -v2; a 64-entry
+//  cache of projected corners, the tags here, the entries in the engine's
+//  register file) clipped at the near plane, projected and set up by the
 //  geometry engine (hx_3d_geo.v, microcoded), then rastered band by band
 //  into on-chip Z and colour, shaded, dithered and encoded into the
 //  player's ring, frame after frame. The specification is emu/r3d_back.h
@@ -62,15 +64,17 @@ module hx_3d_rast (
 );
 
   localparam [18:0] SLOT = 19'd38400;
-  localparam [18:0] CALL = 19'd41;      // a triangle() call's bytes
+  localparam [18:0] CALL = 19'd20;      // an R3V2 call's bytes
   // the engine's registers the reader writes (emu/r3d_geo.h)
-  localparam [6:0] R_F16 = 7'd24, R_HAZEK = 7'd25, R_Y0 = 7'd26, R_Y31 = 7'd27, R_FLAGS = 7'd28, R_V0 = 7'd40;
+  localparam [8:0] R_F16 = 9'd19, R_HAZEK = 9'd20, R_Y0 = 9'd21, R_Y31 = 9'd22, R_FLAGS = 9'd23, R_W0 = 9'd29,
+                   R_B0 = 9'd40, R_P0 = 9'd45, R_CACHE = 9'd128;
 
   // ---- states ----
   localparam S_IDLE = 5'd0, S_HDR = 5'd1, S_BAND = 5'd2, S_SKY = 5'd3, S_CLR = 5'd4, S_TRI = 5'd5,
              S_MASK = 5'd6, S_REST = 5'd7, S_SET = 5'd8, S_RAST = 5'd9, S_DRAIN = 5'd10, S_ENC = 5'd11,
              S_ENCRD = 5'd12, S_ENCWR = 5'd13, S_CG = 5'd14, S_DONE = 5'd15, S_BUS = 5'd16,
-             S_GEO = 5'd17, S_NEXT = 5'd18, S_GWAIT = 5'd19, S_HDRW = 5'd20, S_BANDW = 5'd21;
+             S_GEO = 5'd17, S_NEXT = 5'd18, S_GWAIT = 5'd19, S_HDRW = 5'd20, S_BANDW = 5'd21,
+             S_CRN0 = 5'd22, S_CRN1 = 5'd23, S_VF = 5'd24, S_CW = 5'd25;
   reg  [4:0] st = S_IDLE, ret = S_IDLE;
   reg  [7:0] rd = 8'd0;                 // the last byte read
 
@@ -81,7 +85,9 @@ module hx_3d_rast (
   wire       par = n[0];
   wire [18:0] scene = {scene_hi, 11'd0};
 
-  reg [15:0] nd = 16'd0, ns = 16'd0, haze_k = 16'd0, f16 = 16'd0;
+  reg [15:0] nd = 16'd0, ns = 16'd0, haze_k = 16'd0, f16 = 16'd0, nv = 16'd0;
+  wire [18:0] vtab = scene + 19'd512;    // the vertices, 9 B each
+  reg  [18:0] cbase = 19'd0;            // the calls (after the vertices)
   reg  [2:0] j = 3'd0;                  // the band in order
   wire [2:0] band = par ? (j == 3'd5 ? 3'd0 : j + 3'd1) : j;
   wire [7:0] y0 = {band, 5'd0};
@@ -94,7 +100,7 @@ module hx_3d_rast (
   // ---- the geometry engine ----
   reg         g_start = 1'b0, g_rdone = 1'b0;
   reg         x_we = 1'b0;
-  reg   [6:0] x_wa = 7'd0;
+  reg   [8:0] x_wa = 9'd0;
   reg  [47:0] x_wd = 48'd0;
   wire        g_busy, o_we, g_rgo;
   wire  [4:0] o_f;
@@ -102,12 +108,36 @@ module hx_3d_rast (
   hx_3d_geo geo (.clk(clk), .start(g_start), .busy(g_busy), .ext_we(x_we), .ext_wa(x_wa), .ext_wd(x_wd),
     .out_we(o_we), .out_f(o_f), .out_d(o_d), .rast_go(g_rgo), .rast_done(g_rdone));
 
-  // the call's bytes into the engine's registers: 1-6 FLAGS..PAT (7 none), then each vertex's cx, cy,
-  // cz (3 bytes, signed) and w (2) into V0 + 4 k
+  // the call's bytes into the engine's registers: 1-6 FLAGS..PAT (7 the kind: none), 8-13 the corners'
+  // vertex numbers, 14-19 their w into W0 + 3 k. Then each corner k: the cache's tag (its number mod
+  // 64): a hit, or the vertex's 9 bytes read into its words (the entry, or the call's own slot if an
+  // earlier corner has the entry) and the tag taken; then H, F (in front) and B (its words) for the
+  // engine (emu/r3d_geo.h's g_load_call)
   reg  [23:0] asm_ = 24'd0;             // the field so far (little-endian: shifted in from the top)
-  reg   [3:0] vo = 4'd0;                // the byte in the vertex (0-10)
-  reg   [6:0] vbase = 7'd0;             // the vertex's registers
   wire [23:0] asm_n = {rd, asm_[23:8]};
+  reg  [15:0] ix0 = 16'd0, ix1 = 16'd0, ix2 = 16'd0;
+  reg   [1:0] ck = 2'd0;                // the corner
+  reg   [3:0] vb = 4'd0;                // the vertex's byte (0-8)
+  reg  [18:0] va = 19'd0;               // its address
+  reg   [8:0] cb = 9'd0;                // the corner's words
+  reg         c_hit = 1'b0, c_front = 1'b0, c_own = 1'b0;
+  reg   [1:0] wq = 2'd0;                // H, F, B written
+  wire [15:0] c_ix = (ck == 2'd0) ? ix0 : (ck == 2'd1) ? ix1 : ix2;
+  wire  [5:0] c_e = c_ix[5:0];
+  wire        own_n = ((ck != 2'd0) && (c_e == ix0[5:0])) || ((ck == 2'd2) && (c_e == ix1[5:0]));
+  wire  [8:0] cb_n = own_n ? R_P0 + {4'd0, ck, 2'd0} + {5'd0, ck, 1'b0} : R_CACHE + {1'b0, c_e, 2'd0} + {2'd0, c_e, 1'b0};
+  // the tags: {valid, in front, the vertex number}, 64 of them
+  reg  [17:0] tagr [0:63];
+  reg  [17:0] tq = 18'd0;
+  reg         tag_we = 1'b0;
+  reg   [5:0] tag_wa = 6'd0;
+  reg  [17:0] tag_wd = 18'd0;
+  always @(posedge clk) begin
+    tq <= tagr[c_e];
+    if (tag_we) tagr[tag_wa] <= tag_wd;
+  end
+  wire        hit_n = ~own_n & tq[17] & (tq[15:0] == c_ix);
+  wire        front_n = ~asm_n[23] & (asm_n[22:8] != 15'd0);   // cz >= ZNEAR (256)
 
   // ---- the set-up triangle the raster takes (the engine's OUT fields) ----
   reg  [7:0] px0 = 8'd0, px1 = 8'd0, py0 = 8'd0, py1 = 8'd0;
@@ -303,13 +333,13 @@ module hx_3d_rast (
   task bus_wr(input [18:0] a, input [7:0] d, input [4:0] back);
     begin b2_req <= 1'b1; b2_we <= 1'b1; b2_addr <= a; b2_wdata <= d; ret <= back; st <= S_BUS; end
   endtask
-  task rf_wr(input [6:0] a, input [47:0] d);
+  task rf_wr(input [8:0] a, input [47:0] d);
     begin x_we <= 1'b1; x_wa <= a; x_wd <= d; end
   endtask
 
   always @(posedge clk) begin
     zwe <= 1'b0; cwe <= 1'b0;
-    x_we <= 1'b0; g_start <= 1'b0; g_rdone <= 1'b0;
+    x_we <= 1'b0; g_start <= 1'b0; g_rdone <= 1'b0; tag_we <= 1'b0;
     // stage 2: the band's RAMs answered for the pixel stage 1 registered
     if (s1_v && !s1_b && s1_iz > zq) begin
       zwe <= 1'b1; cwe <= 1'b1; waddr <= s1_a; zwd <= s1_iz; cwd <= s1_c;
@@ -332,18 +362,23 @@ module hx_3d_rast (
         if ((n - used) < {8'd0, nring} && nring != 8'd0) begin
           tclk <= 26'd0; cnt <= 13'd0; st <= S_HDR;
         end
-      S_HDR: begin                                       // scene + 4 .. 13: the counts, haze_k, f16
+      S_HDR: begin                                       // scene + 4 .. 15: the counts, haze_k, f16, nv
         if (cnt != 13'd0) case (cnt[3:0])
           4'd1: nd[7:0] <= rd;      4'd2: nd[15:8] <= rd;
           4'd3: ns[7:0] <= rd;      4'd4: ns[15:8] <= rd;
           4'd7: haze_k[7:0] <= rd;  4'd8: haze_k[15:8] <= rd;
           4'd9: f16[7:0] <= rd;     4'd10: f16[15:8] <= rd;
+          4'd11: nv[7:0] <= rd;     4'd12: nv[15:8] <= rd;
           default: ;
         endcase
-        if (cnt == 13'd10) begin rf_wr(R_HAZEK, {32'd0, haze_k}); st <= S_HDRW; end
+        if (cnt == 13'd12) begin rf_wr(R_HAZEK, {32'd0, haze_k}); st <= S_HDRW; end
         else begin cnt <= cnt + 13'd1; bus_rd(scene + 19'd4 + {15'd0, cnt[3:0]}, S_HDR); end
       end
-      S_HDRW: begin rf_wr(R_F16, {32'd0, rd, f16[7:0]}); j <= 3'd0; st <= S_BAND; end
+      S_HDRW: begin                                      // f16 to the engine; the calls past the vertices
+        rf_wr(R_F16, {32'd0, f16});
+        cbase <= vtab + {nv[15:0], 3'd0} + {3'd0, nv};
+        j <= 3'd0; st <= S_BAND;
+      end
 
       S_BAND: begin cnt <= 13'd0; rf_wr(R_Y0, {40'd0, y0}); st <= S_BANDW; end
       S_BANDW: begin rf_wr(R_Y31, {40'd0, y0 + 8'd31}); st <= S_SKY; end
@@ -352,10 +387,11 @@ module hx_3d_rast (
         if (cnt == 13'd32) begin cnt <= 13'd0; st <= S_CLR; end
         else begin cnt <= cnt + 13'd1; bus_rd(scene + 19'd16 + {11'd0, y0} + {14'd0, cnt[4:0]}, S_SKY); end
       end
-      S_CLR: begin                                       // the band's RAMs to 0
+      S_CLR: begin                                       // the band's RAMs to 0, the cache's tags empty
         zwe <= 1'b1; cwe <= 1'b1; waddr <= cnt; zwd <= 16'd0; cwd <= 10'd0;
+        if (cnt < 13'd64) begin tag_we <= 1'b1; tag_wa <= cnt[5:0]; tag_wd <= 18'd0; end
         cnt <= cnt + 13'd1;
-        if (cnt == 13'd8191) begin ti <= 16'd0; tp <= scene + 19'd512; st <= S_TRI; end
+        if (cnt == 13'd8191) begin ti <= 16'd0; tp <= cbase; st <= S_TRI; end
       end
 
       S_TRI:                                             // the next call, or the band's tiles
@@ -363,23 +399,56 @@ module hx_3d_rast (
         else bus_rd(tp, S_MASK);
       S_MASK:                                            // its band byte: in the band?
         if (!nomask && !rd[band]) st <= S_NEXT;
-        else begin cnt <= 13'd1; vo <= 4'd0; vbase <= R_V0; bus_rd(tp + 19'd1, S_REST); end
-      S_REST: begin                                      // byte cnt arrived: into the engine's registers
-        if (cnt <= 13'd6) rf_wr(R_FLAGS + cnt[6:0] - 7'd1, {40'd0, rd});
-        else if (cnt >= 13'd8) begin
-          asm_ <= asm_n;
-          vo <= (vo == 4'd10) ? 4'd0 : vo + 4'd1;
-          if (vo == 4'd10) vbase <= vbase + 7'd4;
-          case (vo)
-            4'd2:  rf_wr(vbase,        {{24{asm_n[23]}}, asm_n});
-            4'd5:  rf_wr(vbase + 7'd1, {{24{asm_n[23]}}, asm_n});
-            4'd8:  rf_wr(vbase + 7'd2, {{24{asm_n[23]}}, asm_n});
-            4'd10: rf_wr(vbase + 7'd3, {{32{asm_n[23]}}, asm_n[23:8]});
-            default: ;
-          endcase
-        end
-        if (cnt == 13'd40) st <= S_GEO;
+        else begin cnt <= 13'd1; bus_rd(tp + 19'd1, S_REST); end
+      S_REST: begin                                      // byte cnt (1-19) arrived
+        if (cnt <= 13'd6) rf_wr(R_FLAGS + {2'd0, cnt[6:0]} - 9'd1, {40'd0, rd});
+        case (cnt[4:0])
+          5'd8:  ix0[7:0] <= rd;  5'd9:  ix0[15:8] <= rd;
+          5'd10: ix1[7:0] <= rd;  5'd11: ix1[15:8] <= rd;
+          5'd12: ix2[7:0] <= rd;  5'd13: ix2[15:8] <= rd;
+          5'd14, 5'd16, 5'd18: asm_[7:0] <= rd;          // a w's low byte
+          5'd15: rf_wr(R_W0,        {{32{rd[7]}}, rd, asm_[7:0]});
+          5'd17: rf_wr(R_W0 + 9'd3, {{32{rd[7]}}, rd, asm_[7:0]});
+          5'd19: rf_wr(R_W0 + 9'd6, {{32{rd[7]}}, rd, asm_[7:0]});
+          default: ;
+        endcase
+        if (cnt == 13'd19) begin ck <= 2'd0; st <= S_CRN0; end
         else begin cnt <= cnt + 13'd1; bus_rd(tp + {13'd0, cnt[5:0]} + 19'd1, S_REST); end
+      end
+      S_CRN0: st <= S_CRN1;                              // corner ck: its tag (read at c_e)
+      S_CRN1: begin                                      // a hit, or its vertex read
+        cb <= cb_n; c_own <= own_n; c_hit <= hit_n;
+        if (hit_n) begin c_front <= tq[16]; wq <= 2'd0; st <= S_CW; end
+        else begin
+          vb <= 4'd0; va <= vtab + {c_ix, 3'd0} + {3'd0, c_ix};
+          bus_rd(vtab + {c_ix, 3'd0} + {3'd0, c_ix}, S_VF);
+        end
+      end
+      S_VF: begin                                        // its byte vb arrived: cx, cy, cz into its words
+        asm_ <= asm_n;
+        case (vb)
+          4'd2: rf_wr(cb,        {{24{asm_n[23]}}, asm_n});
+          4'd5: rf_wr(cb + 9'd1, {{24{asm_n[23]}}, asm_n});
+          4'd8: rf_wr(cb + 9'd2, {{24{asm_n[23]}}, asm_n});
+          default: ;
+        endcase
+        if (vb == 4'd8) begin
+          c_front <= front_n;
+          if (!c_own) begin tag_we <= 1'b1; tag_wa <= c_e; tag_wd <= {1'b1, front_n, c_ix}; end
+          wq <= 2'd0; st <= S_CW;
+        end else begin vb <= vb + 4'd1; bus_rd(va + {15'd0, vb} + 19'd1, S_VF); end
+      end
+      S_CW: begin                                        // H, F, B for the engine, then the next corner
+        wq <= wq + 2'd1;
+        case (wq)
+          2'd0: rf_wr(R_W0 + {5'd0, ck, 1'b0} + {7'd0, ck} + 9'd1, {47'd0, c_hit});
+          2'd1: rf_wr(R_W0 + {5'd0, ck, 1'b0} + {7'd0, ck} + 9'd2, {47'd0, c_front});
+          default: begin
+            rf_wr(R_B0 + {7'd0, ck}, {39'd0, cb});
+            if (ck == 2'd2) st <= S_GEO;
+            else begin ck <= ck + 2'd1; st <= S_CRN0; end
+          end
+        endcase
       end
       S_GEO: begin g_start <= 1'b1; st <= S_GWAIT; end   // (the last register written last clock)
       S_GWAIT:                                           // the engine: a triangle to draw, or done
