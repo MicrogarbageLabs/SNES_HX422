@@ -17,11 +17,14 @@
 //  emu/r3d_geo.h's simulator checks are the ones this pipeline needs: no
 //  RF word read in the three instructions after its write (it lands a clock
 //  after E: 96 MHz), no index used in
-//  the two after its SETX (a taken jump clears both), only LD shifts.
+//  the two after its SETX, LDX or INCQ (a taken jump clears both), only LD
+//  shifts. An operand is RF[sa], RF[sa + XA], RF[sa + XB], P, or (smode 0 and
+//  imm[11]) RF[sa + XQ]: setup() reads its corners where they are.
 //
 //  The caller writes the frame's, the band's and the call's values into the
 //  RF (ext_*) while the engine is idle, pulses start, serves each RAST
-//  (rast_go, then rast_done when the triangle is drawn) and waits for busy
+//  (rast_go, then rast_done when the raster has taken the triangle: it draws
+//  it while the engine goes on) and waits for busy
 //  to fall (DONE).
 //
 //  Public domain (CC0). No warranty.
@@ -37,11 +40,11 @@ module hx_3d_geo (
   output reg  [4:0] out_f = 5'd0,
   output reg [47:0] out_d = 48'd0,
   output reg        rast_go = 1'b0,    // RAST: the triangle's fields are out; draw it
-  input             rast_done          //   (a pulse when it's drawn)
+  input             rast_done          //   (a pulse when the raster has taken it)
 );
   localparam OP_NOP = 5'd0, OP_LD = 5'd1, OP_ADD = 5'd2, OP_SUB = 5'd3, OP_RSB = 5'd4, OP_MIN = 5'd5, OP_MAX = 5'd6,
              OP_MUL = 5'd7, OP_RCP = 5'd8, OP_J = 5'd9, OP_CALL = 5'd10, OP_RET = 5'd11, OP_OUT = 5'd12,
-             OP_OUTA = 5'd13, OP_RAST = 5'd14, OP_DONE = 5'd15, OP_SETX = 5'd16, OP_INCQ = 5'd17, OP_LDX = 5'd18;
+             OP_OUTA = 5'd13, OP_RAST = 5'd14, OP_DONE = 5'd15, OP_SETX = 5'd16, OP_INCQ = 5'd17, OP_LDX = 5'd18, OP_MSU = 5'd19;
   localparam [8:0] ENTRY = 9'd0;
 
   // ---- the microcode and the register file ----
@@ -63,7 +66,8 @@ module hx_3d_geo (
   reg   [8:0] xa = 9'd0, xb = 9'd0, xq = 9'd0;
   wire  [1:0] d_sm = uw[30:29];
   wire  [6:0] d_sa = uw[28:22];
-  wire  [8:0] ra = {2'd0, d_sa} + (d_sm == 2'd1 ? xa : d_sm == 2'd2 ? xb : 9'd0);
+  // (smode 0 with imm[11] set: indexed by XQ; a jump's condition can set imm[11] too, harmlessly: a jump reads no operand)
+  wire  [8:0] ra = {2'd0, d_sa} + (d_sm == 2'd1 ? xa : d_sm == 2'd2 ? xb : uw[11] ? xq : 9'd0);
   reg  [47:0] q = 48'd0;
   wire        e_we;                      // E's write, registered (we_r): it lands a clock after E
   wire  [8:0] e_wa;
@@ -91,9 +95,14 @@ module hx_3d_geo (
   wire  [6:0] e_da = ue[18:12];
   wire [11:0] e_imm = ue[11:0];
 
-  // ---- the multiplier: P = ACC[39:0] x S[27:0], five clocks (six 14-bit pieces, then sums) ----
+  // ---- the multiplier: P = ACC[39:0] x S[27:0], five clocks (six 14-bit pieces, then sums); MSU's
+  // product goes on a stage, P - it (48 bits), six clocks: a MUL then an MSU, back to back, is a
+  // difference of products with no store and no second wait ----
   reg  signed [39:0] mA = 40'sd0;
   reg  signed [27:0] mB = 28'sd0;
+  reg         ms0 = 1'b0, ms1 = 1'b0, ms2 = 1'b0, ms3 = 1'b0, ms4 = 1'b0;   // the product is an MSU's
+  reg         iv0 = 1'b0, iv1 = 1'b0, iv2 = 1'b0, iv3 = 1'b0, iv4 = 1'b0;   // a product issued (P moves only then)
+  reg  [47:0] praw = 48'd0;
   wire signed [13:0] ma2 = mA[39:26];
   wire signed [13:0] ma1 = {1'b0, mA[25:13]}, ma0 = {1'b0, mA[12:0]};
   wire signed [13:0] mb1 = mB[27:14];
@@ -102,6 +111,8 @@ module hx_3d_geo (
   reg  signed [43:0] q2 = 44'sd0, q1 = 44'sd0, q0 = 44'sd0, q2r = 44'sd0;
   reg  signed [56:0] s01 = 57'sd0;
   reg  signed [69:0] P = 70'sd0;
+  wire signed [69:0] q2r_s01 = (q2r <<< 26) + s01;
+  wire [47:0] psub = P[47:0] - praw;
   reg   [2:0] mc = 3'd0;                 // clocks to the product
   always @(posedge clk) begin
     p21 <= ma2 * mb1; p20 <= ma2 * mb0;
@@ -112,7 +123,11 @@ module hx_3d_geo (
     q0 <= (p01 <<< 14) + p00;
     s01 <= (q1 <<< 13) + q0;
     q2r <= q2;
-    P <= (q2r <<< 26) + s01;
+    ms1 <= ms0; ms2 <= ms1; ms3 <= ms2; ms4 <= ms3;
+    iv1 <= iv0; iv2 <= iv1; iv3 <= iv2; iv4 <= iv3;
+    if (iv3 && !ms3) P <= q2r_s01;                      // a MUL's: P
+    praw <= q2r_s01[47:0];                               // (an MSU's, its low 48 bits, a stage on)
+    if (iv4 && ms4) P <= {{22{psub[47]}}, psub};
   end
 
   // ---- E ----
@@ -135,24 +150,31 @@ module hx_3d_geo (
     (e_imm[2:0] == 3'd5) ? S[63:16] :
     (e_imm[2:0] == 3'd6) ? {{8{S[69]}}, S[69:30]} : S[47:0];
 
-  // recip30(ACC) for RCP: rph 0 normalise, 1 divide, 2 shift back
-  reg  [41:0] rz = 42'd0;
-  reg signed [7:0] rk = 8'sd0;
-  reg   [1:0] rph = 2'd0;
-  reg         rbusy = 1'b0, rdone = 1'b0;
-  reg  [10:0] rem = 11'd0;
-  reg  [21:0] rq = 22'd0;
-  reg   [3:0] rn = 4'd0;
+  // recip30(ACC) for RCP, a pipeline of four: the leading one L; z shifted so it's at bit 41 (its top
+  // ten bits are m, 512..1023); the table's 2^20 / m; that shifted back by 19 - L (the model's 10 - k)
+  reg  [41:0] rz = 42'd0, rz2 = 42'd0;
+  reg   [5:0] rl = 6'd0, rl2 = 6'd0, rl3 = 6'd0;
+  reg   [8:0] rm = 9'd0;
+  reg  [11:0] rt = 12'd0;
   reg  [30:0] rr = 31'd0;
-  wire  [9:0] rmm = rz[9:0];
-  // two quotient bits a step (rn 0..10): the dividend's bits 21 - 2 rn (never set) and 20 - 2 rn
-  // (2^20: set when rn = 0)
-  wire [11:0] ra1 = {rem, 1'b0};
-  wire        k1  = ra1 >= {2'd0, rmm};
-  wire [10:0] rem1 = k1 ? ra1[10:0] - rmm : ra1[10:0];
-  wire [11:0] ra2 = {rem1, (rn == 4'd0)};
-  wire        k2  = ra2 >= {2'd0, rmm};
-  wire [10:0] rem2 = k2 ? ra2[10:0] - rmm : ra2[10:0];
+  reg   [1:0] rcnt = 2'd0;
+  reg         rbusy = 1'b0, rdone = 1'b0;
+  reg  [11:0] rtab [0:511];
+  initial $readmemh("hx_3d_geo_rt.hex", rtab);
+  function [5:0] lead(input [41:0] z);
+    integer i;
+    begin
+      lead = 6'd0;
+      for (i = 0; i < 42; i = i + 1) if (z[i]) lead = i[5:0];
+    end
+  endfunction
+  wire [41:0] rnorm = rz2 << (6'd41 - rl);
+  always @(posedge clk) begin
+    rl <= lead(rz); rz2 <= rz;
+    rm <= rnorm[40:32]; rl2 <= rl;
+    rt <= rtab[rm]; rl3 <= rl2;
+    rr <= (rl3 <= 6'd19) ? ({19'd0, rt} << (6'd19 - rl3)) : ({19'd0, rt} >> (rl3 - 6'd19));
+  end
 
   wire e_mul = vE && e_op == OP_MUL, e_rcp = vE && e_op == OP_RCP, e_rast = vE && e_op == OP_RAST;
   wire stall = vE && ((e_sm == 2'd3 && e_op != OP_J && e_op != OP_CALL && e_op != OP_SETX && mc != 3'd0)
@@ -187,29 +209,17 @@ module hx_3d_geo (
 
   always @(posedge clk) begin
     out_we <= 1'b0;
+    iv0 <= 1'b0; ms0 <= 1'b0;                           // (a product's issue: one clock)
     if (mc != 3'd0) mc <= mc - 3'd1;
     if (rast_done) rast_go <= 1'b0;
 
     // recip30
-    if (e_rcp && !rbusy && !rdone && busy) begin rz <= acc[41:0]; rk <= 8'sd0; rph <= 2'd0; rbusy <= 1'b1; end
-    if (rbusy) case (rph)
-      2'd0:
-        if (rz[41:13] != 29'd0)      begin rz <= rz >> 4; rk <= rk + 8'sd4; end
-        else if (rz[41:10] != 32'd0) begin rz <= rz >> 1; rk <= rk + 8'sd1; end
-        else if (rz[9:5] == 5'd0)    begin rz <= rz << 4; rk <= rk - 8'sd4; end
-        else if (!rz[9])             begin rz <= rz << 1; rk <= rk - 8'sd1; end
-        else begin rph <= 2'd1; rem <= 11'd0; rq <= 22'd0; rn <= 4'd0; rk <= 8'sd10 - rk; end
-      2'd1: begin                                      // 2^20 / m, two bits a clock
-        rem <= rem2; rq <= {rq[19:0], k1, k2}; rn <= rn + 4'd1;
-        if (rn == 4'd10) begin rph <= 2'd2; rr <= {9'd0, rq[19:0], k1, k2}; end
-      end
-      default:                                         // shift back by 10 - k
-        if (rk >= 8'sd4)       begin rr <= rr << 4; rk <= rk - 8'sd4; end
-        else if (rk > 8'sd0)   begin rr <= rr << 1; rk <= rk - 8'sd1; end
-        else if (rk <= -8'sd4) begin rr <= rr >> 4; rk <= rk + 8'sd4; end
-        else if (rk < 8'sd0)   begin rr <= rr >> 1; rk <= rk + 8'sd1; end
-        else begin rbusy <= 1'b0; rdone <= 1'b1; end
-    endcase
+    // (rz taken at the start; rr is ready four clocks on)
+    if (e_rcp && !rbusy && !rdone && busy) begin rz <= acc[41:0]; rcnt <= 2'd0; rbusy <= 1'b1; end
+    if (rbusy) begin
+      if (rcnt == 2'd3) begin rbusy <= 1'b0; rdone <= 1'b1; end
+      else rcnt <= rcnt + 2'd1;
+    end
 
     if (e_rast && !rast_go && !rast_done && busy) rast_go <= 1'b1;
 
@@ -225,7 +235,8 @@ module hx_3d_geo (
           case (e_op)
             OP_LD: acc <= shr;
             OP_ADD, OP_SUB, OP_RSB, OP_MIN, OP_MAX: acc <= alu;
-            OP_MUL: begin mA <= acc[39:0]; mB <= S[27:0]; mc <= 3'd4; end
+            OP_MUL: begin mA <= acc[39:0]; mB <= S[27:0]; mc <= 3'd4; iv0 <= 1'b1; end
+            OP_MSU: begin mA <= acc[39:0]; mB <= S[27:0]; mc <= 3'd5; iv0 <= 1'b1; ms0 <= 1'b1; end
             OP_RCP: begin acc <= {17'd0, rr}; rdone <= 1'b0; end
             OP_CALL: link <= pc_e + 9'd1;
             OP_OUT:  begin out_we <= 1'b1; out_f <= e_imm[4:0]; out_d <= S48; end

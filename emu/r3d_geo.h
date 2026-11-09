@@ -18,7 +18,8 @@
  *  vertex or a corner. An instruction (36 bits) reads one operand S (RF,
  *  indexed or not, or P), does one thing with ACC, shifts the result right by
  *  a fixed amount if asked, and may write the new ACC to the RF:
- *    [35:31] op  [30:29] smode (0 RF[sa], 1 RF[sa + XA], 2 RF[sa + XB], 3 P)
+ *    [35:31] op  [30:29] smode (0 RF[sa], 1 RF[sa + XA], 2 RF[sa + XB], 3 P;
+ *    0 with imm[11] set, outside jumps and SETX/LDX: RF[sa + XQ], S_XQ)
  *    [28:22] sa  [21] wen  [20:19] dmode (0 da, 1 + XA, 2 + XB, 3 + XQ)
  *    [18:12] da  [11:0] imm (a shift's index, a jump's condition and
  *    target, an output field, an index's choice and value)
@@ -39,15 +40,23 @@
  *  x, y, iz) or, if an earlier corner of the call has the entry, the
  *  call's own slot P_k. On a miss it reads the vertex (9 bytes) into those
  *  words and takes the tag. The program projects a corner in front only on
- *  a miss, and writes x, y, iz back into its words; a hit copies them. A
- *  band's tags start empty (the geometry comes again each band).
+ *  a miss, and writes x, y, iz back into its words. A band's tags start
+ *  empty (the geometry comes again each band).
+ *
+ *  Corners in place (2026-11-09): a call with all three corners in front
+ *  (no cut) points XQ, XA, XB at their words and setup() reads them there:
+ *  a hit costs its flag and a taken jump, nothing copied. A cut call builds
+ *  its polygon in the Q slots, each laid out as a corner's words (cz, x, y,
+ *  iz at +2..+5, its w at +6), and copies the w of the three set up into
+ *  W0, W0 + 3, W0 + 6, where setup() reads w. Forest route: 219 -> 177
+ *  engine clocks a call-band (r3d_pipe).
  *
  *  The pipeline (hx_3d_geo.v): the microcode word, the operand's RF word
  *  (registered), execute; the RF write lands a clock after execute; a taken
  *  jump costs two clocks. Rules the program keeps (the simulator checks): an
  *  instruction doesn't read an RF word any of the three before it wrote; nor
- *  index by XA/XB in its operand within two after the SETX or LDX that set
- *  it (a taken jump clears both); only LD shifts; one product in flight (P
+ *  index by XA/XB/XQ in its operand within two after the SETX, LDX or INCQ
+ *  that set it (a taken jump clears both); only LD shifts; one product in flight (P
  *  read before the next MUL); S isn't P for MUL; a jump doesn't write. (Each
  *  rule bought 96 MHz: the first builds missed by 5.9 ns and 0.26 ns.)
  *
@@ -62,15 +71,17 @@
 #include "r3d_back.h"
 
 enum { G_NOP, G_LD, G_ADD, G_SUB, G_RSB, G_MIN, G_MAX, G_MUL, G_RCP, G_J, G_CALL, G_RET, G_OUT, G_OUTA,
-       G_RAST, G_DONE, G_SETX, G_INCQ, G_LDX };
+       G_RAST, G_DONE, G_SETX, G_INCQ, G_LDX, G_MSU };
 enum { C_AL, C_LT, C_GE, C_EQ, C_NE, C_BS, C_BC };                 /* jump conditions */
-enum { S_RF, S_XA, S_XB, S_P };                                    /* operand modes */
+enum { S_RF, S_XA, S_XB, S_P, S_XQ };                              /* operand modes (S_XQ: S_RF with imm[11], RF[sa + XQ]) */
 enum { D_RF, D_XA, D_XB, D_XQ };                                   /* write modes */
 static const int G_SH[8] = { 0, 4, 6, 8, 14, 16, 30, 0 };         /* imm[2:0]: the result's shift */
 enum { SH0, SH4, SH6, SH8, SH14, SH16, SH30 };
 /* output fields (the raster's triangle registers) */
-enum { O_PX0, O_PX1, O_PY0, O_PY1, O_VX0, O_VY0, O_VX1, O_VY1, O_VX2, O_VY2, O_IZ0, O_A16, O_B16, O_MW0, O_MA16,
-       O_MB16, O_S, O_MM2, O_F, O_A, O_PAT, O_FLAGS, O_AP, O_NF };
+/* (planes in the raster, 2026-11-09: the corners' iz and w and rD go out; the raster works out the Z and blend
+   planes' slopes on its own multiplier, g_planes below, where the engine used to) */
+enum { O_PX0, O_PX1, O_PY0, O_PY1, O_VX0, O_VY0, O_VX1, O_VY1, O_VX2, O_VY2, O_IZ0, O_IZ1, O_IZ2, O_MW0, O_MW1,
+       O_MW2, O_S, O_MM2, O_F, O_A, O_PAT, O_FLAGS, O_AP, O_RD, O_NF };
 
 /* ---- the register file ---- */
 #define G_RFN   512
@@ -107,59 +118,84 @@ typedef struct { const char *lab; int op, sm, sa, wen, dm, da, imm; const char *
 #define NOP                  I(G_NOP, 0, 0, 0)
 
 static const g_src g_prog[] = {
-    /* ---- a call: its fields, then its corners (triangle()'s loop), then one or two pieces ---- */
+    /* ---- a call: the corners in front counted; all three (no near-plane cut): the fast path, its
+       corners addressed where they are (a cache entry or the call's own slot: XQ, XA, XB for setup),
+       a miss projected in place; one or two: the slow path, the polygon built in the Q slots (each
+       laid out as an entry: cz, x, y, iz at +2..+5, its w at +6) and set up as one or two triangles.
+       setup() reads each corner's x, y, iz, cz at +3, +4, +5, +2 from XQ, XA, XB and their w from W0,
+       W0 + 3, W0 + 6 (the call's own, or copied there by the slow path) ---- */
     L("entry"),
-    W(G_LD, S_RF, K0, 0, D_RF, NQ),
     SETX(2, Q0),
-    OUT(O_MM2, S_RF, MM2), OUT(O_F, S_RF, FF), OUT(O_A, S_RF, AA), OUT(O_PAT, S_RF, PAT), OUT(O_FLAGS, S_RF, FLAGS),
-    /* corner u, then the edge u -> w: u in front, projected; across the near plane, cut (a in front) */
-#define CORNER(u, w, ub, nx)                                                                     \
+    LD(S_RF, W0 + 2), I(G_ADD, S_RF, W0 + 5, 0), W(G_ADD, S_RF, W0 + 8, 0, D_RF, NQ),   /* the corners in front */
+    JMP(C_EQ, 0, "done"),                                                    /* all behind */
+    JMP(C_BC, 0, "slow"), JMP(C_BC, 1, "slow"),                              /* 2 or 1 in front */
+    /* (the projection: the corner's words at XA, cx, cy, cz read; x, y, iz written at +3, +4, +5) */
+#define PROJECT                                                                                  \
+    LD(S_XA, 2),                                                                                 \
+    W(G_RCP, 0, 0, 0, D_RF, RT),                                             /* r = recip30(cz) */ \
+    I(G_MUL, S_RF, F16, 0),                                                                      \
+    W(G_LD, S_P, 0, SH0, D_RF, FR),                                          /* f16 r */         \
+    I(G_MUL, S_XA, 0, 0),                                                                        \
+    I(G_LD, S_P, 0, SH30), I(G_ADD, S_RF, K1920, 0), I(G_MAX, S_RF, KSN, 0), W(G_MIN, S_RF, KS, 0, D_XA, 3),   \
+    LD(S_RF, FR), I(G_MUL, S_XA, 1, 0),                                                          \
+    I(G_LD, S_P, 0, SH30), I(G_RSB, S_RF, K1536, 0), I(G_MAX, S_RF, KSN, 0), W(G_MIN, S_RF, KS, 0, D_XA, 4),  \
+    I(G_LD, S_RF, RT, SH6), I(G_MAX, S_RF, K1, 0), W(G_MIN, S_RF, K65535, 0, D_XA, 5)              /* iz */
+    /* the fast path's corner u: a hit has its projection already; a miss is projected into its words */
+#define FAST(u, h, mlab)                                                                          \
+    LD(S_RF, W0 + 3 * (u) + 1), JMP(C_NE, 0, h),                                                 \
+    L(mlab),                                                                                     \
+    LD(S_RF, B0 + (u)), LDX(0), NOP, NOP,                                                        \
+    PROJECT,                                                                                     \
+    L(h)
+    FAST(0, "f0", "fm0"),
+    FAST(1, "f1", "fm1"),
+    FAST(2, "f2", "fm2"),
+    LD(S_RF, B0), LDX(2), LD(S_RF, B1), LDX(0), LD(S_RF, B2), LDX(1), CALLL("setup"),
+    L("done"),
+    I(G_DONE, 0, 0, 0),
+
+    /* ---- the slow path: corner u, then the edge u -> w. u in front: projected in place if a miss, then
+       its cz, x, y, iz and w into Q slot XQ. The edge across the near plane: cut (a in front: XA, b: XB)
+       ---- */
+#define QPUT(wsrc_sm, wsrc_sa)                                                                    \
+    W(G_LD, S_XA, 2, 0, D_XQ, 2), W(G_LD, S_XA, 3, 0, D_XQ, 3), W(G_LD, S_XA, 4, 0, D_XQ, 4),   \
+    W(G_LD, S_XA, 5, 0, D_XQ, 5), W(G_LD, wsrc_sm, wsrc_sa, 0, D_XQ, 6), I(G_INCQ, 0, 0, 0)
+#define CORNER(u, w, ub, nx, mu, du)                                                             \
     LD(S_RF, W0 + 3 * (u) + 2), JMP(C_EQ, 0, ub),                                                \
-    LD(S_RF, B0 + (u)), LDX(0), SETX(1, W0 + 3 * (u)), NOP, CALLL("proj"),                      \
+    LD(S_RF, B0 + (u)), LDX(0),                                                                  \
+    LD(S_RF, W0 + 3 * (u) + 1), JMP(C_NE, 0, du),                                                \
+    L(mu),                                                                                       \
+    PROJECT,                                                                                     \
+    L(du),                                                                                       \
+    QPUT(S_RF, W0 + 3 * (u)),                                                                    \
     LD(S_RF, W0 + 3 * (w) + 2), JMP(C_NE, 0, nx),                                                \
     W(G_LD, S_RF, W0 + 3 * (u), 0, D_RF, WA), W(G_LD, S_RF, W0 + 3 * (w), 0, D_RF, WB),          \
-    LD(S_RF, B0 + (u)), LDX(0), LD(S_RF, B0 + (w)), LDX(1), CALLL("cut"),                       \
+    LD(S_RF, B0 + (w)), LDX(1), CALLL("cut"),                                                    \
     JMP(C_AL, 0, nx),                                                                            \
     L(ub),                                                                                       \
     LD(S_RF, W0 + 3 * (w) + 2), JMP(C_EQ, 0, nx),                                                \
     W(G_LD, S_RF, W0 + 3 * (w), 0, D_RF, WA), W(G_LD, S_RF, W0 + 3 * (u), 0, D_RF, WB),          \
     LD(S_RF, B0 + (w)), LDX(0), LD(S_RF, B0 + (u)), LDX(1), CALLL("cut")
-    CORNER(0, 1, "c0b", "c1"),
+    L("slow"),
+    CORNER(0, 1, "c0b", "c1", "m0", "d0"),
     L("c1"),
-    CORNER(1, 2, "c1b", "c2"),
+    CORNER(1, 2, "c1b", "c2", "m1", "d1"),
     L("c2"),
-    CORNER(2, 0, "c2b", "c3"),
+    CORNER(2, 0, "c2b", "c3", "m2", "d2"),
     L("c3"),
-    LD(S_RF, NQ), JMP(C_EQ, 0, "done"),                                      /* all behind */
-    SETX(0, 8), SETX(1, 16), CALLL("setup"),
-    LD(S_RF, NQ), I(G_SUB, S_RF, K4, 0), JMP(C_NE, 0, "done"),
-    SETX(0, 16), SETX(1, 24), CALLL("setup"),
-    L("done"),
+    /* the polygon's first three corners, their w where setup reads them */
+    W(G_LD, S_RF, Q0 + 6, 0, D_RF, W0), W(G_LD, S_RF, Q0 + 14, 0, D_RF, W0 + 3), W(G_LD, S_RF, Q0 + 22, 0, D_RF, W0 + 6),
+    SETX(2, Q0), SETX(0, Q0 + 8), SETX(1, Q0 + 16), CALLL("setup"),
+    LD(S_RF, NQ), I(G_SUB, S_RF, K1, 0), I(G_SUB, S_RF, K1, 0), JMP(C_NE, 0, "sdone"),   /* two in front: four corners */
+    W(G_LD, S_RF, Q0 + 22, 0, D_RF, W0 + 3), W(G_LD, S_RF, Q0 + 30, 0, D_RF, W0 + 6),
+    SETX(0, Q0 + 16), SETX(1, Q0 + 24), CALLL("setup"),
+    L("sdone"),
     I(G_DONE, 0, 0, 0),
 
-    /* ---- project(): the corner whose words are at XA (cx, cy, cz, x, y, iz) and whose w, hit at XB,
-       into corner slot XQ; a hit copies x, y, iz, a miss computes them and writes them back ---- */
+    /* ---- project() for a cut's point: at XA (TV), its w at XB (TW), into Q slot XQ ---- */
     L("proj"),
-    LD(S_XB, 1), JMP(C_NE, 0, "phit"),
-    LD(S_XA, 2),
-    W(G_RCP, 0, 0, 0, D_RF, RT),                                             /* r = recip30(cz) */
-    I(G_MUL, S_RF, F16, 0),
-    W(G_LD, S_P, 0, SH0, D_RF, FR),                                          /* f16 r */
-    I(G_MUL, S_XA, 0, 0),
-    I(G_LD, S_P, 0, SH30), I(G_ADD, S_RF, K1920, 0), I(G_MAX, S_RF, KSN, 0), W(G_MIN, S_RF, KS, 0, D_XQ, 0),   /* x (held +-2^19) */
-    W(G_NOP, 0, 0, 0, D_XA, 3),
-    LD(S_RF, FR), I(G_MUL, S_XA, 1, 0),
-    I(G_LD, S_P, 0, SH30), I(G_RSB, S_RF, K1536, 0), I(G_MAX, S_RF, KSN, 0), W(G_MIN, S_RF, KS, 0, D_XQ, 1),  /* y */
-    W(G_NOP, 0, 0, 0, D_XA, 4),
-    I(G_LD, S_RF, RT, SH6), I(G_MAX, S_RF, K1, 0), W(G_MIN, S_RF, K65535, 0, D_XQ, 2),                       /* iz */
-    W(G_NOP, 0, 0, 0, D_XA, 5),
-    JMP(C_AL, 0, "ptail"),
-    L("phit"),
-    W(G_LD, S_XA, 3, 0, D_XQ, 0), W(G_LD, S_XA, 4, 0, D_XQ, 1), W(G_LD, S_XA, 5, 0, D_XQ, 2),
-    L("ptail"),
-    W(G_LD, S_XB, 0, 0, D_XQ, 3), W(G_LD, S_XA, 2, 0, D_XQ, 4),                                               /* w, cz */
-    LD(S_RF, NQ), W(G_ADD, S_RF, K1, 0, D_RF, NQ),
-    I(G_INCQ, 0, 0, 0),
+    PROJECT,
+    QPUT(S_XB, 0),
     I(G_RET, 0, 0, 0),
 
     /* ---- cut(): the edge from XA (in front) to XB (behind), their w in WA, WB, at ZNEAR, into TV and
@@ -183,18 +219,28 @@ static const g_src g_prog[] = {
     SETX(0, TV), SETX(1, TW),
     JMP(C_AL, 0, "proj"),                                                    /* (its RET is the cut's) */
 
-    /* ---- setup(): corners Q0, Q0 + XA, Q0 + XB; culled, or out to the raster ---- */
+    /* ---- setup(): corners XQ, XA, XB (x, y, iz, cz at +3, +4, +5, +2), their w in W0, W0 + 3, W0 + 6;
+       culled, or out to the raster ---- */
     L("setup"),
-    LD(S_RF, Q0), I(G_MIN, S_XA, Q0, 0), W(G_MIN, S_XB, Q0, 0, D_RF, MNX),
-    LD(S_RF, Q0), I(G_MAX, S_XA, Q0, 0), W(G_MAX, S_XB, Q0, 0, D_RF, MXX),
-    LD(S_RF, Q0 + 1), I(G_MIN, S_XA, Q0 + 1, 0), W(G_MIN, S_XB, Q0 + 1, 0, D_RF, MNY),
-    LD(S_RF, Q0 + 1), I(G_MAX, S_XA, Q0 + 1, 0), W(G_MAX, S_XB, Q0 + 1, 0, D_RF, MXY),
-    /* the guard band */
+    /* facing away or a sliver first (D, from x and y: ~45% of what reaches here) */
+    LD(S_XB, 4), W(G_SUB, S_XQ, 4, 0, D_RF, DY2),
+    LD(S_XB, 3), W(G_SUB, S_XQ, 3, 0, D_RF, DX2),
+    LD(S_XA, 4), W(G_SUB, S_XQ, 4, 0, D_RF, DY1),
+    LD(S_XA, 3), W(G_SUB, S_XQ, 3, 0, D_RF, DX1),
+    I(G_MUL, S_RF, DY2, 0), LD(S_RF, DX2), I(G_MSU, S_RF, DY1, 0),           /* (ACC is DX1) */
+    W(G_LD, S_P, 0, 0, D_RF, DD),
+    I(G_SUB, S_RF, K16, 0), JMP(C_LT, 0, "pdone"),
+    L("s_bnd"),                                                              /* the bounds */
+    LD(S_XQ, 3), I(G_MIN, S_XA, 3, 0), W(G_MIN, S_XB, 3, 0, D_RF, MNX),
+    LD(S_XQ, 3), I(G_MAX, S_XA, 3, 0), W(G_MAX, S_XB, 3, 0, D_RF, MXX),
+    LD(S_XQ, 4), I(G_MIN, S_XA, 4, 0), W(G_MIN, S_XB, 4, 0, D_RF, MNY),
+    LD(S_XQ, 4), I(G_MAX, S_XA, 4, 0), W(G_MAX, S_XB, 4, 0, D_RF, MXY),
+    L("s_guard"),                                                            /* the guard band */
     LD(S_RF, MNX), I(G_SUB, S_RF, KGN, 0), JMP(C_LT, 0, "pdone"),
     LD(S_RF, KG), I(G_SUB, S_RF, MXX, 0), JMP(C_LT, 0, "pdone"),
     LD(S_RF, MNY), I(G_SUB, S_RF, KGN, 0), JMP(C_LT, 0, "pdone"),
     LD(S_RF, KG), I(G_SUB, S_RF, MXY, 0), JMP(C_LT, 0, "pdone"),
-    /* the pixel bounds: off the screen, or the band? */
+    L("s_box"),                                                              /* the pixel bounds: off the screen, or the band? */
     LD(S_RF, MNX), W(G_ADD, S_RF, K7, 0, D_RF, TPX0),       /* (only LD shifts: the sums first) */
     LD(S_RF, MXX), W(G_SUB, S_RF, K8, 0, D_RF, TPX1),
     LD(S_RF, MNY), W(G_ADD, S_RF, K7, 0, D_RF, TPY0),
@@ -207,57 +253,35 @@ static const g_src g_prog[] = {
     LD(S_RF, TPY1), I(G_SUB, S_RF, TPY0, 0), JMP(C_LT, 0, "pdone"),
     LD(S_RF, TPY1), I(G_SUB, S_RF, Y0, 0), JMP(C_LT, 0, "pdone"),
     LD(S_RF, Y31), I(G_SUB, S_RF, TPY0, 0), JMP(C_LT, 0, "pdone"),
-    /* the differences, then D: facing away or a sliver? */
-    LD(S_XA, Q0), W(G_SUB, S_RF, Q0, 0, D_RF, DX1),
-    LD(S_XA, Q0 + 1), W(G_SUB, S_RF, Q0 + 1, 0, D_RF, DY1),
-    LD(S_XB, Q0), W(G_SUB, S_RF, Q0, 0, D_RF, DX2),
-    LD(S_XB, Q0 + 1), W(G_SUB, S_RF, Q0 + 1, 0, D_RF, DY2),
-    LD(S_XA, Q0 + 2), W(G_SUB, S_RF, Q0 + 2, 0, D_RF, DZ1),
-    LD(S_XB, Q0 + 2), W(G_SUB, S_RF, Q0 + 2, 0, D_RF, DZ2),
-    LD(S_XA, Q0 + 3), W(G_SUB, S_RF, Q0 + 3, 0, D_RF, DW1),
-    LD(S_XB, Q0 + 3), W(G_SUB, S_RF, Q0 + 3, 0, D_RF, DW2),
-    LD(S_RF, DX1), I(G_MUL, S_RF, DY2, 0), W(G_LD, S_P, 0, 0, D_RF, HOLD),
-    LD(S_RF, DX2), I(G_MUL, S_RF, DY1, 0), NOP, LD(S_RF, HOLD), W(G_SUB, S_P, 0, 0, D_RF, DD),
-    I(G_SUB, S_RF, K16, 0), JMP(C_LT, 0, "pdone"),
-    I(G_ADD, S_RF, K16, 0), W(G_RCP, 0, 0, 0, D_RF, RD),                     /* D again (not read back: the RF write is three behind), rD */
-    /* the triangle out: bounds, corners, Z plane */
+    L("s_out"),                                                              /* the triangle out: bounds, corners, rD (the raster works out the planes) */
+    LD(S_RF, DD), W(G_RCP, 0, 0, 0, D_RF, RD),
     OUT(O_PX0, S_RF, TPX0), OUT(O_PX1, S_RF, TPX1), OUT(O_PY0, S_RF, TPY0), OUT(O_PY1, S_RF, TPY1),
-    OUT(O_VX0, S_RF, Q0), OUT(O_VY0, S_RF, Q0 + 1), OUT(O_VX1, S_XA, Q0), OUT(O_VY1, S_XA, Q0 + 1),
-    OUT(O_VX2, S_XB, Q0), OUT(O_VY2, S_XB, Q0 + 1), OUT(O_IZ0, S_RF, Q0 + 2),
-    LD(S_RF, DY2), I(G_MUL, S_RF, DZ1, 0), W(G_LD, S_P, 0, 0, D_RF, HOLD),
-    LD(S_RF, DY1), I(G_MUL, S_RF, DZ2, 0), NOP, LD(S_RF, HOLD), W(G_SUB, S_P, 0, 0, D_RF, NA),
-    LD(S_RF, DX1), I(G_MUL, S_RF, DZ2, 0), W(G_LD, S_P, 0, 0, D_RF, HOLD),
-    LD(S_RF, DX2), I(G_MUL, S_RF, DZ1, 0), NOP, LD(S_RF, HOLD), W(G_SUB, S_P, 0, 0, D_RF, NB),
-    LD(S_RF, NA), I(G_MUL, S_RF, RD, 0), I(G_LD, S_P, 0, SH14), I(G_OUTA, 0, 0, O_A16),
-    LD(S_RF, NB), I(G_MUL, S_RF, RD, 0), I(G_LD, S_P, 0, SH14), I(G_OUTA, 0, 0, O_B16),
-    /* the blend plane (mwplane), or the opacity's (a corner's al < 4096), or none */
+    OUT(O_VX0, S_XQ, 3), OUT(O_VY0, S_XQ, 4), OUT(O_VX1, S_XA, 3), OUT(O_VY1, S_XA, 4),
+    OUT(O_VX2, S_XB, 3), OUT(O_VY2, S_XB, 4), OUT(O_IZ0, S_XQ, 5), OUT(O_IZ1, S_XA, 5), OUT(O_IZ2, S_XB, 5),
+    OUT(O_RD, S_RF, RD),
+    L("s_plane"),                                                            /* the blend plane (mwplane), or the opacity's (a corner's al < 4096), or none */
     LD(S_RF, FLAGS), JMP(C_BS, 5, "pmw"),
-    LD(S_RF, Q0 + 3), I(G_MIN, S_XA, Q0 + 3, 0), I(G_MIN, S_XB, Q0 + 3, 0), I(G_SUB, S_RF, K4096, 0),
+    LD(S_RF, W0), I(G_MIN, S_RF, W0 + 3, 0), I(G_MIN, S_RF, W0 + 6, 0), I(G_SUB, S_RF, K4096, 0),
     JMP(C_GE, 0, "nopl"),
     OUT(O_AP, S_RF, K1), JMP(C_AL, 0, "plane"),
     L("pmw"),
     OUT(O_AP, S_RF, K0),
     L("plane"),
-    OUT(O_MW0, S_RF, Q0 + 3),
-    LD(S_RF, DY2), I(G_MUL, S_RF, DW1, 0), W(G_LD, S_P, 0, 0, D_RF, HOLD),
-    LD(S_RF, DY1), I(G_MUL, S_RF, DW2, 0), NOP, LD(S_RF, HOLD), W(G_SUB, S_P, 0, 0, D_RF, QA),
-    LD(S_RF, DX1), I(G_MUL, S_RF, DW2, 0), W(G_LD, S_P, 0, 0, D_RF, HOLD),
-    LD(S_RF, DX2), I(G_MUL, S_RF, DW1, 0), NOP, LD(S_RF, HOLD), W(G_SUB, S_P, 0, 0, D_RF, QB),
-    LD(S_RF, QA), I(G_MUL, S_RF, RD, 0), I(G_LD, S_P, 0, SH14), I(G_OUTA, 0, 0, O_MA16),
-    LD(S_RF, QB), I(G_MUL, S_RF, RD, 0), I(G_LD, S_P, 0, SH14), I(G_OUTA, 0, 0, O_MB16),
+    OUT(O_MW0, S_RF, W0), OUT(O_MW1, S_RF, W0 + 3), OUT(O_MW2, S_RF, W0 + 6),
     JMP(C_AL, 0, "haze"),
     L("nopl"),
-    OUT(O_AP, S_RF, K0), OUT(O_MW0, S_RF, K0), OUT(O_MA16, S_RF, K0), OUT(O_MB16, S_RF, K0),
-    /* the light and the haze (the corners' depths), to the raster */
+    OUT(O_AP, S_RF, K0), OUT(O_MW0, S_RF, K0), OUT(O_MW1, S_RF, K0), OUT(O_MW2, S_RF, K0),
+    L("s_light"),                                                            /* the light and the haze (the corners' depths), to the raster */
     L("haze"),
     LD(S_RF, FLAGS), JMP(C_BS, 6, "nohz"),
-    LD(S_RF, Q0 + 4), I(G_ADD, S_XA, Q0 + 4, 0), W(G_ADD, S_XB, Q0 + 4, 0, D_RF, HOLD),
+    LD(S_XQ, 2), I(G_ADD, S_XA, 2, 0), W(G_ADD, S_XB, 2, 0, D_RF, HOLD),
     NOP, NOP, NOP, I(G_LD, S_RF, HOLD, SH8), I(G_MUL, S_RF, HAZEK, 0),
     I(G_LD, S_P, 0, SH8), I(G_ADD, S_RF, SS, 0), JMP(C_AL, 0, "lt"),
     L("nohz"),
     LD(S_RF, SS),
     L("lt"),
     I(G_MIN, S_RF, K48, 0), I(G_OUTA, 0, 0, O_S),
+    OUT(O_MM2, S_RF, MM2), OUT(O_F, S_RF, FF), OUT(O_A, S_RF, AA), OUT(O_PAT, S_RF, PAT), OUT(O_FLAGS, S_RF, FLAGS),
     I(G_RAST, 0, 0, 0),
     L("pdone"),
     I(G_RET, 0, 0, 0),
@@ -269,6 +293,24 @@ static const g_src g_prog[] = {
 typedef struct { int op, sm, sa, wen, dm, da, imm; } g_ins;
 static g_ins g_code[G_MAXPC];
 static int g_ncode = -1, g_entry, g_pr_lo = -1, g_pr_hi = -1;   /* (project()'s words, for measuring) */
+static double g_pcv[G_MAXPC], g_pcc[G_MAXPC];   /* (measuring) each word's executions and clocks */
+/* the profile: each label's stretch of the program (to the next label), its clocks and how often its
+   first word ran, per `per` (a frame, say) */
+static void g_profile(FILE *o, double per) {
+    int i, j, pc = 0, n = 0, at[256];
+    const char *lab[256];
+    double tot = 0;
+    for (i = 0; i < G_NSRC; i++) { if (g_prog[i].op < 0) { if (n < 256) { at[n] = pc; lab[n] = g_prog[i].lab; n++; } } else pc++; }
+    for (i = 0; i < pc; i++) tot += g_pcc[i];
+    for (i = 0; i < n; i++) {
+        int end = i + 1 < n ? at[i + 1] : pc;
+        double c = 0;
+        if (end == at[i]) continue;
+        for (j = at[i]; j < end; j++) c += g_pcc[j];
+        fprintf(o, "    %-8s %4d words  %9.0f clocks %5.1f%%  entered %8.0f\n", lab[i], end - at[i], c / per,
+                100 * c / (tot + 1e-9), g_pcv[at[i]] / per);
+    }
+}
 
 static int g_label(const char *n) {
     int i, pc = 0;
@@ -289,6 +331,10 @@ static void g_assemble(void) {
         if (pc == G_MAXPC) { fprintf(stderr, "r3d_geo: the program is past %d words\n", G_MAXPC); exit(2); }
         c = &g_code[pc++];
         c->op = s->op; c->sm = s->sm; c->sa = s->sa & 127; c->wen = s->wen; c->dm = s->dm; c->da = s->da & 127; c->imm = s->imm;
+        if (s->sm == S_XQ) {                     /* indexed by XQ: smode 0 and imm[11] (free outside jumps and SETX/LDX) */
+            if (s->op == G_J || s->op == G_CALL || s->op == G_SETX || s->op == G_LDX) { fprintf(stderr, "r3d_geo: word %d: S_XQ on a jump or an index\n", pc - 1); exit(2); }
+            c->sm = S_RF; c->imm |= 0x800;
+        }
         if (s->sa > 127 || s->da > 127) { fprintf(stderr, "r3d_geo: word %d addresses past 127 directly\n", pc - 1); exit(2); }
         if (s->op == G_J || s->op == G_CALL) c->imm = (s->cond << 9) | g_label(s->to);
     }
@@ -328,23 +374,18 @@ static void g_init(g_mach *m) {
 /* the RF initial contents (the constants), as hx_3d_geo.v loads them */
 static int64_t g_rf_init(int a) { return a < 19 ? G_KVAL[a] : 0; }
 
-/* recip30 the way hx_3d_geo.v does it, and its clocks */
+/* recip30 the way hx_3d_geo.v does it (the model's: z normalised to m in 512..1023, k the shift, a table
+   of 2^20 / m, shifted back by 10 - k), and its clocks: a pipeline of four (the leading one, the
+   normalising shift, the table, the shift back) */
+static uint16_t g_rtab[512];
 static int64_t g_recip(int64_t z, long *clk) {
     int k = 0;
-    int64_t m = z, q = 0, rem = 0, t;
-    int i;
-    while (m >= 8192) { m >>= 4; k += 4; (*clk)++; }
-    while (m >= 1024) { m >>= 1; k++; (*clk)++; }
-    while (m < 32) { m <<= 4; k -= 4; (*clk)++; }
-    while (m < 512) { m <<= 1; k--; (*clk)++; }
-    for (i = 20; i >= 0; i--) { rem = rem << 1 | (i == 20); if (rem >= m) { rem -= m; q |= (int64_t)1 << i; } }
-    *clk += 12;                                         /* 2 bits a clock */
-    t = q;
-    for (i = 10 - k; i >= 4; i -= 4) { t <<= 4; (*clk)++; }
-    for (; i > 0; i--) { t <<= 1; (*clk)++; }
-    for (i = 10 - k; i <= -4; i += 4) { t >>= 4; (*clk)++; }
-    for (; i < 0; i++) { t >>= 1; (*clk)++; }
-    return t;
+    int64_t m = z;
+    if (!g_rtab[0]) { int i; for (i = 0; i < 512; i++) g_rtab[i] = (uint16_t)((1u << 20) / (512u + (unsigned)i)); }
+    while (m >= 1024) { m >>= 1; k++; }
+    while (m < 512) { m <<= 1; k--; }
+    *clk += 4;
+    return (10 - k) >= 0 ? ((int64_t)g_rtab[m - 512] << (10 - k)) : ((int64_t)g_rtab[m - 512] >> (k - 10));
 }
 
 typedef void (*g_rast_fn)(const g_mach *m, void *ctx);
@@ -367,11 +408,12 @@ static void g_run(g_mach *m, g_rast_fn rast, void *ctx) {
         /* the operand */
         if (c->sm == S_P) {
             if (g_strict && !pbusy) { fprintf(stderr, "r3d_geo: P read with no product, pc %d\n", pc); exit(2); }
-            if (m->cycles < mul_at + 5) m->cycles = mul_at + 5;
+            if (m->cycles < mul_at) m->cycles = mul_at;            /* (the last product's landing) */
             s = m->p; pbusy = 0;
         } else if (c->op != G_J && c->op != G_CALL && c->op != G_SETX && c->op != G_LDX) {
-            sa = (c->sa + (c->sm == S_XA ? m->xa : c->sm == S_XB ? m->xb : 0)) & (G_RFN - 1);
-            if (g_strict && ((((x1 | x2) & 1) && c->sm == S_XA) || (((x1 | x2) & 2) && c->sm == S_XB))) {
+            int byq = c->sm == S_RF && (c->imm & 0x800);
+            sa = (c->sa + (c->sm == S_XA ? m->xa : c->sm == S_XB ? m->xb : byq ? m->xq : 0)) & (G_RFN - 1);
+            if (g_strict && ((((x1 | x2) & 1) && c->sm == S_XA) || (((x1 | x2) & 2) && c->sm == S_XB) || (((x1 | x2) & 4) && byq))) {
                 fprintf(stderr, "r3d_geo: pc %d indexes by a register one of the two before set\n", pc); exit(2);
             }
             if (g_strict && (sa == w1 || sa == w2 || sa == w3) && c->op != G_NOP && c->op != G_RCP && c->op != G_INCQ
@@ -392,7 +434,12 @@ static void g_run(g_mach *m, g_rast_fn rast, void *ctx) {
         case G_MAX: r = g_s48((int64_t)s) > m->acc ? g_s48((int64_t)s) : m->acc; break;
         case G_MUL:
             if (g_strict && (pbusy || c->sm == S_P)) { fprintf(stderr, "r3d_geo: pc %d MUL with a product in flight\n", pc); exit(2); }
-            m->p = (__int128)g_sx(m->acc, 40) * g_sx((int64_t)s, 28); pbusy = 1; mul_at = m->cycles;
+            m->p = (__int128)g_sx(m->acc, 40) * g_sx((int64_t)s, 28); pbusy = 1; mul_at = m->cycles + 5;
+            break;
+        case G_MSU:                       /* P = P - ACC x S, 48 bits: after a MUL (its P not read yet) */
+            if (g_strict && (!pbusy || c->sm == S_P)) { fprintf(stderr, "r3d_geo: pc %d MSU with no product to take from\n", pc); exit(2); }
+            m->p = (__int128)g_s48((int64_t)m->p - (int64_t)((__int128)g_sx(m->acc, 40) * g_sx((int64_t)s, 28)));
+            if (mul_at < m->cycles + 6) mul_at = m->cycles + 6;
             break;
         case G_RCP:
             if (m->acc <= 0) { fprintf(stderr, "r3d_geo: pc %d recip30 of %lld\n", pc, (long long)m->acc); exit(2); }
@@ -422,10 +469,10 @@ static void g_run(g_mach *m, g_rast_fn rast, void *ctx) {
             int v = c->op == G_SETX ? (c->imm & 511) : (int)(m->acc & 511), which = (c->imm >> 9) & 3;
             if (which == 0) { m->xa = v; xnow = 1; }
             else if (which == 1) { m->xb = v; xnow = 2; }
-            else m->xq = v;
+            else { m->xq = v; xnow = 4; }
             break;
         }
-        case G_INCQ: m->xq = (m->xq + 8) & 511; break;
+        case G_INCQ: m->xq = (m->xq + 8) & 511; xnow = 4; break;
         default: fprintf(stderr, "r3d_geo: pc %d op %d\n", pc, c->op); exit(2);
         }
         if (g_strict && c->op > G_LD && c->op <= G_MAX && (c->imm & 7)) {
@@ -445,6 +492,7 @@ static void g_run(g_mach *m, g_rast_fn rast, void *ctx) {
         x2 = x1; x1 = xnow;
         if (next != pc + 1) { w1 = w2 = w3 = -1; x1 = x2 = 0; }   /* a taken jump: the two behind it dropped */
         if (pc >= g_pr_lo && pc < g_pr_hi) m->pcycles += m->cycles - c0;
+        g_pcv[pc]++; g_pcc[pc] += m->cycles - c0;
         pc = next;
     }
 }
@@ -480,14 +528,37 @@ static void g_load_band(g_mach *m, int y0, int y31) {
     for (i = 0; i < 64; i++) m->tag[i] = -1;               /* a band's tags start empty */
 }
 
+/* The raster's plane setup (hx_3d_rast.v R_SET), as the engine's program did it before, width for width:
+   from the corners (x, y Q4; iz; w) and rD = recip30(D): the differences, N = dy2 dv1 - dy1 dv2 and
+   M = dx1 dv2 - dx2 dv1 (a MUL and an MSU: ACC[39:0] x S[27:0], the difference in 48 bits), then each
+   slope (N[39:0] x rD[27:0]) >> 14 in 48 bits, of which the raster keeps 32 */
+static int64_t g_dprod(int64_t a1, int64_t b1, int64_t a2, int64_t b2) {   /* a1 b1 - a2 b2, as MUL then MSU */
+    __int128 p = (__int128)g_sx(a1, 40) * g_sx(b1, 28);
+    return g_s48((int64_t)p - (int64_t)((__int128)g_sx(a2, 40) * g_sx(b2, 28)));
+}
+static int64_t g_slope(int64_t n, int64_t rd) {                          /* (n x rD) >> 14 */
+    return g_s48((int64_t)(((__int128)g_sx(n, 40) * g_sx(rd, 28)) >> 14));
+}
+static void g_planes(const int64_t x[3], const int64_t y[3], const int64_t v[3], int64_t rd, int64_t *a16, int64_t *b16) {
+    int64_t dx1 = g_s48(x[1] - x[0]), dy1 = g_s48(y[1] - y[0]), dx2 = g_s48(x[2] - x[0]), dy2 = g_s48(y[2] - y[0]);
+    int64_t dv1 = g_s48(v[1] - v[0]), dv2 = g_s48(v[2] - v[0]);
+    *a16 = g_sx(g_slope(g_dprod(dy2, dv1, dy1, dv2), rd), 32);
+    *b16 = g_sx(g_slope(g_dprod(dx1, dv2, dx2, dv1), rd), 32);
+}
+
 /* the raster's registers as a set-up triangle (their widths) */
 static void g_tri(const g_mach *m, r3b_tri *t) {
     const int64_t *o = m->out;
+    int64_t z[3], w[3], rd = g_sx(o[O_RD], 28);
     t->px0 = (int)(o[O_PX0] & 255); t->px1 = (int)(o[O_PX1] & 255); t->py0 = (int)(o[O_PY0] & 255); t->py1 = (int)(o[O_PY1] & 255);
     t->x[0] = g_sx(o[O_VX0], 24); t->y[0] = g_sx(o[O_VY0], 24); t->x[1] = g_sx(o[O_VX1], 24); t->y[1] = g_sx(o[O_VY1], 24);
     t->x[2] = g_sx(o[O_VX2], 24); t->y[2] = g_sx(o[O_VY2], 24);
-    t->iz0 = o[O_IZ0] & 65535; t->a16 = g_sx(o[O_A16], 32); t->b16 = g_sx(o[O_B16], 32);
-    t->mw0 = g_sx(o[O_MW0], 16); t->ma16 = g_sx(o[O_MA16], 32); t->mb16 = g_sx(o[O_MB16], 32);
+    z[0] = o[O_IZ0] & 65535; z[1] = o[O_IZ1] & 65535; z[2] = o[O_IZ2] & 65535;
+    w[0] = g_sx(o[O_MW0], 16); w[1] = g_sx(o[O_MW1], 16); w[2] = g_sx(o[O_MW2], 16);
+    t->iz0 = (int)z[0];
+    g_planes(t->x, t->y, z, rd, &t->a16, &t->b16);
+    t->mw0 = (int)w[0];
+    g_planes(t->x, t->y, w, rd, &t->ma16, &t->mb16);
     t->s = (int)(o[O_S] & 255); t->m = (int)(o[O_MM2] & 15); t->m2 = (int)((o[O_MM2] >> 4) & 15); t->f = (int)(o[O_F] & 255);
     t->a = (int)(o[O_A] & 255); t->pat = (int)(o[O_PAT] & 255);
     t->terr = (int)(o[O_FLAGS] & 3); t->shadow = (int)((o[O_FLAGS] >> 2) & 3); t->fine = (int)((o[O_FLAGS] >> 4) & 1);

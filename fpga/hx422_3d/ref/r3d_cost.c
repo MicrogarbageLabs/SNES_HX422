@@ -48,16 +48,24 @@ static int bands_of(const uint8_t *r, int hk, int f16) {
 /* the band, as r3b_draw keeps it, with each pixel's kind */
 static uint8_t KB[R3B_BAND][R3B_W];
 typedef struct { int kind, caster, y0; } ctx_t;
+/* the raster alongside the engine (hx_3d_rast.v): a band's clock; the engine hands a triangle over when
+   the raster is free (it waits if not) and goes on; the band ends when both have */
+static double b_call0, b_stall, b_rfree;
 static void draw_count(const g_mach *m, void *vc) {
     const ctx_t *c = (const ctx_t *)vc;
     r3b_tri t;
     int ya, yb, x, y, k = c->caster ? 8 : c->kind;
+    double rc, at;
     g_tri(m, &t);
     if (t.py1 < c->y0 || t.py0 > c->y0 + 31) return;
     ya = t.py0 > c->y0 ? t.py0 : c->y0;
     yb = t.py1 < c->y0 + 31 ? t.py1 : c->y0 + 31;
     F[k].tris++;
-    F[k].rast += 14 + (double)(yb - ya + 1) * (t.px1 - t.px0 + 1);      /* setup + drain, a clock a pixel */
+    rc = 14 + (double)(yb - ya + 1) * (t.px1 - t.px0 + 1);                /* setup + drain, a clock a pixel */
+    F[k].rast += rc;
+    at = b_call0 + m->cycles + b_stall;                                    /* the handover */
+    if (at < b_rfree) { b_stall += b_rfree - at; at = b_rfree; }
+    b_rfree = at + rc;
     for (y = ya; y <= yb; y++)
         for (x = t.px0; x <= t.px1; x++) {
             int64_t px = (int64_t)x * 16 + 8, py = (int64_t)y * 16 + 8, iz;
@@ -81,6 +89,7 @@ static void draw_count(const g_mach *m, void *vc) {
 int main(int argc, char **argv) {
     int n, f, k, frames = 0;
     double worst = 0, fixed = 6.0 * (8192 + 32 * 9 + 120 * 8 * (10 + 6 * 9)) + 512 * 9;   /* clear, sky, encode; CGRAM */
+    double ovl, ovl_all = 0, ovl_worst = 0;                /* the frame with the raster alongside the engine */
     if (argc != 3) { fprintf(stderr, "r3d_cost <dir> N\n"); return 2; }
     n = atoi(argv[2]);
     g_assemble();
@@ -108,10 +117,13 @@ int main(int argc, char **argv) {
         if (r3v_to_v2(sc, nv, &v2, &n2)) { fprintf(stderr, "%s: no R3V2\n", p); return 2; }
         g_init(&m);
         g_load_frame(&m, f16, hk);
+        ovl = fixed;
         for (j = 0; j < 6; j++) {
             int y0 = j * 32, y, x;
+            double bt = 0;                               /* the band's clock, the raster alongside */
             g_load_band(&m, y0, y0 + 31);
             r3b_clear(); memset(KB, 0, sizeof KB);      /* (g_load_band empties the cache's tags) */
+            b_rfree = 0;
             for (i = 0; i < (uint32_t)(nd + ns); i++) {
                 const uint8_t *r = sc + R3B_HDR + i * R3V_REC;
                 ctx_t c;
@@ -120,12 +132,17 @@ int main(int argc, char **argv) {
                 k = c.caster ? 8 : c.kind;
                 g_load_call(&m, v2, r3v2_call(v2, i));
                 m.cycles = 0; m.pcycles = 0; m.projs = 0;
+                b_call0 = bt; b_stall = 0;
                 g_run(&m, draw_count, &c);
+                bt += m.cycles + b_stall;
                 F[k].cbands++; F[k].eng += m.cycles;
                 cprojcyc += m.pcycles; cprojs += m.projs;
             }
+            ovl += bt > b_rfree ? bt : b_rfree;
             for (y = 0; y < 32; y++) for (x = 0; x < R3B_W; x++) if (KB[y][x]) F[KB[y][x] - 1].visible++;
         }
+        ovl_all += ovl;
+        if (ovl > ovl_worst) ovl_worst = ovl;
         for (k = 0; k < NK; k++) {
             tot += F[k].eng + F[k].rast;
             A[k].calls += F[k].calls; A[k].cbands += F[k].cbands; A[k].eng += F[k].eng; A[k].tris += F[k].tris;
@@ -152,12 +169,22 @@ int main(int argc, char **argv) {
         printf("  %-10s %9.0f clocks (clear, sky, encode, CGRAM): %.1f%%\n", "fixed", fixed, 100 * fixed * frames / all);
         printf("  a frame: %.1f ms average, %.1f ms the worst (engine + raster + fixed; no bus reads for geometry)\n",
                all / frames / 96000.0, worst / 96000.0);
+        printf("  with the raster alongside the engine: %.1f ms average, %.1f ms the worst\n",
+               ovl_all / frames / 96000.0, ovl_worst / 96000.0);
+        {   /* and the encode into an on-chip buffer (a pixel a clock), its bytes written to the bus while the
+               next band's geometry runs: the band's encode leaves the critical path but its reading */
+            double enc_bus = 6.0 * 120 * 8 * (10 + 6 * 9), enc_fast = 6.0 * 120 * 8 * 9;
+            printf("  and the encode buffered: %.1f ms average, %.1f ms the worst\n",
+                   (ovl_all / frames - enc_bus + enc_fast) / 96000.0, (ovl_worst - enc_bus + enc_fast) / 96000.0);
+        }
         {
             double pc = cprojs ? cprojcyc / cprojs : 0;     /* a project() call's clocks, on average */
             printf("  project() (a corner, hit or not): %.0f a frame, %.0f clocks each, %.1f%% of the frame; the cache: "
                    "%.1f%% hits, %.1f%% in a call's own slot\n", cprojs / frames, pc, 100 * cprojcyc / all,
                    100.0 * g_hits / (g_hits + g_misses + g_privs + 1e-9), 100.0 * g_privs / (g_hits + g_misses + g_privs + 1e-9));
         }
+        printf("  the engine's program, a frame (each label to the next; %% of the engine's clocks):\n");
+        g_profile(stdout, frames);
     }
     return 0;
 }

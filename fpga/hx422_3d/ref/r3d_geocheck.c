@@ -2,7 +2,8 @@
  * (emu/r3d_back.h, r3v_tris, itself checked against the model by r3d_backcheck -v).
  *   r3d_geocheck <dir> N            the model's frames: <dir>/fNNN.vtx and .prec (r3d_ref -tridump)
  *   r3d_geocheck -s a.vtx a.prec    one scene (r3d_vtxgen's)
- *   r3d_geocheck -hex <folder>      write hx_3d_geo_uc.hex (the microcode) and hx_3d_geo_rf.hex (the
+ *   r3d_geocheck -hex <folder>      write hx_3d_geo_uc.hex (the microcode), hx_3d_geo_rt.hex (recip30's
+ *                                   table) and hx_3d_geo_rf.hex (the
  *                                   register file's first contents) for hx_3d_geo.v
  *   r3d_geocheck -v2 a.vtx b.vt2    convert an R3V1 scene to R3V2 (numbered corners: what the core reads)
  * Each R3V1 scene is converted to R3V2 (r3v_to_v2) and run as the core runs it: the reader's cache of
@@ -104,7 +105,12 @@ int main(int argc, char **argv) {
         o = fopen(p, "w"); if (!o) { fprintf(stderr, "can't write %s\n", p); return 2; }
         for (i = 0; i < G_RFN; i++) fprintf(o, "%012llx\n", (unsigned long long)(g_rf_init(i) & 0xFFFFFFFFFFFFULL));
         fclose(o);
-        printf("r3d_geocheck: %d words of microcode (entry %d) and the register file written to %s\n", g_ncode, g_entry, argv[2]);
+        snprintf(p, sizeof p, "%s/hx_3d_geo_rt.hex", argv[2]);   /* recip30's table: 2^20 / m, m = 512..1023 */
+        o = fopen(p, "w"); if (!o) { fprintf(stderr, "can't write %s\n", p); return 2; }
+        for (i = 0; i < 512; i++) fprintf(o, "%03x\n", (1u << 20) / (512u + (unsigned)i));
+        fclose(o);
+        printf("r3d_geocheck: %d words of microcode (entry %d), the register file and recip30's table written to %s\n",
+               g_ncode, g_entry, argv[2]);
         return 0;
     }
     if (argc == 4 && !strcmp(argv[1], "-v2")) {

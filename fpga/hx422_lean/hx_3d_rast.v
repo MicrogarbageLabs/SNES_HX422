@@ -15,7 +15,9 @@
 //  Frame n: parity n & 1 (the scene's own parity is the model's; the core
 //  draws the layout of the frame it's on), slot n mod nring. Six bands of
 //  32 lines in the SNES's order. A band:
-//    - its 32 rows of the sky's light into registers, its RAMs cleared, its
+//    - its 32 rows of the sky's light into registers, the cache's tags emptied
+//      (its RAMs are 0 already: the encoder clears each pixel as it reads it;
+//      only the first band after on, or one cut short, clears them all), its
 //      rows into the engine's registers;
 //    - pass A: each triangle() call that draws: its band byte (outside the
 //      band, one byte read; nomask: every call), its 40 other bytes into the
@@ -29,6 +31,11 @@
 //    - the 120 tiles encoded into the slot (8 pixels read, 6 bytes written
 //      a tile row).
 //  Then the scene's CGRAM into the record, and the count.
+//
+//  A triangle handed over: its planes first (R_PLN, 15 clocks: the Z and the
+//  blend/opacity planes' slopes from the corners' iz and w and rD, on their own
+//  multiplier, as emu/r3d_geo.h g_planes), then the setup (R_SET), then the
+//  pixels (R_RAST).
 //
 //  The pixel pipeline: stage 1, from the running sums at (x, y): inside
 //  (three edge functions, the top-left rule), see-through, the opacity
@@ -77,6 +84,7 @@ module hx_3d_rast (
              S_CRN0 = 5'd22, S_CRN1 = 5'd23, S_VF = 5'd24, S_CW = 5'd25;
   reg  [4:0] st = S_IDLE, ret = S_IDLE;
   reg  [7:0] rd = 8'd0;                 // the last byte read
+  reg        clean = 1'b0;              // the band's RAMs are 0 (the encoder clears each pixel it reads)
 
   reg [15:0] n = 16'd0;
   reg  [7:0] slot = 8'd0;
@@ -139,43 +147,57 @@ module hx_3d_rast (
   wire        hit_n = ~own_n & tq[17] & (tq[15:0] == c_ix);
   wire        front_n = ~asm_n[23] & (asm_n[22:8] != 15'd0);   // cz >= ZNEAR (256)
 
-  // ---- the set-up triangle the raster takes (the engine's OUT fields) ----
+  // ---- the set-up triangle: the engine's OUT fields fill the next (n_*); the raster draws the current,
+  // copied from the next at the handover, so the engine sets up the next triangle while the raster draws
   reg  [7:0] px0 = 8'd0, px1 = 8'd0, py0 = 8'd0, py1 = 8'd0;
   reg signed [23:0] vx0 = 24'sd0, vy0 = 24'sd0, vx1 = 24'sd0, vy1 = 24'sd0, vx2 = 24'sd0, vy2 = 24'sd0;
-  reg [15:0] iz0 = 16'd0;
-  reg signed [31:0] a16 = 32'sd0, b16 = 32'sd0, ma16 = 32'sd0, mb16 = 32'sd0;
-  reg signed [15:0] mw0 = 16'sd0;
+  reg [15:0] iz0 = 16'd0, iz1 = 16'd0, iz2 = 16'd0;
+  reg signed [31:0] a16 = 32'sd0, b16 = 32'sd0, ma16 = 32'sd0, mb16 = 32'sd0;   // (worked out here: R_PLN)
+  reg signed [15:0] mw0 = 16'sd0, mw1 = 16'sd0, mw2 = 16'sd0;
+  reg signed [27:0] rdv = 28'sd0;                                        // rD, recip30 of twice the area
   reg  [3:0] t_m = 4'd0, t_m2 = 4'd0;
   reg  [7:0] t_f = 8'd0, t_s = 8'd0, t_a = 8'd0, t_pat = 8'd0;
   reg  [1:0] t_terr = 2'd0, t_shadow = 2'd0;
   reg        t_fine = 1'b0, t_mwp = 1'b0, t_ap = 1'b0;
+  reg        r_pb = 1'b0;                  // the current is a shadow caster (pass B)
+  reg  [7:0] n_px0 = 8'd0, n_px1 = 8'd0, n_py0 = 8'd0, n_py1 = 8'd0;
+  reg signed [23:0] n_vx0 = 24'sd0, n_vy0 = 24'sd0, n_vx1 = 24'sd0, n_vy1 = 24'sd0, n_vx2 = 24'sd0, n_vy2 = 24'sd0;
+  reg [15:0] n_iz0 = 16'd0, n_iz1 = 16'd0, n_iz2 = 16'd0;
+  reg signed [15:0] n_mw0 = 16'sd0, n_mw1 = 16'sd0, n_mw2 = 16'sd0;
+  reg signed [27:0] n_rd = 28'sd0;
+  reg  [7:0] n_mm = 8'd0, n_f = 8'd0, n_s = 8'd0, n_a = 8'd0, n_pat = 8'd0, n_fl = 8'd0;
+  reg        n_ap = 1'b0;
   always @(posedge clk)
     if (o_we) case (o_f)
-      5'd0:  px0 <= o_d[7:0];
-      5'd1:  px1 <= o_d[7:0];
-      5'd2:  py0 <= o_d[7:0];
-      5'd3:  py1 <= o_d[7:0];
-      5'd4:  vx0 <= o_d[23:0];
-      5'd5:  vy0 <= o_d[23:0];
-      5'd6:  vx1 <= o_d[23:0];
-      5'd7:  vy1 <= o_d[23:0];
-      5'd8:  vx2 <= o_d[23:0];
-      5'd9:  vy2 <= o_d[23:0];
-      5'd10: iz0 <= o_d[15:0];
-      5'd11: a16 <= o_d[31:0];
-      5'd12: b16 <= o_d[31:0];
-      5'd13: mw0 <= o_d[15:0];
-      5'd14: ma16 <= o_d[31:0];
-      5'd15: mb16 <= o_d[31:0];
-      5'd16: t_s <= o_d[7:0];
-      5'd17: begin t_m <= o_d[3:0]; t_m2 <= o_d[7:4]; end
-      5'd18: t_f <= o_d[7:0];
-      5'd19: t_a <= o_d[7:0];
-      5'd20: t_pat <= o_d[7:0];
-      5'd21: begin t_terr <= o_d[1:0]; t_shadow <= o_d[3:2]; t_fine <= o_d[4]; t_mwp <= o_d[5]; end
-      5'd22: t_ap <= o_d[0];
+      5'd0:  n_px0 <= o_d[7:0];
+      5'd1:  n_px1 <= o_d[7:0];
+      5'd2:  n_py0 <= o_d[7:0];
+      5'd3:  n_py1 <= o_d[7:0];
+      5'd4:  n_vx0 <= o_d[23:0];
+      5'd5:  n_vy0 <= o_d[23:0];
+      5'd6:  n_vx1 <= o_d[23:0];
+      5'd7:  n_vy1 <= o_d[23:0];
+      5'd8:  n_vx2 <= o_d[23:0];
+      5'd9:  n_vy2 <= o_d[23:0];
+      5'd10: n_iz0 <= o_d[15:0];
+      5'd11: n_iz1 <= o_d[15:0];
+      5'd12: n_iz2 <= o_d[15:0];
+      5'd13: n_mw0 <= o_d[15:0];
+      5'd14: n_mw1 <= o_d[15:0];
+      5'd15: n_mw2 <= o_d[15:0];
+      5'd16: n_s <= o_d[7:0];
+      5'd17: n_mm <= o_d[7:0];
+      5'd18: n_f <= o_d[7:0];
+      5'd19: n_a <= o_d[7:0];
+      5'd20: n_pat <= o_d[7:0];
+      5'd21: n_fl <= o_d[7:0];
+      5'd22: n_ap <= o_d[0];
+      5'd23: n_rd <= o_d[27:0];
       default: ;
     endcase
+  // the raster's own states (it runs alongside the reader and the engine): the planes, the setup, the pixels, the drain
+  localparam R_IDLE = 3'd0, R_SET = 3'd1, R_RAST = 3'd2, R_DRAIN = 3'd3, R_PLN = 3'd4;
+  reg  [2:0] rs = R_IDLE;
 
   wire [7:0] ya = (py0 > y0) ? py0 : y0;
   wire [7:0] yb = (py1 < y0 + 8'd31) ? py1 : y0 + 8'd31;
@@ -231,6 +253,39 @@ module hx_3d_rast (
     endcase
   end
   // (ma, mb are combinational from sk; step k's product is in pr at step k + 3)
+
+  // ---- the planes (R_PLN, before the setup): the engine hands over the corners' iz and w and rD; the Z
+  // plane's slopes (a16, b16) and the blend or opacity plane's (ma16, mb16) are worked out here, width for
+  // width as the engine's program did (emu/r3d_geo.h g_planes): N = dy2 dv1 - dy1 dv2, M = dx1 dv2 - dx2 dv1
+  // (exact: |N| < 2^38), then (N x rD) >> 14, of which 32 bits. One 40 x 28 multiplier, pipelined as the
+  // setup's (operands, two half-products, the sum): step k's product is in qp at step k + 3 ----
+  wire signed [24:0] pdx1 = vx1 - vx0, pdy1 = vy1 - vy0, pdx2 = vx2 - vx0, pdy2 = vy2 - vy0;
+  wire signed [16:0] pdz1 = {1'b0, iz1} - {1'b0, iz0}, pdz2 = {1'b0, iz2} - {1'b0, iz0};
+  wire signed [16:0] pdw1 = {mw1[15], mw1} - {mw0[15], mw0}, pdw2 = {mw2[15], mw2} - {mw0[15], mw0};
+  reg  [3:0] pk = 4'd0;                 // the plane step
+  reg  signed [39:0] qa_q = 40'sd0;
+  reg  signed [27:0] qb_q = 28'sd0;
+  reg  signed [47:0] qh = 48'sd0;       // qa[39:20] (signed) x qb
+  reg  signed [48:0] ql = 49'sd0;       // qa[19:0] (unsigned) x qb
+  reg  signed [67:0] qp = 68'sd0;
+  reg  signed [47:0] q_hold = 48'sd0;
+  reg  signed [39:0] pna = 40'sd0, pnb = 40'sd0, pqa = 40'sd0, pqb = 40'sd0;   // the planes' numerators
+  // (the step's operands: continuous assignments, not always @*, which iverilog doesn't run until an input changes)
+  wire signed [39:0] qa = (pk == 4'd0 || pk == 4'd4) ? {{15{pdy2[24]}}, pdy2} :
+                          (pk == 4'd1 || pk == 4'd5) ? {{15{pdy1[24]}}, pdy1} :
+                          (pk == 4'd2 || pk == 4'd6) ? {{15{pdx1[24]}}, pdx1} :
+                          (pk == 4'd3 || pk == 4'd7) ? {{15{pdx2[24]}}, pdx2} :
+                          (pk == 4'd8) ? pna : (pk == 4'd9) ? pnb : (pk == 4'd10) ? pqa : pqb;
+  wire signed [27:0] qb = (pk == 4'd0 || pk == 4'd3) ? {{11{pdz1[16]}}, pdz1} :
+                          (pk == 4'd1 || pk == 4'd2) ? {{11{pdz2[16]}}, pdz2} :
+                          (pk == 4'd4 || pk == 4'd7) ? {{11{pdw1[16]}}, pdw1} :
+                          (pk == 4'd5 || pk == 4'd6) ? {{11{pdw2[16]}}, pdw2} : rdv;
+  always @(posedge clk) begin
+    qa_q <= qa; qb_q <= qb;
+    qh <= $signed(qa_q[39:20]) * qb_q;
+    ql <= $signed({1'b0, qa_q[19:0]}) * qb_q;
+    qp <= ($signed(qh) <<< 20) + ql;
+  end
 
   // ---- the dither tables ----
   function [3:0] b2t(input xi, input yj);
@@ -290,7 +345,7 @@ module hx_3d_rast (
   wire signed [45:0] hi = izw + (izw >>> 4) + 46'sd2;
   wire signed [45:0] lo = izw - (izw >>> 3) - 46'sd2;
   wire [4:0] rrow = y[4:0];             // (y - y0: y0 a multiple of 32)
-  wire       rastclk = (st == S_RAST);
+  wire       rastclk = (rs == R_RAST);
 
   // stage 1's registers
   reg        s1_v = 1'b0, s1_b = 1'b0, s1_cr = 1'b0;
@@ -299,39 +354,105 @@ module hx_3d_rast (
   reg  [9:0] s1_c = 10'd0;
   reg signed [45:0] s1_hi = 46'sd0, s1_lo = 46'sd0;
 
-  // ---- the encoder's place ----
-  reg  [9:0] p = 10'd0;                 // the screen tile
-  reg  [1:0] tr = 2'd0;                 // its row in the band
+  // ---- the encoder's place (the drainer works out the record's offsets) ----
+  reg  [1:0] tr = 2'd0;                 // the tile row in the band
   reg  [4:0] tc = 5'd0;                 // its column
   reg  [2:0] rr8 = 3'd0;                // the pixel row in it
   reg  [3:0] ec = 4'd0;                 // the pixel read (0-7), and one after for the RAM
   reg  [7:0] eb0, eb1, eb2, eb3, ec0, ec1;
-  reg  [2:0] ew = 3'd0;                 // the byte written (0-5)
-  reg [15:0] o1 = 16'd0, o3 = 16'd0;
   wire [7:0] ex_rd = {tc, ec[2:0] - 3'd1};      // the column of the pixel arriving (read a clock ago)
   wire [7:0] ey_rd = y0 + {tr, rr8};
   wire [4:0] er    = {tr, rr8};
 
   assign raddr_n = rastclk ? {rrow, x} : {er, tc, ec[2:0]};
 
-  // the record offsets of screen tile p
-  wire        shd = par ? (p < 10'd208) : (p >= 10'd512);
-  wire [9:0]  pk = par ? p - 10'd208 : p;
-  wire [9:0]  ps = par ? p : p - 10'd512;
-  wire [15:0] o1_n = shd ? 16'd24576 + {ps, 5'd0} : (pk < 10'd256) ? 16'd4096 + {pk, 5'd0} : 16'd16384 + {pk - 10'd256, 5'd0};
-  wire [15:0] o3_n = shd ? 16'd31232 + {ps, 4'd0} : (pk < 10'd256) ? {pk, 4'd0} : 16'd12288 + {pk - 10'd256, 4'd0};
-
   // the pixel arriving at the encoder: the sky where nothing was drawn
   wire [3:0] e_m = (cq[9:6] == 4'd0) ? 4'd15 : cq[9:6];
   wire [5:0] sky_s = sky[er];
   wire [1:0] e_l = (cq[9:6] == 4'd0) ? level(sky_s, 1'b0, ex_rd, ey_rd) : (cq[0] ? cq[3:2] : cq[5:4]);
 
-  // ---- a bus access: set b2_*, ret, and go to S_BUS ----
+  // ---- the encoded band, buffered: a tile row's 6 bytes a word (960 a band), written at a pixel a
+  // clock; the drainer writes them into the slot while the next band's geometry runs ----
+  reg [47:0] ebuf [0:1023];
+  reg  [9:0] eidx = 10'd0;                // the encoder's word
+  reg        ebwe = 1'b0;
+  reg  [9:0] ebwa = 10'd0;
+  reg [47:0] ebwd = 48'd0;
+  localparam D_IDLE = 2'd0, D_RD = 2'd1, D_LAT = 2'd2, D_WR = 2'd3;
+  reg  [1:0] ds = D_IDLE;
+  reg  [9:0] didx = 10'd0;                // the drainer's word
+  reg [47:0] dq = 48'd0, dword = 48'd0;
+  reg  [9:0] dp = 10'd0;                  // its tile
+  reg  [2:0] drr = 3'd0, dw = 3'd0;
+  reg [15:0] do1 = 16'd0, do3 = 16'd0;
+  always @(posedge clk) begin
+    if (ebwe) ebuf[ebwa] <= ebwd;
+    dq <= ebuf[didx];
+  end
+  // the record offsets of screen tile dp (CHR 1, CHR 3): the shared slots, or the parity's own
+  wire        dshd = par ? (dp < 10'd208) : (dp >= 10'd512);
+  wire [9:0]  dpk = par ? dp - 10'd208 : dp;
+  wire [9:0]  dps = par ? dp : dp - 10'd512;
+  wire [15:0] do1_n = dshd ? 16'd24576 + {dps, 5'd0} : (dpk < 10'd256) ? 16'd4096 + {dpk, 5'd0} : 16'd16384 + {dpk - 10'd256, 5'd0};
+  wire [15:0] do3_n = dshd ? 16'd31232 + {dps, 4'd0} : (dpk < 10'd256) ? {dpk, 4'd0} : 16'd12288 + {dpk - 10'd256, 4'd0};
+
+  // ---- the prefetcher: the band's next call in the band (its 20 bytes) read ahead while the engine
+  // works on this one; the reader takes it from pbuf ----
+  localparam P_OFF = 2'd0, P_MASK = 2'd1, P_BYTES = 2'd2, P_HOLD = 2'd3;
+  reg  [1:0] pst = P_OFF;
+  reg [15:0] pi = 16'd0, pidx = 16'd0;    // the call it's at; the one in pbuf
+  reg [18:0] pp = 19'd0;
+  reg  [4:0] pcnt = 5'd0;
+  reg  [7:0] pbuf [0:19];
+  wire [7:0] pb = pbuf[cnt[4:0]];         // (the reader's byte)
+  reg        pvalid = 1'b0, pend = 1'b0;   // pbuf holds a call; the band's calls are all read
+  reg        p_req = 1'b0, p_ack = 1'b0;
+  reg [18:0] p_a = 19'd0;
+  reg  [7:0] p_rd = 8'd0;
+
+  // ---- the bus port, shared round the three: the reader's (and the CGRAM's) accesses, the
+  // drainer's writes, the prefetcher's reads ----
+  reg        m_req = 1'b0, m_we = 1'b0, m_ack = 1'b0;
+  reg [18:0] m_a = 19'd0;
+  reg  [7:0] m_d = 8'd0, m_rd = 8'd0;
+  reg        d_req = 1'b0, d_ack = 1'b0;
+  reg [18:0] d_a = 19'd0;
+  reg  [7:0] d_d = 8'd0;
+  reg        ab_busy = 1'b0;
+  reg  [1:0] ab_who = 2'd0, ab_last = 2'd0;   // who has it (0 the reader, 1 the drainer, 2 the prefetcher); who had it last
+  // (a request in its ack's clock is the one just served: its client drops it on that edge)
+  wire       wm = m_req & ~m_ack, wd = d_req & ~d_ack, wp = p_req & ~p_ack;
+  wire [1:0] pick = (ab_last == 2'd0) ? (wd ? 2'd1 : wp ? 2'd2 : 2'd0)
+                  : (ab_last == 2'd1) ? (wp ? 2'd2 : wm ? 2'd0 : 2'd1)
+                  :                     (wm ? 2'd0 : wd ? 2'd1 : 2'd2);
+  always @(posedge clk) begin
+    m_ack <= 1'b0; d_ack <= 1'b0; p_ack <= 1'b0;
+    if (!on) begin ab_busy <= 1'b0; b2_req <= 1'b0; end
+    else if (ab_busy) begin
+      if (b2_ack) begin
+        b2_req <= 1'b0; ab_busy <= 1'b0; ab_last <= ab_who;
+        case (ab_who)
+          2'd0: begin m_ack <= 1'b1; m_rd <= b2_rdata; end
+          2'd1: d_ack <= 1'b1;
+          default: begin p_ack <= 1'b1; p_rd <= b2_rdata; end
+        endcase
+      end
+    end else if (wm | wd | wp) begin
+      ab_busy <= 1'b1; ab_who <= pick; b2_req <= 1'b1;
+      case (pick)
+        2'd0: begin b2_we <= m_we; b2_addr <= m_a; b2_wdata <= m_d; end
+        2'd1: begin b2_we <= 1'b1; b2_addr <= d_a; b2_wdata <= d_d; end
+        default: begin b2_we <= 1'b0; b2_addr <= p_a; end
+      endcase
+    end
+  end
+
+  // ---- a bus access: ask the port, and go to S_BUS ----
   task bus_rd(input [18:0] a, input [4:0] back);
-    begin b2_req <= 1'b1; b2_we <= 1'b0; b2_addr <= a; ret <= back; st <= S_BUS; end
+    begin m_req <= 1'b1; m_we <= 1'b0; m_a <= a; ret <= back; st <= S_BUS; end
   endtask
   task bus_wr(input [18:0] a, input [7:0] d, input [4:0] back);
-    begin b2_req <= 1'b1; b2_we <= 1'b1; b2_addr <= a; b2_wdata <= d; ret <= back; st <= S_BUS; end
+    begin m_req <= 1'b1; m_we <= 1'b1; m_a <= a; m_d <= d; ret <= back; st <= S_BUS; end
   endtask
   task rf_wr(input [8:0] a, input [47:0] d);
     begin x_we <= 1'b1; x_wa <= a; x_wd <= d; end
@@ -339,7 +460,7 @@ module hx_3d_rast (
 
   always @(posedge clk) begin
     zwe <= 1'b0; cwe <= 1'b0;
-    x_we <= 1'b0; g_start <= 1'b0; g_rdone <= 1'b0; tag_we <= 1'b0;
+    x_we <= 1'b0; g_start <= 1'b0; g_rdone <= 1'b0; tag_we <= 1'b0; ebwe <= 1'b0;
     // stage 2: the band's RAMs answered for the pixel stage 1 registered
     if (s1_v && !s1_b && s1_iz > zq) begin
       zwe <= 1'b1; cwe <= 1'b1; waddr <= s1_a; zwd <= s1_iz; cwd <= s1_c;
@@ -352,11 +473,11 @@ module hx_3d_rast (
     if (st != S_IDLE) tclk <= tclk + 26'd1;
 
     if (!on) begin
-      st <= S_IDLE; n <= 16'd0; slot <= 8'd0; slot_a <= base; written <= 16'd0; b2_req <= 1'b0;
-      tclk <= 26'd0;
+      st <= S_IDLE; n <= 16'd0; slot <= 8'd0; slot_a <= base; written <= 16'd0; m_req <= 1'b0;
+      tclk <= 26'd0; clean <= 1'b0;                     // (a band cut short leaves its RAMs dirty)
     end else case (st)
       S_BUS:
-        if (b2_ack) begin b2_req <= 1'b0; rd <= b2_rdata; st <= ret; end
+        if (m_ack) begin m_req <= 1'b0; rd <= m_rd; st <= ret; end
 
       S_IDLE:
         if ((n - used) < {8'd0, nring} && nring != 8'd0) begin
@@ -387,33 +508,34 @@ module hx_3d_rast (
         if (cnt == 13'd32) begin cnt <= 13'd0; st <= S_CLR; end
         else begin cnt <= cnt + 13'd1; bus_rd(scene + 19'd16 + {11'd0, y0} + {14'd0, cnt[4:0]}, S_SKY); end
       end
-      S_CLR: begin                                       // the band's RAMs to 0, the cache's tags empty
-        zwe <= 1'b1; cwe <= 1'b1; waddr <= cnt; zwd <= 16'd0; cwd <= 10'd0;
+      S_CLR: begin                                       // the cache's tags empty; the band's RAMs to 0 unless the
+        if (!clean) begin                                //   encoder left them so (it clears what it reads)
+          zwe <= 1'b1; cwe <= 1'b1; waddr <= cnt; zwd <= 16'd0; cwd <= 10'd0;
+        end
         if (cnt < 13'd64) begin tag_we <= 1'b1; tag_wa <= cnt[5:0]; tag_wd <= 18'd0; end
         cnt <= cnt + 13'd1;
-        if (cnt == 13'd8191) begin ti <= 16'd0; tp <= cbase; st <= S_TRI; end
+        if (cnt == (clean ? 13'd63 : 13'd8191)) begin clean <= 1'b1; pi <= 16'd0; pp <= cbase; pend <= 1'b0; pst <= P_MASK; st <= S_TRI; end
       end
 
-      S_TRI:                                             // the next call, or the band's tiles
-        if (ti == nd + ns) begin p <= {band, 7'd0} - {band, 3'd0}; tr <= 2'd0; tc <= 5'd0; rr8 <= 3'd0; st <= S_ENC; end
-        else bus_rd(tp, S_MASK);
-      S_MASK:                                            // its band byte: in the band?
-        if (!nomask && !rd[band]) st <= S_NEXT;
-        else begin cnt <= 13'd1; bus_rd(tp + 19'd1, S_REST); end
-      S_REST: begin                                      // byte cnt (1-19) arrived
-        if (cnt <= 13'd6) rf_wr(R_FLAGS + {2'd0, cnt[6:0]} - 9'd1, {40'd0, rd});
+      S_TRI:                                             // the next call (the prefetcher's), or the band's tiles
+        if (pvalid) begin ti <= pidx; cnt <= 13'd1; st <= S_REST; end
+        else if (pend) begin                             // (when the raster and the drainer are done too)
+          if (rs == R_IDLE && ds == D_IDLE) begin eidx <= 10'd0; tr <= 2'd0; tc <= 5'd0; rr8 <= 3'd0; st <= S_ENC; end
+        end
+      S_REST: begin                                      // its byte cnt (1-19), a clock each
+        if (cnt <= 13'd6) rf_wr(R_FLAGS + {2'd0, cnt[6:0]} - 9'd1, {40'd0, pb});
         case (cnt[4:0])
-          5'd8:  ix0[7:0] <= rd;  5'd9:  ix0[15:8] <= rd;
-          5'd10: ix1[7:0] <= rd;  5'd11: ix1[15:8] <= rd;
-          5'd12: ix2[7:0] <= rd;  5'd13: ix2[15:8] <= rd;
-          5'd14, 5'd16, 5'd18: asm_[7:0] <= rd;          // a w's low byte
-          5'd15: rf_wr(R_W0,        {{32{rd[7]}}, rd, asm_[7:0]});
-          5'd17: rf_wr(R_W0 + 9'd3, {{32{rd[7]}}, rd, asm_[7:0]});
-          5'd19: rf_wr(R_W0 + 9'd6, {{32{rd[7]}}, rd, asm_[7:0]});
+          5'd8:  ix0[7:0] <= pb;  5'd9:  ix0[15:8] <= pb;
+          5'd10: ix1[7:0] <= pb;  5'd11: ix1[15:8] <= pb;
+          5'd12: ix2[7:0] <= pb;  5'd13: ix2[15:8] <= pb;
+          5'd14, 5'd16, 5'd18: asm_[7:0] <= pb;          // a w's low byte
+          5'd15: rf_wr(R_W0,        {{32{pb[7]}}, pb, asm_[7:0]});
+          5'd17: rf_wr(R_W0 + 9'd3, {{32{pb[7]}}, pb, asm_[7:0]});
+          5'd19: rf_wr(R_W0 + 9'd6, {{32{pb[7]}}, pb, asm_[7:0]});
           default: ;
         endcase
-        if (cnt == 13'd19) begin ck <= 2'd0; st <= S_CRN0; end
-        else begin cnt <= cnt + 13'd1; bus_rd(tp + {13'd0, cnt[5:0]} + 19'd1, S_REST); end
+        if (cnt == 13'd19) begin pvalid <= 1'b0; ck <= 2'd0; st <= S_CRN0; end   // (the prefetcher goes on)
+        else cnt <= cnt + 13'd1;
       end
       S_CRN0: st <= S_CRN1;                              // corner ck: its tag (read at c_e)
       S_CRN1: begin                                      // a hit, or its vertex read
@@ -452,11 +574,94 @@ module hx_3d_rast (
       end
       S_GEO: begin g_start <= 1'b1; st <= S_GWAIT; end   // (the last register written last clock)
       S_GWAIT:                                           // the engine: a triangle to draw, or done
-        if (g_rgo && !g_rdone) begin sk <= 4'd0; st <= S_SET; end
-        else if (!g_busy && !g_start) st <= S_NEXT;
-      S_NEXT: begin ti <= ti + 16'd1; tp <= tp + CALL; st <= S_TRI; end
+        if (g_rgo && !g_rdone) begin
+          if (rs == R_IDLE) begin                        // the handover: the next becomes the current, the
+            px0 <= n_px0; px1 <= n_px1; py0 <= n_py0; py1 <= n_py1;     //   raster starts, the engine goes on
+            vx0 <= n_vx0; vy0 <= n_vy0; vx1 <= n_vx1; vy1 <= n_vy1; vx2 <= n_vx2; vy2 <= n_vy2;
+            iz0 <= n_iz0; iz1 <= n_iz1; iz2 <= n_iz2; mw0 <= n_mw0; mw1 <= n_mw1; mw2 <= n_mw2; rdv <= n_rd;
+            t_s <= n_s; t_m <= n_mm[3:0]; t_m2 <= n_mm[7:4]; t_f <= n_f; t_a <= n_a; t_pat <= n_pat;
+            t_terr <= n_fl[1:0]; t_shadow <= n_fl[3:2]; t_fine <= n_fl[4]; t_mwp <= n_fl[5]; t_ap <= n_ap;
+            r_pb <= passb;
+            pk <= 4'd0; rs <= R_PLN; g_rdone <= 1'b1;
+          end
+        end else if (!g_busy && !g_start) st <= S_NEXT;
+      S_NEXT: st <= S_TRI;
+      S_ENC: begin                                       // a tile row: its offsets, then 8 pixels read
+        ec <= 4'd0; st <= S_ENCRD;
+      end
+      S_ENCRD: begin
+        // raddr_n reads pixel ec (0-7); its colour arrives a clock later
+        if (ec != 4'd0) begin                            // pixel ec - 1 arrived: it's read, so 0 it (clear on read)
+          zwe <= 1'b1; cwe <= 1'b1; waddr <= {er, tc, ec[2:0] - 3'd1}; zwd <= 16'd0; cwd <= 10'd0;
+          eb0 <= {eb0[6:0], e_m[0]}; eb1 <= {eb1[6:0], e_m[1]};
+          eb2 <= {eb2[6:0], e_m[2]}; eb3 <= {eb3[6:0], e_m[3]};
+          ec0 <= {ec0[6:0], e_l[0]}; ec1 <= {ec1[6:0], e_l[1]};
+        end
+        if (ec == 4'd8) st <= S_ENCWR;
+        else ec <= ec + 4'd1;
+      end
+      S_ENCWR: begin                                     // the row's 6 bytes into the buffer; the next row
+        ebwe <= 1'b1; ebwa <= eidx; ebwd <= {eb0, eb1, eb2, eb3, ec0, ec1};
+        eidx <= eidx + 10'd1;
+        if (rr8 != 3'd7) begin rr8 <= rr8 + 3'd1; st <= S_ENC; end
+        else begin
+          rr8 <= 3'd0;
+          if (tc != 5'd29) begin tc <= tc + 5'd1; st <= S_ENC; end
+          else begin
+            tc <= 5'd0;
+            if (tr != 2'd3) begin tr <= tr + 2'd1; st <= S_ENC; end
+            else begin                                   // the band's encoded: the drainer writes it out
+              ds <= D_RD; didx <= 10'd0; dp <= {band, 7'd0} - {band, 3'd0}; drr <= 3'd0;
+              if (j != 3'd5) begin j <= j + 3'd1; st <= S_BAND; end
+              else begin cnt <= 13'd0; st <= S_CG; end
+            end
+          end
+        end
+      end
 
-      S_SET: begin                                       // ten products: step k's is in pr at step k + 3
+      S_CG: begin                                        // the scene's CGRAM into the record: read, write
+        if (cnt == 13'd512) st <= S_DONE;
+        else begin
+          cnt <= cnt + 13'd1;
+          if (!cnt[0]) bus_rd(scene + 19'd256 + {11'd0, cnt[8:1]}, S_CG);
+          else bus_wr(slot_a + 19'd34560 + {11'd0, cnt[8:1]}, rd, S_CG);
+        end
+      end
+
+      S_DONE: if (ds == D_IDLE) begin                    // (the last band drained)
+        n <= n + 16'd1;
+        written <= n + 16'd1;
+        t_last <= tclk[25:10];
+        if (tclk[25:10] > t_max) t_max <= tclk[25:10];
+        if (slot + 8'd1 == nring) begin slot <= 8'd0; slot_a <= base; end
+        else begin slot <= slot + 8'd1; slot_a <= slot_a + SLOT; end
+        st <= S_IDLE;
+      end
+      default: st <= S_IDLE;
+    endcase
+
+    // ---- the raster: a triangle's setup, then a pixel a clock, then the drain ----
+    if (!on) rs <= R_IDLE;
+    else case (rs)
+      R_PLN: begin                                       // the planes: twelve products, step k's in qp at step k + 3
+        pk <= pk + 4'd1;
+        case (pk)
+          4'd3:  q_hold <= qp[47:0];                     // dy2 dz1
+          4'd4:  pna <= q_hold[39:0] - qp[39:0];         //   - dy1 dz2: N (exact, |N| < 2^38)
+          4'd5:  q_hold <= qp[47:0];                     // dx1 dz2
+          4'd6:  pnb <= q_hold[39:0] - qp[39:0];         //   - dx2 dz1
+          4'd7:  q_hold <= qp[47:0];                     // dy2 dw1
+          4'd8:  pqa <= q_hold[39:0] - qp[39:0];         //   - dy1 dw2
+          4'd9:  q_hold <= qp[47:0];                     // dx1 dw2
+          4'd10: pqb <= q_hold[39:0] - qp[39:0];         //   - dx2 dw1
+          4'd11: a16 <= qp[45:14];                       // N rD >> 14
+          4'd12: b16 <= qp[45:14];
+          4'd13: ma16 <= qp[45:14];
+          default: ;
+        endcase
+        if (pk == 4'd14) begin mb16 <= qp[45:14]; sk <= 4'd0; rs <= R_SET; end
+      end
+      R_SET: begin                                       // ten products: step k's is in pr at step k + 3
         sk <= sk + 4'd1;
         case (sk)
           4'd3:  p_hold <= pr;                            // dx0 (PY - y0)
@@ -485,20 +690,20 @@ module hx_3d_rast (
           s_lit <= t_s[5:0];
           s_sh  <= (t_s > 8'd4) ? sh_s[5:0] : t_s[5:0];
           x <= px0; y <= ya;
-          st <= S_RAST;
+          rs <= R_RAST;
         end
       end
 
-      S_RAST: begin                                      // a pixel a clock
-        s1_v  <= passb ? ins : (ins & ~see & ~acut);
-        s1_b  <= passb;
+      R_RAST: begin                                      // a pixel a clock
+        s1_v  <= r_pb ? ins : (ins & ~see & ~acut);
+        s1_b  <= r_pb;
         s1_cr <= (t_shadow == 2'd2);
         s1_a  <= {rrow, x};
         s1_iz <= izc;
         s1_c  <= {mat, ll, ls, t_terr == 2'd1, 1'b0};
         s1_hi <= hi; s1_lo <= lo;
         if (x == px1) begin
-          if (y == yb) st <= S_DRAIN;
+          if (y == yb) rs <= R_DRAIN;
           else begin
             y <= y + 8'd1; x <= px0;
             R0 <= R0 + EY0; R1 <= R1 + EY1; R2 <= R2 + EY2; RS <= RS + SY; RW <= RW + WY;
@@ -509,65 +714,57 @@ module hx_3d_rast (
           E0 <= E0 + EX0; E1 <= E1 + EX1; E2 <= E2 + EX2; S <= S + SX; W <= W + WX;
         end
       end
-      S_DRAIN: begin g_rdone <= 1'b1; st <= S_GWAIT; end   // (stage 2 lands this clock); the engine goes on
+      R_DRAIN: rs <= R_IDLE;                             // (stage 2 lands this clock)
 
-      S_ENC: begin                                       // a tile row: its offsets, then 8 pixels read
-        o1 <= o1_n; o3 <= o3_n; ec <= 4'd0; st <= S_ENCRD;
-      end
-      S_ENCRD: begin
-        // raddr_n reads pixel ec (0-7); its colour arrives a clock later
-        if (ec != 4'd0) begin
-          eb0 <= {eb0[6:0], e_m[0]}; eb1 <= {eb1[6:0], e_m[1]};
-          eb2 <= {eb2[6:0], e_m[2]}; eb3 <= {eb3[6:0], e_m[3]};
-          ec0 <= {ec0[6:0], e_l[0]}; ec1 <= {ec1[6:0], e_l[1]};
-        end
-        if (ec == 4'd8) begin ew <= 3'd0; st <= S_ENCWR; end
-        else ec <= ec + 4'd1;
-      end
-      S_ENCWR: begin                                     // the row's 6 bytes
-        ew <= ew + 3'd1;
-        case (ew)
-          3'd0: bus_wr(slot_a + {3'd0, o1} + {15'd0, rr8, 1'b0},         eb0, S_ENCWR);
-          3'd1: bus_wr(slot_a + {3'd0, o1} + {15'd0, rr8, 1'b1},         eb1, S_ENCWR);
-          3'd2: bus_wr(slot_a + {3'd0, o1} + 19'd16 + {15'd0, rr8, 1'b0}, eb2, S_ENCWR);
-          3'd3: bus_wr(slot_a + {3'd0, o1} + 19'd16 + {15'd0, rr8, 1'b1}, eb3, S_ENCWR);
-          3'd4: bus_wr(slot_a + {3'd0, o3} + {15'd0, rr8, 1'b0},         ec0, S_ENCWR);
-          3'd5: bus_wr(slot_a + {3'd0, o3} + {15'd0, rr8, 1'b1},         ec1, S_ENCWR);
-          default: begin                                 // the next row, tile, tile row or band
-            if (rr8 != 3'd7) begin rr8 <= rr8 + 3'd1; st <= S_ENC; end
-            else begin
-              rr8 <= 3'd0; p <= p + 10'd1;
-              if (tc != 5'd29) begin tc <= tc + 5'd1; st <= S_ENC; end
-              else begin
-                tc <= 5'd0;
-                if (tr != 2'd3) begin tr <= tr + 2'd1; st <= S_ENC; end
-                else if (j != 3'd5) begin j <= j + 3'd1; st <= S_BAND; end
-                else begin cnt <= 13'd0; st <= S_CG; end
-              end
-            end
+      default: ;
+    endcase
+
+    // ---- the drainer: a band's buffered rows into the slot, 6 bytes each, through the shared port ----
+    if (!on) begin ds <= D_IDLE; d_req <= 1'b0; end
+    else case (ds)
+      D_RD: ds <= D_LAT;                                 // (dq is the word at didx a clock on)
+      D_LAT: begin dword <= dq; do1 <= do1_n; do3 <= do3_n; dw <= 3'd0; ds <= D_WR; end
+      D_WR:
+        if (d_ack) begin                                 // a byte written: the next, or the next row
+          d_req <= 1'b0;
+          if (dw != 3'd5) dw <= dw + 3'd1;
+          else begin
+            didx <= didx + 10'd1;
+            if (drr == 3'd7) begin drr <= 3'd0; dp <= dp + 10'd1; end else drr <= drr + 3'd1;
+            ds <= (didx == 10'd959) ? D_IDLE : D_RD;
           end
-        endcase
-      end
-
-      S_CG: begin                                        // the scene's CGRAM into the record: read, write
-        if (cnt == 13'd512) st <= S_DONE;
-        else begin
-          cnt <= cnt + 13'd1;
-          if (!cnt[0]) bus_rd(scene + 19'd256 + {11'd0, cnt[8:1]}, S_CG);
-          else bus_wr(slot_a + 19'd34560 + {11'd0, cnt[8:1]}, rd, S_CG);
+        end else if (!d_req) begin
+          d_req <= 1'b1;
+          case (dw)
+            3'd0: begin d_a <= slot_a + {3'd0, do1} + {15'd0, drr, 1'b0};          d_d <= dword[47:40]; end
+            3'd1: begin d_a <= slot_a + {3'd0, do1} + {15'd0, drr, 1'b1};          d_d <= dword[39:32]; end
+            3'd2: begin d_a <= slot_a + {3'd0, do1} + 19'd16 + {15'd0, drr, 1'b0}; d_d <= dword[31:24]; end
+            3'd3: begin d_a <= slot_a + {3'd0, do1} + 19'd16 + {15'd0, drr, 1'b1}; d_d <= dword[23:16]; end
+            3'd4: begin d_a <= slot_a + {3'd0, do3} + {15'd0, drr, 1'b0};          d_d <= dword[15:8]; end
+            default: begin d_a <= slot_a + {3'd0, do3} + {15'd0, drr, 1'b1};       d_d <= dword[7:0]; end
+          endcase
         end
-      end
+      default: ;
+    endcase
 
-      S_DONE: begin
-        n <= n + 16'd1;
-        written <= n + 16'd1;
-        t_last <= tclk[25:10];
-        if (tclk[25:10] > t_max) t_max <= tclk[25:10];
-        if (slot + 8'd1 == nring) begin slot <= 8'd0; slot_a <= base; end
-        else begin slot <= slot + 8'd1; slot_a <= slot_a + SLOT; end
-        st <= S_IDLE;
-      end
-      default: st <= S_IDLE;
+    // ---- the prefetcher: the next call in the band into pbuf while the engine works ----
+    if (!on) begin pst <= P_OFF; pvalid <= 1'b0; p_req <= 1'b0; end
+    else case (pst)
+      P_MASK:                                            // a call's band byte: in the band, or the next
+        if (pi == nd + ns) begin pend <= 1'b1; pst <= P_OFF; end
+        else if (p_ack) begin
+          p_req <= 1'b0;
+          if (!nomask && !p_rd[band]) begin pi <= pi + 16'd1; pp <= pp + CALL; end
+          else begin pbuf[0] <= p_rd; pcnt <= 5'd1; pst <= P_BYTES; end
+        end else if (!p_req) begin p_req <= 1'b1; p_a <= pp; end
+      P_BYTES:                                           // its bytes 1-19
+        if (p_ack) begin
+          p_req <= 1'b0; pbuf[pcnt] <= p_rd;
+          if (pcnt == 5'd19) begin pvalid <= 1'b1; pidx <= pi; pi <= pi + 16'd1; pp <= pp + CALL; pst <= P_HOLD; end
+          else pcnt <= pcnt + 5'd1;
+        end else if (!p_req) begin p_req <= 1'b1; p_a <= pp + {14'd0, pcnt}; end
+      P_HOLD: if (!pvalid) pst <= P_MASK;                // the reader has it: the next
+      default: ;
     endcase
   end
 

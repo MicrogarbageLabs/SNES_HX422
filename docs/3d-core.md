@@ -794,10 +794,287 @@ windowed round the camera, a map and a sheet of the labels written to `build/`. 
 Off, the pictures are byte-identical to before. The cart test flight (`r3d.hxv`, 3 min, recorded
 from the PC emulator's core by `emu/r3d_flight.c`, `bkg.wav` under it) has it on.
 
+## The plan: a generic renderer and a generic palette (John, 2026-11-09)
+
+After step 3b, a review of the RTL against the goal that the core know nothing about the scene:
+no materials, no terrain, no forests in the hardware, only generic GPU pieces driven by tables.
+The scene's meaning moves into data (the front end's material table, the microcode, the frame's
+registers), so a map editor can make as much on-screen variety as the colours allow. Nothing below
+is built yet; the order of work is at the end. The pipeline's speed is to be gone through next,
+from the lessons below.
+
+### What is scene-specific today
+
+The geometry engine (`hx_3d_geo.v`) is already generic: its program and constants are data. The
+special cases are all in `hx_3d_rast.v`:
+
+| Special case today | Generic replacement |
+|---|---|
+| Water (materials 1, 2) always on the 4 x 4 dither (`fourby`) | a dither-mode field in the render state |
+| Shadow = 4 + 6/16 of the light, only above 4 (`sh_s`) | a shadow table, shade to shadowed shade, loaded per frame |
+| Empty pixel = material 15 (the sky), on the 2 x 2 | a background register (a colour family) and the per-row shade table the scene already has |
+| The forest crease marks only plain ground (`t_shadow == 2`, `t_terr == 1`) | caster mask / receiver class: a caster marks a pixel when its mask has the pixel's class |
+| The "plain ground" bit in the colour RAM | the receiver class |
+| The shadow's depth window (+1/16, -1/8, +-2 in inverse depth) | registers |
+| The clouds' see-through threshold and pattern offset | the render state's plane mode (opacity cut) and pattern-offset field |
+| Fixed Bayer and 2 x 2 tables | loadable dither tables (this doc always said register-loaded) |
+| Lava's light forced to 0 (the model's vertex light, materials 11/13) | an emissive flag in the material table: the front end gives a fixed shade; the raster needs nothing |
+| The VRAM layout written out twice (shared slots 208/512, the record's offsets, the 38,400 B slot, CGRAM at 34,560) | a 720-entry tile-to-offset table a parity (~1 M9K), so resolution or letterbox is data |
+| Band order, band height, screen size as bare numbers (`8'd31`, `10'd959`, `5'd29`) | parameters |
+
+**The render state.** Each triangle carries a 4-bit index into a 16-entry table loaded per frame:
+depth test and depth write, dither mode (none, 2 x 2, 4 x 4), plane mode (none, two-family mix,
+opacity cut), pattern offset, receiver class and caster mask, which shadow table. The raster reads
+its fields and nothing else; water, clouds, creases and models become entries.
+
+Clean-ups that change nothing: the encoder's dead `o1`, `o3`, `o1_n`, `o3_n`, `shd`, `pk`, `ps` and
+`p` (the drainer computes the offsets); `hx_3d_geo.v`'s comment that `rast_done` pulses when the
+triangle is drawn (it now pulses at the handover); and `hx_3d_rast.v` split into modules along its
+seams (sequencer, call reader with the cache's tags, prefetcher, bus arbiter, raster, encoder and
+drainer), the reader being test harness that the terrain front end replaces.
+
+### The palette: 8 colour families x 8 shades
+
+The old palette tied each BG1 colour to a terrain element (deep water, grass, forest, road, ...),
+4 light levels each. The new one is generic and gives up some attempted realism for variety, so
+that as few things as possible need the OBJ layer:
+
+- **BG1's 16 colours are 8 families x 2 bases:** red, orange, yellow, green, blue, violet, gray, and
+  teal as the spare pair (orange's dark end is already brown). BG1 index 0 is transparent, but it
+  shows the backdrop (CGRAM 0) and colour math still applies there (CGADSUB bit 5), so the gray
+  family's dark base is the backdrop and all 16 are usable. The masked side columns then need the
+  colour window's clip to black, since CGRAM 0 is no longer black.
+- **BG3's 4 levels make each family an 8-step ramp:** shade 0-7 picks BG1 `family x 2 + (shade >> 2)`
+  and BG3 `shade & 3`. BG3's index 0 shows the fixed colour, so one of the four is COLDATA, set at
+  the flip. Dithered between neighbours (the 2 x 2 checker), 15 shades a family; the old scheme had
+  7. Each light step is half the size, which also helps the pops (lesson 7 below).
+- **Subtract, not add** (CGADSUB bit 7). Measured with a palette fitter (all 16 bases and the 4
+  levels solved together against even-lightness ramps with a slight hue shift, in OKLab) and
+  mocked up on the model's own frames: adding washes every family's dark half towards gray (red and
+  orange nearly meet, yellow and green go olive); subtracting starts bright and takes light away,
+  so the darks stay saturated (brown to orange, olive to yellow, cobalt, emerald) and shadows keep
+  their hue. Fit error 0.10 (add's best 0.18). The cost: a step at shade 3 to 4, where the ramp
+  changes base (most in blue and teal); the dither between them softens it. The fitted palette
+  (0-31; dark base / light base):
+
+  | Family | Dark | Light |
+  |---|---|---|
+  | red | 17,6,8 | 31,20,20 |
+  | orange | 17,7,0 | 31,21,14 |
+  | yellow | 13,11,0 | 27,24,10 |
+  | green | 8,12,0 | 19,26,16 |
+  | blue | 6,10,16 | 21,23,31 |
+  | violet | 11,9,17 | 27,21,31 |
+  | gray | 10,11,11 | 25,23,24 |
+  | teal | 0,12,11 | 16,25,26 |
+
+  BG3 subtracts 0 (COLDATA), 4,3,3, 8,6,6, 12,9,10. To do: gray's light base to a true white (the
+  mockups' snow and sails came out gray); the fitter into `tools/`.
+- **Time of day without touching BG1.** COLDATA can't wash the whole screen on top of the light
+  layer: colour math is one operation a pixel, and its second operand is the sub screen (BG3) or
+  the fixed colour, not both (CGWSEL bit 1); with BG3 on, COLDATA shows only under BG3's index 0.
+  So the wash is the light layer itself: COLDATA and BG3's 3 colours tinted per frame (8 bytes; a
+  warm sunset subtracts less red, a cool night less blue) and the darkness by INIDISP's master
+  brightness. The 16 BG1 colours never change. The sky's family is the renderer's choice per frame
+  (blue by day, red or orange at sunset, violet at dusk), a BG1 index, not a palette change. In the
+  mockups the night sky was too bright: the renderer should take lower sky shades at night.
+- **Other splits of the 16, if 8 steps prove coarse:** 5 families x 3 bases (12 steps); or gray with
+  3 bases (12 grays for clouds, stone and sky) and the hues with 2. 8 x 2 is the balance chosen.
+- **Later, if wanted:** the tilemap's high bytes written per frame (VMAIN increment on the high
+  byte, 720 B) into a second, flipped map would let each 8 x 8 tile pick a BG3 set (plain or
+  tinted), at the cost of NES-style clash at tile edges. The OBJ VRAM this palette frees would hold
+  the map.
+
+**The pixel is `{family 3, shade}`, never a material.** The band's colour RAM holds the family, the
+shade undithered (6 bits: 8 steps and their fraction), the receiver class and the mark: 11 bits
+against 10 today (+1 M9K). The shadow table and the dither then run once, at the encode, and BG1 and
+BG3's bits fall out of family and shade. The two pre-dithered levels the colour RAM holds today go.
+
+**Materials become a software table** in the front end (the geometry engine's constants, not per
+pixel), so there can be far more than 16: material to family, shade range (dark and lit), blend
+partner, flags (emissive, dither mode, render state). The per-vertex material blend (two materials
+a triangle, each corner's share as a plane against the pattern) already gives soft borders between
+families, along the land. Mocked up on the model's flights:
+- **water** in the blue family at both depths (teal read green next to the grass);
+- **two styles that mix:** *natural* (grass green, sand yellow, rock gray, forest teal) and *bold*
+  (light grass yellow, sand orange, rock and dark forest violet) are only table entries, so one
+  world can use both. Mostly lush green with **straw** patches (yellow, darker than the sand so
+  beaches stay apart) as everyday variety, **ochre** (orange) for a region or two (badlands, autumn
+  valleys, round a volcano); a world-fixed dryness map painted by the editor, the borders dithered.
+  Golden (the sand's own yellow) runs into beaches.
+
+The limit is the 64 colours on screen (8 families x 8 shades, and the dithers between), not the
+number of materials; the light layer's tint re-moods all 64 by area or time.
+
+### Lessons from steps 1-3b
+
+1. **M9K is the binding limit, then LE and routing; multipliers are nearly free** (26 of 112 used).
+   Tile bins died on M9K (~58 needed); fixed-function setup died on LE and congestion (97%).
+2. **Microcode for irregular, low-rate arithmetic; fixed function only per pixel.** Each hazard rule
+   in the engine's ISA bought 96 MHz; the simulator enforces them.
+3. **The time goes to geometry and the bus, not pixels:** the engine ~80% of a frame, the raster ~8%;
+   in 3a, ~258,000 byte accesses at ~9 clocks each dominated. The SRAM is one byte an access
+   (`hx_sram2`, access length 5-7 plus arbitration), so bytes a frame is a first-order cost: the
+   model's worst ~140 KB read plus the 35 KB record is ~16 ms of the 50 at ~9 clocks a byte.
+4. **Overlapping stages beat speeding them up:** the raster beside the engine, the buffered encode
+   and the prefetcher took the forest route from 32.2 to 19.1 ms average.
+5. **Vertex reuse matters, and a small cache gets most of it** (64 entries 65%, 512 entries 69%);
+   reuse that follows the mesh's own shape (a grid's rows) should do better than hashing.
+6. **Six bands stream the geometry six times:** the price of fixed memory, so the per-band work must
+   be as small as possible and anything that can be done once a frame should be.
+7. **Pops come from thresholds flipping together** (light steps, LOD switches, clock steps):
+   continuous inputs, slides, and smaller steps (the palette above) all help.
+8. **Verification:** a bit-exact C specification, byte-identical records and planted faults worked;
+   rebuild before trusting a check; iverilog's `always @*` doesn't run until an input changes
+   (continuous assignments instead).
+
+### The pipeline, to start from
+
+To be gone through for speed next; the shape the lessons point to:
+
+| Stage | Runs | What |
+|---|---|---|
+| 0. Pre-pass | once a frame | Generic *drawable* records (generator, box, data address, transform): terrain blocks by ring, meshes, pine instances, cloud puffs. Each box tested once, its screen rows give a band mask, the visible ones kept on chip (~1 M9K). Replaces the call's band byte; box transforms once instead of six times. |
+| 1. Generate | per band | A microcode program by drawable kind: **grid patch** (a two-row buffer of projected vertices: each vertex projected once a band), **mesh** (the 64-entry cache, exact for meshes of 64 vertices or fewer), **instanced** (one template, a transform an instance). |
+| 2. Transform, curve, project | microcode | A fused projection operation or a second 40 x 28 multiplier (multipliers are spare). |
+| 3. Setup | as now | |
+| 4. Raster | as now | The render state replaces the special cases. |
+| 5. Resolve and encode | per band | Clear on read (0 written behind the encoder: saves 6 x 8,192 clocks, ~0.5 ms); shadow table, dither, family and shade to BG1/BG3; the layout table. |
+
+Bus: a grid patch needs ~3 B a triangle (~5 B a vertex, 81 vertices, 128 triangles) against ~29
+for today's calls and missed vertices (an estimate, not yet modelled); a burst mode for the 3D port
+in `hx_sram2` (the grant held for N sequential bytes) should bring ~9 clocks a byte towards the
+access length.
+
+### Measured: `r3d_pipe` (2026-11-09)
+
+`fpga/hx422_3d/ref/r3d_pipe.c` measures the pipeline stage by stage with the bus in, and prices each
+change in M9K (John: block RAM is the scarce resource). The engine's clocks are exact (the
+simulator on the core's program, every call in every band it reaches) and so is the raster's
+hand-over; the bus is bytes x clocks a byte (9 today); variants not built are estimates (shadow
+tags for other caches, the program's measured miss path for projections saved). The "3c" rows
+estimate the real front end: the model's own per-pass SRAM bytes (`-tridump` now writes `fNNN.fe`
+beside each frame; the records are unchanged) and a transform of 40 clocks a fetched vertex. M9K by
+the device's packing; the baseline is the last fit's 53 of 56. Run: `r3d_ref -tridump -nosky
+-forestpath fly <dir> 120`, then `r3d_pipe <dir> 120`.
+
+Forest route (120 frames), average / worst ms, and M9K:
+
+| Variant | ms | M9K |
+|---|---|---|
+| As built (6 x 32 lines, cache 64, encode buffered; the call harness) | 34.8 / 53.7 | 53 |
+| + clear on read | 34.2 / 53.1 | 53 |
+| + burst bus port (~6 clocks a byte) | 29.4 / 46.1 | 53 |
+| - encode buffer | 36.6 / 55.7 | 47 |
+| cache 128 entries | 34.5 / 53.6 | 56 |
+| perfect reuse (a vertex once a band: a grid row buffer's bound) | 34.4 / 53.5 | 53 |
+| fused projection | 34.0 / 52.5 | 53 |
+| 8 bands of 24 lines | 38.3 / 59.6 | 46 |
+| 12 bands of 16 lines | 44.5 / 70.1 | 37 |
+| 3c estimate, as built | 24.8 / 37.9 | 53 |
+| 3c, + perfect reuse, fused projection, transform on 2 multipliers, burst, clear on read | 20.3 / 31.8 | 53 |
+| the same, 8 x 24 lines | 21.4 / 34.4 | 46 |
+
+(The high flight, 60 frames: 24.4 / 32.4 as built, 14.2 / 18.4 3c with all four.)
+
+What it says:
+- **The engine is the frame.** 18.1 ms of it on the forest route; the raster 3.1 ms busy (~9%),
+  and the engine waits on the raster under 0.1 ms a frame: a deeper triangle queue buys nothing,
+  and the 26 M9K of band Z and colour serve a unit idle ~90% of the time (they buy the band's
+  size, not its speed).
+- **Today's frame is mostly the test harness:** ~14 ms is the reader's serial work (~37 clocks a
+  call, a missed vertex's 9 bytes at 9 clocks each); the burst port's 5.4 ms is there too. In 3c it
+  is 0.8 ms.
+- **Vertex reuse is saturated:** the 64-entry cache misses 7,613 corners a frame against 7,286 for a
+  vertex projected once a band. Cache 128 (+3 M9K) buys 0.2 ms; a grid row buffer only for speed,
+  0.3 ms.
+- **Projection is ~3 ms** (7,613 a frame at 40 clocks measured): fused, ~0.7-1.5 ms.
+- **The engine's clocks, by the profile** (219 a call-band, 7,945 call-bands, 4,370 triangles a
+  frame): the corners' bookkeeping (the entry, the hit path's copies, the flags; not projection)
+  ~36%; projection ~17%; the facing test ~9%; a drawn triangle's setup ~150 clocks, ~40% (its
+  outputs `s_out` 12%, bounds and box 13%, the haze 5%, the planes 4%).
+- **The encode buffer is worth its 6 M9K** (1.9 ms, 0.31 ms an M9K), less with a burst port.
+- **Band height is the M9K lever:** 24-line bands free 7 M9K for ~1.1 ms in 3c (0.15 ms an M9K),
+  the cheapest block RAM there is; 16-line bands free 16 for ~3.5 ms (today's harness).
+
+Not yet measured (they need a changed program, not a replayed one): corners addressed in the cache
+in place (index registers instead of copies; the hit path's ~50 clocks a call-band, ~4 ms
+estimated); the planes (Z, blend) worked out in the raster's own setup on its idle multiplier
+instead of the engine's (~70 clocks a triangle, ~3 ms estimated).
+
+### Built: the first fixes (2026-11-09, John: "let's do those fixes")
+
+1. **Clear on read** (`hx_3d_rast.v`): the encoder writes 0 behind itself (a clock after each pixel's
+   read, to the address it read), so a band's RAMs are clean when the next starts; the full 8,192-clock
+   clear runs only for the first band after `on` (or after a band cut short: `on` dropped). The
+   cache's tags still take their 64 clocks. With it, the clean-ups: the encoder's dead offsets
+   (`o1`, `o3`, `o1_n`, `o3_n`, `shd`, `pk`, `ps`, `p`, `ew`) and `hx_3d_geo.v`'s `rast_done` comment.
+2. **Corners in place** (`emu/r3d_geo.h`, `hx_3d_geo.v`): a new operand mode, RF[sa + XQ] (smode 0
+   with imm[11], free outside jumps and SETX/LDX; one mux input in the engine's operand address); a
+   call with all three corners in front points XQ, XA, XB at their words (the cache entry or the
+   call's own slot) and setup() reads them there, so a hit is its flag and a taken jump and nothing
+   is copied; a cut call builds its polygon in the Q slots laid out as corners' words. The reader and
+   the cache are unchanged. 461 words.
+3. **The planes in the raster** (`hx_3d_rast.v` R_PLN, `emu/r3d_geo.h` g_planes): the engine hands
+   over the corners' iz and w and rD (`O_IZ1`, `O_IZ2`, `O_MW1`, `O_MW2`, `O_RD`, in place of the four
+   slopes) and the raster works out the Z and blend planes' slopes before its setup, on a second 40 x
+   28 multiplier (operands, two half-products, the sum; 15 clocks), width for width as the program
+   did: N = dy2 dv1 - dy1 dv2 exact (|N| < 2^38), then (N x rD) >> 14, 32 bits kept. The raster was
+   idle ~90%; the engine waits on it 0.15 ms a frame after this. 422 words.
+
+`r3d_geocheck` (every call's triangles against r3v_tris, byte for byte, and the records through
+the engine): PASS after each, on the bench flight (155,656 calls), the forest route (1.13 M calls),
+the high flight (483,173) and both random scenes. `r3d_pipe`, forest route, average / worst:
+
+| | Before | After 1-3 |
+|---|---|---|
+| Engine clocks a call-band | 219 | 148 |
+| Today's core (the call harness) | 34.8 / 53.7 | 30.7 / 46.9 |
+| 3c estimate, as built | 24.8 / 37.9 | 19.6 / 28.9 |
+| 3c, + fused projection, transform on 2 multipliers, burst port | 20.3 / 31.8 | 15.0 / 23.2 |
+
+Fit with all three (`build-fpga -Core3D`, main.qsf's seed): **12,981 LE (84%, +173), 53/56 M9K
+(unchanged), 40 multiplier elements (+14: the plane multiplier), slack +0.106 ns at 96 MHz.**
+
+The RTL bench (`tb/hx_3d_rast_tb.v`, +cart: two forest frames and the two random scenes through the
+real arbiter under mixer and mover traffic), every record byte for byte, PASS at each step:
+
+| Frame (ms) | Before | 1 | 1 + 2 | 1 + 2 + 3 |
+|---|---|---|---|---|
+| Forest frame 0 | 36.4 | | 34.4 | 32.6 |
+| Forest frame 1 | 38.2 | | 36.0 | 34.1 |
+| Random 0 | 49.8 | 49.4 | 49.1 | 48.9 |
+| Random 1 | 39.7 | 39.3 | 39.1 | 38.8 |
+
+(The random scenes are clipping and guard-band stress with no reuse: they barely take the fast path.
+The bench's harness reads each call and its vertices from SRAM, which 3c replaces.)
+
+**Not done, and why.** *24-line bands*: they free 7 M9K for ~0.5 ms average and ~1.9 ms worst in 3c
+(3.8 ms today); the generic plan's three M9K (the 11-bit pixel, the layout table, the drawable list)
+fill the chip exactly, so they're the reserve to draw on when something needs block RAM, not a change
+to make ahead (and they'd need the band delivery order re-derived). *The burst bus port*: each access
+is the access length plus ~5 clocks (two registered hand-shakes, the client's states); a streaming
+port means changing `hx_sram2`, which the mixer, SD DMA and the 2D core share, for ~1.2 ms in 3c
+(5.9 ms of today's harness): to be designed with 3c's fetch unit, whose sequential block reads are
+what a burst serves.
+
+### Order of work
+
+1. The clean-ups above; the benches byte-identical.
+2. The palette and pixel format **in the model first** (`r3d_ref`): the material table, family and
+   shade, subtract CGRAM, the light layer's tint and INIDISP for the time of day, the viewer, cart
+   clips. It changes the colour RAM and the record, so it is settled before more RTL.
+3. The render state and resolve-at-encode in the RTL, bit-exact to the model.
+4. Step 3c rebuilt round the per-frame drawable list and the grid generator, and the burst port.
+
+Open, for John: retiring the OBJ layer's 3D uses (the mesh-sprite OBJ path, the sprite-line siphon
+rule, the OAM upload, `objmock`) once everything draws in BG1; not to be removed without asking.
+
 ## Open items
 
-- **The colour-math palette:** 16 materials x 4 light levels that read well added together, and
-  how dithering looks on it (the reference model's viewer can show both).
+- ~~**The colour-math palette:** 16 materials x 4 light levels that read well added together, and
+  how dithering looks on it~~ (2026-11-09: replaced by 8 families x 8 shades, subtracted; "The
+  plan" above).
 - How fast the terrain window can be refilled at the airship's top speed (now 60 cells a second
   with boost: 3 cells of new ground a picture).
 - **The register page overlaps the multiplier** (found 2026-11-08, writing the PC emulator):
@@ -1311,8 +1588,29 @@ from the PC emulator's core by `emu/r3d_flight.c`, `bkg.wav` under it) has it on
      (54.6) by `r3d_cost`; at `+cart` the bench's forest frames take 50.4 and 52.9 ms (57.5 and 60.7
      before), C6's scene 29.6 (35.4). Fit: **11,924 LE (77%), 46/56 M9K, +0.14 ns at seed 1** (seeds
      2 and 3 missed by ~0.1 ns). C6 loads `r3dvert.vt2` (75 KB against the .vtx's 113).
-     Next: recip30's table back in an M9K (a projection ~55 clocks, half of it the divide), then the
-     setup's cost.
+   - **Speed-ups (2026-11-08, John: "the first 5"), each measured by `r3d_cost` on the forest route
+     (average, worst), from 32.2 / 47.6 ms with the cache:**
+     1. recip30 from a table again (an M9K, `hx_3d_geo_rt.hex`; the leading one, a normalising
+        shift, the table, the shift back: four clocks): 30.6 / 44.9.
+     2. The program tuned by a profile (`r3d_cost` prints each label's clocks): the facing test
+        first in `setup()` (45% of what reaches it is culled there, before the bounds); the
+        projection in line in each corner (no CALL/RET, the hit flag and w read directly); the
+        corners in front counted once at the entry (none: done; two: two pieces); the call's five
+        outputs only for a triangle that's drawn: 26.0 / 38.1. Then MSU, a multiply-subtract (P =
+        P - ACC x S, 48 bits, a stage after the product: a MUL and an MSU back to back make a
+        difference of products with no store or second wait; D, the Z plane's and the blend
+        plane's terms): 25.2 / 36.9. 394 words.
+     3. The raster alongside the engine: the engine's outputs fill a second set of the triangle's
+        registers; at RAST the raster, if idle, takes them and the engine goes on (the raster is
+        its own state machine; a band's encode waits for it): 22.4 / 32.2.
+     4. The encode buffered: a band's tiles encoded at a pixel a clock into a buffer (960 words of
+        6 bytes), a drainer writing them into the slot while the next band's geometry runs (a band
+        waits for the last band's drain only to encode): 19.1 / 28.9.
+     5. The prefetcher: the band's next call (its band byte, then its 20 bytes) read while the
+        engine works on this one; the reader takes it from a buffer. The bus port is shared by
+        the reader, the drainer and the prefetcher, round-robin. (Its gain is the harness's bus
+        reads, which `r3d_cost` doesn't count; the real front end will fetch terrain the same way.)
+     Clumped pines next (John: after these).
    Test ROM **C6** (`hx422_c6.sfc` + `r3dvert.vtx`, C5's scene as camera-space triangles, 113 KB): ALL
    OK in the emulator (2026-11-08). C5 needs the 3a core (the core no longer reads R3T1).
    Next, 3c: the transform (world to camera space, the curve) in microcode, then the terrain and the

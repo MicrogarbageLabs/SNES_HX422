@@ -5403,6 +5403,19 @@ int main(int argc, char **argv) {
                 fclose(bo);
             }
             report(what, &s);
+            if (opt_tridump && opt_bands && !opt_adaptive) {   /* (r3d_pipe) each pass's front-end stats, in the SNES's order */
+                char ff[600];
+                FILE *fo;
+                int k;
+                snprintf(ff, sizeof ff, "%s.fe", pre);
+                fo = fopen(ff, "w");
+                if (!fo) { fprintf(stderr, "can't write %s\n", ff); exit(1); }
+                fprintf(fo, "R3FE1 %d\n", nbands);   /* rows blocks sram_read gen verts kept drawn */
+                for (k = 0; k < nbands; k++)
+                    fprintf(fo, "%d %ld %ld %ld %ld %ld %ld\n", band_mask[k], band_st[k].blocks, sram_read(&band_st[k]),
+                            band_st[k].gen, band_st[k].verts, band_st[k].kept, band_st[k].drawn);
+                fclose(fo);
+            }
             rd_sum += sram_read(&s); if (sram_read(&s) > rd_max) rd_max = sram_read(&s);
             if (opt_probeband) {
                 double ll, g = probe_geo_clocks(&c, opt_probeband, &ll, f & 1), t = g + s.tested + 5.0 * REC_BYTES;
