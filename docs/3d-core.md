@@ -1136,6 +1136,27 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   dither (the larger share of the blend, a whole shade); everything else keeps its dither (cutting
   it for all far ground was tried: John found the end "too close" at 40, and at 120 the caps went
   dithered again). For the core: the pixel's depth against a register, and the snow material.
+- **A fourth ring: the draw distance 128 -> 256 cells (John, 2026-11-09: "the large mountains pop in
+  and out too much from the distance").** They popped because they sat in the fall past 112 cells,
+  which drops everything 105 cells in the last 16 to hide the 128-cell edge. Softening the fall
+  for free was tried first (from 88, 72 or 56 cells, the same drop at 128): the mountains then
+  vanished altogether, nearer. Now level 3 (a vertex every 8 cells, the same baked maps as the other
+  levels: material, light, mix, shadow, block bounds) draws ring 3 from 128 to 256 cells; ring 2's
+  outer edge goes out to the 8-cell grid (128-135 cells a side) and gets a 2 x 2 band and a morph to
+  level 3 (40 cells wide, full 16 cells inside its edge: the edge steps 8); ring 3 is centred on 8
+  cells; the fall now starts at 192 cells (K 480: twice the old drop at the edge, for twice the
+  distance), so a mountain stands to 192 cells and sinks over 64. `-rings3` is the old layout,
+  byte-identical. Measured on the clip's flight (40 frames, `r3d_cost`, encode buffered): 9.4 ->
+  11.4 ms average, 12.0 -> 14.4 the worst, all of it ground (+2,000 calls a frame); the rings' pop
+  (`pops 60`) 0.31% -> 0.32% of pixels; no holes. For the core: the grid window has to reach 256
+  cells round the camera, 512 cells a side, not 256 (4x the terrain's SRAM, and its streaming);
+  the model's 256-cell test terrain repeats, so its far ring shows the near land again.
+- **The horizon darkened (`-hdark N`, John, 2026-11-09):** under `-split` the terrain (land and
+  water, not objects or the sky) loses shade from N cells (96) to 2 whole shades darker at 256, in
+  half shades: the far sea a deeper band, the far hills set back. Compared with a fade into the
+  sky (the far land dithered with the backdrop from 128 cells): the sky is lighter than the land, so
+  its dots read as noise in the snow and grass, as the far snow's dither had. 0: off (byte-identical).
+  For the core: the pixel's depth through a small table to a shade subtract.
 - **Tried, not taken (yet):** `-fam -flatground` gives the flat land one exact shade a material
   (`FAM_FLAT`; models' shadows still scale it), and `-dry T` turns a world-fixed noise's share of
   the grass into dry grass (material 13, yellow 4) for variety (clips `r3d_fam_flat.hxv`,

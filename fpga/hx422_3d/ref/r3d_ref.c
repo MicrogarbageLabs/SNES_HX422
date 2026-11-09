@@ -91,10 +91,11 @@ static int fsize[MAXFOREST], fheight[MAXFOREST], fcx[MAXFOREST], fcz[MAXFOREST],
  * and their average light, so a coarse ring keeps the fine one's colours
  * on average instead of taking one corner cell's. Baked, as the SRAM
  * copies are: nothing for the core to compute. */
-static uint8_t matL[3][GN * GN], shdL[3][GN * GN];
+#define NLV 4                                   /* the LOD levels: steps 1, 2, 4, 8 (ring 3 to 256 cells; -rings3: the old three) */
+static uint8_t matL[NLV][GN * GN], shdL[NLV][GN * GN];
 static int opt_lodmat = 1, opt_tri = 1, opt_snap = 0, opt_water = 1, opt_mix = 1;
-static uint16_t qmix[3][GN * GN];   /* per quad at levels 1, 2: two materials and a mix (lod_maps) */
-static uint8_t qshd[3][GN * GN];    /* and the quad's mean light */
+static uint16_t qmix[NLV][GN * GN];   /* per quad at levels 1-3: two materials and a mix (lod_maps) */
+static uint8_t qshd[NLV][GN * GN];    /* and the quad's mean light */
 static int opt_qlight = 0;
 
 /* ---- parameters ---- */
@@ -207,6 +208,10 @@ static int opt_split = 0;
    and its shade rounded to a whole one. Everything else keeps its dither. 0: dither everywhere.
    For the core: the raster's own depth against a register, the blend's share against a half */
 static int opt_farclean = 40;
+/* -hdark N (-split; John, 2026-11-09, picked over a fade into the sky, whose dots read as noise):
+   the terrain darkens toward the horizon, from N cells to 2 whole shades darker by 256 (the far ring's
+   edge), in half shades. 0: off. For the core: the pixel's depth through a small table to a subtract */
+static int opt_hdark = 96;
 static void sun_q14(i64 cam_x, double *sv);
 static uint16_t NRM[1024];                              /* Q14 1/sqrt(1 + i/16) */
 #define AMB     4                                       /* moonlight, 16ths of a level */
@@ -445,7 +450,7 @@ static void bake(void) {
 static void lod_maps(void) {
     int r, x, z, i, j;
     memcpy(matL[0], mat, sizeof mat); memcpy(shdL[0], shd, sizeof shd);
-    for (r = 1; r < 3; r++) {
+    for (r = 1; r < NLV; r++) {
         int sz = 1 << r;
         for (z = 0; z < GN; z++)
             for (x = 0; x < GN; x++) {
@@ -497,7 +502,7 @@ static void lod_maps(void) {
  * moves slowly, so the core can spread it over frames. One sun for the
  * window (the camera's). Each level averages it over its s x s cells, as
  * the light, so a ring stepping doesn't pop it. */
-static uint8_t shad[GN * GN], shL[3][GN * GN];
+static uint8_t shad[GN * GN], shL[NLV][GN * GN];
 static int opt_shadow = 1, opt_soft = 8, opt_shadowbreak = 0;
 
 /* the sun at the camera, its hour angle in 1024ths with the fraction (the camera's own longitude,
@@ -607,10 +612,10 @@ static void shadow_sweep(i64 cam_x) {
         }
     }
     memcpy(shL[0], shad, sizeof shad);
-    for (r = 1; r < 3; r++) {
+    for (r = 1; r < NLV; r++) {
         int sz2 = 1 << r, j, ii;
         int zlo = 0, zhi = GN, xlo = 0, xhi = GN;           /* a whole world: the window only */
-        if (BIGWORLD) { zlo = (int)(cam_zq >> 8) - 160; zhi = zlo + 321; xlo = (int)(cam_x >> 8) - 160; xhi = xlo + 321; }
+        if (BIGWORLD) { zlo = (int)(cam_zq >> 8) - 272; zhi = zlo + 545; xlo = (int)(cam_x >> 8) - 272; xhi = xlo + 545; }
         for (z = zlo; z < zhi; z++)
             for (x = xlo; x < xhi; x++) {
                 int sum = 0;
@@ -851,8 +856,8 @@ typedef struct { i64 x, y, z; int yaw, pitch; } camera;
  * the rings move is never seen; distant mountains rise over the horizon
  * as on a planet. d2 is (cells x 256)^2; one more multiply-add and a
  * clamp a vertex. Monotonic in d2, so the culling's box bounds hold. */
-static int opt_fall = 1800;
-static int FALL_R0 = 112;   /* -fallr R */
+static int opt_fall = 480;   /* (John, 2026-11-09: mountains popped at the 128-cell edge: ring 3 to 256 cells, the fall from 192 over 64 cells, twice the old drop at the edge for twice the distance; -rings3: 112, 1800 as before) */
+static int FALL_R0 = 192;   /* -fallr R */
 /* A true sphere's curve for a world C cells round: drop = d^2 / 2R cells, R = C / 2 pi. In curve_drop's
    units (d2 in (cells x 256)^2, the drop in 1/256 cells, >> 24) that is k = 65536 pi / C: 8,192 cells
    25, 2,048 cells 101, 1,024 cells 201. The default k 6 is a planet ~34,000 cells round, gentler than
@@ -1191,11 +1196,12 @@ static int waterify(int m) { return remap(m, 0); }
 static int tri_l(int r, int ax, int az, int bx, int bz, int qx, int qz, int kind) {
     return ((vl(r, ax, az, kind) + vl(r, bx, bz, kind) + vl(r, qx, qz, kind)) * 171) >> 9;
 }
-static int RING_IN[3] = { 0, 20, 56 }, RING_OUT[3] = { 20, 56, 128 };
+static int RING_IN[NLV] = { 0, 20, 56, 128 }, RING_OUT[NLV] = { 20, 56, 128, 256 };
+static int nrings = NLV;                                /* -rings3: 3 (ring 2 the last, to 128 cells, centred on 4 cells as before) */
 static int morph_k(const camera *c, int r, int x, int z);
 static void morph_v(const uint8_t *ha, int r, int x, int z, int k, int kind, int *h8, int *l);
 static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, int qz, int s, stats *st) {
-    int t, mx, mz, x0, z0, m, l, r = s == 1 ? 0 : s == 2 ? 1 : 2, mbw[3] = { 0, 0, 0 }, mbon = 0, lkind, below3 = 0;
+    int t, mx, mz, x0, z0, m, l, r = s == 1 ? 0 : s == 2 ? 1 : s == 4 ? 2 : 3, mbw[3] = { 0, 0, 0 }, mbon = 0, lkind, below3 = 0;
     i64 cr = (i64)(bx - ax) * (qz - az) - (i64)(bz - az) * (qx - ax);
 #define MBSET() do { if (mbon) { va.mw = mbw[0]; vb.mw = mbw[1]; vq.mw = mbw[2]; } } while (0)
 #define LTSET(A, B, Q) do { if (opt_gouraud) { va.lt = (A) * 256; vb.lt = (B) * 256; vq.lt = (Q) * 256; } } while (0)
@@ -1222,7 +1228,7 @@ static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, in
         m = A == B ? A : A | B << 4 | 8 << 8;            /* (f: any non-zero, so the coast's remap keeps both) */
         mbon = 1;
     }
-    if (opt_morph && r < 2) {
+    if (opt_morph && r < nrings - 1) {
         int ka = morph_k(c, r, ax, az), kb = morph_k(c, r, bx, bz), kq = morph_k(c, r, qx, qz);
         if (ka | kb | kq) {
             /* in the slide: the true ground (below the sea too) slides, and the
@@ -1312,7 +1318,7 @@ static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, in
  * band), so when it steps, nothing on the screen moves. Per vertex: a
  * distance, two extra heights, a multiply. */
 static int opt_morph = 1;
-static int MORPH_W[2] = { 10, 24 };                      /* the slide's width, cells (rings 0, 1) */
+static int MORPH_W[3] = { 10, 24, 40 };                  /* the slide's width, cells (rings 0, 1, 2) */
 
 static int diag_ad(int r, int x, int z, int s) {         /* the quad at (x, z), step s, split a-d? (gather's rule) */
     return opt_tri && CELL(matL[r], x, z) == CELL(matL[r], x + s, z + s) && CELL(matL[r], x + s, z) != CELL(matL[r], x, z + s);
@@ -1339,12 +1345,12 @@ static int diag_ad(int r, int x, int z, int s) {         /* the quad at (x, z), 
  *   one more plane a triangle and a compare a pixel, on the opacity's datapath; per
  *   vertex 2 more bytes a level. */
 static int opt_halfmix = 0, opt_matblend = 1;   /* the material blend is the default (-nomatblend: the quad mix) */
-static uint16_t qmixh[3][GN * GN][2];
-static uint8_t vm1[3][GN * GN], vm2[3][GN * GN], vw[3][GN * GN];
+static uint16_t qmixh[NLV][GN * GN][2];
+static uint8_t vm1[NLV][GN * GN], vm2[NLV][GN * GN], vw[NLV][GN * GN];
 
 static void mix_maps(void) {
     int r, x, z, i, j, k;
-    for (r = 0; r < 3; r++) {
+    for (r = 0; r < NLV; r++) {
         int sz = 1 << r;
         for (z = 0; z < GN; z++)                         /* per vertex: the two commonest and the second's share */
             for (x = 0; x < GN; x++) {
@@ -1436,7 +1442,7 @@ static void coarse_tri(int r, int mx, int mz, int *cx, int *cz) {
 static int morph_k(const camera *c, int r, int x, int z) {   /* 0..256 */
     int s = 1 << r;
     i64 dx = (i64)x * 256 - c->x, dz = (i64)z * 256 - c->z, d;
-    i64 full = (i64)(RING_OUT[r] - 4 - 2 * s) * 256, start = full - (i64)MORPH_W[r] * 256;
+    i64 full = (i64)(RING_OUT[r] - (r == 2 ? 8 : 4) - 2 * s) * 256, start = full - (i64)MORPH_W[r] * 256;
     if (dx < 0) dx = -dx;
     if (dz < 0) dz = -dz;
     d = (dx > dz ? dx : dz) + opt_kshift;                 /* (opt_kshift: the slide as if from a camera moved, for kpops) */
@@ -1508,12 +1514,12 @@ static void block(const camera *c, int x0, int z0, int s, int south, int east, i
  * the least and most the curve drops anywhere over it. Conservative: a
  * culled block can't have put a pixel on the screen (`cull` checks it). */
 #define CB      8                        /* quads a block side */
-static uint8_t bmin[3][GN * GN / 64], bmax[3][GN * GN / 64];
+static uint8_t bmin[NLV][GN * GN / 64], bmax[NLV][GN * GN / 64];
 static int opt_cull = 1, opt_cullbreak = 0;
 
 static void cull_maps(void) {
     int r, bx, bz, i, j;
-    for (r = 0; r < 3; r++) {
+    for (r = 0; r < NLV; r++) {
         int w = CB << r, nb = GN / w;                 /* block side, cells; blocks a row */
         for (bz = 0; bz < nb; bz++)
             for (bx = 0; bx < nb; bx++) {
@@ -2954,10 +2960,22 @@ static void gather(const camera *c, stats *st) {
     set_palette(c->x);
     if (opt_sun && opt_shadow && !opt_fixedlight) shadow_sweep(c->x);   /* (the core: spread over frames, the sun moves slowly) */
     if (opt_near) { near_ring(c, st); cur_fine = 0; }    /* half-cell detail in ring 0's hole */
-    for (r = 0; r < 3; r++) {
-        int s = 1 << r, ri = RING_IN[r], ro = RING_OUT[r];
-        int band = r < 2 ? 2 * s : 0;                     /* the outermost ring has no coarser one */
-        int x0 = cx - ro, x1 = cx + ro, z0 = cz - ro, z1 = cz + ro;
+    {
+    /* each ring's outer box: rings 0 and 1 on the camera's 4-cell grid; with 4 rings ring 2's outer edge
+       goes out to the 8-cell grid (128 to 135 cells a side) so it is ring 3's edge, and ring 3 is centred
+       on 8 cells; a ring's hole is the ring inside's box */
+    int bx0[NLV], bx1[NLV], bz0[NLV], bz1[NLV], c8x = cx & ~7, c8z = cz & ~7;
+    for (r = 0; r < nrings; r++) {
+        bx0[r] = cx - RING_OUT[r]; bx1[r] = cx + RING_OUT[r]; bz0[r] = cz - RING_OUT[r]; bz1[r] = cz + RING_OUT[r];
+        if (nrings == 4 && r == 2) { bx0[r] &= ~7; bz0[r] &= ~7; bx1[r] = (bx1[r] + 7) & ~7; bz1[r] = (bz1[r] + 7) & ~7; }
+        if (r == 3) { bx0[r] = c8x - RING_OUT[r]; bx1[r] = c8x + RING_OUT[r]; bz0[r] = c8z - RING_OUT[r]; bz1[r] = c8z + RING_OUT[r]; }
+    }
+    for (r = 0; r < nrings; r++) {
+        int s = 1 << r;
+        int band = r < nrings - 1 ? 2 * s : 0;            /* the outermost ring has no coarser one */
+        int x0 = bx0[r], x1 = bx1[r], z0 = bz0[r], z1 = bz1[r];
+        int hx0 = r ? bx0[r - 1] : cx - RING_IN[0], hx1 = r ? bx1[r - 1] : cx + RING_IN[0];   /* the hole */
+        int hz0 = r ? bz0[r - 1] : cz - RING_IN[0], hz1 = r ? bz1[r - 1] : cz + RING_IN[0];
         int sh = 3 + r, w = CB << r, nb = GN / w, vbx = x0 >> sh, vbz = z0 >> sh;
         static uint8_t vis[VISN][VISN];
         /* the blocks the ring touches (outside its hole), tested once each */
@@ -2966,18 +2984,18 @@ static void gather(const camera *c, stats *st) {
             for (bz = vbz; bz <= (z1 - 1) >> sh; bz++)
                 for (bx = vbx; bx <= (x1 - 1) >> sh; bx++) {
                     int X0 = bx * w, Z0 = bz * w, k = (bz & (nb - 1)) * nb + (bx & (nb - 1));
-                    if (X0 >= cx - ri && X0 + w <= cx + ri && Z0 >= cz - ri && Z0 + w <= cz + ri) { vis[bz - vbz][bx - vbx] = 0; continue; }
+                    if (X0 >= hx0 && X0 + w <= hx1 && Z0 >= hz0 && Z0 + w <= hz1) { vis[bz - vbz][bx - vbx] = 0; continue; }
                     st->blocks += opt_cull; st->sram += 2 * opt_cull;   /* (its bounds, 2 B) */
                     vis[bz - vbz][bx - vbx] = !(opt_cull && box_out(c, X0, X0 + w, Z0, Z0 + w, bmin[r][k], bmax[r][k]));
                     st->bculled += !vis[bz - vbz][bx - vbx];
                 }
         }
 #define VIS(x, z) vis[((z) >> sh) - vbz][((x) >> sh) - vbx]
-        if (band && ((x0 | z0) & (2 * s - 1))) { fprintf(stderr, "gather: ring %d's edge isn't on its 2x2 blocks' grid\n", r); exit(1); }
+        if (band && ((x0 | z0 | x1 | z1) & (2 * s - 1))) { fprintf(stderr, "gather: ring %d's edge isn't on its 2x2 blocks' grid\n", r); exit(1); }
         /* the inside of the ring: plain quads */
         for (z = z0 + band; z < z1 - band; z += s)
             for (x = x0 + band; x < x1 - band; x += s) {
-                if (x >= cx - ri && x < cx + ri && z >= cz - ri && z < cz + ri) continue;
+                if (x >= hx0 && x < hx1 && z >= hz0 && z < hz1) continue;
                 if (!VIS(x, z)) continue;
                 /* the diagonal: a-d when those two corners share a material and
                  * b, c don't, so a border runs along it rather than in steps
@@ -2999,6 +3017,7 @@ static void gather(const camera *c, stats *st) {
                 if ((south || north || west || east) && VIS(x, z)) block(c, x, z, s, south, east, north, west, st);
             }
 #undef VIS
+    }
     }
     cur_kind = K_CLOUD;
     if (opt_clouds) sky_objects(c, st);
@@ -3023,6 +3042,7 @@ static int sil_pal = -1, sil_mask, sil_vis, sil_drawn, opt_nosil = 0;
 static const uint8_t SIL_RGB[3] = { 20, 22, 27 };
 static uint8_t fb_m[SH][SW], fb_l[SH][SW], fb_cov[SH][SW];   /* fb_cov: inside a terrain triangle (bit 0) or scenery's, a forest's (bit 1): the holes check */
 static uint8_t fb_far[SH][SW];                          /* -split -farclean: a pixel past the distance (no dither) */
+static uint16_t fb_iz[SH][SW];                          /* -split -hdark: the pixel's depth (1/cells x 65536), 0: none drawn */
 static uint8_t fb_sm[SH][SW], fb_tw[SH][SW], fb_fine[SH][SW];                  /* for the checks: a model's shadow marked; a terrain triangle won (2: scenery, trees and rims; 3: a low wood's top) */
 static uint16_t fb_z[SH][SW];                                 /* and the depth */
 /* -fam (2026-11-09, docs/3d-core.md "The plan"): the pixel as a colour family and a shade, not a material.
@@ -3578,6 +3598,10 @@ static void fam_resolve(void) {
                         slot = fb_tw[y][x] == 0 ? SPLIT_O[m] : SPLIT_T[m];
                         h = ((s - AMB) * 6 + 20) / 40 + SPLIT_BIAS[m];   /* the baked light (4..44) in half shades */
                     }
+                    if (opt_hdark && m != SKY && fb_tw[y][x] != 0 && fb_iz[y][x]) {   /* -hdark: the terrain darker toward the horizon */
+                        int d = 65536 / fb_iz[y][x], sp = 256 - opt_hdark;
+                        if (d > opt_hdark && sp > 0) h -= (d - opt_hdark > sp ? sp : d - opt_hdark) * 4 / sp;
+                    }
                     h = h < 0 ? 0 : h > 6 ? 6 : h;
                     v = fb_far[y][x] && m != SKY ? (h + 1) >> 1 : (h >> 1) + ((h & 1) && ((x + y) & 1));   /* (far: whole shades) */
                 }
@@ -3688,7 +3712,7 @@ static void raster(stats *st) {
             for (k = 0; k < RT; k++) {
                 int x;
                 if (y0 + k >= SH) break;
-                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_s[y0 + k][x] = 255; fb_cov[y0 + k][x] = 0; fb_o[y0 + k][x] = 0; fb_hm[y0 + k][x] = 0; fb_far[y0 + k][x] = 0; }
+                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_s[y0 + k][x] = 255; fb_cov[y0 + k][x] = 0; fb_o[y0 + k][x] = 0; fb_hm[y0 + k][x] = 0; fb_far[y0 + k][x] = 0; fb_iz[y0 + k][x] = 0; }
             }
             memset(fs, 0, sizeof fs); memset(smask, 0, sizeof smask);
             for (k = 0; k < nbin[b]; k++) {
@@ -3724,6 +3748,7 @@ static void raster(stats *st) {
                         *z = (uint16_t)iz;
                         /* -split -farclean: far snow, no dither (the larger share) */
                         fb_far[y][x] = (uint8_t)(opt_split && opt_farclean && (t->m == 12 || t->m2 == 12) && iz * opt_farclean < 65536);
+                        fb_iz[y][x] = (uint16_t)iz;
                         if (t->mwplane) {                        /* -matblend: B where its share beats the pattern */
                             i64 w = t->mw0 + ((t->ma16 * (px - t->x[0]) + t->mb16 * (py - t->y[0])) >> 16);
                             fb_m[y][x] = (fb_far[y][x] ? w >= 2048 : w > DTH(x, y) * 256 + 128) ? t->m2 : t->m;
@@ -4592,7 +4617,7 @@ static int usage(void) {
                     "       r3d_ref [opts] pops <n>   (the rings' pop: colour change when they move a step)\n"
                     "       r3d_ref [opts] cull <n>   (block culling: n random cameras, culled == unculled)\n"
                     "opts: -seed N -nodither -noclip -nolodmat -notri -nowater -nomix -nocull -cullbreak\n"
-                    "      -rings A,B -snap N -curv K -curvc (K from -worldc: a true sphere's) -haze K -focal F -scale S\n"
+                    "      -rings A,B -rings3 (the old three rings to 128 cells; 4 by default, to 256) -snap N -curv K -curvc (K from -worldc: a true sphere's) -haze K -focal F -scale S\n"
                     "      -sun (light by the sun, a palette by the time of day) -time T (1024ths of a day,\n"
                     "      0 = noon at x = 0) -days D (fly: days over the flight, 1) -tilt T (the sun off the zenith at noon)\n"
                     "      -nomorph (no geomorphing) -fall K -fallr R (the fall past the horizon from R cells; K 0: off)\n"
@@ -4651,6 +4676,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-cullbreak")) { opt_cullbreak = 1; a++; continue; }
         if (!strcmp(argv[a], "-sun")) { opt_sun = 1; a++; continue; }
         if (!strcmp(argv[a], "-nomorph")) { opt_morph = 0; a++; continue; }
+        if (!strcmp(argv[a], "-rings3")) { nrings = 3; FALL_R0 = 112; opt_fall = 1800; a++; continue; }   /* the old three rings, to 128 cells */
         if (!strcmp(argv[a], "-notilebin")) { opt_tilebin = 0; a++; continue; }
         if (!strcmp(argv[a], "-alpersp")) { opt_alpersp = 1; a++; continue; }
         if (!strcmp(argv[a], "-halfmix")) { opt_halfmix = 1; a++; continue; }
@@ -4711,6 +4737,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-fixedlight")) { opt_fixedlight = 1; a++; continue; }
         if (!strcmp(argv[a], "-split")) { opt_split = opt_fam = opt_fixedlight = 1; a++; continue; }
         if (!strcmp(argv[a], "-farclean") && a + 1 < argc) { opt_farclean = atoi(argv[a + 1]); a += 2; continue; }
+        if (!strcmp(argv[a], "-hdark") && a + 1 < argc) { opt_hdark = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-clouds")) { opt_clouds = 1; a++; continue; }
         if (!strcmp(argv[a], "-nomist")) { opt_mist = 0; a++; continue; }
         if (!strcmp(argv[a], "-sprites")) { opt_sprites = 1; a++; continue; }
