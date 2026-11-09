@@ -24,6 +24,10 @@
  *         (x 8-247) or window 2; WH2, WH3, BG2HOFS, BG2VOFS are the 6 bytes
  *         before V0's runs in each record, as the cart writes them at the flip.
  *         Shown where BG1 is 0, outside colour math.
+ *    families header +221 = 1 (a 3D clip from r3d_ref -fam): BG3 SUBTRACTED from
+ *         BG1 + backdrop, clamped at 0 (CGADSUB $A1); BG3's 0 -> COLDATA, and
+ *         COLDATA and the master brightness are the 4 bytes before V0's runs
+ *         (after the moon's), as the cart writes them at the flip.
  *    5 -> 8 bit by replication (hx422_fmv2l_play.c)
  *
  *  A file is also a RIFF WAVE, so this module outbids VLC's wav demuxer
@@ -106,6 +110,7 @@ struct demux_sys_t {
     unsigned nrun;
     unsigned sub_off[2], sub_len[2], boxb, slot, nsub;
     bool     moon;                        /* a 3D clip's BG2 moon (header +219) */
+    bool     fam;                         /* a 3D clip in colour families (header +221): BG3 subtracted, COLDATA, brightness */
     uint32_t trk_off;                     /* track 1's bitmap in a file record */
     char     subtag[MAXTRK][5];
 
@@ -219,7 +224,7 @@ static unsigned sx(unsigned v) { return (0x400 - (v & 0x3FF)) & 0x3FF; }   /* -s
 
 /* the box of track k this frame, as picture rows/columns; false if none */
 static bool box_of(demux_sys_t *p, int k, int *x0, int *x1, int *y0, int *y1) {
-    if (k < 0 || p->boxb != 4 || !p->box_on) return false;
+    if (k < 0 || p->boxb != 4 || p->fam || !p->box_on) return false;   /* (a families clip's 4 bytes aren't a box) */
     const uint8_t *b = k == 0 ? p->rec + p->sub_off[1] + p->sub_len[1] - 4
                               : p->rec + p->trk_off + (k - 1) * p->slot + p->slot - 4;
     if (!b[2] || b[3] <= b[2]) return false;
@@ -251,8 +256,14 @@ static void render_video(demux_sys_t *p, uint8_t *out, int sel_sub) {
     /* the moon: this record's 6 bytes, just before V0's runs */
     int wh2 = 255, wh3 = 0, mh = 0, mv = 0, ox = 0, oy = 0;
     unsigned b2 = 0;
+    /* the colour families: this record's 4 bytes, just before V0's (after the moon's): COLDATA, brightness */
+    int fr = 0, fgc = 0, fbc = 0, bright = 15;
+    if (p->fam) {
+        const uint8_t *f4 = p->rec + rd16(hd + 48 + 5 * 4) - 4;
+        fr = f4[0] & 31; fgc = f4[1] & 31; fbc = f4[2] & 31; bright = f4[3] & 15;
+    }
     if (p->moon) {
-        const uint8_t *m6 = p->rec + rd16(hd + 48 + 5 * 4) - 6;
+        const uint8_t *m6 = p->rec + rd16(hd + 48 + 5 * 4) - p->boxb;   /* the moon's first */
         wh2 = m6[0]; wh3 = m6[1]; mh = (int)rd16(m6 + 2); mv = (int)rd16(m6 + 4);
         ox = (int)sx(rd16(hd + 248)); oy = (int)sx(rd16(hd + 250));
         b2 = (unsigned)(hd[240 + (p->frame & 1)] >> 4) << 12;
@@ -269,6 +280,15 @@ static void render_video(demux_sys_t *p, uint8_t *out, int sel_sub) {
             }
             if (m) { cg8(p->cgram, (int)(pal * 16 + m), &r, &g, &b); goto px; }
             cg8(p->cgram, c ? (int)(pal * 16 + c) : 0, &r, &g, &b);
+            if (p->fam) {                    /* BG1 (or the backdrop) less BG3, or less COLDATA where BG3 is 0 */
+                int l = bg_pixel(p->vram, b3, m3, 2, (int)x, (int)y, &pal), r2 = fr, g2 = fgc, bb2 = fbc;
+                if (l) cg8(p->cgram, (int)(pal * 4 + l), &r2, &g2, &bb2);
+                r -= r2; g -= g2; b -= bb2;
+                if (r < 0) r = 0;
+                if (g < 0) g = 0;
+                if (b < 0) b = 0;
+                goto px;
+            }
             if (gray && !boxline) {
                 int l = bg_pixel(p->vram, b3, m3, 2, (int)x, (int)y, &pal);
                 if (l) {
@@ -281,6 +301,7 @@ static void render_video(demux_sys_t *p, uint8_t *out, int sel_sub) {
                 }
             }
         px:;
+            if (bright != 15) { r = r * (bright + 1) / 16; g = g * (bright + 1) / 16; b = b * (bright + 1) / 16; }   /* INIDISP */
             uint8_t *o = out + (y * W + x) * 4;
             o[0] = (uint8_t)e8(r); o[1] = (uint8_t)e8(g); o[2] = (uint8_t)e8(b); o[3] = 255;
         }
@@ -566,8 +587,10 @@ static int Open(vlc_object_t *obj) {
             if (p->slot > p->boxb && hd[224]) p->nsub = hd[224] > MAXTRK ? MAXTRK : hd[224];
             if (p->nsub > 1 && p->trk_off + (p->nsub - 1) * p->slot > p->frec) { free(st); msg_Err(d, "hxv: tracks past the record"); goto fail; }
             p->naud = hd[225] ? (hd[225] > MAXTRK ? MAXTRK : hd[225]) : 1;
+            p->fam = hd[221] == 1;        /* the colour families: 4 bytes after the moon's (r3d_hxv.c) */
+            if (p->fam && !hd[219] && p->boxb != 4) { free(st); msg_Err(d, "hxv: a families clip without its 4 bytes"); goto fail; }
             if (hd[219]) {                /* the moon: BG2's map filled blank, its entries and tiles (hx_fmv2.c) */
-                if (p->boxb != 6) { free(st); msg_Err(d, "hxv: a moon clip without its 6 bytes"); goto fail; }
+                if (p->boxb != (p->fam ? 10u : 6u)) { free(st); msg_Err(d, "hxv: a moon clip without its 6 bytes"); goto fail; }
                 p->moon = true;
                 for (unsigned k = 0; k < 1024; k++) p->vram[0x7800 + k] = 0x7F7F;
                 for (unsigned r = 0; r < 4; r++) put_words(p->vram, 0x7800 + r * 32, st + 1824 + r * 8, 8);

@@ -69,6 +69,14 @@
 ;  with the picture whose BG1 leaves its hole. The band's ch6 writes keep
 ;  every mask on (TMW $03 at t too).
 ;
+;  The colour families (hx_fv2_fam = 1, header +221, a 3D clip from r3d_ref
+;  -fam): BG3 subtracted from BG1 and the backdrop (CGADSUB $A1), the main
+;  screen black outside colour window 1 (CGWSEL $42: the backdrop is a gray
+;  now, so the side columns need it); 4 more bytes after V2's runs (after
+;  the moon's): COLDATA's three writes and the master brightness, read at V2
+;  and written at the flip, the brightness into ch7's unblank bytes and the
+;  line-16 unblank.
+;
 ;  The soundtrack is the clock, as in fmv.asm: frame n flips once the
 ;  music voice has played n * spf frames, keyed on with frame 0. A frame
 ;  two behind at the start of its record is skipped with the next (the
@@ -142,6 +150,8 @@ hx_fv2_aoff    dsb 32                    ; [track] its file offset (u32)
 hx_fv2_boxn    dsw 1                     ; bytes of subtitle box after V2's runs: 4, or 0 (none in the file)
 hx_fv2_box     dsw 1                     ; 1 = draw the box (when the stream has one); SELECT toggles it
 hx_fv2_moon    dsw 1                     ; 1 = a 3D clip's moon on BG2: 6 bytes after V2 (WH2, WH3, HOFS, VOFS)
+hx_fv2_fam     dsw 1                     ; 1 = a 3D clip in colour families: 4 bytes after V2 (and the moon's): COLDATA x 3, brightness
+hx_fv2_math    dsw 1                     ; the picture's lines' CGWSEL | CGADSUB << 8: F2_MATH, or $A142 (families: subtract)
 ; ---- results ----
 hx_fv2_shown   dsw 1                     ; frames flipped
 hx_fv2_skipped dsw 1                     ; records skipped to catch up
@@ -189,6 +199,9 @@ f2_bxv     dsw 1                         ; 1 = it is a box
 f2_tl      dsw 1                         ; the band's lines: t (176) and b (200)
 f2_bl      dsw 1
 f2_mp      dsb 6                         ; the moon's bytes, read at V2, written at the flip
+f2_fp      dsb 4                         ; the families' bytes ($20|r, $40|g, $80|b for COLDATA; the brightness), likewise
+f2_bright  dsb 1                         ; the brightness in f2_b0f and the line-16 unblank ($0F)
+f2_bw      dsw 1                         ; (the brightness twice, for the fill)
 f2_b80     dsb 128                       ; ch0's source: $80 per line
 f2_b0f     dsb 128                       ; ch7's: $0F per line
 .ENDS
@@ -422,7 +435,7 @@ _f2_bxr_tab\@:
 ; ---- ch6's math bytes at t: the box's if there is one and it is wanted,
 ; with the subtitles on (A 16, X 16) ----
 .MACRO F2_BOXMATHSET
-        lda #F2_MATH
+        lda.w hx_fv2_math                ; F2_MATH, or the families' subtract
         ldx.w f2_bxv
         beq _f2_bms\@
         ldx.w hx_fv2_box
@@ -446,7 +459,7 @@ _f2_bms\@:
         sta.w f2_tmon
         lda #F2_MASKOFF
         sta.w f2_tmoff
-        lda #F2_MATH
+        lda.w hx_fv2_math                ; F2_MATH, or the families' subtract
         sta.w f2_tmon+2
         sta.w f2_tmoff+2
         lda #$00FF
@@ -495,6 +508,57 @@ _f2_bi\@:
         sta.w $2110                      ; BG2VOFS
         lda.w f2_mp+5
         sta.w $2110
+.ENDM
+
+; ---- the colour families (hx_fv2_fam, a 3D clip from tools/r3d_hxv.c on r3d_ref -fam; docs/3d-core.md):
+; the light layer is subtracted (hx_fv2_math $A142: CGADSUB $A1, BG1 and the backdrop, BG3 taken away;
+; CGWSEL $42, the main screen black outside colour window 1, the side columns), and each record carries
+; 4 bytes after V2's runs (after the moon's 6): COLDATA's three writes ($20|r, $40|g, $80|b; BG3's
+; transparent index, the brightest shade) and the master brightness. Read at V2 (A 16 in and out) ----
+.MACRO F2_FAMREAD
+        sep #$20
+.accu 8
+        lda.l $336000
+        sta.w f2_fp
+        lda.l $336000
+        sta.w f2_fp+1
+        lda.l $336000
+        sta.w f2_fp+2
+        lda.l $336000
+        sta.w f2_fp+3
+        rep #$20
+.accu 16
+.ENDM
+
+; ---- and at the flip (A 8, X 16, in the window): COLDATA; a new brightness into ch7's unblank bytes
+; (128, one a line) and the line-16 unblank. It changes seldom, so the fill is rare ----
+.MACRO F2_FAMFLIP
+        lda.w f2_fp
+        sta.w $2132
+        lda.w f2_fp+1
+        sta.w $2132
+        lda.w f2_fp+2
+        sta.w $2132
+        lda.w f2_fp+3
+        cmp.w f2_bright
+        beq _f2_ff_same\@
+        sta.w f2_bright
+        sta.w f2_bw
+        sta.w f2_bw+1
+        rep #$20
+.accu 16
+        phx
+        lda.w f2_bw
+        ldx #126
+_f2_ff_fill\@:
+        sta.w f2_b0f,x
+        dex
+        dex
+        bpl _f2_ff_fill\@
+        plx
+        sep #$20
+.accu 8
+_f2_ff_same\@:
 .ENDM
 
 ; ---- step to the next record (A 16, DB 0) ----
@@ -597,6 +661,7 @@ f2_src:
         inx
         cpx #128
         bne -
+        sta.w f2_bright                  ; (A 16: and f2_bw's low byte) the brightness the table holds
         sep #$20
 .accu 8
 
@@ -703,11 +768,19 @@ f2_runs_done:
 +       lda.w hx_fv2_boxn
         bne +
         brl f2_nobox
-+       lda.w hx_fv2_moon
++       lda.w hx_fv2_moon                ; a 3D clip's bytes (the moon's, the families'), or the box's
+        ora.w hx_fv2_fam
+        beq +
+        brl f2_3db
++       F2_BOXREAD
+        brl f2_nobox
+f2_3db:
+        lda.w hx_fv2_moon
         beq +
         F2_MOONREAD
-        brl f2_nobox
-+       F2_BOXREAD
++       lda.w hx_fv2_fam
+        beq f2_nobox
+        F2_FAMREAD
 f2_nobox:
         ; how many lines did it take from line 209?
         sep #$20
@@ -733,7 +806,9 @@ f2_nobox:
 +
         lda.w f2_act
         cmp #3
-        bne f2_noburst
+        beq +
+        brl f2_noburst                ; (the flip grew past a short branch: the families' bytes)
++
         ; V0: the flip, and the record is finished
         inc.w f2_used
         inc.w hx_fv2_shown
@@ -749,6 +824,9 @@ f2_nobox:
         lda.w hx_fv2_moon
         beq +
         F2_MOONFLIP
++       lda.w hx_fv2_fam
+        beq +
+        F2_FAMFLIP
 +       rep #$20
 .accu 16
         lda.w f2_on
@@ -825,7 +903,7 @@ f2_ub_wait:
 .accu 8
         F2_AT F2_TOP, F2_HB
 f2_ub_go:
-        lda #$0F
+        lda.w f2_bright                  ; $0F, or the families' brightness
         sta.w $2100
 
         ; ---- the siphon: prime the channels, HDMA on at line 35 ----
@@ -1563,6 +1641,7 @@ hx_fv2bg_begin:
         inx
         cpx #128
         bne -
+        sta.w f2_bright                  ; (A 16: and f2_bw's low byte) the brightness the table holds
         stz.w FC_MBOX                    ; nothing consumed yet
         sep #$20
 .accu 8
@@ -1815,11 +1894,19 @@ fc_runs_done:
 +       lda.w hx_fv2_boxn
         bne +
         brl fc_nobox
-+       lda.w hx_fv2_moon
++       lda.w hx_fv2_moon                ; a 3D clip's bytes (the moon's, the families'), or the box's
+        ora.w hx_fv2_fam
+        beq +
+        brl fc_3db
++       F2_BOXREAD
+        brl fc_nobox
+fc_3db:
+        lda.w hx_fv2_moon
         beq +
         F2_MOONREAD
-        brl fc_nobox
-+       F2_BOXREAD
++       lda.w hx_fv2_fam
+        beq fc_nobox
+        F2_FAMREAD
 fc_nobox:
         sep #$20
 .accu 8
@@ -1844,7 +1931,9 @@ fc_nobox:
 +
         lda.w f2_act
         cmp #3
-        bne fc_noburst
+        beq +
+        brl fc_noburst                ; (the flip grew past a short branch: the families' bytes)
++
         ; V0: the flip, and the record is finished
         inc.w f2_used
         inc.w hx_fv2_shown
@@ -1860,6 +1949,9 @@ fc_nobox:
         lda.w hx_fv2_moon
         beq +
         F2_MOONFLIP
++       lda.w hx_fv2_fam
+        beq +
+        F2_FAMFLIP
 +       rep #$20
 .accu 16
         lda.w f2_on
@@ -1937,7 +2029,7 @@ fc_ub_wait:
 .accu 8
         F2_AT F2_TOP, F2_HB
 fc_ub_go:
-        lda #$0F
+        lda.w f2_bright                  ; $0F, or the families' brightness
         sta.w $2100
 
         ; ---- the siphon: prime the channels, HDMA on at line 35 ----

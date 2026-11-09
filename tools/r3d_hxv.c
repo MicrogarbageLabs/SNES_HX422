@@ -45,6 +45,13 @@
  *  own layout has no free 2 KB; there the band does it (docs/3d-core.md).
  *  Header: +218 = 6 (the bytes after V2), +219 = 1 (the moon).
  *
+ *  The colour families (a flight from r3d_ref -fam: its CGRAM's byte 254 has
+ *  bit 7, the brightness in the low nibble, COLDATA in word 126): +221 = 1,
+ *  and 4 more bytes after V2's runs (after the moon's): COLDATA's three
+ *  writes ($20|r, $40|g, $80|b) and the master brightness, from each frame's
+ *  CGRAM. The player subtracts BG3 and writes them at the flip (fmv2.asm);
+ *  +218 counts them with the moon's (4, or 10).
+ *
  *  Check: the file is replayed through a VRAM and CGRAM model by its own
  *  header (offsets, phases, VMADDs, the flip bytes, the static map), and
  *  after every flip the picture the PPU would show (tilemap -> tile ->
@@ -92,6 +99,7 @@
 #define MOONTIL  0x7680u                   /* its 12 tiles (byte $ED00: tiles 872-883 from $8000) */
 #define MOONBLK  0x7F7Fu                   /* every other entry: tile 895 ($EFE0, zero), transparent */
 #define MOONB    6u                        /* bytes after V2's runs: WH2, WH3, HOFS, VOFS */
+#define FAMB     4u                        /* and the colour families': COLDATA's three writes, the brightness */
 #define NRUN     7
 
 static void die(const char *m) { fprintf(stderr, "r3d_hxv: %s\n", m); exit(1); }
@@ -210,11 +218,14 @@ int main(int argc, char **argv) {
         ab = readall(path, &an);
         if (ab) { if (an != 1024) die("moonart.bin isn't 1,024 B"); memcpy(art, ab, 1024); free(ab); moon = 1; }
     }
-    const uint32_t boxn = moon ? MOONB : 0;
-
     snprintf(path, sizeof path, "%s/cgram.bin", dir);
     uint8_t *cg = readall(path, &n);
     if (!cg || n != 256) die("no cgram.bin (256 B) in the flight's directory");
+    /* the colour families (r3d_ref -fam): CGRAM byte 254 bit 7, the brightness in its low nibble and
+     * COLDATA in word 126 (palette 7, unused); the player needs them as bytes it reads (fmv2.asm) */
+    const int fam = (cg[254] & 0x80) != 0;
+    if (fam && live) die("-live: no colour families (the core's records don't have them yet)");
+    const uint32_t boxn = (moon ? MOONB : 0) + (fam ? FAMB : 0);
 
     /* the soundtrack: silence, or the WAVE's PCM looped to length. -live: two
      * seconds at least, so the stream lane opens past the player's head */
@@ -288,6 +299,7 @@ int main(int argc, char **argv) {
     }
     hd[218] = (uint8_t)boxn;               /* no subtitle box; the moon's bytes */
     hd[219] = (uint8_t)moon;
+    hd[221] = (uint8_t)fam;                /* the colour families: subtract, COLDATA and the brightness a record */
     if (live) {                            /* the 3D core makes the records (emu/r3d.c): its frames, as many as it plays */
         if (moon) die("-live: no moon (a clip under a game can't have BG2's)");
         hd[220] = 'L';
@@ -361,6 +373,13 @@ int main(int argc, char **argv) {
             if (fcg) { memcpy(cg, fcg, 256); free(fcg); }
         }
         memcpy(rin + RECIN, cg, 256);
+        uint8_t fb[FAMB] = { 0x20, 0x40, 0x80, 15 };
+        if (fam) {                         /* this frame's COLDATA and brightness, from its CGRAM */
+            uint32_t v = rd16(cg + 252);
+            if (!(cg[254] & 0x80)) die("a frame's CGRAM isn't the colour families'");
+            fb[0] = (uint8_t)(0x20 | (v & 31)); fb[1] = (uint8_t)(0x40 | ((v >> 5) & 31)); fb[2] = (uint8_t)(0x80 | ((v >> 10) & 31));
+            fb[3] = (uint8_t)(cg[254] & 15);
+        }
         uint8_t mb[MOONB] = { 0xFF, 0x00, 0, 0, 0, 0 };   /* WH2 > WH3: no moon */
         int mon = 0, mbx = 0, mby = 0;
         if (moon) {                        /* fNNN.b2: shown, box x, box y (the model's picture) */
@@ -384,7 +403,11 @@ int main(int argc, char **argv) {
             uint32_t at = 0;
             int ins = 0;
             for (int k = 0; k < NRUN; k++) {
-                if (moon && run[k].phase > 3 && !ins) { memcpy(rout + at, mb, MOONB); at += MOONB; ins = 1; }
+                if ((moon || fam) && run[k].phase > 3 && !ins) {   /* between V2 and V0: the moon's, then the families' */
+                    if (moon) { memcpy(rout + at, mb, MOONB); at += MOONB; }
+                    if (fam) { memcpy(rout + at, fb, FAMB); at += FAMB; }
+                    ins = 1;
+                }
                 memcpy(rout + at, rin + run[k].src, run[k].len); at += run[k].len;
             }
         }
@@ -410,8 +433,9 @@ int main(int argc, char **argv) {
         direct(rin, par, want);
         if (memcmp(got, want, sizeof got)) { if (!bad) fprintf(stderr, "frame %u: the picture differs from its record\n", f); bad++; }
         if (memcmp(cgram, cg, 256)) { if (!bad) fprintf(stderr, "frame %u: CGRAM differs\n", f); bad++; }
+        if (fam && memcmp(rout + rd16(hd + 48 + 5 * 4) - FAMB, fb, FAMB)) { if (!bad) fprintf(stderr, "frame %u: the families' bytes aren't just before V0\n", f); bad++; }
         if (moon) {                        /* BG2 as the PPU shows it from the record's 6 bytes: every line, window 2's columns */
-            const uint8_t *m6 = rout + rd16(hd + 48 + 5 * 4) - MOONB;   /* just before V0 */
+            const uint8_t *m6 = rout + rd16(hd + 48 + 5 * 4) - boxn;    /* just before V0 (the families' after) */
             int wh2 = m6[0], wh3 = m6[1], hofs = (int)rd16(m6 + 2), vofs = (int)rd16(m6 + 4), x, y;
             for (y = 0; y < H; y++)
                 for (x = 0; x < W; x++) {

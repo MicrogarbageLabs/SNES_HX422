@@ -121,7 +121,7 @@ static uint8_t PAL1[80][3], ADD3[4][3];         /* this frame's (set_palette), f
    the BG1 moon (SUNC), so colour 13 goes back to the road and the town's walls. */
 static int opt_merge = 1;
 #define SUNC  (opt_merge ? 11 : 13)
-#define DROCK (opt_merge ? 8 : 11)
+#define DROCK (opt_merge && !opt_split ? 8 : 11)   /* (-split: dark rock is rock, not the merged dark moss, which -split draws dark green) */
 static const uint8_t OBJ_DAY[64][3] = {
     /* 4: the hero: skin, hair, tunic, its trim, boots, trousers, eyes */
     { 0, 0, 0 }, { 28, 20, 15 }, { 11, 6, 2 }, { 4, 9, 24 }, { 26, 22, 6 }, { 8, 5, 3 }, { 15, 12, 8 }, { 2, 2, 3 },
@@ -170,6 +170,10 @@ static int opt_sun = 0, opt_time = 0, opt_tilt = 70;   /* time: 1024ths of a day
  * slope, no terrain shadow, no haze; lanterns still add. The low woods' flat tops too (their
  * rims, the pines, the sea, lava and every object keep their own). */
 static int opt_flatground = 0, opt_flatlevel = 32;
+/* -dry T (John, 2026-11-09: variety instead of lighting): grass cells where a world-fixed noise (32- and
+   8-cell scales) passes T become dry grass, material 13 (not with -volcano, whose crust it is); the map
+   a world editor would paint. ~0.47 makes a fifth to a third of the grass dry */
+static double opt_dry = 0;
 /* ... but the mountains keep a dull shading (John, 2026-11-08): rock, dark rock (merged into 8) and
    snow take their usual light pulled halfway to the flat level, on the fine dither, so a slope
    reads without stepping a whole level */
@@ -177,12 +181,33 @@ static int opt_flatground = 0, opt_flatlevel = 32;
 #define FG_DULLED(l)  (opt_flatlevel + ((l) - opt_flatlevel) / 2)
 static int opt_days = 1;                                /* fly -sun: days over the flight */
 static int sun_tod, day_k = 256, haze_k, sun_gain = 256;    /* this frame's time, daylight at the camera (0..256), haze, exposure (Q8) */
+static int sun_warm = 0;                                /* set_palette's sunset warmth, w (0..256; -fam: the land's dusk blend) */
 /* the time register is 16 bits, 1/65536 of a day: sun_tod the 1024ths, sun_frac the 64ths of one, so a
  * 20-30 minute day moves the sun a little every frame (with only the 1024ths a step came every ~1.5 s and
  * flipped every triangle near a dither threshold at once); the sine table is interpolated by the fraction */
 static int sun_frac = 0;
 static int sinq(int i, int frac64) { int a = SIN[i & 1023], b = SIN[(i + 1) & 1023]; return a + (((b - a) * frac64) >> 6); }
 static int opt_expose = 1, opt_expmax = 1024;
+/* -fixedlight (John, 2026-11-09: no dynamic lighting from the sun at all; shadows only under objects, to
+   steer by): every surface lit by one fixed light (the baked one: from the north-west, ~50 degrees up),
+   so nothing changes as the sun moves (the sun's light crossing a shade's threshold was what flipped
+   whole patches: the shimmer and the pops). The sun still sets the time of day: the palette (or the
+   families' tint and brightness), the haze, the sky's bodies. No exposure, no terrain shadow sweep, no
+   cloud shadows on the ground; a model's shadow falls straight down, outlined by its faces up */
+static int opt_fixedlight = 0;
+/* -split (John, 2026-11-09, after the families' dusk looked worse): BG1's 16 colours split, 7 for the
+   terrain and 7 for the objects, so neither's colours touch the other's; each colour's 4 shades are the 4
+   gray modifiers (BG3 + COLDATA) subtracted; the shades are baked (the fixed light, -fixedlight); day and
+   night only change the modifiers' intensity (all 4 alike, gray), never BG1 and never the brightness.
+   Colour 0 (the backdrop) is the sky, 15 the sun, moon and stars. Implies -fam and -fixedlight */
+static int opt_split = 0;
+/* -farclean N (-split; John, 2026-11-09: the far snow caps kept brown and green pixels, "just get rid
+   of dither for snow at a certain distance"): past N cells a triangle with snow (12) in it is drawn
+   without dither: a pixel takes the larger of the blend's two materials (the snow line a clean edge)
+   and its shade rounded to a whole one. Everything else keeps its dither. 0: dither everywhere.
+   For the core: the raster's own depth against a register, the blend's share against a half */
+static int opt_farclean = 40;
+static void sun_q14(i64 cam_x, double *sv);
 static uint16_t NRM[1024];                              /* Q14 1/sqrt(1 + i/16) */
 #define AMB     4                                       /* moonlight, 16ths of a level */
 
@@ -322,6 +347,9 @@ static void bake(void) {
                 else if (h < 155)      { m = n ? 7 : 8; CELL(fmask, x, z) = 1; }   /* the forest */
                 else if (h < 195)      m = slope > 0.6 ? DROCK : 10;
                 else                   m = 12;
+                if (opt_dry > 0 && !opt_volcano && (m == 4 || m == 5 || m == 6)
+                    && 0.65 * vnoise(x / 32.0, z / 32.0, GN / 32) + 0.35 * vnoise(x / 8.0, z / 8.0, GN / 8) > opt_dry)
+                    m = 13;                              /* -dry: dry grass */
                 if (opt_volcano && opt_merge) {
                     int vm = vo_mat(x, z, h);
                     if (vm >= 0) { m = vm; CELL(fmask, x, z) = 0; }   /* (no forest on the cone) */
@@ -678,6 +706,11 @@ static int vlight(int r, int x, int z, int kind) {
         sx = (i64)lrint(sv[0] * 16384); sy = (i64)lrint(sv[1] * 16384); sz = (i64)lrint(sv[2] * 16384);
     }
     i64 gx = 0, gz = 0, g2, dot, b;
+    if (opt_fixedlight) {                                /* the baked light's direction, Q14 (sun_q14's, without a sun) */
+        double fv[3];
+        sun_q14(0, fv);
+        sx = (i64)lrint(fv[0] * 16384); sy = (i64)lrint(fv[1] * 16384); sz = (i64)lrint(fv[2] * 16384);
+    }
     if (kind == 0 && CELL(hraw, x, z) >= SEA) {          /* Q8 cells a cell: dh x HS / 256 / 2s x 256 */
         gx = ((i64)(CELL(hgt, x + s, z) - CELL(hgt, x - s, z)) * (HS / 2)) >> r;
         gz = ((i64)(CELL(hgt, x, z + s) - CELL(hgt, x, z - s)) * (HS / 2)) >> r;
@@ -689,7 +722,7 @@ static int vlight(int r, int x, int z, int kind) {
     b = (b * sun_gain) >> 8;                             /* exposure: a low sun lights as much, the palette dims */
     if (b > 18000) b = 18000;
     if (opt_shadow) b = (b * (16 - CELL(shL[r], x, z))) >> 4;   /* the shadow takes the sun, not the moonlight */
-    if (opt_clouds) b = (b * (16 - cloud_shade(x, z, CELL(hgt, x, z), sx, sy, sz))) >> 4;
+    if (opt_clouds && !opt_fixedlight) b = (b * (16 - cloud_shade(x, z, CELL(hgt, x, z), sx, sy, sz))) >> 4;
     return AMB + (int)((b * (kind == 2 ? 29 : 40)) >> 14) + PLV(x, z);
 }
 
@@ -725,7 +758,7 @@ static void set_palette(i64 cam_x) {
     if (!opt_sun) {
         memcpy(PAL1, PAL1_DAY, sizeof PAL1_DAY); memcpy(ADD3, ADD3_DAY, sizeof ADD3);
         obj_palette(256, 0);
-        day_k = 256; haze_k = opt_haze;
+        day_k = 256; haze_k = opt_haze; sun_warm = 0;
         sun_colour(0);
         return;
     }
@@ -737,8 +770,9 @@ static void set_palette(i64 cam_x) {
     d = (e + 1638) * 256 / 8000; d = d < 0 ? 0 : d > 256 ? 256 : d;
     w = 256 - abs(e - 1638) * 256 / 4000; w = w < 0 ? 0 : w;
     day_k = d;
+    sun_warm = w;
     /* exposure: 0.55 / sin(elevation), 1x to 4x (Q8); off: 1x */
-    sun_gain = !opt_expose || e >= 9011 ? 256 : e <= 2253 ? 1024 : (int)((i64)9011 * 256 / e);
+    sun_gain = !opt_expose || opt_fixedlight || e >= 9011 ? 256 : e <= 2253 ? 1024 : (int)((i64)9011 * 256 / e);
     if (sun_gain > opt_expmax) sun_gain = opt_expmax;   /* -expmax G: the exposure's cap (Q8; 1024 = 4x) */
     haze_k = opt_haze * (32 + d * 224 / 256) / 256;
     for (i = 1; i < 16; i++)
@@ -1534,7 +1568,7 @@ static int box_out(const camera *c, int X0, int X1, int Z0, int Z1, int lo, int 
  * moderate cover, thicker where it's seen at a grazing angle (far off, so
  * toward the horizon), the sky's colour, brighter. */
 static void sun_q14(i64 cam_x, double *sv) {
-    if (opt_sun) {
+    if (opt_sun && !opt_fixedlight) {
         double H = cam_hour(cam_x);
         if (opt_globe) { sun_at(H, cam_zq / 256.0, sv); return; }
         double ct = cos(opt_tilt * 2 * M_PI / 1024), st = sin(opt_tilt * 2 * M_PI / 1024);
@@ -1991,12 +2025,14 @@ static void sprite_draw(const camera *c, const msprite *s, const double *sun, st
          * sun (a model just off the screen can still throw its shadow onto it) */
         int r = rad / 16 + 1, X = (int)(s->x >> 8), Z = (int)(s->z >> 8), H = (int)(wy0 >> 8), rh = rad * 256 / 16 / HS + 1;
         if (opt_cull) show = !box_out(c, X - r, X + r + 1, Z - r, Z + r + 1, H - rh, H + rh);
-        if ((s->flags & MS_SHADOW) && opt_sshadow && sun[1] > 0.14) {   /* below ~8 degrees the light is diffuse: no model shadows */
+        static const double UP[3] = { 0, 1, 0 };
+        const double *sh = opt_fixedlight ? UP : sun;   /* (-fixedlight: shadows straight down) */
+        if ((s->flags & MS_SHADOW) && opt_sshadow && sh[1] > 0.14) {   /* below ~8 degrees the light is diffuse: no model shadows */
             /* as far as the shadow can land: the top's height above the lowest ground
              * (0), along the sun, but no further than the march goes (64 cells) */
             double up = (double)wy0 * HS / 65536.0 + rad / 16.0 + 1;
-            double sxx = opt_sshadowbreak ? -sun[0] : sun[0];
-            int ox = (int)floor(-up * sxx / sun[1]) + (sxx > 0 ? -1 : 1), oz = (int)floor(-up * sun[2] / sun[1]) + (sun[2] > 0 ? -1 : 1);
+            double sxx = opt_sshadowbreak ? -sh[0] : sh[0];
+            int ox = (int)floor(-up * sxx / sh[1]) + (sxx > 0 ? -1 : 1), oz = (int)floor(-up * sh[2] / sh[1]) + (sh[2] > 0 ? -1 : 1);
             ox = ox < -65 ? -65 : ox > 65 ? 65 : ox; oz = oz < -65 ? -65 : oz > 65 ? 65 : oz;
             cast = !opt_cull || !box_out(c, X - r - 1 + (ox < 0 ? ox : 0), X + r + 2 + (ox > 0 ? ox : 0),
                                             Z - r - 1 + (oz < 0 ? oz : 0), Z + r + 2 + (oz > 0 ? oz : 0), 0, 255);
@@ -2054,15 +2090,17 @@ static void sprite_draw(const camera *c, const msprite *s, const double *sun, st
          * SHADOW_SPLIT cells a side is split in four at its edges' midpoints (real
          * points of the face, cast again), up to 3 times, so a long shadow follows
          * the ground's bumps instead of cutting through them */
+        static const double UP[3] = { 0, 1, 0 };
+        const double *sh = opt_fixedlight ? UP : sun;   /* (-fixedlight: straight down) */
         shadow_ctx sc;
         sc.c = c; sc.st = st; sc.gb = gb;
-        sc.sx = opt_sshadowbreak ? -sun[0] : sun[0];        /* -sshadowbreak: a mirrored sun, must fail `sshadows` */
-        sc.sy = sun[1]; sc.sz = sun[2];
+        sc.sx = opt_sshadowbreak ? -sh[0] : sh[0];        /* -sshadowbreak: a mirrored sun, must fail `sshadows` */
+        sc.sy = sh[1]; sc.sz = sh[2];
         cur_shadow = 1;
         for (i = 0; i < m->nf; i++) {
             double n[3], b, P[3][3];
             for (k = 0; k < 3; k++) n[k] = (R[k][0] * m->fn[i][0] + R[k][1] * m->fn[i][1] + R[k][2] * m->fn[i][2]) / 16384.0 / 63.0;
-            b = n[0] * sun[0] + n[1] * sun[1] + n[2] * sun[2];
+            b = n[0] * sh[0] + n[1] * sh[1] + n[2] * sh[2];
             if (b <= 0) continue;
             for (k = 0; k < 3; k++) {
                 int vi = m->f[i][k];
@@ -2914,7 +2952,7 @@ static void gather(const camera *c, stats *st) {
     cam_zq = c->z;
     sky_camv = *c; sky_cam_ok = 1;                         /* (the sky's bodies are drawn with the sky, after the raster) */
     set_palette(c->x);
-    if (opt_sun && opt_shadow) shadow_sweep(c->x);   /* (the core: spread over frames, the sun moves slowly) */
+    if (opt_sun && opt_shadow && !opt_fixedlight) shadow_sweep(c->x);   /* (the core: spread over frames, the sun moves slowly) */
     if (opt_near) { near_ring(c, st); cur_fine = 0; }    /* half-cell detail in ring 0's hole */
     for (r = 0; r < 3; r++) {
         int s = 1 << r, ri = RING_IN[r], ro = RING_OUT[r];
@@ -2984,6 +3022,7 @@ static uint8_t fb_hm[SH][SW];
 static int sil_pal = -1, sil_mask, sil_vis, sil_drawn, opt_nosil = 0;
 static const uint8_t SIL_RGB[3] = { 20, 22, 27 };
 static uint8_t fb_m[SH][SW], fb_l[SH][SW], fb_cov[SH][SW];   /* fb_cov: inside a terrain triangle (bit 0) or scenery's, a forest's (bit 1): the holes check */
+static uint8_t fb_far[SH][SW];                          /* -split -farclean: a pixel past the distance (no dither) */
 static uint8_t fb_sm[SH][SW], fb_tw[SH][SW], fb_fine[SH][SW];                  /* for the checks: a model's shadow marked; a terrain triangle won (2: scenery, trees and rims; 3: a low wood's top) */
 static uint16_t fb_z[SH][SW];                                 /* and the depth */
 /* -fam (2026-11-09, docs/3d-core.md "The plan"): the pixel as a colour family and a shade, not a material.
@@ -3376,22 +3415,24 @@ static void sky_fill(void) {
  * darkness is the master brightness (INIDISP); the sky's family is chosen by the frame. COLDATA and the
  * brightness ride in the record's CGRAM, words 126 and 127 (palette 7, unused), for the player. */
 enum { FA_GRAY, FA_RED, FA_ORANGE, FA_YELLOW, FA_GREEN, FA_BLUE, FA_VIOLET, FA_TEAL };
-static const uint8_t FAM_BASE[16][3] = {                 /* fitted (palfit, subtract): dark base, light base a family */
-    { 16, 16, 17 }, { 31, 31, 31 },                      /* gray (the dark one is the backdrop; the light one white, for snow and sails; both raised from the fit, 10,11,11 / 25,23,24, to keep the ramp even) */
-    { 17, 6, 8 }, { 31, 20, 20 },                        /* red */
-    { 17, 7, 0 }, { 31, 21, 14 },                        /* orange (its dark end the browns) */
-    { 13, 11, 0 }, { 27, 24, 10 },                       /* yellow */
-    { 8, 12, 0 }, { 19, 26, 16 },                        /* green */
-    { 6, 10, 16 }, { 21, 23, 31 },                       /* blue */
-    { 11, 9, 17 }, { 27, 21, 31 },                       /* violet */
-    { 0, 12, 11 }, { 16, 25, 26 },                       /* teal */
+/* dark base, light base a family: the darks fitted (palfit, subtract), the lights saturated (John, 2026-11-09:
+   the fit's pastel tops made the day shimmer white); gray's raised from the fit (10,11,11 / 25,23,24) */
+static const uint8_t FAM_BASE[16][3] = {
+    { 16, 16, 17 }, { 31, 31, 31 },                      /* gray: the dark one is the backdrop, the light one white (snow, sails) */
+    { 17, 6, 8 }, { 31, 13, 12 },                        /* red */
+    { 17, 7, 0 }, { 31, 17, 5 },                         /* orange (its dark end the browns) */
+    { 13, 11, 0 }, { 29, 25, 6 },                        /* yellow */
+    { 8, 12, 0 }, { 15, 26, 6 },                         /* green */
+    { 6, 10, 16 }, { 12, 19, 31 },                       /* blue */
+    { 11, 9, 17 }, { 24, 14, 31 },                       /* violet */
+    { 0, 12, 11 }, { 5, 24, 22 },                        /* teal */
 };
 static const uint8_t FAM_OFF[4][3] = { { 0, 0, 0 }, { 4, 3, 3 }, { 8, 6, 6 }, { 12, 9, 10 } };   /* BG3 index j subtracts */
 typedef struct { uint8_t fam, lo, hi; } fam_mat;
 static fam_mat FAM_MAT[16] = {                           /* the material table ("natural", water blue: John) */
     { FA_GRAY, 0, 0 },
-    { FA_BLUE, 0, 4 },     /* 1 deep water */
-    { FA_BLUE, 2, 6 },     /* 2 shallow water */
+    { FA_BLUE, 2, 2 },     /* 1 deep water: one shade, no light (John: no shimmer); a model's shadow a shade down */
+    { FA_BLUE, 4, 4 },     /* 2 shallow water */
     { FA_YELLOW, 2, 7 },   /* 3 sand */
     { FA_GREEN, 2, 7 },    /* 4 light grass */
     { FA_GREEN, 1, 6 },    /* 5 grass */
@@ -3408,10 +3449,39 @@ static fam_mat FAM_MAT[16] = {                           /* the material table (
 };
 static uint8_t FAM_CG1[16][3], FAM_CG3[4][3];            /* this frame's: BG1's 16, the 4 shades (0: COLDATA) */
 static int fam_bright = 15, fam_sky = FA_BLUE, fam_skyhi = 6;
+static uint8_t fam_skyA[49], fam_skyB[49], fam_skyT[49];
+/* The land at dusk (John, 2026-11-09: it kept its day greens while the sky went to sunset): while the sunset's
+   warmth lasts (sun_warm, set_palette's w: it peaks with the sun just over the horizon and is 0 by full day and
+   full night), each lit material's colour moves from its family colour toward the old palette's (PAL1 + ADD3,
+   which dims and warms the land), by the warmth, and is made of the two family colours nearest it, dithered
+   4 x 4 as the sky. Day and night are the families' own; water keeps its calm shades */
+static uint8_t fam_dA[16][49], fam_dB[16][49], fam_dT[16][49], fam_dok[16][49];
+static double fam_O[64][3];   /* the sky by its light: two family colours (f x 8 + v), the mix in 16ths */
+/* -split's colours (BG1 index = slot) and which slot a material takes on the terrain, on an object; a
+   material's shade bias in half shades (light and dark grass one colour, apart by their shade) */
+static const uint8_t SPLIT_CG[16][3] = {
+    { 12, 19, 31 },                                      /* 0 the sky (the backdrop) */
+    { 5, 11, 24 }, { 9, 18, 29 }, { 29, 26, 13 }, { 14, 26, 7 }, { 5, 17, 8 }, { 21, 17, 12 }, { 31, 31, 31 },   /* terrain: deep, shallow, sand, grass, dark green, rock/dirt, snow */
+    { 8, 14, 28 }, { 28, 24, 16 }, { 12, 24, 8 }, { 22, 13, 6 }, { 31, 24, 8 }, { 31, 31, 31 }, { 28, 9, 6 },   /* objects: blue, cream, green, wood, lantern, white, red */
+    { 31, 30, 24 },                                      /* 15 the sun, the moon, the stars */
+};
+/* (11, dark rock: -split keeps it apart from 8, the forests' dark green, which the merge had folded it
+   into: the steep high slopes among the snow came out green; John, 2026-11-09. Rock's slot, darker) */
+static const uint8_t SPLIT_T[16] = { 0, 1, 2, 3, 4, 4, 4, 5, 5, 6, 6, 6, 7, 6, 15, 0 };
+static const uint8_t SPLIT_O[16] = { 8, 8, 8, 9, 10, 10, 10, 10, 10, 11, 9, 12, 13, 14, 14, 8 };
+static const int8_t SPLIT_BIAS[16] = { 0, 0, 0, 0, 1, 0, -1, 0, -1, 0, 1, -2, 0, -2, 0, 0 };
+static const uint8_t SPLIT_G[4] = { 0, 4, 8, 12 };      /* the modifiers by day: BG3 index j subtracts this gray (0: COLDATA) */
 static void fam_palette(void) {
     static const uint8_t GRASS_DAY[3] = { 12, 19, 6 }, SKY_DAY[3] = { 8, 14, 26 };
     double tint[3], tmax = 0, g = 0, gd = 0, sk = 0, skd = 0;
     int k, j;
+    if (opt_split) {                                     /* night: every modifier 14 grayer, by the daylight; or (SPLITB=1) */
+        int nn = (256 - day_k) * 14 / 256, br = getenv("SPLITB") && atoi(getenv("SPLITB"));   /* the brightness instead */
+        memcpy(FAM_CG1, SPLIT_CG, sizeof FAM_CG1);
+        for (j = 0; j < 4; j++) for (k = 0; k < 3; k++) FAM_CG3[j][k] = (uint8_t)clamp31(SPLIT_G[j] + (br ? 0 : nn));
+        fam_bright = br ? 4 + (day_k * 11 + 128) / 256 : 15;
+        return;
+    }
     memcpy(FAM_CG1, FAM_BASE, sizeof FAM_CG1);
     for (k = 0; k < 3; k++) {                            /* the hue of the day's light, from the grass's colour now */
         tint[k] = (double)PAL1[4][k] / GRASS_DAY[k];
@@ -3422,17 +3492,101 @@ static void fam_palette(void) {
         int wash = (int)lrint((1 - tint[k] / (tmax > 0 ? tmax : 1)) * 10);   /* subtract more of what the light lacks */
         for (j = 0; j < 4; j++) FAM_CG3[j][k] = (uint8_t)clamp31(FAM_OFF[j][k] + wash);
     }
+    /* (tried 2026-11-09: the wash x 16, the brightness by (g / gd)^0.8 and everything's dusk on that measure:
+       the water went black at sunset and the sky's pairs went tan; back to these) */
     fam_bright = (int)lrint(16 * sqrt(g / gd)) - 1;
     fam_bright = fam_bright < 5 ? 5 : fam_bright > 15 ? 15 : fam_bright;
     {   /* the sky's family by the model's sky colour; at night its shades go low */
         int r = PAL1[SKY][0], b = PAL1[SKY][2], gg = PAL1[SKY][1];
         double lum = sk / skd;
         fam_sky = b * 10 >= r * 12 ? FA_BLUE : b * 10 >= r * 8 ? FA_VIOLET : r * 2 > gg * 3 ? FA_RED : FA_ORANGE;
-        fam_skyhi = FAM_MAT[SKY].lo + (int)lrint((FAM_MAT[SKY].hi - FAM_MAT[SKY].lo) * (lum > 1 ? 1 : lum));
+        fam_skyhi = FAM_MAT[SKY].lo + (int)lrint((FAM_MAT[SKY].hi - FAM_MAT[SKY].lo) * pow(lum > 1 ? 1 : lum, 1.5));   /* (^1.5: day's top, night's low: John) */
     }
+    {   /* The sky by colour, not by family (John, 2026-11-09: the dusk jumped blue -> purple -> deep red, "bright
+           off colours"): for each light the sky takes (0-48), the colour the old palette shows there (the model's
+           day/night sky, PAL1 + ADD3, which fades smoothly), made of the two of the 64 family colours (as they come
+           out: BG1 - BG3, then the brightness) whose dither comes nearest, the mix in 16ths of a 4 x 4. Close pairs
+           are preferred (the dither's own contrast costs). The core's background takes this per row: two entries
+           and a mix */
+        int si, i, jj, kk;
+        double (*O)[3] = fam_O;
+        memset(fam_dok, 0, sizeof fam_dok);
+        for (i = 0; i < 64; i++) {
+            int f = i >> 3, v = i & 7;
+            for (kk = 0; kk < 3; kk++) {
+                int o = FAM_CG1[2 * f + (v >> 2)][kk] - FAM_CG3[3 - (v & 3)][kk];
+                O[i][kk] = (o < 0 ? 0 : o) * (fam_bright + 1) / 16;
+            }
+        }
+        for (si = 0; si <= 48; si++) {
+            double T[3], best = 1e18, l = si / 16.0;
+            static const double WT[3] = { 3, 4, 2 };
+            int l0 = (int)l;
+            for (kk = 0; kk < 3; kk++) {
+                double a = l0 >= 3 ? ADD3[3][kk] : ADD3[l0][kk] + (ADD3[l0 + 1][kk] - ADD3[l0][kk]) * (l - l0);
+                T[kk] = fmin(31, PAL1[SKY][kk] + a);
+            }
+            for (i = 0; i < 64; i++)
+                for (jj = i; jj < 64; jj++) {
+                    double d2 = 0, dt = 0, t, e = 0, sp = 0;
+                    for (kk = 0; kk < 3; kk++) { double u = O[jj][kk] - O[i][kk]; d2 += WT[kk] * u * u; dt += WT[kk] * u * (T[kk] - O[i][kk]); }
+                    t = d2 > 0 ? dt / d2 : 0;
+                    t = t < 0 ? 0 : t > 1 ? 1 : t;
+                    t = floor(t * 16 + 0.5) / 16;
+                    for (kk = 0; kk < 3; kk++) { double q = O[i][kk] + t * (O[jj][kk] - O[i][kk]) - T[kk]; e += WT[kk] * q * q; }
+                    sp = d2 * t * (1 - t) * 0.5;         /* the dither's contrast */
+                    if (e + sp < best) { best = e + sp; fam_skyA[si] = (uint8_t)i; fam_skyB[si] = (uint8_t)jj; fam_skyT[si] = (uint8_t)lrint(t * 16); }
+                }
+        }
+    }
+}
+/* -fam -flatground (John, 2026-11-09: no lighting on the terrain, variety instead, shadows still for
+   objects): the flat land and a low wood's top take one shade a material, exact at the flat light (no
+   dither), scaled down where a model's shadow takes the sun's part (and up by a lantern); 0: the ramp
+   as before (water, rock and snow, which -flatground keeps dull-shaded, trees and objects). 13 is dry
+   grass (-dry) unless there's a volcano */
+static const uint8_t FAM_FLAT[16] = { 0, 0, 0, 6, 5, 4, 3, 3, 2, 3, 0, 0, 0, 4, 0, 0 };
+static void fam_pair(const double *T, uint8_t *A, uint8_t *B, uint8_t *t16) {   /* the nearest dithered pair */
+    static const double WT[3] = { 3, 4, 2 };
+    double best = 1e18;
+    int i, j, k;
+    for (i = 0; i < 64; i++)
+        for (j = i; j < 64; j++) {
+            double d2 = 0, dt = 0, t, e = 0;
+            for (k = 0; k < 3; k++) { double u = fam_O[j][k] - fam_O[i][k]; d2 += WT[k] * u * u; dt += WT[k] * u * (T[k] - fam_O[i][k]); }
+            t = d2 > 0 ? dt / d2 : 0;
+            t = t < 0 ? 0 : t > 1 ? 1 : t;
+            t = floor(t * 16 + 0.5) / 16;
+            for (k = 0; k < 3; k++) { double q = fam_O[i][k] + t * (fam_O[j][k] - fam_O[i][k]) - T[k]; e += WT[k] * q * q; }
+            e += d2 * t * (1 - t) * 0.5;
+            if (e < best) { best = e; *A = (uint8_t)i; *B = (uint8_t)j; *t16 = (uint8_t)lrint(t * 16); }
+        }
 }
 static void fam_resolve(void) {
     int x, y;
+    if (opt_split) {                                     /* -split: a slot by terrain or object, a shade from the baked light */
+        for (y = 0; y < SH; y++)
+            for (x = 0; x < SW; x++) {
+                int m = fb_m[y][x], s = fb_s[y][x], slot, h, v;
+                if (s == 255) {                          /* the sky's bodies: their level */
+                    slot = 15; v = fb_l[y][x];
+                } else {
+                    if (m == SKY && fb_l[y][x] * 16 > s) s = fb_l[y][x] * 16 + 8;   /* (the glow) */
+                    if (m == SKY) { slot = 0; h = (s - 8) * 6 / 40; }
+                    else if (m == 1 || m == 2) { slot = SPLIT_T[m]; h = 6 - (fb_sm[y][x] ? 2 : 0); }   /* water: full, a shade down in a model's shadow */
+                    else {
+                        slot = fb_tw[y][x] == 0 ? SPLIT_O[m] : SPLIT_T[m];
+                        h = ((s - AMB) * 6 + 20) / 40 + SPLIT_BIAS[m];   /* the baked light (4..44) in half shades */
+                    }
+                    h = h < 0 ? 0 : h > 6 ? 6 : h;
+                    v = fb_far[y][x] && m != SKY ? (h + 1) >> 1 : (h >> 1) + ((h & 1) && ((x + y) & 1));   /* (far: whole shades) */
+                }
+                if (v > 3) v = 3;
+                fb_e1[y][x] = (uint8_t)slot;
+                fb_e3[y][x] = (uint8_t)(3 - v);
+            }
+        return;
+    }
     for (y = 0; y < SH; y++)
         for (x = 0; x < SW; x++) {
             int m = fb_m[y][x], s = fb_s[y][x], fam, lo, hi, v4, v, fine;
@@ -3440,10 +3594,49 @@ static void fam_resolve(void) {
             if (s > 48) s = 48;
             fam = FAM_MAT[m].fam; lo = FAM_MAT[m].lo; hi = FAM_MAT[m].hi;
             if (m == SKY) { fam = fam_sky; hi = fam_skyhi; }
-            fine = m == 1 || m == 2 || fb_fine[y][x];
+            fine = fb_fine[y][x];
             v4 = lo * 16 + (hi - lo) * s / 3;            /* the shade in 16ths: lo + (hi - lo) s / 48 */
-            /* ordered dither: 4 x 4 (16ths), or 2 x 2 in quarters (thresholds 0, 8, 12, 4 sixteenths = B2T - 2) */
-            v = (v4 + (fine ? BAYER[y & 3][x & 3] : B2T[y & 1][x & 1] - 2)) >> 4;
+            if (opt_flatground && (fb_tw[y][x] == 1 || fb_tw[y][x] == 3) && FAM_FLAT[m] && !(m == 13 && opt_volcano)) {
+                if (m == 13) fam = FA_YELLOW;            /* dry grass */
+                v4 = FAM_FLAT[m] * 16 * s / opt_flatlevel;
+            }
+            if (opt_fixedlight && m != SKY && lo < hi) {   /* -fixedlight: by night the lit surfaces sink toward their ramp's */
+                int dq = (day_k + 16) / 32;              /*   dark end (the sun no longer dims them; John liked v2's dark */
+                v4 = lo * 16 + (v4 - lo * 16) * (2 + 6 * dq / 8) / 8;   /*   nights): a quarter of the shading kept, the */
+            }                                            /*   daylight in eighths (a few steps a dusk) */
+            if (sun_warm > 0 && m != SKY && m != 1 && m != 2 && lo < hi && fb_s[y][x] != 255) {   /* the dusk's blend */
+                if (!fam_dok[m][s]) {
+                    double T[3], vv = v4 / 16.0, wgt = sun_warm / 256.0;
+                    int v0 = (int)vv, k;
+                    for (k = 0; k < 3; k++) {
+                        double l = s / 16.0, a, fc, oc;
+                        int l0 = (int)l, c0 = fam * 8 + (v0 > 7 ? 7 : v0), c1 = fam * 8 + (v0 + 1 > 7 ? 7 : v0 + 1);
+                        fc = fam_O[c0][k] + (fam_O[c1][k] - fam_O[c0][k]) * (vv - v0);   /* the family's, between shades */
+                        a = l0 >= 3 ? ADD3[3][k] : ADD3[l0][k] + (ADD3[l0 + 1][k] - ADD3[l0][k]) * (l - l0);
+                        oc = fmin(31, PAL1[m][k] + a);   /* the old palette's */
+                        T[k] = fc + (oc - fc) * wgt;
+                    }
+                    fam_pair(T, &fam_dA[m][s], &fam_dB[m][s], &fam_dT[m][s]);
+                    fam_dok[m][s] = 1;
+                }
+                {
+                    int code = BAYER[y & 3][x & 3] < fam_dT[m][s] ? fam_dB[m][s] : fam_dA[m][s];
+                    fam = code >> 3; v = code & 7;
+                }
+            }
+            else if (m == SKY && fb_s[y][x] != 255) {    /* the sky: its pair by its light, dithered 4 x 4 (fam_palette) */
+                int code = BAYER[y & 3][x & 3] < fam_skyT[s] ? fam_skyB[s] : fam_skyA[s];
+                fam = code >> 3; v = code & 7;
+            }
+            else if (m == 1 || m == 2) {                 /* water: its one shade, no light (no shimmer), going down two by night in */
+                int h = 2 * lo - ((256 - day_k) * 4 + 128) / 256;   /* half steps (a whole sea at once, a few times a dusk) */
+                v = (h >> 1) + ((h & 1) && ((x + y) & 1)) - (fb_sm[y][x] ? 1 : 0);   /* and a model's shadow one down */
+            }
+            else if (fine) v = (v4 + BAYER[y & 3][x & 3]) >> 4;   /* the near ring's fine ground: 4 x 4 */
+            else {                                       /* to the nearest half shade, a half a checkerboard (John: the */
+                int h = (v4 + 4) >> 3;                   /*   quarters' sparse dots read as a white shimmer by day) */
+                v = (h >> 1) + ((h & 1) && ((x + y) & 1));
+            }
             if (v > 7) v = 7;
             if (v < 0) v = 0;
             fb_e1[y][x] = (uint8_t)(2 * fam + (v >> 2));
@@ -3495,7 +3688,7 @@ static void raster(stats *st) {
             for (k = 0; k < RT; k++) {
                 int x;
                 if (y0 + k >= SH) break;
-                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_s[y0 + k][x] = 255; fb_cov[y0 + k][x] = 0; fb_o[y0 + k][x] = 0; fb_hm[y0 + k][x] = 0; }
+                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_s[y0 + k][x] = 255; fb_cov[y0 + k][x] = 0; fb_o[y0 + k][x] = 0; fb_hm[y0 + k][x] = 0; fb_far[y0 + k][x] = 0; }
             }
             memset(fs, 0, sizeof fs); memset(smask, 0, sizeof smask);
             for (k = 0; k < nbin[b]; k++) {
@@ -3529,11 +3722,13 @@ static void raster(stats *st) {
                         if (t->sea && opt_seabias) { iz += iz >> opt_seabias; if (iz > 65535) iz = 65535; }
                         if (iz <= *z) continue;
                         *z = (uint16_t)iz;
+                        /* -split -farclean: far snow, no dither (the larger share) */
+                        fb_far[y][x] = (uint8_t)(opt_split && opt_farclean && (t->m == 12 || t->m2 == 12) && iz * opt_farclean < 65536);
                         if (t->mwplane) {                        /* -matblend: B where its share beats the pattern */
                             i64 w = t->mw0 + ((t->ma16 * (px - t->x[0]) + t->mb16 * (py - t->y[0])) >> 16);
-                            fb_m[y][x] = w > DTH(x, y) * 256 + 128 ? t->m2 : t->m;
+                            fb_m[y][x] = (fb_far[y][x] ? w >= 2048 : w > DTH(x, y) * 256 + 128) ? t->m2 : t->m;
                         } else
-                            fb_m[y][x] = t->f > DTH(x, y) ? t->m2 : t->m;   /* transposed: not in step with the light's */
+                            fb_m[y][x] = (fb_far[y][x] ? t->f >= 8 : t->f > DTH(x, y)) ? t->m2 : t->m;   /* transposed: not in step with the light's */
                         if (fb_m[y][x] >= 16) { fb_o[y][x] = fb_m[y][x]; fb_m[y][x] = 0; }   /* a sprite-layer pixel: BG1 clear under it */
                         else fb_o[y][x] = 0;
                         if (t->gplane) {                         /* -gouraud: the light's plane at the pixel */
@@ -4469,6 +4664,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-curvc")) { opt_curvc = 1; a++; continue; }
         if (!strcmp(argv[a], "-pinesquare")) { opt_pinesquare = 1; a++; continue; }
         if (!strcmp(argv[a], "-flatground")) { opt_flatground = 1; a++; continue; }
+        if (!strcmp(argv[a], "-dry") && a + 1 < argc) { opt_dry = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-forestr") && a + 1 < argc) {
             if (sscanf(argv[a + 1], "%lf,%lf", &opt_forest_r, &opt_forest_rise) < 2) opt_forest_rise = FOREST_RISE;
             a += 2; continue;
@@ -4512,6 +4708,9 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-mbswitch")) { opt_mbswitch = 1; a++; continue; }
         if (!strcmp(argv[a], "-noshadow")) { opt_shadow = 0; a++; continue; }
         if (!strcmp(argv[a], "-noexpose")) { opt_expose = 0; a++; continue; }
+        if (!strcmp(argv[a], "-fixedlight")) { opt_fixedlight = 1; a++; continue; }
+        if (!strcmp(argv[a], "-split")) { opt_split = opt_fam = opt_fixedlight = 1; a++; continue; }
+        if (!strcmp(argv[a], "-farclean") && a + 1 < argc) { opt_farclean = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-clouds")) { opt_clouds = 1; a++; continue; }
         if (!strcmp(argv[a], "-nomist")) { opt_mist = 0; a++; continue; }
         if (!strcmp(argv[a], "-sprites")) { opt_sprites = 1; a++; continue; }

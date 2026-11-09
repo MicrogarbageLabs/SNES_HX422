@@ -1080,10 +1080,85 @@ fixed colour) and the master brightness, and the layout round trip still checks 
 - **The record:** CGRAM as before, plus word 126 = COLDATA (BG3's index 0, the brightest shade: 0 by
   day) and byte 254 = the brightness | $80 (subtract), in palette 7, which nothing uses.
 - `-tridump` refuses `-fam` until the back end has the family pixel.
+- **After the first look (John, 2026-11-09): "too dithered and shiny white" by day.** The quarter
+  dither's sparse dots crossing a family's dark and light bases read as white glitter, and lit
+  ground sat on the fit's pastel tops. Now: the light bases saturated (red 31,13,12, orange
+  31,17,5, yellow 29,25,6, green 15,26,6, blue 12,19,31, violet 24,14,31, teal 5,24,22; gray stays
+  white), the shade dithered only at halves (a checkerboard, as `-dither2`; the near ring's fine
+  ground keeps the 4 x 4); the sky's top by day scaled by its brightness to the power 1.5, so the
+  night keeps it low. **Water** takes one shade a depth (deep blue 2, shallow 4) with no light and no
+  dither, so it no longer shimmers; it goes down two shades by night in half steps (a whole sea at
+  once, a few times a dusk) and a shade under a model's shadow. Clip `r3d_fam_v3.hxv`.
+- **No sunlight at all: `-fixedlight` (John, 2026-11-09):** "get rid of the dynamic lighting from a sun
+  source altogether; shadows just under objects to make their navigation easier (the airship
+  especially, landing)", since the moving sun was what kept flipping shades (the shimmer, the pops).
+  Every surface lit by one fixed light (the baked one, from the north-west, ~50 degrees up: hills
+  and models keep their form); no exposure, no terrain shadow sweep, no cloud shadows on the ground;
+  a model's shadow falls straight down, outlined by its upward faces. The sun still sets the time
+  of day (the families' tint and brightness, the haze, the sky's bodies); by night a lit surface
+  sinks toward its ramp's dark end (a quarter of the shading kept, the daylight in eighths), to
+  keep v2's dark nights. Clip `r3d_fam_fixed.hxv`. Without it, the records are unchanged.
+- **The sky by colour (John, 2026-11-09: day to night showed "bright off colours"):** the sky had
+  switched families (blue, violet, red, orange) by the frame's sky colour, so the dusk jumped
+  blue -> a vivid purple band -> deep red. Now for each light the sky takes (0-48), the colour the
+  old palette shows there (its day/night sky fades smoothly) is made of the two of the 64 family
+  colours, as they come out (BG1 - BG3, then the brightness), whose 4 x 4 dither comes nearest,
+  close pairs preferred: the sunset now fades blue -> mauve -> salmon -> dusky purple as the old
+  one did. For the core: the background is a per-row table of two entries and a mix (from the
+  sky's light a row), not a family and a shade.
+- Tried and backed out: dimming the land at dusk harder (the wash x 16, the brightness by the old
+  palette's land brightness ^0.8): the water went black at sunset and the sky's pairs went tan.
+  INIDISP and COLDATA alone can't do it (John asked, 2026-11-09): both are in use, and a subtract or
+  a brightness acts on every colour alike, so it can't turn the greens olive and keep the water blue.
+- **The land at dusk (2026-11-09):** while the sunset's warmth lasts (set_palette's w, `sun_warm`:
+  peaks with the sun just over the horizon, 0 by full day and full night) each lit material's colour
+  (not water, not the sky) moves from its family colour toward the old palette's, by the warmth, and
+  is made of the two nearest family colours, dithered 4 x 4, as the sky: the greens go olive and
+  warm with the sunset; day and night stay the families' own. For the core: a per-frame table of
+  material x light (16 x 49) -> two entries and a mix, used only while the warmth is on (the CPU or
+  ARM fills it; ~1 M9K, or SRAM). Clip `r3d_fam_fixed.hxv` (-fam -fixedlight).
+- **John on the dusk blend: "looks worse".** Next idea (his): **`-split`**, BG1's 16 colours split,
+  7 terrain (deep, shallow, sand, grass, dark green, rock/dirt, snow) and 7 objects (blue, cream,
+  green, wood, lantern, white, red; a model's pixels are the ones drawn with `cur_terr` 0), colour 0
+  (the backdrop) the sky, 15 the sun, moon and stars; each colour's 4 shades are the 4 gray
+  modifiers subtracted (BG3 index j takes 0, 4, 8, 12); shades baked from the fixed light (half
+  shades a checkerboard, a bias a material so light and dark grass share one colour); nothing about
+  a colour changes with the time. Darkening the night **by the modifiers** (all 4 grayer) turns it
+  electric blue and green: a gray taken from every channel zeroes the weak ones first, so colours
+  get more saturated as they darken (grass 14,26,7 - 14 = 0,12,0). Darkening **by the master
+  brightness** instead (`SPLITB=1`: 15 by day to 4 by night, the modifiers fixed) keeps every hue
+  and reads like the old palette's night. Clips `r3d_split.hxv`, `r3d_split_bright.hxv`.
+- **The far snow caps under `-split` (John, 2026-11-09):** green in the snow was dark rock (11),
+  which the merge had folded into the dark forest's material (8), so `-split` drew it dark green;
+  under `-split` dark rock stays 11, rock's slot a shade darker (1,686 green pixels touching snow in
+  40 frames -> 26, real trees at the tree line). The brown left in the caps was the snow/rock blend's
+  dither: **`-farclean N`** (default 40 cells) draws a triangle with snow in it past N cells with no
+  dither (the larger share of the blend, a whole shade); everything else keeps its dither (cutting
+  it for all far ground was tried: John found the end "too close" at 40, and at 120 the caps went
+  dithered again). For the core: the pixel's depth against a register, and the snow material.
+- **Tried, not taken (yet):** `-fam -flatground` gives the flat land one exact shade a material
+  (`FAM_FLAT`; models' shadows still scale it), and `-dry T` turns a world-fixed noise's share of
+  the grass into dry grass (material 13, yellow 4) for variety (clips `r3d_fam_flat.hxv`,
+  `r3d_fam_flatdry.hxv`). John preferred the lit terrain.
 
-Still to do for the cart: the 192hq player (`hxrt/fmv2.asm`) sets colour math once (`F2_MATH`, BG3
-added): a header flag for subtract and the backdrop (CGADSUB $A1), the colour window's clip to black
-for the side columns, and COLDATA and INIDISP from words 126-127 at each flip.
+**The player and the PC viewer (2026-11-09):**
+- `tools/r3d_hxv.c`: a flight whose CGRAM has byte 254's bit 7 is a families clip: header +221 = 1,
+  and 4 bytes after V2's runs (after the moon's 6; +218 counts both: 4 or 10): COLDATA's three
+  writes ($20|r, $40|g, $80|b) and the brightness, from each frame's CGRAM; its replay checks they
+  sit just before V0. A clip without them is byte-identical to the old packer's.
+- `hxaudio/hx_fmv2.c` + `hxrt/fmv2.asm`, both loops (alone and under a game): `hx_fv2_fam` from
+  +221, `hx_fv2_math` ($A142: CGWSEL $42, black outside colour window 1, which is window 1 now;
+  CGADSUB $A1, subtract on BG1 and the backdrop) in place of the `F2_MATH` constant on the
+  picture's lines; `F2_FAMREAD` at V2, `F2_FAMFLIP` at the flip: COLDATA, and a new brightness
+  into ch7's 128 unblank bytes (rare: only when it changes) and the line-16 unblank. Two branches
+  went long (the box read and the flip grew past 127 bytes). r3d_play, fmv_game, fs2_engine and
+  c6_setup build; not yet run in the emulator or on the cart.
+- `tools/vlc-hxv/hxv.c`: +221 subtracts BG3 (COLDATA where it's 0), then the brightness; a
+  families clip's 4 bytes are never a subtitle box. Against the model's previews: 48 of 48 frames
+  bit-exact, families and not.
+- Clips: `build/sd/hx422/r3d_fam.hxv` (30 s, a day's cycle, -fam -sun -sprites -clouds) and
+  `r3d_fam_ref.hxv` (the same flight in the old palette). r3d_play plays `r3d.hxv`: copy one over
+  it to see it on the cart.
 
 ### Order of work
 

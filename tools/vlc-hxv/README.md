@@ -21,6 +21,10 @@ Mode 1 PPU model:
 - BG1 4bpp.
 - BG3 gray added to BG1 + the backdrop, clamped.
 - The box: no gray on its lines, and the area inside it at half brightness.
+- A 3D clip in colour families (header +221, `r3d_ref -fam`): BG3 *subtracted* from BG1 + the
+  backdrop, clamped at 0, COLDATA where BG3 is 0, then the master brightness. COLDATA and the
+  brightness are each record's 4 bytes before V0's runs. Checked bit-exact against the model's
+  previews.
 
 Because everything comes from the header, a new VRAM layout plays as long as its
 header describes it. Subtitles go to a small subtitle decoder in the same DLL as

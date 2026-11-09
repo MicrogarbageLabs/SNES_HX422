@@ -90,6 +90,8 @@ extern u16 hx_fv2_recs_want;            /* the next prep's ring records, 0: HX_F
 extern u16 hx_fv2_test, hx_fv2_stride, hx_fv2_tmon;
 extern u16 hx_fv2_box;                /* the box drawn (when the file has one): 1, set from hx_fmv2_nobox; SELECT toggles it */
 extern u16 hx_fv2_moon;               /* 1 = a 3D clip's moon on BG2 (tools/r3d_hxv.c); not under a game */
+extern u16 hx_fv2_fam;                /* 1 = a 3D clip in colour families (header +221): BG3 subtracted, COLDATA and brightness a record */
+extern u16 hx_fv2_math;               /* CGWSEL | CGADSUB << 8 on the picture's lines ($2102, or $A142 for the families) */
 extern u16 hx_fv2_sub, hx_fv2_nsub, hx_fv2_aud, hx_fv2_naud;   /* the tracks playing; L/R and Up/Down change them */
 extern u32 hx_fv2_aoff[8];
 extern u32 hx_fv2_ring;

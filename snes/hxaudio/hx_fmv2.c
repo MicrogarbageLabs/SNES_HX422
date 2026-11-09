@@ -65,7 +65,12 @@ u16 hx_fmv2_runs(const u8 *hd) {
      * (the port hands them out in record order like any other) */
     boxn = hd[218];
     hx_fv2_moon = hd[219] ? 1 : 0;       /* a 3D clip's moon (tools/r3d_hxv.c): 6 bytes, not a box */
-    if (hx_fv2_moon ? boxn != 6 : (boxn != 0 && boxn != 4)) return HX_ST_FORMAT;
+    hx_fv2_fam = hd[221] == 1 ? 1 : 0;   /* a 3D clip in colour families: 4 more (COLDATA, the brightness) */
+    if (hd[221] > 1) return HX_ST_FORMAT;
+    if (hx_fv2_moon || hx_fv2_fam) {
+        if (boxn != (hx_fv2_moon ? 6 : 0) + (hx_fv2_fam ? 4 : 0)) return HX_ST_FORMAT;
+    } else if (boxn != 0 && boxn != 4) return HX_ST_FORMAT;
+    hx_fv2_math = hx_fv2_fam ? 0xA142 : 0x2102;   /* CGWSEL | CGADSUB << 8 (fmv2.asm F2_MATH) */
     hx_fv2_boxn = boxn;
     n = rd16(hd + 72);
     if (n == 0 || n > 13) return HX_ST_FORMAT;
@@ -163,6 +168,14 @@ void hx_fmv2_ppu(const u8 *hd) {
     REG(0x002131) = 0x21;
     REG(0x002132) = 0xE0;                /* fixed colour black (the sub backdrop) */
     REG(0x002133) = 0;
+    if (hx_fv2_fam) {
+        /* the colour families (r3d_ref -fam): BG3 subtracted from BG1 and the backdrop (a gray now, the
+         * families' first colour), so the side columns go black by the colour window: window 1, the
+         * main screen black outside it. COLDATA and the brightness come with each record (fmv2.asm) */
+        REG(0x002125) = 0x20;            /* the colour window: window 1 */
+        REG(0x002130) = 0x42;            /* black outside it; the sub screen */
+        REG(0x002131) = 0xA1;            /* subtract, on BG1 and the backdrop */
+    }
     if (hx_fv2_moon) {
         /* the moon: BG2's own map at word $7800 (the 3D layout leaves $F000-
          * $F7FF free), masked outside window 1 OR outside window 2 (the
