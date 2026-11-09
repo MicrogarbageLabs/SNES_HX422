@@ -29,6 +29,7 @@ extern hx_wav hx_mus;                    /* hx_stream.c */
 #define HD        44u                    /* the header: RIFF 12 + "fmt " 24 + chunk 8 */
 #define HD_LOAD   2560UL                 /* header + static block (ends at 2,124; version 3 at 2,028) */
 #define SIPHON    4096u                  /* the loop's siphon pass (fmv2.asm) */
+#define SIPHON5   680u                   /* channel 5's part of it (170 lines), the gradient's under +222 */
 
 #define REG(a)    (*(volatile u8 *)(a))
 #define REGW(a)   (*(volatile u16 *)(a))
@@ -67,10 +68,15 @@ u16 hx_fmv2_runs(const u8 *hd) {
     hx_fv2_moon = hd[219] ? 1 : 0;       /* a 3D clip's moon (tools/r3d_hxv.c): 6 bytes, not a box */
     hx_fv2_fam = hd[221] == 1 ? 1 : 0;   /* a 3D clip in colour families: 4 more (COLDATA, the brightness) */
     if (hd[221] > 1) return HX_ST_FORMAT;
+    /* the sky's gradient (r3d_ref -skybg2, +222): HDMA channel 5 writes CGRAM 0 every line from a WRAM
+     * table each record carries (a run, target 2, into the buffer of its parity: 768 B each), so the
+     * siphon is 3,416 B a pass; the backdrop out of the subtract. The standalone loop only */
+    hx_fv2_grad = hd[222] == 1 ? 1 : 0;
+    if (hd[222] > 1 || (hx_fv2_grad && !hx_fv2_fam)) return HX_ST_FORMAT;
     if (hx_fv2_moon || hx_fv2_fam) {
         if (boxn != (hx_fv2_moon ? 6 : 0) + (hx_fv2_fam ? 4 : 0)) return HX_ST_FORMAT;
     } else if (boxn != 0 && boxn != 4) return HX_ST_FORMAT;
-    hx_fv2_math = hx_fv2_fam ? 0xA142 : 0x2102;   /* CGWSEL | CGADSUB << 8 (fmv2.asm F2_MATH) */
+    hx_fv2_math = hx_fv2_grad ? 0x8142 : hx_fv2_fam ? 0xA142 : 0x2102;   /* CGWSEL | CGADSUB << 8 (fmv2.asm F2_MATH) */
     hx_fv2_boxn = boxn;
     n = rd16(hd + 72);
     if (n == 0 || n > 13) return HX_ST_FORMAT;
@@ -82,11 +88,13 @@ u16 hx_fmv2_runs(const u8 *hd) {
         ph = e[4];
         if (ph > 3 && last <= 3) at += boxn;   /* the box, between V2 and what follows */
         /* contiguous and in the order they're used: the port reads on */
-        if (rd16(e) != at || ph < last || ph > 5 || e[5] > 1 || len == 0) return HX_ST_FORMAT;
+        if (rd16(e) != at || ph < last || ph > 5 || e[5] > 2 || len == 0) return HX_ST_FORMAT;
+        if (e[5] == 2 && (!hx_fv2_grad || ph == 0 || ph == 2 || rd16(e + 6) + len > 768u
+                          || rd16(e + 8) < 768u || rd16(e + 8) + len > 1536u)) return HX_ST_FORMAT;   /* the gradient's buffers */
         at += len;
         last = ph;
         if (ph == 0 || ph == 2) {        /* S0, S1: one run, the loop's pass */
-            if (e[5] || len != SIPHON) return HX_ST_FORMAT;
+            if (e[5] || len != (hx_fv2_grad ? SIPHON - SIPHON5 : SIPHON)) return HX_ST_FORMAT;
             for (p = 0; p < 2; p++) hx_fv2_sv[ph + p] = rd16(e + 6 + p * 2);
             sv |= ph ? 2 : 1;
         } else if (ph == 4) {            /* S2 carries nothing */
@@ -175,6 +183,7 @@ void hx_fmv2_ppu(const u8 *hd) {
         REG(0x002125) = 0x20;            /* the colour window: window 1 */
         REG(0x002130) = 0x42;            /* black outside it; the sub screen */
         REG(0x002131) = 0xA1;            /* subtract, on BG1 and the backdrop */
+        if (hx_fv2_grad) REG(0x002131) = 0x81;   /* the gradient: the backdrop is the sky's colour, as is */
     }
     if (hx_fv2_moon) {
         /* the moon: BG2's own map at word $7800 (the 3D layout leaves $F000-

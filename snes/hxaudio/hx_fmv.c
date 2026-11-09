@@ -343,6 +343,7 @@ static u16 start(const char *path, u16 sub, u16 audio, u16 core) {
         hx_fv2_recs_want = 0;
         BG_MBOX(3) = (u8)hx_fv2_sub;              /* the ARM swaps in this subtitle track */
         if (!st && hx_fv2_moon) st = HX_ST_FORMAT;   /* a 3D clip's moon takes VRAM a game owns */
+        if (!st && hx_fv2_grad) st = HX_ST_FORMAT;   /* the sky's gradient: the standalone loop only (fmv2.asm) */
     } else {
         i = hx_fmv_sprites ? hx_fmv_sprites : HX_FMV_SPRITES;
         if (i > 128) i = 128;

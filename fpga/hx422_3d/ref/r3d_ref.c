@@ -226,6 +226,12 @@ static int opt_skyline = 0;
    2); red keeps its light base, lava's crust (red's only dark) goes to orange's dark. Rock and snow are as
    they were. The backdrop (CGRAM 0) stays black (the side columns). <prefix>.bd: BG2 colour 1 by line */
 static int opt_skybg2 = 0, opt_splitmtn = 0;
+/* -skyld (John, 2026-11-09, after the HDMA gradient failed on the cart: "go back to line dither but even lower
+   in contrast"): no HDMA, the sky in BG1's colours again, a whole line one colour: each row the pair nearest
+   the old sky there, the rows taking the upper by an 8-line order (the mix in 16ths), and the pair's contrast
+   weighted SKYK (4) times as before, so close pairs win. Gray's dark base stays in red's slot (-skybg2's,
+   for -splitmtn's stone); the backdrop black. Neither dark (gray's, red's) is a sky colour */
+static int opt_skyld = 0;
 static uint8_t fam_bdline[192][3];                             /* -skyflat (-skybd; John, 2026-11-09): the sky one colour, the old sky's at half its light, no bands */
 static int opt_nodusk = 0;                              /* -nodusk: no dusk blend on the land (John: "looks worse") */
 /* -split (John, 2026-11-09, after the families' dusk looked worse): BG1's 16 colours split, 7 for the
@@ -250,6 +256,8 @@ static int opt_hdark = 96;
 static int opt_skygrad = 1;
 static int opt_bg2sky = 1;                              /* -split: the sky on BG2 (see b2s_frame); -nobg2sky: BG1's backdrop, as before */
 static int opt_skylines = 1;                            /* -bg2sky: a line's colour dithered between lines (John, 2026-11-09); -noskylines: rounded */
+static int opt_skytv = 1;                               /* -bg2sky -skylines: the pattern moves down each TV frame; -noskytv: still */
+static int opt_skyshow = -1;                            /* -skyshow T: the preview shows TV frame T (0-2); -1: their mean (what the eye sees) */
 static void sun_q14(i64 cam_x, double *sv);
 static uint16_t NRM[1024];                              /* Q14 1/sqrt(1 + i/16) */
 #define AMB     4                                       /* moonlight, 16ths of a level */
@@ -3567,8 +3575,13 @@ static void fam_palette(void) {
            are preferred (the dither's own contrast costs). The core's background takes this per row: two entries
            and a mix */
         int si, i, jj, kk;
-        double (*O)[3] = fam_O;
+        double (*O)[3] = fam_O, skyk = opt_skyld ? (getenv("SKYK") ? atof(getenv("SKYK")) : 4.0) : 1.0;
         memset(fam_dok, 0, sizeof fam_dok);
+        if (opt_skybg2) {                                /* (the slots as -skybg2 has them, before the pairs) */
+            static const uint8_t STONE0[3] = { 21, 17, 12 };
+            memcpy(FAM_CG1[2], opt_splitmtn ? STONE0 : FAM_BASE[0], 3);
+            memset(FAM_CG1[0], 0, 3);
+        }
         for (i = 0; i < 64; i++) {
             int f = i >> 3, v = i & 7;
             for (kk = 0; kk < 3; kk++) {
@@ -3587,12 +3600,13 @@ static void fam_palette(void) {
             for (i = 0; i < 64; i++)
                 for (jj = i; jj < 64; jj++) {
                     double d2 = 0, dt = 0, t, e = 0, sp = 0;
+                    if (opt_skybg2 && (((i >> 3) < 2 && (i & 7) < 4) || ((jj >> 3) < 2 && (jj & 7) < 4))) continue;   /* (gray's, red's darks: moved) */
                     for (kk = 0; kk < 3; kk++) { double u = O[jj][kk] - O[i][kk]; d2 += WT[kk] * u * u; dt += WT[kk] * u * (T[kk] - O[i][kk]); }
                     t = d2 > 0 ? dt / d2 : 0;
                     t = t < 0 ? 0 : t > 1 ? 1 : t;
                     t = floor(t * 16 + 0.5) / 16;
                     for (kk = 0; kk < 3; kk++) { double q = O[i][kk] + t * (O[jj][kk] - O[i][kk]) - T[kk]; e += WT[kk] * q * q; }
-                    sp = d2 * t * (1 - t) * 0.5;         /* the dither's contrast */
+                    sp = d2 * t * (1 - t) * 0.5 * skyk;  /* the dither's contrast (-skyld: weighted SKYK) */
                     if (e + sp < best) { best = e + sp; fam_skyA[si] = (uint8_t)i; fam_skyB[si] = (uint8_t)jj; fam_skyT[si] = (uint8_t)lrint(t * 16); }
                 }
         }
@@ -3601,7 +3615,7 @@ static void fam_palette(void) {
             memcpy(FAM_CG1[2], opt_splitmtn ? STONE : FAM_BASE[0], 3);
             memset(FAM_CG1[0], 0, 3);
         }
-        else if (opt_skybd) {                            /* -skybd: the backdrop out at the brightest band = the old horizon sky */
+        if (opt_skybd && !opt_skyline) {                 /* -skybd: the backdrop out at the brightest band = the old horizon sky */
             for (kk = 0; kk < 3; kk++) {
                 double t = fmin(31, PAL1[SKY][kk] + (opt_skyflat ? (ADD3[1][kk] + ADD3[2][kk]) / 2.0 : ADD3[3][kk])) * 16 / (fam_bright + 1) + FAM_CG3[0][kk];
                 FAM_CG1[0][kk] = (uint8_t)clamp31((int)lrint(t));
@@ -3675,6 +3689,7 @@ static uint8_t b2s_tile[B2S_NT][8][8];                  /* 0 blank; 1-5 a dot or
 static uint8_t b2s_map[8][32];                          /* a tile | 0x40 h-flip | 0x80 v-flip */
 static int b2s_made, b2s_hofs, b2s_vofs, b2s_lose;
 static uint8_t b2s_line[SH][3];                         /* this frame's colour a line (5-bit) */
+static uint8_t b2s_ln3[3][SH][3];                       /* -skytv: each TV frame's table (the three the same without it) */
 static void b2s_make(void) {
     int t, k, x, y;
     memset(b2s_tile, 0, sizeof b2s_tile);
@@ -3701,16 +3716,23 @@ static void b2s_frame(void) {
     int a, y, k, br = getenv("SPLITB") && atoi(getenv("SPLITB"));
     if (!b2s_made) b2s_make();
     for (y = 0; y < SH; y++) {
+        int ph;
         b2_skycol(y, 0, col);
-        for (k = 0; k < 3; k++) {
-            static const int ORD8[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };   /* a line's threshold, 8ths: lines in an order that spreads them */
-            double c = br ? col[k] * 15 / fam_bright : col[k];   /* (SPLITB: the brightness would dim it twice) */
-            if (opt_skylines) {                          /* -skylines: between two of the 32 levels, the line takes the upper */
-                double f = floor(c);                     /* in proportion (still one solid colour a line): no 10-line bands */
-                b2s_line[y][k] = (uint8_t)clamp31((int)f + (c - f > (ORD8[y & 7] + 0.5) / 8));
-            } else
-                b2s_line[y][k] = (uint8_t)clamp31((int)lrint(c));
-        }
+        for (ph = 0; ph < 3; ph++)
+            for (k = 0; k < 3; k++) {
+                static const int ORD8[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };   /* a line's threshold, 8ths: lines in an order that spreads them */
+                static const int SKOFF[3] = { 3, 0, 6 };   /* (each channel its own place in the order, so a line seldom steps all three at once: softer, John) */
+                double c = br ? col[k] * 15 / fam_bright : col[k];   /* (SPLITB: the brightness would dim it twice) */
+                /* -skytv: the pattern moves down 3 lines each TV frame (a table each of the three), so a line
+                   takes 3 spread thresholds in a picture's 50 ms and the eye sees the mean (John, 2026-11-09) */
+                int sh = opt_skytv ? 3 * ph : 0;
+                if (opt_skylines) {                      /* -skylines: between two of the 32 levels, the line takes the upper */
+                    double f = floor(c);                 /* in proportion (still one solid colour a line): no 10-line bands */
+                    b2s_ln3[ph][y][k] = (uint8_t)clamp31((int)f + (c - f > (ORD8[(y + SKOFF[k] - sh) & 7] + 0.5) / 8));
+                } else
+                    b2s_ln3[ph][y][k] = (uint8_t)clamp31((int)lrint(c));
+            }
+        memcpy(b2s_line[y], b2s_ln3[opt_skyshow < 0 ? 0 : opt_skyshow][y], 3);
     }
     for (a = 0; a < 4; a++) {
         sky_k = opt_skyk;
@@ -3722,15 +3744,16 @@ static void b2s_frame(void) {
     b2s_vofs = ((int)floor(-by) % 64 + 64) % 64;
     b2s_lose = day_k > 32 ? (day_k - 32) / 21 : 0;
 }
-static void b2s_pixel(int x, int y, uint8_t *c) {       /* BG2 at a screen pixel, 5-bit */
+static int b2s_pixel(int x, int y, uint8_t *c) {        /* BG2 at a screen pixel, 5-bit; 1: a star */
     static const uint8_t STAR[4][3] = { { 0, 0, 0 }, { 20, 20, 23 }, { 26, 26, 28 }, { 31, 31, 31 } };
     int mx = (x + b2s_hofs) & 255, my = (y + b2s_vofs) & 63, e = b2s_map[my >> 3][mx >> 3];
     int tx = mx & 7, ty = my & 7, lv;
     if (e & 0x40) tx = 7 - tx;
     if (e & 0x80) ty = 7 - ty;
     lv = b2s_tile[e & 7][ty][tx];
-    if (lv && lv - b2s_lose > 0) memcpy(c, STAR[lv], 3);
-    else memcpy(c, b2s_line[y], 3);
+    if (lv && lv - b2s_lose > 0) { memcpy(c, STAR[lv], 3); return 1; }
+    memcpy(c, b2s_line[y], 3);
+    return 0;
 }
 /* -split's picture as the SNES shows it: BG1's colour less BG3's gray, by the master brightness; where BG1
    is transparent the backdrop (CGRAM 0) less the gray, or with -bg2sky BG2 (no colour math) */
@@ -3741,8 +3764,13 @@ static void split_rgb(uint8_t *rgb) {
         for (x = 0; x < SW; x++) {
             int sl = fb_e1[y][x], g = fb_e3[y][x] & 3;
             uint8_t c[3];
-            if (opt_bg2sky && sl == 0) b2s_pixel(x, y, c);
-            else for (k = 0; k < 3; k++) { int v = FAM_CG1[sl][k] - FAM_CG3[g][k]; c[k] = (uint8_t)(v < 0 ? 0 : v); }
+            if (opt_bg2sky && sl == 0) {
+                if (!b2s_pixel(x, y, c) && opt_skyshow < 0) {   /* (the preview: the three TV frames' mean, as seen) */
+                    for (k = 0; k < 3; k++)
+                        rgb[(y * SW + x) * 3 + k] = (uint8_t)lrint((b2s_ln3[0][y][k] + b2s_ln3[1][y][k] + b2s_ln3[2][y][k]) / 3.0 * fam_bright / 15 * 255 / 31);
+                    continue;
+                }
+            } else for (k = 0; k < 3; k++) { int v = FAM_CG1[sl][k] - FAM_CG3[g][k]; c[k] = (uint8_t)(v < 0 ? 0 : v); }
             for (k = 0; k < 3; k++) rgb[(y * SW + x) * 3 + k] = (uint8_t)(c[k] * fam_bright / 15 * 255 / 31);
         }
 }
@@ -3790,7 +3818,9 @@ static void fam_resolve(void) {
             if (s == 255 || (m == SKY && fb_l[y][x] * 16 > s + 15)) s = fb_l[y][x] * 16 + (fb_l[y][x] ? 8 : 0);
             if (s > 48) s = 48;
             fam = FAM_MAT[m].fam; lo = FAM_MAT[m].lo; hi = FAM_MAT[m].hi;
-            if (m == SKY) { fam = fam_sky; hi = fam_skyhi; }
+            if (m == SKY) { fam = fam_sky; hi = opt_skyld == 2 ? FAM_MAT[SKY].hi : fam_skyhi; }   /* (-skyramp: the range fixed, so the lines stay
+                                                    put as the time changes and only the palette darkens it; John, 2026-11-09:
+                                                    "the lines in the ramp are different when the palette changes") */
             fine = fb_fine[y][x];
             v4 = lo * 16 + (hi - lo) * s / 3;            /* the shade in 16ths: lo + (hi - lo) s / 48 */
             if (opt_flatground && (fb_tw[y][x] == 1 || fb_tw[y][x] == 3) && FAM_FLAT[m] && !(m == 13 && opt_volcano)) {
@@ -3826,8 +3856,13 @@ static void fam_resolve(void) {
                 v = (v4 + 8) >> 4;                       /*   blue, gray, red, beige through the dusk). fam_skyhi lowers the top by night */
             }
             else if (m == SKY && fb_s[y][x] != 255) {    /* the sky: its pair by its light, dithered 4 x 4 (fam_palette) */
-                int code = BAYER[y & 3][x & 3] < fam_skyT[s] ? fam_skyB[s] : fam_skyA[s];
+                static const int ORD8L[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };
+                int code = (opt_skyld ? ORD8L[y & 7] * 2 + 1 : BAYER[y & 3][x & 3]) < fam_skyT[s] ? fam_skyB[s] : fam_skyA[s];   /* (-skyld: by line) */
                 fam = code >> 3; v = code & 7;
+                if (opt_skyld == 2) {                    /* -skyramp: the blue family's ramp, a line between two neighbouring */
+                    fam = FA_BLUE;                       /*   shades (one BG3 step: the least contrast there is), by the light */
+                    v = (v4 >> 4) + ((v4 & 15) > ORD8L[y & 7] * 2 + 1);
+                }
             }
             else if (m == 1 || m == 2) {                 /* water: its one shade, no light (no shimmer), going down two by night in */
                 int h = 2 * lo - ((256 - day_k) * 4 + 128) / 256;   /* half steps (a whole sea at once, a few times a dusk) */
@@ -3938,7 +3973,7 @@ static void raster(stats *st) {
                         if (iz <= *z) continue;
                         *z = (uint16_t)iz;
                         /* -split -farclean: far snow, no dither (the larger share) */
-                        fb_far[y][x] = (uint8_t)(opt_solid || ((opt_split || (opt_fam && opt_skybd)) && opt_farclean && (t->m == 12 || t->m2 == 12) && iz * opt_farclean < 65536));
+                        fb_far[y][x] = (uint8_t)(opt_solid || ((opt_split || (opt_fam && (opt_skybd || opt_skyld))) && opt_farclean && (t->m == 12 || t->m2 == 12) && iz * opt_farclean < 65536));
                         fb_iz[y][x] = (uint16_t)iz;
                         if (t->mwplane) {                        /* -matblend: B where its share beats the pattern */
                             i64 w = t->mw0 + ((t->ma16 * (px - t->x[0]) + t->mb16 * (py - t->y[0])) >> 16);
@@ -4117,7 +4152,7 @@ static int preview(int parity, uint8_t *rgb) {
             if (opt_fam) {                               /* BG1 - BG3 (BG3's 0: COLDATA; BG1's 0: the backdrop), then INIDISP */
                 const uint8_t *mc = opt_skyline && m == 0 ? fam_bdline[y] : FAM_CG1[m], *sc3 = FAM_CG3[l];
                 static const uint8_t ZERO3[3] = { 0, 0, 0 };
-                if (opt_skybg2 && m == 0) sc3 = ZERO3;   /* (BG2: no colour math) */
+                if (opt_skyline && opt_skybg2 && m == 0) sc3 = ZERO3;   /* (-skybg2: no colour math) */
                 if (m != fb_e1[y][x] || l != fb_e3[y][x]) bad++;
                 for (k = 0; k < 3; k++) { o = mc[k] - sc3[k]; o = o < 0 ? 0 : o; rgb[(y * SW + x) * 3 + k] = (uint8_t)((o * (fam_bright + 1) / 16) * 255 / 31); }
                 continue;
@@ -4946,6 +4981,9 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-solidsky")) { opt_solidsky = 1; a++; continue; }
         if (!strcmp(argv[a], "-skybd")) { opt_skybd = 1; a++; continue; }
         if (!strcmp(argv[a], "-nodusk")) { opt_nodusk = 1; a++; continue; }
+        if (!strcmp(argv[a], "-skybands")) { opt_skybd = opt_skybg2 = 1; a++; continue; }   /* (John, 2026-11-09: "banded for now"): -skybd's 4 bands on the backdrop, gray's dark in red's slot */
+        if (!strcmp(argv[a], "-skyramp")) { opt_skyld = 2; opt_skybg2 = 1; a++; continue; }
+        if (!strcmp(argv[a], "-skyld")) { opt_skyld = opt_skybg2 = 1; a++; continue; }
         if (!strcmp(argv[a], "-skybg2")) { opt_skybd = opt_skyline = opt_skybg2 = 1; a++; continue; }
         if (!strcmp(argv[a], "-splitmtn")) {             /* -fam: the mountains as -split had them (John, 2026-11-09: "r3d_split */
             FAM_MAT[10].lo = 0; FAM_MAT[10].hi = 3;      /*   fixed that"): rock in the gray's dark slot, which -skybg2 makes */
@@ -4960,6 +4998,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-noskygrad")) { opt_skygrad = 0; a++; continue; }
         if (!strcmp(argv[a], "-nobg2sky")) { opt_bg2sky = 0; a++; continue; }
         if (!strcmp(argv[a], "-noskylines")) { opt_skylines = 0; a++; continue; }
+        if (!strcmp(argv[a], "-noskytv")) { opt_skytv = 0; a++; continue; }
+        if (!strcmp(argv[a], "-skyshow") && a + 1 < argc) { opt_skyshow = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-clouds")) { opt_clouds = 1; a++; continue; }
         if (!strcmp(argv[a], "-nomist")) { opt_mist = 0; a++; continue; }
         if (!strcmp(argv[a], "-sprites")) { opt_sprites = 1; a++; continue; }

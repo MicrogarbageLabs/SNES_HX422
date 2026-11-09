@@ -28,6 +28,9 @@
  *         BG1 + backdrop, clamped at 0 (CGADSUB $A1); BG3's 0 -> COLDATA, and
  *         COLDATA and the master brightness are the 4 bytes before V0's runs
  *         (after the moon's), as the cart writes them at the flip.
+ *    gradient header +222 = 1 (r3d_ref -skybg2): BG1's 0 shows the backdrop, CGRAM 0, which
+ *         HDMA channel 5 rewrites every line from a WRAM table (runs with target 2: 192 rows of
+ *         0, 0, the colour, into the buffer of the frame's parity), outside the colour math.
  *    5 -> 8 bit by replication (hx422_fmv2l_play.c)
  *
  *  A file is also a RIFF WAVE, so this module outbids VLC's wav demuxer
@@ -111,6 +114,8 @@ struct demux_sys_t {
     unsigned sub_off[2], sub_len[2], boxb, slot, nsub;
     bool     moon;                        /* a 3D clip's BG2 moon (header +219) */
     bool     fam;                         /* a 3D clip in colour families (header +221): BG3 subtracted, COLDATA, brightness */
+    bool     grad;                        /* the sky's gradient (header +222): CGRAM 0 by line, from gbuf */
+    uint8_t  gbuf[1536];                  /* the cart's two tables in WRAM (parity 0, 1) */
     uint32_t trk_off;                     /* track 1's bitmap in a file record */
     char     subtag[MAXTRK][5];
 
@@ -162,6 +167,10 @@ static void apply_192(demux_sys_t *p, uint32_t n) {
         const run_t *r = &p->run[k];
         const uint8_t *src = p->rec + r->off;
         if (r->target == 1) { put_cgram(p->cgram, r->vm[par], src, r->len); continue; }
+        if (r->target == 2) {             /* the gradient's buffer in WRAM */
+            if (r->vm[par] + r->len <= sizeof p->gbuf) memcpy(p->gbuf + r->vm[par], src, r->len);
+            continue;
+        }
         put_words(p->vram, r->vm[par], src, r->len);
         if (!p->subvram) continue;
         for (unsigned t = 0; t < p->nsub; t++) {
@@ -279,6 +288,12 @@ static void render_video(demux_sys_t *p, uint8_t *out, int sel_sub) {
                     m = bg_pixel(p->vram, b2, 0x7800, 4, scx + mh, L + mv, &pal);
             }
             if (m) { cg8(p->cgram, (int)(pal * 16 + m), &r, &g, &b); goto px; }
+            if (!c && p->grad) {             /* the backdrop: this line's colour, out of the colour math */
+                const uint8_t *gr = p->gbuf + (p->frame & 1) * 768 + y * 4;
+                unsigned v = gr[2] | (unsigned)gr[3] << 8;
+                r = v & 31; g = (v >> 5) & 31; b = (v >> 10) & 31;
+                goto px;
+            }
             cg8(p->cgram, c ? (int)(pal * 16 + c) : 0, &r, &g, &b);
             if (p->fam) {                    /* BG1 (or the backdrop) less BG3, or less COLDATA where BG3 is 0 */
                 int l = bg_pixel(p->vram, b3, m3, 2, (int)x, (int)y, &pal), r2 = fr, g2 = fgc, bb2 = fbc;
@@ -588,6 +603,7 @@ static int Open(vlc_object_t *obj) {
             if (p->nsub > 1 && p->trk_off + (p->nsub - 1) * p->slot > p->frec) { free(st); msg_Err(d, "hxv: tracks past the record"); goto fail; }
             p->naud = hd[225] ? (hd[225] > MAXTRK ? MAXTRK : hd[225]) : 1;
             p->fam = hd[221] == 1;        /* the colour families: 4 bytes after the moon's (r3d_hxv.c) */
+            p->grad = hd[222] == 1 && p->fam && p->h == 192;   /* the sky's gradient */
             if (p->fam && !hd[219] && p->boxb != 4) { free(st); msg_Err(d, "hxv: a families clip without its 4 bytes"); goto fail; }
             if (hd[219]) {                /* the moon: BG2's map filled blank, its entries and tiles (hx_fmv2.c) */
                 if (p->boxb != (p->fam ? 10u : 6u)) { free(st); msg_Err(d, "hxv: a moon clip without its 6 bytes"); goto fail; }

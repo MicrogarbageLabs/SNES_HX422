@@ -77,6 +77,18 @@
 ;  and written at the flip, the brightness into ch7's unblank bytes and the
 ;  line-16 unblank.
 ;
+;  The sky's gradient (hx_fv2_grad = 1, header +222, a 3D clip from r3d_ref
+;  -skybg2; the standalone loop only, not under a game yet): HDMA channel 5
+;  leaves the siphon and writes CGRAM 0, the backdrop, every line (indirect,
+;  mode 3: $2121 twice, $2122 twice; 4 B a row: 0, 0, the colour), from a
+;  768 B table in $7F. BG1's index 0 is the sky, and the backdrop is out of
+;  the colour math (CGADSUB $81). Each record carries its table as a WRAM run
+;  (target 2) into the buffer of its parity; the flip switches channel 5 to
+;  it. Channel 5 starts at line 16 (armed in the window: its first line, row
+;  0, also written by the CPU before the unblank), so it covers all 192 rows;
+;  the siphon priming leaves it alone, and a siphon pass is 3,416 B (channel
+;  5's 680 B go in V1 and V2).
+;
 ;  The soundtrack is the clock, as in fmv.asm: frame n flips once the
 ;  music voice has played n * spf frames, keyed on with frame 0. A frame
 ;  two behind at the start of its record is skipped with the next (the
@@ -152,6 +164,7 @@ hx_fv2_box     dsw 1                     ; 1 = draw the box (when the stream has
 hx_fv2_moon    dsw 1                     ; 1 = a 3D clip's moon on BG2: 6 bytes after V2 (WH2, WH3, HOFS, VOFS)
 hx_fv2_fam     dsw 1                     ; 1 = a 3D clip in colour families: 4 bytes after V2 (and the moon's): COLDATA x 3, brightness
 hx_fv2_math    dsw 1                     ; the picture's lines' CGWSEL | CGADSUB << 8: F2_MATH, or $A142 (families: subtract)
+hx_fv2_grad    dsw 1                     ; 1 = the sky's gradient: ch5 writes CGRAM 0 every line (a 3D clip, +222)
 ; ---- results ----
 hx_fv2_shown   dsw 1                     ; frames flipped
 hx_fv2_skipped dsw 1                     ; records skipped to catch up
@@ -202,12 +215,16 @@ f2_mp      dsb 6                         ; the moon's bytes, read at V2, written
 f2_fp      dsb 4                         ; the families' bytes ($20|r, $40|g, $80|b for COLDATA; the brightness), likewise
 f2_bright  dsb 1                         ; the brightness in f2_b0f and the line-16 unblank ($0F)
 f2_bw      dsw 1                         ; (the brightness twice, for the fill)
+f2_gb      dsw 1                         ; the gradient: the shown frame's table in $7F (rows of 4 B)
+f2_gt      dsw 1                         ;   and ch5's HDMA table for it (rows 1-191)
+f2_hen     dsw 1                         ; HDMAEN at line 35: $FF, or $DF when ch5 isn't armed (the gradient's, late)
 f2_b80     dsb 128                       ; ch0's source: $80 per line
 f2_b0f     dsb 128                       ; ch7's: $0F per line
 .ENDS
 
 .RAMSECTION ".hx_fv2_wram" BANK $7F SLOT 3
 hx_fv2_code    dsb 3072                  ; the loop and its HDMA tables, copied here
+hx_fv2_gbuf    dsb 1536                  ; the gradient's two tables (parity 0, 1): 192 rows of 0, 0, colour
 .ENDS
 
 
@@ -561,6 +578,44 @@ _f2_ff_fill\@:
 _f2_ff_same\@:
 .ENDM
 
+; ---- the gradient (hx_fv2_grad): arm channel 5 for this picture, in the window before line 16
+; (A 8, X 16, DB 0). Its first line (the dummy, which the hardware may or may not transfer: its
+; flag isn't set by a register write) is row 0, which the CPU writes too while the screen is still
+; blank; then its table, rows 1-191, on lines 17-207's hblanks. Enabled at line 16, early.
+; f2_hen: HDMAEN for the siphon's line 35 ----
+.MACRO F2_GRADON
+        lda #$FF
+        sta.w f2_hen
+        lda.w hx_fv2_grad
+        beq _f2_go_no\@
+        lda #$DF
+        sta.w f2_hen
+        rep #$20
+.accu 16
+        lda.w f2_gt
+        sta.w $4358                      ; the table (bank $7F, $4354)
+        lda.w f2_gb
+        sta.w $4355                      ; the dummy line: row 0 (bank $7F, $4357)
+        tax
+        lda #$2143                       ; indirect, mode 3: $2121, $2121, $2122, $2122
+        sta.w $4350
+        sep #$20
+.accu 8
+        lda #$01
+        sta.w $435A
+        stz.w $2121                      ; row 0 by hand
+        lda.l $7F0002,x
+        sta.w $2122
+        lda.l $7F0003,x
+        sta.w $2122
+        F2_AT F2_TOP, F2_HE
+        lda #$20
+        sta.w $420C                      ; channel 5 on
+        lda #$FF
+        sta.w f2_hen
+_f2_go_no\@:
+.ENDM
+
 ; ---- step to the next record (A 16, DB 0) ----
 .MACRO F2_ADVANCE
         inc.w f2_n
@@ -662,6 +717,19 @@ f2_src:
         cpx #128
         bne -
         sta.w f2_bright                  ; (A 16: and f2_bw's low byte) the brightness the table holds
+        lda #(hx_fv2_gbuf & $FFFF)       ; the gradient: buffer 0, black until frame 0's flip
+        sta.w f2_gb
+        lda #(hx_fv2_code + (f2_tg0 - f2_src))
+        sta.w f2_gt
+        lda #$FFFF
+        sta.w f2_hen
+        ldx #0
+        lda #0
+-       sta.l hx_fv2_gbuf,x
+        inx
+        inx
+        cpx #1536
+        bne -
         sep #$20
 .accu 8
 
@@ -690,6 +758,11 @@ f2_src:
         sep #$20
         cpx #$0080
         bne -
+        lda.w hx_fv2_grad
+        beq +
+        lda #$7F
+        sta.w $4357                      ; the gradient's rows are in $7F (ch5 isn't the siphon's then)
++
         lda #$31                         ; H+V timer, auto-joypad, no NMI
         sta.w $4200
         lda.w $4211
@@ -739,12 +812,27 @@ f2_run:
         lda #$1809                       ; fixed source, two registers, $2118
         bra f2_run_go
 f2_run_cg:
+        cmp #2
+        beq f2_run_wr
         sep #$20
 .accu 8
         stz.w $2121
         rep #$20
 .accu 16
         lda #$2208                       ; fixed source, one register, $2122
+        bra f2_run_go
+f2_run_wr:                               ; target 2: the gradient's buffer in $7F
+        lda.w hx_fv2_rv,x
+        clc
+        adc #(hx_fv2_gbuf & $FFFF)
+        sta.w $2181
+        sep #$20
+.accu 8
+        lda #$01
+        sta.w $2183
+        rep #$20
+.accu 16
+        lda #$8008                       ; fixed source, one register, $2180
 f2_run_go:
         sta.w $4300
         lda.w hx_fv2_rl,x
@@ -829,6 +917,17 @@ f2_nobox:
         F2_FAMFLIP
 +       rep #$20
 .accu 16
+        lda.w hx_fv2_grad                ; the gradient: channel 5 to this frame's buffer
+        beq ++
+        lda #(hx_fv2_gbuf & $FFFF)
+        ldy #(hx_fv2_code + (f2_tg0 - f2_src))
+        ldx.w f2_par
+        beq +
+        lda #((hx_fv2_gbuf + 768) & $FFFF)
+        ldy #(hx_fv2_code + (f2_tg1 - f2_src))
++       sta.w f2_gb
+        sty.w f2_gt
+++
         lda.w f2_on
         bne f2_noburst
         lda.w hx_fv2_test
@@ -893,6 +992,11 @@ f2_noseek:
         inc.w hx_fv2_late
 +       sep #$20
 .accu 8
+        lda #$DF                         ; (late: ch5 isn't armed; the sky keeps the last row's colour)
+        ldy.w hx_fv2_grad
+        bne +
+        lda #$FF
++       sta.w f2_hen
 -       bit.w $4212                      ; out of any hblank we are in...
         bvs -
 -       bit.w $4212                      ; ...and into the next
@@ -901,6 +1005,7 @@ f2_noseek:
 f2_ub_wait:
         sep #$20
 .accu 8
+        F2_GRADON
         F2_AT F2_TOP, F2_HB
 f2_ub_go:
         lda.w f2_bright                  ; $0F, or the families' brightness
@@ -931,8 +1036,17 @@ f2_ub_go:
         sta.w $4338
         lda #(hx_fv2_code + (f2_t4 - f2_src))
         sta.w $4348
+        ldy.w hx_fv2_grad                ; (the gradient: ch5 is running, leave it)
+        bne +
         lda #(hx_fv2_code + (f2_t5 - f2_src))
         sta.w $4358
+        lda #f2_b80
+        sta.w $4355
+        lda #$1845
+        sta.w $4350
+        lda #$0001
+        sta.w $435A                      ; (and $435B, unused)
++
         lda #(hx_fv2_code + (f2_t6 - f2_src))
         sta.w $4368
         lda #(hx_fv2_code + (f2_t7 - f2_src))
@@ -943,7 +1057,6 @@ f2_ub_go:
         sta.w $4325
         sta.w $4335
         sta.w $4345
-        sta.w $4355
         sta.w $4365
         lda #f2_b0f
         sta.w $4375
@@ -954,7 +1067,6 @@ f2_ub_go:
         sta.w $4320
         sta.w $4330
         sta.w $4340
-        sta.w $4350
         sta.w $4360
         lda #$0040                       ; ch7
         sta.w $4370
@@ -970,11 +1082,10 @@ f2_ub_go:
         sta.w $432A
         sta.w $433A
         sta.w $434A
-        sta.w $435A
         sta.w $436A
         sta.w $437A
         F2_AT F2_ON, F2_HE
-        lda #$FF
+        lda.w f2_hen                     ; $FF (ch5's gradient armed, or the siphon's), $DF
         sta.w $420C
         lda #1
         sta.w f2_ran
@@ -1482,6 +1593,18 @@ f2_t7:  .db $80|113                      ; unblank, lines 36-207
         .dw f2_b0f
         .db $01                          ; line 208: blank, the window
         .dw f2_b80
+        .db 0
+; ch5 under the gradient (hx_fv2_grad): rows 1-191 of the shown frame's buffer
+; (row 0 is the dummy line), on lines 17-207's hblanks; then the window's off
+f2_tg0: .db $80|127
+        .dw (hx_fv2_gbuf & $FFFF) + 4
+        .db $80|64
+        .dw (hx_fv2_gbuf & $FFFF) + 4 + 127 * 4
+        .db 0
+f2_tg1: .db $80|127
+        .dw (hx_fv2_gbuf & $FFFF) + 768 + 4
+        .db $80|64
+        .dw (hx_fv2_gbuf & $FFFF) + 768 + 4 + 127 * 4
         .db 0
 f2_src_end:
 

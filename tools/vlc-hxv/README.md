@@ -25,6 +25,10 @@ Mode 1 PPU model:
   backdrop, clamped at 0, COLDATA where BG3 is 0, then the master brightness. COLDATA and the
   brightness are each record's 4 bytes before V0's runs. Checked bit-exact against the model's
   previews.
+- The sky's gradient (header +222, `r3d_ref -skybg2`): where BG1 is 0, each line's own backdrop
+  colour, outside the colour math. It comes from the WRAM table the record's target-2 run fills (the
+  cart's HDMA channel 5 writes CGRAM 0 from it every line). It matches the model's previews to within
+  1/255.
 
 Because everything comes from the header, a new VRAM layout plays as long as its
 header describes it. Subtitles go to a small subtitle decoder in the same DLL as

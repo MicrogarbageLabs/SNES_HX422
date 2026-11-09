@@ -52,6 +52,12 @@
  *  CGRAM. The player subtracts BG3 and writes them at the flip (fmv2.asm);
  *  +218 counts them with the moon's (4, or 10).
  *
+ *  The sky's gradient (a flight from r3d_ref -skybg2: fNNN.bd, the backdrop's colour for each of the
+ *  192 rows): +222 = 1. HDMA channel 5 leaves the siphon for it (fmv2.asm), so S0 and S1 are 3,416 B
+ *  and their last 680 B go in V1 and V2 as runs of their own; each record's table, 192 rows of
+ *  0, 0, the colour (768 B, mode 3's $2121, $2121, $2122, $2122), goes in V1 as a run to WRAM (target
+ *  2), into the buffer of its parity (0 or 768; the player's two in $7F): V1 9,640 B, V2 8,872 B.
+ *
  *  Check: the file is replayed through a VRAM and CGRAM model by its own
  *  header (offsets, phases, VMADDs, the flip bytes, the static map), and
  *  after every flip the picture the PPU would show (tilemap -> tile ->
@@ -100,7 +106,9 @@
 #define MOONBLK  0x7F7Fu                   /* every other entry: tile 895 ($EFE0, zero), transparent */
 #define MOONB    6u                        /* bytes after V2's runs: WH2, WH3, HOFS, VOFS */
 #define FAMB     4u                        /* and the colour families': COLDATA's three writes, the brightness */
-#define NRUN     7
+#define NRUN_MAX 10
+#define SIP_G    3416u                     /* -skybg2: a siphon pass without channel 5 (680 B) */
+#define GRADB    768u                      /* the gradient's table: 192 rows of 4 B */
 
 static void die(const char *m) { fprintf(stderr, "r3d_hxv: %s\n", m); exit(1); }
 static void put16(uint8_t *b, uint32_t v) { b[0] = (uint8_t)v; b[1] = (uint8_t)(v >> 8); }
@@ -110,7 +118,9 @@ static uint32_t rd32(const uint8_t *b) { return rd16(b) | rd16(b + 2) << 16; }
 
 /* the runs, in record order: where in the model's record, bytes, phase,
  * target (0 VRAM, 1 CGRAM), VMADD even, odd */
-static struct { uint32_t src, len, phase, target, vm[2]; } run[NRUN] = {
+typedef struct { uint32_t src, len, phase, target, vm[2]; } run_t;
+static int NRUN = 7;
+static run_t run[NRUN_MAX] = {
     { 16384, 4096, 0, 0, { 0x5000, 0x6680 } },   /* S0: BG3 slots 0-255 / 720-975 */
     {     0, 8192, 1, 0, { 0x0000, 0x2D00 } },   /* V1: BG1 the same */
     { 20480, 4096, 2, 0, { 0x5800, 0x6E80 } },   /* S1: BG3 slots 256-511 / 976-1231 */
@@ -119,6 +129,20 @@ static struct { uint32_t src, len, phase, target, vm[2]; } run[NRUN] = {
     { 31232, 3328, 5, 0, { 0x6000, 0x6000 } },   /* V0: BG3 shared */
     { RECIN,  256, 5, 1, { 0, 0 } },             /* V0: CGRAM, from the model's cgram.bin */
 };
+/* -skybg2's: the siphon without channel 5, its tails in V1 and V2, the gradient's table in V1 */
+static const run_t run_g[NRUN_MAX] = {
+    { 16384, SIP_G, 0, 0, { 0x5000, 0x6680 } },                                  /* S0 */
+    {     0, 8192, 1, 0, { 0x0000, 0x2D00 } },                                   /* V1: BG1 */
+    { 16384 + SIP_G, 4096 - SIP_G, 1, 0, { 0x5000 + SIP_G / 2, 0x6680 + SIP_G / 2 } },   /* V1: S0's tail */
+    { RECIN + 256, GRADB, 1, 2, { 0, GRADB } },                                  /* V1: the gradient, to WRAM */
+    { 20480, SIP_G, 2, 0, { 0x5800, 0x6E80 } },                                  /* S1 */
+    {  8192, 8192, 3, 0, { 0x1000, 0x3D00 } },                                   /* V2: BG1 */
+    { 20480 + SIP_G, 4096 - SIP_G, 3, 0, { 0x5800 + SIP_G / 2, 0x6E80 + SIP_G / 2 } },   /* V2: S1's tail */
+    { 24576, 6656, 5, 0, { 0x2000, 0x2000 } },
+    { 31232, 3328, 5, 0, { 0x6000, 0x6000 } },
+    { RECIN,  256, 5, 1, { 0, 0 } },
+};
+static uint8_t gbuf[2 * GRADB];            /* the check's model of the player's two tables */
 static const uint8_t NBA12[2] = { 0x00, 0x02 }, NBA34[2] = { 0x05, 0x06 };
 
 static uint8_t *readall(const char *path, long *n) {
@@ -226,6 +250,16 @@ int main(int argc, char **argv) {
     const int fam = (cg[254] & 0x80) != 0;
     if (fam && live) die("-live: no colour families (the core's records don't have them yet)");
     const uint32_t boxn = (moon ? MOONB : 0) + (fam ? FAMB : 0);
+    int grad = 0;
+    {   /* the sky's gradient: f000.bd (r3d_ref -skybg2) */
+        long gn;
+        uint8_t *gb;
+        snprintf(path, sizeof path, "%s/f000.bd", dir);
+        gb = readall(path, &gn);
+        if (gb) { free(gb); grad = 1; }
+    }
+    if (grad && (!fam || live)) die("a gradient (.bd) needs the colour families, and no -live");
+    if (grad) { memcpy(run, run_g, sizeof run); NRUN = NRUN_MAX; if (brk == 1) run[0].vm[1] = 0x6000; if (brk == 3) run[9].vm[0] = run[9].vm[1] = 1; }
 
     /* the soundtrack: silence, or the WAVE's PCM looped to length. -live: two
      * seconds at least, so the stream lane opens past the player's head */
@@ -300,6 +334,7 @@ int main(int argc, char **argv) {
     hd[218] = (uint8_t)boxn;               /* no subtitle box; the moon's bytes */
     hd[219] = (uint8_t)moon;
     hd[221] = (uint8_t)fam;                /* the colour families: subtract, COLDATA and the brightness a record */
+    hd[222] = (uint8_t)grad;               /* the sky's gradient: channel 5, CGRAM 0 a line */
     if (live) {                            /* the 3D core makes the records (emu/r3d.c): its frames, as many as it plays */
         if (moon) die("-live: no moon (a clip under a game can't have BG2's)");
         hd[220] = 'L';
@@ -363,7 +398,19 @@ int main(int argc, char **argv) {
         snprintf(path, sizeof path, "%s/f%03u.rec", dir, f);
         rin = readall(path, &n);
         if (!rin || n != RECIN) { fprintf(stderr, "r3d_hxv: %s missing or not %d B\n", path, RECIN); return 1; }
-        rin = realloc(rin, RECIN + 256);
+        rin = realloc(rin, RECIN + 256 + GRADB);
+        if (grad) {                        /* the gradient's rows: 0, 0, the colour (fNNN.bd: 192 words) */
+            long gn;
+            uint8_t *gb;
+            snprintf(path, sizeof path, "%s/f%03u.bd", dir, f);
+            gb = readall(path, &gn);
+            if (!gb || gn != 2 * H) { fprintf(stderr, "r3d_hxv: %s missing or not %d B\n", path, 2 * H); return 1; }
+            for (int y = 0; y < H; y++) {
+                uint8_t *r = rin + RECIN + 256 + 4 * y;
+                r[0] = 0; r[1] = 0; r[2] = gb[2 * y]; r[3] = gb[2 * y + 1];
+            }
+            free(gb);
+        }
         {   /* the frame's own palette (fNNN.cg, a day/night flight), else the flight's */
             long cn;
             uint8_t *fcg;
@@ -418,6 +465,12 @@ int main(int argc, char **argv) {
             const uint8_t *e = hd + 74 + k * 12, *src = rout + rd16(e);
             uint32_t len = rd16(e + 2), vm = rd16(e + 6 + par * 2), i;
             if (e[5] == 1) { for (i = 0; i < len / 2; i++) cgram[(vm + i) & 0xFF] = (uint16_t)rd16(src + 2 * i); continue; }
+            if (e[5] == 2) {               /* the gradient's buffer: never the one on screen */
+                if (vm + len > sizeof gbuf) die("internal: a gradient run past the buffers");
+                if (shown >= 0 && vm == (uint32_t)shown * GRADB) { if (!bad) fprintf(stderr, "frame %u: the gradient run writes the buffer on screen\n", f); bad++; }
+                memcpy(gbuf + vm, src, len);
+                continue;
+            }
             for (i = 0; i < len / 2; i++) {
                 uint32_t w = (vm + i) & 0x7FFF;
                 if (e[4] < 5 && onscreen[w]) { if (!bad) fprintf(stderr, "frame %u: run %d writes word $%04X, on screen\n", f, k, w); bad++; }
@@ -433,6 +486,7 @@ int main(int argc, char **argv) {
         direct(rin, par, want);
         if (memcmp(got, want, sizeof got)) { if (!bad) fprintf(stderr, "frame %u: the picture differs from its record\n", f); bad++; }
         if (memcmp(cgram, cg, 256)) { if (!bad) fprintf(stderr, "frame %u: CGRAM differs\n", f); bad++; }
+        if (grad && memcmp(gbuf + par * GRADB, rin + RECIN + 256, GRADB)) { if (!bad) fprintf(stderr, "frame %u: the gradient's buffer differs\n", f); bad++; }
         if (fam && memcmp(rout + rd16(hd + 48 + 5 * 4) - FAMB, fb, FAMB)) { if (!bad) fprintf(stderr, "frame %u: the families' bytes aren't just before V0\n", f); bad++; }
         if (moon) {                        /* BG2 as the PPU shows it from the record's 6 bytes: every line, window 2's columns */
             const uint8_t *m6 = rout + rd16(hd + 48 + 5 * 4) - boxn;    /* just before V0 (the families' after) */
@@ -484,6 +538,7 @@ int main(int argc, char **argv) {
     fclose(o);
     printf("r3d_hxv: %u frames (%.1f s) -> %s, %u B; every flip's picture checks, no write hits the frame on screen\n",
            nframes, nframes / 20.0, outp, riff_len + 8);
+    if (grad) printf("r3d_hxv: the sky's gradient: channel 5, a 768 B table a record (V1), siphon passes %u B\n", SIP_G);
     if (moon) printf("r3d_hxv: the moon on BG2, read back every frame: %ld pixels of it in all\n", moonshown);
     return 0;
 }

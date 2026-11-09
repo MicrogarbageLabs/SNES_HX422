@@ -1210,8 +1210,71 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   - The backdrop (CGRAM 0) stays black for the side columns.
   - BG2 also has room for detail later: a horizon or cloud strip in its other colours, over the
     gradient.
-  - Preview `r3d_fam_skybg2_preview.mp4` (`-fam -fixedlight -skybg2 -splitmtn -nodusk`). Model only
-    so far.
+  - Preview `r3d_fam_skybg2_preview.mp4` (`-fam -fixedlight -skybg2 -splitmtn -nodusk`).
+  - **On the player it is the backdrop, not BG2** (2026-11-09): BG1's index 0 shows whatever is
+    behind it, so the backdrop gives the same pixels. In the core, BG2 is the place labels' band, its
+    map is BG1's and BG3's (8 spare rows), and VRAM has no room for a full-screen layer.
+  - What frees colour 0 for the sky is moving the gray's dark base off index 0. The gradient's layer
+    doesn't matter for that. The model's name `-skybg2` stayed.
+- **The gradient on the player (`fmv2.asm`, `hx_fmv2.c`, `r3d_hxv.c`, the VLC plugin):**
+  - Header +222 = 1. CGADSUB is `$81`: the backdrop is out of the subtract, so its colour shows as is.
+  - HDMA channel 5 leaves the siphon. It runs indirect, mode 3 at `$2121` (CGADD 0 twice, the colour's
+    two bytes), from a 768 B table in `$7F` (`hx_fv2_gbuf`, two of them, by parity).
+  - Each record carries its table as a run with a new target, 2 (WRAM: WMADD, then a DMA to `$2180`).
+    It goes in V1, into the buffer of the record's parity. The flip points channel 5 at it.
+  - Channel 5 is armed in the window and enabled at line 16, before its hblank:
+    - Its first line is the dummy (the hardware may or may not transfer it) and carries row 0, which
+      the CPU also writes before the unblank.
+    - Its table carries rows 1-191 on lines 17-207, so all 192 rows are covered, not just the siphon's
+      lines from 36.
+    - The line-35 priming leaves channel 5 alone (HDMAEN from `f2_hen`). A late burst leaves it
+      unarmed (`$DF`), and the sky keeps the last row's colour for that picture.
+  - The siphon is 3,416 B a pass. Channel 5's 680 B go in V1 and V2 as runs of their own:
+    V1 9,640 B, V2 8,872 B, both under the 9,648 the 192hq clips carry.
+  - The loop is 3,040 of its 3,072 B.
+  - The standalone loop only: `hx_fmv_start` (under a game) refuses a gradient clip for now.
+  - Checks:
+    - `r3d_hxv` replays the WRAM buffers and checks the shown one after every flip. A run never
+      writes the buffer on screen.
+    - The VLC plugin matches the model's previews on all 600 frames (within 1/255).
+    - A flight without `.bd` files packs byte-identically to before.
+    - ROMs build (r3d_play, fmv_game, fs2_engine, c6).
+    - Not yet run in the emulator or on the cart.
+  - Clip `r3d_fam_sky.hxv`.
+  - **It did not work on the cart** (John, 2026-11-09). Not yet diagnosed; the code is kept.
+- **Back to line dither, no HDMA: `-skyld`, `-skyramp` (John: "go back to line dither but even lower
+  in contrast"):**
+  - The sky is in BG1's colours again, and a whole line is one colour. The backdrop is black. Gray's
+    dark base stays in red's slot, for `-splitmtn`'s stone.
+  - `-skyld`: each row takes the pair nearest the old sky there, and rows take the upper colour by an
+    8-line order. `SKYK` weights the pair's contrast:
+    - SKYK 1 matches the old colours but stripes visibly at dusk (red and beige).
+    - SKYK 2 and up pick single colours: flat bands. The palette has no dusk mauves or peaches near
+      the targets.
+  - `-skyramp`: the blue family's ramp, each line between two neighbouring shades by the light. That
+    is one BG3 step, the least contrast the palette has. There are no hue jumps, but no sunset colours
+    either, and the day sky is a deeper blue.
+  - Clips `r3d_sky_lines.hxv` (`-skyld`, SKYK 1) and `r3d_sky_ramp.hxv` (`-skyramp`), both with
+    `-fam -fixedlight -splitmtn -nodusk`.
+  - `-skyramp`'s lines changed with the time of day (John: "the lines in the ramp are different when
+    the palette changes"). The ramp's top shade (`fam_skyhi`) fell with the light, which moved every
+    row's place between two shades.
+    - Now the range is fixed (the sky material's own, 2-6), so a row's shade depends on its elevation
+      only. The pattern moves only with the pitch, and the palette alone darkens it.
+    - Over dusk, the row pattern changes about half as often.
+    - The night sky is a lighter navy than before.
+- **Decided: BG1 stays fixed day and night** (John, 2026-11-09, after a suggested global hue rotation
+  of the palette). The time of day comes only from COLDATA, BG3's 3 shades and the brightness, which
+  are already per-frame data. A hue rotation would swing every colour round the wheel (grass toward
+  teal, water toward violet), where night is darker, greyer and bluer. A per-frame palette needs no
+  HDMA in any case: each record already carries its whole CGRAM.
+- **Chosen for now: `-skybands` (John, 2026-11-09: "let's just go with banded for now"):**
+  - `-skybd`'s 4 bands: the backdrop is the old sky's colour each frame, less BG3's 4 shades by the
+    light, with no dither and no HDMA. Gray's dark base stays in red's slot, so `-splitmtn`'s stone
+    rock is kept.
+  - The player needs nothing new: it is a plain families clip, and the backdrop's CGRAM word rides
+    with the frame's CGRAM run.
+  - Clip `r3d_sky_bands.hxv` (`-fam -fixedlight -skybands -splitmtn -nodusk`).
 - **The mountains as `-split` had them: `-splitmtn` (John, 2026-11-09: "the mountains look worse …
   r3d_split.hxv had fixed that"):**
   - The cause: under `-fam`, rock was gray 1-5 and snow gray 3-7. They shared one gray ramp, so the
