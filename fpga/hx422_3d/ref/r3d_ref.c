@@ -188,6 +188,12 @@ static int sun_warm = 0;                                /* set_palette's sunset 
  * flipped every triangle near a dither threshold at once); the sine table is interpolated by the fraction */
 static int sun_frac = 0;
 static int sinq(int i, int frac64) { int a = SIN[i & 1023], b = SIN[(i + 1) & 1023]; return a + (((b - a) * frac64) >> 6); }
+/* the camera's pitch between its 1024ths, in 64ths (John, 2026-11-09: the globe was jumpy on a climb: a whole pitch
+   step is ~ a row, so a slow tilt moved the picture a row at a time while the height moved it smoothly, and the two
+   took turns, a row back and forth). 0 unless a flight sets it (FLY_CAM): the transform, the culling and the sky
+   take the sine and cosine between the table's entries. On the core: the angle in finer units, the table read
+   with one interpolation (as the sun's already is) */
+static int cam_pf = 0;
 static int opt_expose = 1, opt_expmax = 1024;
 /* -fixedlight (John, 2026-11-09: no dynamic lighting from the sun at all; shadows only under objects, to
    steer by): every surface lit by one fixed light (the baked one: from the north-west, ~50 degrees up),
@@ -938,7 +944,7 @@ static vtx transform_q(const camera *c, i64 xq, i64 zq, i64 h8) {   /* x, z in Q
     vtx v;
     i64 dx = xq - c->x, dz = zq - c->z, dy = ((h8 * HS) >> 8) - c->y;
     i64 sy = SIN[c->yaw & 1023], cy = SIN[(c->yaw + 256) & 1023];
-    i64 sp = SIN[c->pitch & 1023], cp = SIN[(c->pitch + 256) & 1023];
+    i64 sp = sinq(c->pitch, cam_pf), cp = sinq(c->pitch + 256, cam_pf);
     i64 x1, z1;
     dy -= curve_drop(dx * dx + dz * dz);                      /* the world's curve, and its fall past the horizon */
     x1 = (dx * cy - dz * sy) >> 14;
@@ -1603,7 +1609,7 @@ static int box_out(const camera *c, int X0, int X1, int Z0, int Z1, int lo, int 
     i64 dy0 = (i64)lo * HS - c->y - curve_drop(fx * fx + fz * fz);
     i64 dy1 = (i64)hi * HS - c->y - curve_drop(nx * nx + nz * nz);
     i64 sy = SIN[c->yaw & 1023], cy = SIN[(c->yaw + 256) & 1023];
-    i64 sp = SIN[c->pitch & 1023], cp = SIN[(c->pitch + 256) & 1023];
+    i64 sp = sinq(c->pitch, cam_pf), cp = sinq(c->pitch + 256, cam_pf);
     i64 f = opt_focal, M = 64;                         /* a quarter cell for the transform's rounding */
     int k, out_n = 1, out_r = 1, out_l = 1, out_t = 1, out_b = 1;
     for (k = 0; k < 8; k++) {
@@ -3008,12 +3014,14 @@ static void near_ring(const camera *c, stats *st) {
 
 static int opt_sky, sky_cam_ok;                           /* (the sky's bodies: defined with the sky fill) */
 static camera sky_camv;
+static void sky_dip_set(const camera *c);              /* (-skyhorizon: with the sky) */
 #define VISN 48
 static void gather(const camera *c, stats *st) {
     int cx = (int)((c->x >> 8) & ~(i64)3) + opt_snap, cz = (int)((c->z >> 8) & ~(i64)3) + opt_snap;
     int r, x, z;
     cam_zq = c->z;
     sky_camv = *c; sky_cam_ok = 1;                         /* (the sky's bodies are drawn with the sky, after the raster) */
+    sky_dip_set(c);
     set_palette(c->x);
     if (opt_sun && opt_shadow && !opt_fixedlight) shadow_sweep(c->x);   /* (the core: spread over frames, the sun moves slowly) */
     if (opt_near) { near_ring(c, st); cur_fine = 0; }    /* half-cell detail in ring 0's hole */
@@ -3189,7 +3197,7 @@ static void sky_dir(double hour, double dec1024, double *sv) {   /* a body at th
 static int sky_project(const double *w, double *sx, double *sy) {   /* a world direction to the screen; 0 if behind */
     const camera *c = &sky_camv;
     double syw = SIN[c->yaw & 1023] / 16384.0, cyw = SIN[(c->yaw + 256) & 1023] / 16384.0;
-    double sp = SIN[c->pitch & 1023] / 16384.0, cp = SIN[(c->pitch + 256) & 1023] / 16384.0;
+    double sp = sinq(c->pitch, cam_pf) / 16384.0, cp = sinq(c->pitch + 256, cam_pf) / 16384.0;
     double x1 = w[0] * cyw - w[2] * syw, z1 = w[0] * syw + w[2] * cyw;
     double cyv = w[1] * cp + z1 * sp, czv = z1 * cp - w[1] * sp;
     if (czv <= 1e-6) return 0;
@@ -3477,14 +3485,70 @@ static void sky_bodies(uint8_t sky[SH][SW]) {
  * on, so a level camera keeps the old picture exactly (29 degrees up the darkest, 8 down the
  * horizon's), and looking up shows the dark zenith, not the horizon's band. -skyrows: by row. */
 static int opt_skyrows = 0;
+/* -skyhorizon (John, 2026-11-09: "the horizon should stay flush with the current curvature of the globe, no matter
+   the camera height or orientation up or down"): the sky's light by elevation above the visible sea horizon, not
+   above eye level. The horizon's dip from the camera's height h over the sea: the least grazing angle,
+   min over d of (h + drop(d)) / d, drop the renderer's own (curve_drop: the curve, and the fall past FALL_R0).
+   Elevation e reads as e + dip - 7.7 degrees (the old fixed place of the brightest light, 23 rows below the
+   centre), so at the old height the sky is as it was, and higher up the horizon sinks and more of the
+   gradient opens above it. On the core: a small table of the dip by height (the curve is fixed per world) */
+static int opt_skyhz = 0;
+static double sky_dip = 0;                               /* this frame's horizon dip, tan, less the old 23/170 */
+static void sky_dip_set(const camera *c) {
+    double h = (c->y - (double)SEA * HS) / 256.0, best = 1e9;
+    int d;
+    sky_dip = 0;
+    if (!opt_skyhz) return;
+    if (h < 0.01) h = 0.01;
+    for (d = 1; d <= 2048; d++) {
+        double d2 = (double)d * d, drop = d2 * opt_curv / 65536.0, q;
+        if (d > FALL_R0) drop += (d2 - (double)FALL_R0 * FALL_R0) * opt_fall / 65536.0;
+        q = (h + drop) / d;
+        if (q < best) best = q;
+    }
+    sky_dip = best;                                      /* (tan of the dip) */
+}
+/* -skycurve (John, 2026-11-09: "warp the dithered sky gradient around the curvature"): the light by each pixel's own
+   ray, not the centre column's: a line of one elevation (the sea's horizon is one) is a curve on the screen once
+   the camera tilts, so the bands bend with the horizon. Elevation = atan2(up, |level part|), the level part with
+   the ray's sideways component. On the core: per row a quadratic in x is close (the bend is ~ x^2 sin(pitch)) */
+static int opt_skycurve = 0;
+static int sky_shade_xy(int x, int y);
 static int sky_shade(int y) {
     double sp, cp, t, w1, z1, y0;
-    if (opt_skyrows || !sky_cam_ok || sky_camv.pitch == 0) return y * 48 / 120;
-    sp = SIN[sky_camv.pitch & 1023] / 16384.0; cp = SIN[(sky_camv.pitch + 256) & 1023] / 16384.0;
+    if (opt_skyhz && sky_cam_ok) {                       /* -skyhorizon: the row's elevation above the horizon, shifted */
+        double el, a;
+        sp = sinq(sky_camv.pitch, cam_pf) / 16384.0; cp = sinq(sky_camv.pitch + 256, cam_pf) / 16384.0;
+        t = (96 - y) / (double)opt_focal;
+        w1 = t * cp - sp; z1 = t * sp + cp;
+        el = atan2(w1, z1);                              /* the row's elevation (the centre column's ray) */
+        a = el + atan(sky_dip) - atan(23.0 / opt_focal);
+        if (a > 1.5) return 0;
+        y0 = 96 - opt_focal * tan(a);
+        if (y0 < 0) return 0;
+        if (y0 > 119) return 47;
+        return (int)floor(y0 * 48 / 120 + 1e-6);
+    }
+    if (opt_skyrows || !sky_cam_ok || (sky_camv.pitch == 0 && !cam_pf)) return y * 48 / 120;
+    sp = sinq(sky_camv.pitch, cam_pf) / 16384.0; cp = sinq(sky_camv.pitch + 256, cam_pf) / 16384.0;
     t = (96 - y) / (double)opt_focal;
     w1 = t * cp - sp; z1 = t * sp + cp;                  /* the ray's up and level parts (sky_project inverted) */
     if (z1 <= 1e-6) return w1 > 0 ? 0 : 47;              /* past straight up or down */
     y0 = 96 - opt_focal * (w1 / z1);
+    if (y0 < 0) return 0;
+    if (y0 > 119) return 47;
+    return (int)floor(y0 * 48 / 120 + 1e-6);
+}
+static int sky_shade_xy(int x, int y) {               /* -skycurve: the pixel's own ray (else the row's) */
+    double sp, cp, t, u, w1, z1, el, a, y0;
+    if (!opt_skycurve || !sky_cam_ok) return sky_shade(y);
+    sp = sinq(sky_camv.pitch, cam_pf) / 16384.0; cp = sinq(sky_camv.pitch + 256, cam_pf) / 16384.0;
+    t = (96 - y) / (double)opt_focal; u = (x + 0.5 - 120) / (double)opt_focal;
+    w1 = t * cp - sp; z1 = t * sp + cp;
+    el = atan2(w1, sqrt(z1 * z1 + u * u));
+    a = el + (opt_skyhz ? atan(sky_dip) - atan(23.0 / opt_focal) : 0);
+    if (a > 1.5) return 0;
+    y0 = 96 - opt_focal * tan(a);
     if (y0 < 0) return 0;
     if (y0 > 119) return 47;
     return (int)floor(y0 * 48 / 120 + 1e-6);
@@ -3787,7 +3851,7 @@ static void fam_palette(void) {
             for (yy = 0; yy < 96; yy++) {               /* the level row each screen row sees (sky_shade's), the mean offset */
                 double sp, cp, t, w1, z1;
                 if (!sky_cam_ok || sky_camv.pitch == 0) { sum += 0; nsum++; continue; }
-                sp = SIN[sky_camv.pitch & 1023] / 16384.0; cp = SIN[(sky_camv.pitch + 256) & 1023] / 16384.0;
+                sp = sinq(sky_camv.pitch, cam_pf) / 16384.0; cp = sinq(sky_camv.pitch + 256, cam_pf) / 16384.0;
                 t = (96 - yy) / (double)opt_focal;
                 w1 = t * cp - sp; z1 = t * sp + cp;
                 if (z1 <= 1e-6) continue;
@@ -4158,7 +4222,7 @@ static void fam_resolve(void) {
                 continue;
             }
             if (opt_skydith && fb_body[y][x] && m != SKY) {   /* -skydith: a body (the sun, the moon, a star) into the sky by its */
-                int sr = sky_shade(y), f16, u, k3;        /*   elevation (John, 2026-11-09: "bring the sun and moon onto the */
+                int sr = sky_shade_xy(x, y), f16, u, k3;        /*   elevation (John, 2026-11-09: "bring the sun and moon onto the */
                 sr = sr < 0 ? 0 : sr > 48 ? 48 : sr;      /*   rendered layer"): all of it above light 20, 6/16 at the horizon, */
                 f16 = sr <= 20 ? 16 : 16 - (sr - 20) * 10 / 27;   /* the rest the sky's own pixels by the same 4 x 4 */
                 if (f16 <= BAYER[y & 3][x & 3]) {
@@ -4169,7 +4233,7 @@ static void fam_resolve(void) {
                 }
             }
             if (opt_skydith && m == SKY) {               /* -skydith: the row's place along the shades, 4 x 4 */
-                int sr = sky_shade(y), u, k3;
+                int sr = sky_shade_xy(x, y), u, k3;
                 sr = sr < 0 ? 0 : sr > 48 ? 48 : sr;
                 u = fam_dithU[sr];
                 k3 = (u >> 4) + ((u & 15) > BAYER[y & 3][x & 3]);
@@ -5308,6 +5372,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-skybd")) { opt_skybd = 1; a++; continue; }
         if (!strcmp(argv[a], "-nodusk")) { opt_nodusk = 1; a++; continue; }
         if (!strcmp(argv[a], "-skyscreen") && a + 1 < argc) { opt_skyscreen = atoi(argv[a + 1]); opt_skybg2 = 1; a += 2; continue; }
+        if (!strcmp(argv[a], "-skycurve")) { opt_skycurve = 1; a++; continue; }
+        if (!strcmp(argv[a], "-skyhorizon")) { opt_skyhz = 1; a++; continue; }
         if (!strcmp(argv[a], "-skydith")) { opt_skydith = opt_skybd = opt_skybg2 = 1; a++; continue; }
         if (!strcmp(argv[a], "-sky3")) { opt_sky3 = opt_skybd = opt_skybg2 = 1; a++; continue; }
         if (!strcmp(argv[a], "-skytiles")) { opt_skytiles = opt_skyline = opt_skybg2 = opt_skybd = 1; a++; continue; }
@@ -6310,9 +6376,14 @@ int main(int argc, char **argv) {
             c.yaw = (768 - ang) & 1023;                    /* along the circle */
             c.pitch = opt_fpitch;
             if (opt_forestpath) forest_route(&c, f, n);   /* -forestpath: low over the forests instead */
-            if (getenv("FLY_CAM")) {                    /* FLY_CAM=x,z,alt,yaw,pitch: the camera held still (a time-lapse; alt in cells over the ground) */
-                double fx = 0, fz = 0, fa = 8; int fyw = 0, fpt = 0;
-                sscanf(getenv("FLY_CAM"), "%lf,%lf,%lf,%d,%d", &fx, &fz, &fa, &fyw, &fpt);
+            if (getenv("FLY_CAM")) {                    /* FLY_CAM=x,z,alt,yaw,pitch[,alt2,pitch2]: the camera held still (a time-lapse; alt in */
+                double fx = 0, fz = 0, fa = 8, fa2 = -1; int fyw = 0, fpt = 0, fpt2 = 0;   /* cells over the ground), or going to */
+                int nf = sscanf(getenv("FLY_CAM"), "%lf,%lf,%lf,%d,%d,%lf,%d", &fx, &fz, &fa, &fyw, &fpt, &fa2, &fpt2);   /* alt2, pitch2 */
+                if (nf == 7) {                            /*   and back over the flight (a climb, a look up and down) */
+                    double u = sin(M_PI * f / (n > 1 ? n - 1 : 1));
+                    double pv = fpt + (fpt2 - fpt) * u;
+                    fa += (fa2 - fa) * u; fpt = (int)floor(pv); cam_pf = (int)((pv - floor(pv)) * 64);   /* (the pitch's fraction too) */
+                }
                 c.x = (i64)(fx * 256); c.z = (i64)(fz * 256);
                 c.y = rground8(c.x, c.z) * HS / 256 + (i64)(fa * 256);
                 c.yaw = fyw & 1023; c.pitch = fpt;

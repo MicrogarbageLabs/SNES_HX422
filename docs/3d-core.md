@@ -1373,6 +1373,51 @@ fixed colour) and the master brightness, and the layout round trip still checks 
     - So they fade into the gradient as they sink and still show down to the hills. Above, they're
       unchanged.
   - Clip `r3d_sky_dith.hxv`; videos `r3d_sky_dith_flight.mp4` and `r3d_sky_dith_timelapse.mp4`.
+- **The sky's horizon flush with the globe: `-skyhorizon` (John, 2026-11-09: "the horizon should stay
+  flush with the current curvature of the globe, no matter the camera height or orientation"):**
+  - **What changed:** the sky's light is by elevation above the visible sea horizon, not above eye
+    level.
+  - **The dip:** each frame, the horizon's dip from the camera's height over the sea is the least
+    grazing angle, min over d of (h + drop(d)) / d. drop is the renderer's own `curve_drop`: the
+    curve, and the fall past 192 cells.
+  - **The mapping:** a row's elevation e reads as e + dip - 7.7 degrees, where 7.7 degrees is where
+    the brightest light used to sit, 23 rows below the centre. At the old flight height the sky is as
+    it was. Higher up, the horizon sinks, the brightest band stays on it, and more of the gradient
+    opens above. Pitch is still by elevation.
+  - **For the core:** the dip is a small table by height (the curve is fixed for a world), and the
+    shift adds one to the elevation the sky already computes.
+  - **Tests:** `FLY_CAM=x,z,alt,yaw,pitch,alt2,pitch2` swings the height and pitch to the second pair
+    and back over the flight.
+  - Videos:
+    - `r3d_horizon_climb.mp4`: 8 to 110 cells and back, tilting 21 degrees down as it climbs.
+    - `r3d_horizon_look.mp4`: 20 cells up, pitch from 14 degrees down to 60 degrees up and back.
+    - Both before sunset (`-time 215`).
+- **The gradient bent with the globe: `-skycurve` (John, 2026-11-09: "warp the dithered sky gradient
+  around the curvature"):**
+  - **The light:** taken from each pixel's own ray, not the centre column's. Elevation is
+    atan2(up, |level part|), the level part including the ray's sideways component, then
+    `-skyhorizon`'s shift.
+  - **Why:** a line of one elevation (the sea horizon is one) is a curve on the screen once the camera
+    tilts. It bends down at the sides looking down and up looking up, and the bands now bend the same
+    way.
+  - **Check:** at 110 cells and 21 degrees down, the horizon's line falls 22 rows from the centre to
+    the screen's edge, and the rendered land's edge 25.
+  - **For the core:** per row, the bend is close to a quadratic in x, so a sky pixel's light is the
+    row's plus c(row) x², from a table of x². That is one multiply-add a pixel in the sky fill.
+  - Videos `r3d_horizon_climb_curved.mp4` and `r3d_horizon_look_curved.mp4` (as above, with
+    `-skycurve`).
+- **The globe jumpy on a climb (John, 2026-11-09): the pitch's resolution.**
+  - **Cause:** the camera's pitch is in 1024ths of a turn, 0.35 degrees, about a row at focal 170.
+    A slow tilt moved the whole picture a row at a time while the height moved it smoothly, and the
+    two took turns: the land's edge went 113, 114, 113, 114 (109 reversals in 400 frames).
+  - **Fix:** the pitch has a fraction (`cam_pf`, 64ths of a step). The transform, the culling, the
+    sky's projection and the sky's elevation take the sine and cosine between the table's entries
+    (`sinq`). The edge now moves steadily, with 1 reversal.
+  - **Unchanged elsewhere:** the fraction is 0 unless a flight sets it (`FLY_CAM`), so other pictures
+    are byte-identical; the full-day flight's 600 records and palettes were checked.
+  - **For the core:** the camera angles want finer units than 1024ths, the table read with one
+    interpolation, as the sun's already is. The yaw has the same step, 0.35 degrees, about 1 pixel
+    at the screen's edge, for a slow turn.
 - **The mountains as `-split` had them: `-splitmtn` (John, 2026-11-09: "the mountains look worse …
   r3d_split.hxv had fixed that"):**
   - The cause: under `-fam`, rock was gray 1-5 and snow gray 3-7. They shared one gray ramp, so the
