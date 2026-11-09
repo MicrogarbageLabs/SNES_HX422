@@ -65,7 +65,8 @@ typedef int64_t i64;
 #define GN      256                     /* the grid window, cells (wraps); -DGN=2048: a whole world (r3d_live's full-size test) */
 #endif
 #define BIGWORLD (GN > 256)             /* a whole world, not the window: continents, a windowed shadow sweep */
-#define HS      24                      /* a height unit, in 1/256 cells */
+static int hs_unit = 24;                        /* a height unit, in 1/256 cells (-tall: 40) */
+#define HS      hs_unit
 #define SEA     70
 static uint8_t hgt[GN * GN], mat[GN * GN], shd[GN * GN], hraw[GN * GN];   /* hraw: below the sea too */
 /* The forests (-nocanopy: none). John: not part of the terrain map. The ground stays the ground;
@@ -83,7 +84,8 @@ static int opt_canopy = 1, opt_trees = 1, nforest = 0, opt_cellforest = 0;
 static int ffloor[MAXFOREST];                            /* its mesh's lid, height units over the ground */
 /* the taller forests are pines (John): no body, each cell a pine on a trunk, its crown raised off
    the ground; the low woods keep their rounded body (the head pokes out of it) */
-#define FPINE(f) (fheight[f] > 13)
+static int fh_small = 13;                               /* a small wood's canopy, height units (13 at HS 24) */
+#define FPINE(f) (fheight[f] > fh_small)
 static int fsize[MAXFOREST], fheight[MAXFOREST], fcx[MAXFOREST], fcz[MAXFOREST], fdeep[MAXFOREST];   /* cells, canopy (height units), its deepest cell */
 #define CELL(a, x, z) a[(((z) & (GN - 1)) * GN) + ((x) & (GN - 1))]
 /* the vertex maps per LOD level (0 = the bake's own, 1 = step 2, 2 = step 4):
@@ -171,6 +173,26 @@ static int opt_sun = 0, opt_time = 0, opt_tilt = 70;   /* time: 1024ths of a day
  * slope, no terrain shadow, no haze; lanterns still add. The low woods' flat tops too (their
  * rims, the pines, the sea, lava and every object keep their own). */
 static int opt_flatground = 0, opt_flatlevel = 32;
+/* -graymtn (John, 2026-11-09: "some gray mountains"): rock in some ranges gray, not tan. A slow world noise
+   (256 cells) picks the ranges; their rock cells are material 14 (on the land only: a mesh's 14 is still
+   dirt, and in the sky 14 is the stars'), drawn from BG1's index 12, violet's dark base, which nothing
+   draws with -skydith: it becomes a gray stone, its four shades as the tan's.
+   -tall (John: "taller mountains"): the height unit 24 -> 40 (1/256 cells), the land's heights remapped
+   g(u) = u x 24/40 + a u^2 above the sea, so the lowlands stand as they were and the peaks rise 1.67x
+   (17 cells over the sea -> 29). The materials are decided before, on the old heights: the same world,
+   stretched upward. On the core: the height unit a world constant (it was the spec's fixed 24) */
+static int opt_graymtn = 0, opt_tall = 0;
+/* -grassbake (John, 2026-11-09: "get all of the lighting baked into the terrain grass ... brown pops in and out as
+   I walk past grass. It might be LOD changing too close to the character"): a coarse level's triangle takes one
+   material pair, its level's, so where light, mid and dark grass speckled cell by cell a triangle's colour
+   flipped whole as the rings (on the camera, 14 cells behind the hero: ring 0's edge passes ~14 cells to each
+   side of it) moved. Now the grass is one pair, light grass (4) and grass (5), everywhere and at every level,
+   and its variety is the material blend's per-vertex share of 5, baked: the slope under the bake's fixed sun,
+   a slow noise (meadows), darker up high (where dark grass was). A coarse vertex takes its block's mean share,
+   and the morph slides the shares between levels, so nothing flips. The core: as the material blend is */
+static int opt_grassbake = 0;
+static uint8_t gshare[GN * GN];                          /* a grass cell's share of 5, 16ths (-grassbake) */
+static int cur_land = 0;                                 /* (the ground's grid triangles: a 14 is gray rock) */
 /* -dry T (John, 2026-11-09: variety instead of lighting): grass cells where a world-fixed noise (32- and
    8-cell scales) passes T become dry grass, material 13 (not with -volcano, whose crust it is); the map
    a world editor would paint. ~0.47 makes a fifth to a third of the grass dry */
@@ -178,8 +200,9 @@ static double opt_dry = 0;
 /* ... but the mountains keep a dull shading (John, 2026-11-08): rock, dark rock (merged into 8) and
    snow take their usual light pulled halfway to the flat level, on the fine dither, so a slope
    reads without stepping a whole level */
-#define FG_DULL(m)    ((m) == 10 || (m) == 12 || (m) == DROCK)
-#define FG_DULLED(l)  (opt_flatlevel + ((l) - opt_flatlevel) / 2)
+#define FG_DULL(m)    ((m) == 10 || (m) == 12 || (m) == DROCK || (opt_graymtn && (m) == 14))
+#define FG_DULLED(l)  (l)                        /* (was halfway to the flat level; John, 2026-11-09: "the brown
+                                                    mountains lose their definition": the whole shading now) */
 static int opt_days = 1;                                /* fly -sun: days over the flight */
 static int sun_tod, day_k = 256, haze_k, sun_gain = 256;    /* this frame's time, daylight at the camera (0..256), haze, exposure (Q8) */
 static int sun_warm = 0;                                /* set_palette's sunset warmth, w (0..256; -fam: the land's dusk blend) */
@@ -420,12 +443,39 @@ static void bake(void) {
                 if (opt_dry > 0 && !opt_volcano && (m == 4 || m == 5 || m == 6)
                     && 0.65 * vnoise(x / 32.0, z / 32.0, GN / 32) + 0.35 * vnoise(x / 8.0, z / 8.0, GN / 8) > opt_dry)
                     m = 13;                              /* -dry: dry grass */
+                if (opt_graymtn && m == 10 && vnoise(x / 256.0 + 3.7, z / 256.0 + 9.2, GN / 256) > 0.5)
+                    m = 14;                              /* -graymtn: a gray range's rock */
                 if (opt_volcano && opt_merge) {
                     int vm = vo_mat(x, z, h);
                     if (vm >= 0) { m = vm; CELL(fmask, x, z) = 0; }   /* (no forest on the cone) */
                 }
                 CELL(shd, x, z) = (uint8_t)(m <= 2 ? 22 : (int)(b * 40.0 + 0.5));
                 CELL(mat, x, z) = (uint8_t)m;
+            }
+    }
+    if (opt_grassbake)                                   /* -grassbake: the grass one material, its shading a share */
+        for (z = 0; z < GN; z++)
+            for (x = 0; x < GN; x++) {
+                int m = CELL(mat, x, z), h = CELL(hgt, x, z);
+                double lit = (CELL(shd, x, z) - 14) / 22.0, w;
+                if (m != 4 && m != 5 && m != 6) continue;
+                lit = lit < 0 ? 0 : lit > 1 ? 1 : lit;
+                w = 13 * (1 - lit) + 5 * (vnoise(x / 16.0 + 4.1, z / 16.0 + 7.7, GN / 16) - 0.5) + (h >= 95 ? 3 : 0);
+                CELL(gshare, x, z) = (uint8_t)(w < 0 ? 0 : w > 16 ? 16 : lrint(w));
+                CELL(mat, x, z) = 4;
+            }
+    if (opt_tall) {                                      /* -tall: the land's heights for the new unit */
+        double a = (185.0 - 185.0 * 24 / HS) / (185.0 * 185.0);
+        for (z = 0; z < GN; z++)
+            for (x = 0; x < GN; x++) {
+                int k;
+                for (k = 0; k < 2; k++) {
+                    uint8_t *ph = k ? &CELL(hraw, x, z) : &CELL(hgt, x, z);
+                    double u = *ph - SEA, hn;
+                    if (u <= 0) continue;
+                    hn = SEA + u * 24 / HS + a * u * u;
+                    *ph = (uint8_t)(hn > 255 ? 255 : lrint(hn));
+                }
             }
     }
     memcpy(hgtg, hgt, sizeof hgtg);
@@ -463,7 +513,8 @@ static void bake(void) {
             }
             /* its height by its size: small woods to the hero's hair (the head pokes out), middling
                ones just over it, big old forests well over (the hero's silhouette shows) */
-            fheight[nforest] = fsize[nforest] < 120 ? 13 : fsize[nforest] < 500 ? 17 : 26;
+            fh_small = (int)lrint(13 * 24.0 / HS);       /* (in cells as at HS 24: -tall makes the hills, not the trees, taller) */
+            fheight[nforest] = fsize[nforest] < 120 ? fh_small : (int)lrint((fsize[nforest] < 500 ? 17 : 26) * 24.0 / HS);
         }
         for (i = 0; i < GN * GN; i++) fdist[i] = (uint8_t)(dist[i] > 255 ? 255 : dist[i]);
         /* each forest's floor, the lid of its mesh over the ground: a low wood at the hero's
@@ -701,8 +752,8 @@ static uint8_t cov[GN * GN];
 static int opt_clouds = 0, opt_wind = 40, opt_mist = 1;   /* wind: Q8 cells a frame along x (and half along z) */
 static int opt_fpitch = 56;                               /* fly: the camera's pitch (1024ths, down +) */
 static i64 wind_x, wind_z;
-#define CLOUD_Y   330                   /* the puffs' centres, height units (~31 cells) */
-#define MIST_Y    430                   /* the mist sheet (~40 cells) */
+#define CLOUD_Y   (330 * 24 / HS)       /* the puffs' centres, height units (~31 cells, whatever the unit) */
+#define MIST_Y    (430 * 24 / HS)       /* the mist sheet (~40 cells) */
 #define CSHADE_MAX 13                   /* a cloud's shadow takes up to 13/16 of the sun */
 
 static void cloud_map(void) {
@@ -1117,7 +1168,7 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
     t->fine = (uint8_t)(cur_fine || (opt_flatground && (cur_terr == 1 || cur_terr == 3) && !cur_sea));
     t->m2 = (uint8_t)((m >> 4) & 15);
     t->f = (uint8_t)(m >> 8);
-    if (opt_merge) {                                     /* BG1 has no town red: a BG1 mesh's 14 is dirt */
+    if (opt_merge && !(opt_graymtn && cur_land)) {       /* BG1 has no town red: a BG1 mesh's 14 is dirt */
         if (t->m == 14) t->m = 9;
         if (t->m2 == 14) t->m2 = 9;
     }
@@ -1173,7 +1224,7 @@ static void vd_rec(const vtx *const *v, int m, int s) {
     if (vd_n == vd_cap) { vd_cap = vd_cap ? vd_cap * 2 : 8192; vd_buf = (uint8_t *)realloc(vd_buf, (size_t)vd_cap * VTX_B); }
     b = vd_buf + (size_t)vd_n++ * VTX_B;
     memset(b, 0, VTX_B);
-    if (opt_merge) { if (mm == 14) mm = 9; if (m2 == 14) m2 = 9; }
+    if (opt_merge && !(opt_graymtn && cur_land)) { if (mm == 14) mm = 9; if (m2 == 14) m2 = 9; }
     b[1] = (uint8_t)(cur_terr | cur_shadow << 2 | (cur_fine || flat) << 4 | mwp << 5 | flat << 6);
     b[2] = (uint8_t)(mm | m2 << 4); b[3] = (uint8_t)(m >> 8); b[4] = (uint8_t)s; b[5] = (uint8_t)cur_a; b[6] = (uint8_t)cur_pat;
     b[7] = (uint8_t)cur_kind;                            /* (measuring only) */
@@ -1265,7 +1316,11 @@ static int RING_IN[NLV] = { 0, 20, 56, 128 }, RING_OUT[NLV] = { 20, 56, 128, 256
 static int nrings = NLV;                                /* -rings3: 3 (ring 2 the last, to 128 cells, centred on 4 cells as before) */
 static int morph_k(const camera *c, int r, int x, int z);
 static void morph_v(const uint8_t *ha, int r, int x, int z, int k, int kind, int *h8, int *l);
+static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, int qz, int s, stats *st);
 static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, int qz, int s, stats *st) {
+    cur_land = 1; grid_tri0(c, ax, az, bx, bz, qx, qz, s, st); cur_land = 0;
+}
+static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, int qz, int s, stats *st) {
     int t, mx, mz, x0, z0, m, l, r = s == 1 ? 0 : s == 2 ? 1 : s == 4 ? 2 : 3, mbw[3] = { 0, 0, 0 }, mbon = 0, lkind, below3 = 0;
     i64 cr = (i64)(bx - ax) * (qz - az) - (i64)(bz - az) * (qx - ax);
 #define MBSET() do { if (mbon) { va.mw = mbw[0]; vb.mw = mbw[1]; vq.mw = mbw[2]; } } while (0)
@@ -1427,6 +1482,13 @@ static void mix_maps(void) {
                 CELL(vm1[r], x, z) = (uint8_t)m1;
                 CELL(vm2[r], x, z) = (uint8_t)(m2 < 0 ? m1 : m2);
                 CELL(vw[r], x, z) = (uint8_t)(m2 < 0 ? 0 : (cnt[m2] * 16 + sz * sz / 2) / (sz * sz));
+                if (opt_grassbake && m1 == 4 && m2 < 0) {   /* -grassbake: all grass here: the pair (4, 5), the block's mean share */
+                    int sum = 0;
+                    for (j = -sz / 2; j < sz - sz / 2; j++)
+                        for (i = -sz / 2; i < sz - sz / 2; i++) sum += CELL(gshare, x + i, z + j);
+                    CELL(vm2[r], x, z) = 5;
+                    CELL(vw[r], x, z) = (uint8_t)((sum + sz * sz / 2) / (sz * sz));
+                }
             }
         if (!r) continue;
         for (z = 0; z < GN; z += sz)                     /* per quad half */
@@ -3597,6 +3659,7 @@ static const uint8_t FAM_BASE[16][3] = {
     { 11, 9, 17 }, { 24, 14, 31 },                       /* violet */
     { 0, 12, 11 }, { 5, 24, 22 },                        /* teal */
 };
+static const uint8_t GRAYSTONE[3] = { 20, 19, 19 };     /* -graymtn's stone (a touch warm: the shades take blue-green off) */
 static const uint8_t FAM_OFF[4][3] = { { 0, 0, 0 }, { 4, 3, 3 }, { 8, 6, 6 }, { 12, 9, 10 } };   /* BG3 index j subtracts */
 typedef struct { uint8_t fam, lo, hi; } fam_mat;
 static fam_mat FAM_MAT[16] = {                           /* the material table ("natural", water blue: John) */
@@ -3693,6 +3756,7 @@ static void fam_palette(void) {
             memcpy(FAM_CG1[2], opt_splitmtn ? STONE0 : FAM_BASE[0], 3);
             memset(FAM_CG1[0], 0, 3);
         }
+        if (opt_graymtn) memcpy(FAM_CG1[2 * FA_VIOLET], GRAYSTONE, 3);   /* -graymtn: violet's dark a gray stone */
         for (i = 0; i < 64; i++) {
             int f = i >> 3, v = i & 7;
             for (kk = 0; kk < 3; kk++) {
@@ -3712,6 +3776,7 @@ static void fam_palette(void) {
                 for (jj = i; jj < 64; jj++) {
                     double d2 = 0, dt = 0, t, e = 0, sp = 0;
                     if (opt_skybg2 && (((i >> 3) < 2 && (i & 7) < 4) || ((jj >> 3) < 2 && (jj & 7) < 4))) continue;   /* (gray's, red's darks: moved) */
+                    if (opt_graymtn && (((i >> 3) == FA_VIOLET && (i & 7) < 4) || ((jj >> 3) == FA_VIOLET && (jj & 7) < 4))) continue;
                     for (kk = 0; kk < 3; kk++) { double u = O[jj][kk] - O[i][kk]; d2 += WT[kk] * u * u; dt += WT[kk] * u * (T[kk] - O[i][kk]); }
                     t = d2 > 0 ? dt / d2 : 0;
                     t = t < 0 ? 0 : t > 1 ? 1 : t;
@@ -3753,6 +3818,7 @@ static void fam_palette(void) {
             memset(FAM_CG1[0], 0, 3);
             if (opt_skyscreen) memcpy(FAM_CG1[0], fam_scrA, 3);
         }
+        if (opt_graymtn) memcpy(FAM_CG1[2 * FA_VIOLET], GRAYSTONE, 3);
         if (opt_skydith) {                               /* -skydith: the backdrop the horizon; each light's place along the shades */
             double C[4][3];
             static const double WT[3] = { 3, 4, 2 };
@@ -4146,6 +4212,7 @@ static void fam_resolve(void) {
             if (s == 255 || (m == SKY && fb_l[y][x] * 16 > s + 15)) s = fb_l[y][x] * 16 + (fb_l[y][x] ? 8 : 0);
             if (s > 48) s = 48;
             fam = FAM_MAT[m].fam; lo = FAM_MAT[m].lo; hi = FAM_MAT[m].hi;
+            if (opt_graymtn && m == 14 && !fb_body[y][x]) { fam = FA_VIOLET; lo = FAM_MAT[10].lo; hi = FAM_MAT[10].hi; }   /* gray rock */
             if (m == SKY) { fam = fam_sky; hi = opt_skyld == 2 ? FAM_MAT[SKY].hi : fam_skyhi; }   /* (-skyramp: the range fixed, so the lines stay
                                                     put as the time changes and only the palette darkens it; John, 2026-11-09:
                                                     "the lines in the ramp are different when the palette changes") */
@@ -5324,6 +5391,9 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-curvc")) { opt_curvc = 1; a++; continue; }
         if (!strcmp(argv[a], "-pinesquare")) { opt_pinesquare = 1; a++; continue; }
         if (!strcmp(argv[a], "-flatground")) { opt_flatground = 1; a++; continue; }
+        if (!strcmp(argv[a], "-graymtn")) { opt_graymtn = 1; a++; continue; }
+        if (!strcmp(argv[a], "-grassbake")) { opt_grassbake = 1; a++; continue; }
+        if (!strcmp(argv[a], "-tall")) { opt_tall = 1; hs_unit = 40; a++; continue; }
         if (!strcmp(argv[a], "-dry") && a + 1 < argc) { opt_dry = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-forestr") && a + 1 < argc) {
             if (sscanf(argv[a + 1], "%lf,%lf", &opt_forest_r, &opt_forest_rise) < 2) opt_forest_rise = FOREST_RISE;
@@ -6393,6 +6463,14 @@ int main(int argc, char **argv) {
                 c.x = (i64)(fx * 256); c.z = (i64)(fz * 256);
                 c.y = rground8(c.x, c.z) * HS / 256 + (i64)(fa * 256);
                 c.yaw = fyw & 1023; c.pitch = fpt;
+            }
+            if (getenv("FLY_WALK")) {                   /* FLY_WALK=x,z,yaw,alt,pitch[,step]: a walk in a straight line (step cells a frame, */
+                double fx = 0, fz = 0, fa = 4, st = 0.47; int fyw = 0, fpt = 0;   /*   0.47: the hero's 9.4 a second at 20) */
+                sscanf(getenv("FLY_WALK"), "%lf,%lf,%d,%lf,%d,%lf", &fx, &fz, &fyw, &fa, &fpt, &st);
+                c.x = (i64)((fx + st * f * SIN[fyw & 1023] / 16384.0) * 256);
+                c.z = (i64)((fz + st * f * SIN[(fyw + 256) & 1023] / 16384.0) * 256);
+                c.y = rground8(c.x, c.z) * HS / 256 + (i64)(fa * 256);
+                c.yaw = fyw & 1023; c.pitch = fpt & 1023; cam_yf = 0; cam_pf = 0;
             }
             snprintf(pre, sizeof pre, "%s/f%03d", argv[a + 1], f);
             snprintf(what, sizeof what, "f%03d", f);

@@ -787,7 +787,8 @@ windowed round the camera, a map and a sheet of the labels written to `build/`. 
 - the land and sand one light, 32/16 (two levels exactly: no dither), no slope, no terrain
   shadow, no haze. Haze alone over a flat level made a hard line at a fixed distance (`-dither2`'s
   half-level step), so the land is on the 4 x 4 dither and then lost its haze too;
-- rock, dark rock and snow keep a dull shading: their light pulled halfway to the flat level;
+- rock, dark rock and snow keep their whole shading (it was pulled halfway to the flat level; John,
+  2026-11-09: "flat works for the grass, but the brown mountains lose their definition");
 - the low woods' tops matte (24 + 12 x the sun's cosine, sixteenths) and mottled: a world-fixed
   noise blends the dark forest green into the canopy's in patches ~3 cells across, a second one
   moves the light +-4/16. Their rims, the pines, the sea, lava and objects keep their light.
@@ -1446,6 +1447,40 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   (`FAM_FLAT`; models' shadows still scale it), and `-dry T` turns a world-fixed noise's share of
   the grass into dry grass (material 13, yellow 4) for variety (clips `r3d_fam_flat.hxv`,
   `r3d_fam_flatdry.hxv`). John preferred the lit terrain.
+  Later the same day, with the mountains' shading whole again, flat is the emulator demo's default.
+- **Gray mountains: `-graymtn` (John, 2026-11-09: "some gray mountains"):**
+  - A slow world noise (256 cells) picks some ranges; their rock cells become material 14, on the
+    land only. A mesh's 14 is still dirt, and in the sky 14 is still the stars' colour (the palette
+    step tells them apart by the sky-body flag).
+  - Gray rock takes BG1 index 12, violet's dark base. Nothing draws violet with `-skydith` (only
+    the old sky pairs did; they now skip it), so it becomes a gray stone (20,19,19) with four
+    shades like the tan stone.
+  - On the core: the material table needs a land/sky split for 14, or a material of its own.
+- **Taller mountains: `-tall` (John: "taller mountains"):**
+  - The height unit goes from 24 to 40 (1/256 cells). Heights above the sea are remapped:
+    g(u) = u x 24/40 + a u^2, with g(185) = 185.
+  - The lowlands stand where they were. The snow line rises about 1.45x and the peaks 1.67x
+    (17 cells over the sea become 29).
+  - The materials are decided on the old heights, so it is the same world stretched upward.
+  - The forests' canopies and the clouds stay at the same heights in cells. The airship's heights
+    are in units, so it flies proportionally higher.
+  - On the core: the height unit becomes a world constant (it was the spec's fixed 24).
+- **The grass's light baked: `-grassbake` (John, 2026-11-09: "brown pops in and out as I walk past grass.
+  It might be LOD changing too close to the character"):**
+  - The cause: past ring 0 a triangle takes one material pair, its level's. The grass speckled light,
+    mid and dark (shades 6, 4, 3; green's 3 reads olive brown) cell by cell, so a triangle flipped
+    whole as the rings moved. The rings are centred on the camera, 14 cells behind the hero, so ring
+    0's 20-cell edge passes about 14 cells to each side of the hero.
+  - Now the grass is one pair everywhere and at every level: light grass (4) and grass (5).
+  - Its variety is the material blend's per-vertex share of 5, baked from three things: the slope
+    under the bake's fixed sun, a 16-cell noise (meadows), and +3/16 above height 95 (where dark
+    grass was). A coarse vertex takes its block's mean share, and the morph slides the shares
+    between levels.
+  - Measured on a 60-frame walk at the game's camera (`FLY_WALK=180,20,384,9,70`, a straight walk
+    at 0.47 cells a frame): the 8 x 8 blocks that change by more than 12 between frames fell from
+    14% to 8%. What's left is hard edges (shores, treelines) moving.
+  - Video `r3d_grassbake_walk.mp4` (left as before, right baked).
+  - On the core: nothing new; it is the material blend.
 
 **The player and the PC viewer (2026-11-09):**
 - `tools/r3d_hxv.c`: a flight whose CGRAM has byte 254's bit 7 is a families clip: header +221 = 1,

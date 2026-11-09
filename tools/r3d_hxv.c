@@ -263,7 +263,7 @@ int main(int argc, char **argv) {
     /* the colour families (r3d_ref -fam): CGRAM byte 254 bit 7, the brightness in its low nibble and
      * COLDATA in word 126 (palette 7, unused); the player needs them as bytes it reads (fmv2.asm) */
     const int fam = (cg[254] & 0x80) != 0;
-    if (fam && live) die("-live: no colour families (the core's records don't have them yet)");
+    /* (-live with the colour families: emu/r3d.c packs their 4 bytes after V2's runs, as here) */
     const uint32_t boxn = (moon ? MOONB : 0) + (fam ? FAMB : 0);
     int grad = 0;
     {   /* the sky's gradient: f000.bd (r3d_ref -skybg2) */

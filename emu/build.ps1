@@ -37,7 +37,9 @@ Write-Host "  $dll"
 
 # the live clip the 3D demo (snes/r3d_game) plays: a header the 3D core fills (tools/r3d_hxv.c -live)
 $live = Join-Path $repo "build\sd\hx422\r3dlive.hxv"
-if (-not (Test-Path $live)) {
+# a colour families clip (header +221 = 1: r3d.c renders with -fam and packs their bytes); an older one is made again
+$liveok = (Test-Path $live) -and ([System.IO.File]::ReadAllBytes($live)[44 + 221] -eq 1)
+if (-not $liveok) {
     Write-Host "r3dlive.hxv ..."
     Push-Location $repo
     try {
@@ -45,7 +47,7 @@ if (-not (Test-Path $live)) {
         & gcc -std=c11 -O2 -o build/r3d_hxv.exe tools/r3d_hxv.c
         $fly = "build\emu\fly2"
         New-Item -ItemType Directory -Force $fly | Out-Null
-        & .\build\r3d_ref.exe fly build/emu/fly2 2 | Out-Null
+        & .\build\r3d_ref.exe -fam -fixedlight -skydith -sun fly build/emu/fly2 2 | Out-Null
         & .\build\r3d_hxv.exe -live build/emu/fly2 2 build/sd/hx422/r3dlive.hxv
         if ($LASTEXITCODE) { throw "r3dlive.hxv didn't build" }
     } finally { Pop-Location }

@@ -18,7 +18,7 @@
  *    Y + Up/Down on foot: tilt the camera behind the hero (kept)
  *    X           board the airship / land it (it sinks until it can't)
  *    SELECT      (held) time runs fast
- *    START       the ground's light: flat (the default, an experiment) or lit
+ *    START       the ground's light: lit (the default) or flat (an experiment)
  *
  *  The meshes draw in BG1 (the player has no sprite layer): the hero
  *  mesh 7 with its walk, the airship mesh 12 with its rock.
@@ -145,7 +145,7 @@ static void setup(void) {
     camera_walk();
     Q(0) = 0; Q(1) = 0;                  /* yaw: behind it */
     Q(6) = 0;                            /* the pad drives slot 0 */
-    P(15) = 1;                           /* the ground's light flat (emu: $3C2F bit 0, an experiment); START toggles */
+    P(15) = 1;                           /* the ground flat, the mountains shaded (John, 2026-11-09: "flat works for the grass"; emu: $3C2F bit 0); START toggles */
     tod = 60 * 64;                       /* the live viewer's start */
     P(2) = (u8)tod; P(3) = (u8)(tod >> 8);
     mode = WALK;

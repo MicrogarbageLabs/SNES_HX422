@@ -113,6 +113,19 @@ Not checked here: anything that needs the pad (sound handles, effects, the examp
   height (16 cells, the sprite budget's).
 - **Reset values** of the page: features `$FE` (all on but the sun's mood, as the world viewer), the
   star rate 8 (`-skyk 0.03125`), time of day 0.
+- **The look (2026-11-09):** the world is baked with the model's current options: `-fam -fixedlight
+  -skydith -skyhorizon -skycurve -splitmtn -nodusk` (docs/3d-core.md).
+  - The render worker runs the colour families' resolve step after the sky.
+  - Each record carries their 4 bytes (COLDATA's three writes, the brightness) between V2 and V0.
+    The player under a game already applies them.
+  - `r3dlive.hxv` must be a families clip (header +221). `emu/build.ps1` makes it again when it isn't.
+  - `-graymtn -tall -grassbake` too: gray ranges, peaks 1.67x, the grass's light baked
+    (docs/3d-core.md).
+  - `r3d_game` starts with the ground flat (the mountains keep their shading); START toggles it.
+  - bsnes's display filters darken it: `video.scanlineAdjust` below 100 dims every other line, and
+    `video.enableGammaRamp` (a CRT curve, on by default) crushes the darks (shade 8 of 31 shows as 36
+    of 255, the model's 66). To match the model's pictures: scanlines 100, the gamma ramp off,
+    brightness 0 (Settings > Video, or `%APPDATA%\.bsnes\bsnes-qt.cfg` with bsnes closed).
 - The results at `$32:6800`: 64 x 4 B, the contact count at +`$100`, the pairs from +`$101`, the
   animation frames from +`$181`.
 

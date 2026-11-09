@@ -91,7 +91,10 @@ static struct { camera c; int parity, prev; uint32_t n; } job;
 static uint8_t rw_out[38400];
 static double rw_ms;
 
-/* ---- the frame: the model's record and palette into the player's record ---- */
+/* ---- the frame: the model's record and palette into the player's record ----
+   The colour families (r3d_ref -fam, John 2026-11-09: the PC test as the model looks now): 4 bytes between V2
+   and V0, COLDATA's three writes and the brightness, from the frame's CGRAM (words 126, 127), as r3d_hxv packs
+   them; r3dlive.hxv's header says so (+221) */
 static void pack_record(const uint8_t *rec, const uint8_t *cg, uint8_t *out) {
     static const struct { uint32_t src, len; } run[6] = {
         { 16384, 4096 }, { 0, 8192 }, { 20480, 4096 }, { 8192, 8192 },   /* S0 V1 S1 V2 */
@@ -100,7 +103,14 @@ static void pack_record(const uint8_t *rec, const uint8_t *cg, uint8_t *out) {
     uint32_t at = 0;
     int k;
     memset(out, 0, 38400);
-    for (k = 0; k < 6; k++) { memcpy(out + at, rec + run[k].src, run[k].len); at += run[k].len; }
+    for (k = 0; k < 6; k++) {
+        if (k == 4 && opt_fam) {         /* the families' bytes, after V2's runs */
+            uint32_t v = cg[252] | (uint32_t)cg[253] << 8;
+            out[at++] = (uint8_t)(0x20 | (v & 31)); out[at++] = (uint8_t)(0x40 | ((v >> 5) & 31));
+            out[at++] = (uint8_t)(0x80 | ((v >> 10) & 31)); out[at++] = (uint8_t)(cg[254] & 15);
+        }
+        memcpy(out + at, rec + run[k].src, run[k].len); at += run[k].len;
+    }
     memcpy(out + at, cg, 256);           /* V0: CGRAM */
 }
 
@@ -126,6 +136,7 @@ static DWORD WINAPI render_worker(LPVOID arg) {
             raster(&st);
             silhouette();
             sky_fill();
+            if (opt_fam) { fam_palette(); fam_resolve(); }   /* (the colour families, the sky) */
             encode();
             record(job.parity, rec, job.prev);
         }
@@ -367,10 +378,15 @@ static void deliver(void) {
 
 /* ---- the core configured ---- */
 static void world_bake(void) {
+    /* the look as the model has it now (John, 2026-11-09): the colour families, no sun lighting on the land,
+       the dithered sky true to the old colours, its horizon on the globe's and bent with it, the mountains'
+       stone and snow, no dusk blend. r3dlive.hxv must be a families clip (r3d_hxv -live on a -fam flight) */
     char *argv[] = { "r3d", "-clouds", "-volcano", "-worldc", "2048", "-curvc", "-flatmap", "60",
-                     "-sunk", "0.25", "-skyk", "0.03125", "emu", NULL };
+                     "-sunk", "0.25", "-skyk", "0.03125",
+                     "-fam", "-fixedlight", "-skydith", "-skyhorizon", "-skycurve", "-splitmtn", "-nodusk",
+                     "-graymtn", "-tall", "-grassbake", "emu", NULL };   /* (gray ranges, peaks 1.67x, the grass's light baked: John, 2026-11-09) */
     DWORD t0 = GetTickCount();
-    r3d_ref_main(13, argv);
+    r3d_ref_main(23, argv);
     opt_bands = 0; opt_adaptive = 0; opt_sprites = 1;   /* as the live viewer renders */
     kfly = opt_curv; kwalk = kfly / 4;
     w_reset();
