@@ -1058,6 +1058,33 @@ port means changing `hx_sram2`, which the mixer, SD DMA and the 2D core share, f
 (5.9 ms of today's harness): to be designed with 3c's fetch unit, whose sequential block reads are
 what a burst serves.
 
+### Built: the colour families in the model (`-fam`, 2026-11-09)
+
+Step 2 of the order below, behind an option (without it every record and CGRAM is byte-identical).
+The model keeps its materials for its checks; a last pass (`fam_resolve`) turns each pixel's
+material and light before dithering (`fb_s`, kept by the raster, the sky and its bodies) into a
+family and a shade through the material table (`FAM_MAT`: family, shade at no light, at full light;
+emissive materials have the two equal), dithered 2 x 2 in quarters (water and the near ring's fine
+ground 4 x 4), then BG1 index `2 f + (v >> 2)` and BG3 index `3 - (v & 3)`. The encode and the
+preview take those; the preview applies the PPU's subtract (BG1's index 0 the backdrop, BG3's the
+fixed colour) and the master brightness, and the layout round trip still checks every pixel.
+
+- **The palette** (`FAM_BASE`): the fitted subtract bases, gray first so its dark base is colour 0
+  (the backdrop); gray's raised to 16,16,17 / 31,31,31 so snow and sails are white and its ramp stays
+  even (the fit's 25,23,24 top read gray; a white top alone made a hard checker at shade 3-4).
+- **The time of day without touching BG1:** `fam_palette` takes the hue of the day's light from the
+  model's own day/night grass colour: each channel the light lacks is subtracted more (the wash, on
+  all 4 shades), the darkness is the master brightness (16 x sqrt of the grass's brightness, 5-15),
+  and the sky's family (blue, violet, red, orange) and how high its shades go come from the model's
+  sky colour.
+- **The record:** CGRAM as before, plus word 126 = COLDATA (BG3's index 0, the brightest shade: 0 by
+  day) and byte 254 = the brightness | $80 (subtract), in palette 7, which nothing uses.
+- `-tridump` refuses `-fam` until the back end has the family pixel.
+
+Still to do for the cart: the 192hq player (`hxrt/fmv2.asm`) sets colour math once (`F2_MATH`, BG3
+added): a header flag for subtract and the backdrop (CGADSUB $A1), the colour window's clip to black
+for the side columns, and COLDATA and INIDISP from words 126-127 at each flip.
+
 ### Order of work
 
 1. The clean-ups above; the benches byte-identical.

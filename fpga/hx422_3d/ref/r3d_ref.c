@@ -2986,6 +2986,11 @@ static const uint8_t SIL_RGB[3] = { 20, 22, 27 };
 static uint8_t fb_m[SH][SW], fb_l[SH][SW], fb_cov[SH][SW];   /* fb_cov: inside a terrain triangle (bit 0) or scenery's, a forest's (bit 1): the holes check */
 static uint8_t fb_sm[SH][SW], fb_tw[SH][SW], fb_fine[SH][SW];                  /* for the checks: a model's shadow marked; a terrain triangle won (2: scenery, trees and rims; 3: a low wood's top) */
 static uint16_t fb_z[SH][SW];                                 /* and the depth */
+/* -fam (2026-11-09, docs/3d-core.md "The plan"): the pixel as a colour family and a shade, not a material.
+   fb_s: each pixel's light before dithering (255: set by a level, the sky's bodies); fb_e1, fb_e3: the
+   BG1 and BG3 indices the family and shade resolve to (encoded and previewed in place of fb_m, fb_l) */
+static int opt_fam = 0;
+static uint8_t fb_s[SH][SW], fb_e1[SH][SW], fb_e3[SH][SW];
 static long tile_tested[RTX * RTY];                           /* the raster's work a tile (pixels tested), for `sched` */
 
 static int level_of(int s, int x, int y) {
@@ -3352,10 +3357,116 @@ static void sky_fill(void) {
         int s = sky_shade(y);
         for (x = 0; x < SW; x++) {
             sky[y][x] = !fb_m[y][x] && !fb_o[y][x];
-            if (sky[y][x]) { fb_m[y][x] = SKY; fb_l[y][x] = (uint8_t)level_of(s > 47 ? 47 : s, x, y); }
+            if (sky[y][x]) { fb_m[y][x] = SKY; fb_l[y][x] = (uint8_t)level_of(s > 47 ? 47 : s, x, y); fb_s[y][x] = (uint8_t)(s > 47 ? 47 : s); }
         }
     }
     if (opt_sky && sky_cam_ok) sky_bodies(sky);
+    for (y = 0; y < SH; y++)                             /* (-fam) the bodies set levels, not light */
+        for (x = 0; x < SW; x++) if (sky[y][x] && fb_m[y][x] != SKY) fb_s[y][x] = 255;
+}
+
+/* ---- -fam: the colour families (docs/3d-core.md, "The palette: 8 colour families x 8 shades") ----
+ * BG1's 16 colours are 8 families x 2 bases: family f, shade v (0-7) is BG1 index 2 f + (v >> 2) and BG3
+ * index 3 - (v & 3), the light layer SUBTRACTED (CGADSUB bit 7): BG3 index 0 is transparent, so its
+ * shade is COLDATA's, the brightest (subtract nothing by day). Family 0 (gray) holds index 0, the
+ * backdrop (colour math on it: CGADSUB bit 5; the masked side columns then need the colour window's clip
+ * to black). The material table maps a material to a family and a shade range, the light (0-48) picking
+ * the shade along it, dithered 2 x 2 in quarters (water and the near ring's fine ground 4 x 4). The time
+ * of day leaves the 16 bases alone: the 4 shades take a tint (3 CGRAM words and COLDATA) and the
+ * darkness is the master brightness (INIDISP); the sky's family is chosen by the frame. COLDATA and the
+ * brightness ride in the record's CGRAM, words 126 and 127 (palette 7, unused), for the player. */
+enum { FA_GRAY, FA_RED, FA_ORANGE, FA_YELLOW, FA_GREEN, FA_BLUE, FA_VIOLET, FA_TEAL };
+static const uint8_t FAM_BASE[16][3] = {                 /* fitted (palfit, subtract): dark base, light base a family */
+    { 16, 16, 17 }, { 31, 31, 31 },                      /* gray (the dark one is the backdrop; the light one white, for snow and sails; both raised from the fit, 10,11,11 / 25,23,24, to keep the ramp even) */
+    { 17, 6, 8 }, { 31, 20, 20 },                        /* red */
+    { 17, 7, 0 }, { 31, 21, 14 },                        /* orange (its dark end the browns) */
+    { 13, 11, 0 }, { 27, 24, 10 },                       /* yellow */
+    { 8, 12, 0 }, { 19, 26, 16 },                        /* green */
+    { 6, 10, 16 }, { 21, 23, 31 },                       /* blue */
+    { 11, 9, 17 }, { 27, 21, 31 },                       /* violet */
+    { 0, 12, 11 }, { 16, 25, 26 },                       /* teal */
+};
+static const uint8_t FAM_OFF[4][3] = { { 0, 0, 0 }, { 4, 3, 3 }, { 8, 6, 6 }, { 12, 9, 10 } };   /* BG3 index j subtracts */
+typedef struct { uint8_t fam, lo, hi; } fam_mat;
+static fam_mat FAM_MAT[16] = {                           /* the material table ("natural", water blue: John) */
+    { FA_GRAY, 0, 0 },
+    { FA_BLUE, 0, 4 },     /* 1 deep water */
+    { FA_BLUE, 2, 6 },     /* 2 shallow water */
+    { FA_YELLOW, 2, 7 },   /* 3 sand */
+    { FA_GREEN, 2, 7 },    /* 4 light grass */
+    { FA_GREEN, 1, 6 },    /* 5 grass */
+    { FA_GREEN, 0, 5 },    /* 6 dark grass */
+    { FA_TEAL, 0, 4 },     /* 7 forest */
+    { FA_GREEN, 0, 3 },    /* 8 dark forest (and dark rock, merged) */
+    { FA_ORANGE, 1, 5 },   /* 9 dirt */
+    { FA_GRAY, 1, 5 },     /* 10 rock */
+    { FA_ORANGE, 7, 7 },   /* 11 the sun, lava's glow: lit by nothing */
+    { FA_GRAY, 3, 7 },     /* 12 snow (and the clouds) */
+    { FA_RED, 2, 2 },      /* 13 lava's crust: lit by nothing */
+    { FA_GRAY, 7, 7 },     /* 14 the stars, the moon */
+    { FA_BLUE, 2, 6 },     /* 15 the sky (its family by the frame: fam_palette) */
+};
+static uint8_t FAM_CG1[16][3], FAM_CG3[4][3];            /* this frame's: BG1's 16, the 4 shades (0: COLDATA) */
+static int fam_bright = 15, fam_sky = FA_BLUE, fam_skyhi = 6;
+static void fam_palette(void) {
+    static const uint8_t GRASS_DAY[3] = { 12, 19, 6 }, SKY_DAY[3] = { 8, 14, 26 };
+    double tint[3], tmax = 0, g = 0, gd = 0, sk = 0, skd = 0;
+    int k, j;
+    memcpy(FAM_CG1, FAM_BASE, sizeof FAM_CG1);
+    for (k = 0; k < 3; k++) {                            /* the hue of the day's light, from the grass's colour now */
+        tint[k] = (double)PAL1[4][k] / GRASS_DAY[k];
+        if (tint[k] > tmax) tmax = tint[k];
+        g += PAL1[4][k]; gd += GRASS_DAY[k]; sk += PAL1[SKY][k]; skd += SKY_DAY[k];
+    }
+    for (k = 0; k < 3; k++) {
+        int wash = (int)lrint((1 - tint[k] / (tmax > 0 ? tmax : 1)) * 10);   /* subtract more of what the light lacks */
+        for (j = 0; j < 4; j++) FAM_CG3[j][k] = (uint8_t)clamp31(FAM_OFF[j][k] + wash);
+    }
+    fam_bright = (int)lrint(16 * sqrt(g / gd)) - 1;
+    fam_bright = fam_bright < 5 ? 5 : fam_bright > 15 ? 15 : fam_bright;
+    {   /* the sky's family by the model's sky colour; at night its shades go low */
+        int r = PAL1[SKY][0], b = PAL1[SKY][2], gg = PAL1[SKY][1];
+        double lum = sk / skd;
+        fam_sky = b * 10 >= r * 12 ? FA_BLUE : b * 10 >= r * 8 ? FA_VIOLET : r * 2 > gg * 3 ? FA_RED : FA_ORANGE;
+        fam_skyhi = FAM_MAT[SKY].lo + (int)lrint((FAM_MAT[SKY].hi - FAM_MAT[SKY].lo) * (lum > 1 ? 1 : lum));
+    }
+}
+static void fam_resolve(void) {
+    int x, y;
+    for (y = 0; y < SH; y++)
+        for (x = 0; x < SW; x++) {
+            int m = fb_m[y][x], s = fb_s[y][x], fam, lo, hi, v4, v, fine;
+            if (s == 255 || (m == SKY && fb_l[y][x] * 16 > s)) s = fb_l[y][x] * 16 + (fb_l[y][x] ? 8 : 0);   /* a level (a body, the glow) */
+            if (s > 48) s = 48;
+            fam = FAM_MAT[m].fam; lo = FAM_MAT[m].lo; hi = FAM_MAT[m].hi;
+            if (m == SKY) { fam = fam_sky; hi = fam_skyhi; }
+            fine = m == 1 || m == 2 || fb_fine[y][x];
+            v4 = lo * 16 + (hi - lo) * s / 3;            /* the shade in 16ths: lo + (hi - lo) s / 48 */
+            /* ordered dither: 4 x 4 (16ths), or 2 x 2 in quarters (thresholds 0, 8, 12, 4 sixteenths = B2T - 2) */
+            v = (v4 + (fine ? BAYER[y & 3][x & 3] : B2T[y & 1][x & 1] - 2)) >> 4;
+            if (v > 7) v = 7;
+            if (v < 0) v = 0;
+            fb_e1[y][x] = (uint8_t)(2 * fam + (v >> 2));
+            fb_e3[y][x] = (uint8_t)(3 - (v & 3));
+        }
+}
+static void fam_cgram(uint8_t *cg) {                    /* (make_cgram's, -fam) */
+    int i, c;
+    memset(cg, 0, 256);
+    for (i = 0; i < 16; i++) {                           /* BG1's palette 2, and the backdrop (colour 0) = index 0 */
+        int v = FAM_CG1[i][0] | FAM_CG1[i][1] << 5 | FAM_CG1[i][2] << 10;
+        c = i ? PAL * 16 + i : 0;
+        cg[2 * c] = (uint8_t)v; cg[2 * c + 1] = (uint8_t)(v >> 8);
+    }
+    for (i = 1; i < 4; i++) {                            /* BG3's palette 2, 1-3 */
+        int v = FAM_CG3[i][0] | FAM_CG3[i][1] << 5 | FAM_CG3[i][2] << 10;
+        cg[2 * (PAL * 4 + i)] = (uint8_t)v; cg[2 * (PAL * 4 + i) + 1] = (uint8_t)(v >> 8);
+    }
+    {                                                    /* word 126 COLDATA (BG3's index 0), 127 the brightness, bit 7 subtract */
+        int v = FAM_CG3[0][0] | FAM_CG3[0][1] << 5 | FAM_CG3[0][2] << 10;
+        cg[252] = (uint8_t)v; cg[253] = (uint8_t)(v >> 8);
+        cg[254] = (uint8_t)(fam_bright | 0x80); cg[255] = 0;
+    }
 }
 
 /* E(P) for the edge a->b, and whether the edge is top or left (pixels on it are in) */
@@ -3384,7 +3495,7 @@ static void raster(stats *st) {
             for (k = 0; k < RT; k++) {
                 int x;
                 if (y0 + k >= SH) break;
-                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_cov[y0 + k][x] = 0; fb_o[y0 + k][x] = 0; fb_hm[y0 + k][x] = 0; }
+                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_s[y0 + k][x] = 255; fb_cov[y0 + k][x] = 0; fb_o[y0 + k][x] = 0; fb_hm[y0 + k][x] = 0; }
             }
             memset(fs, 0, sizeof fs); memset(smask, 0, sizeof smask);
             for (k = 0; k < nbin[b]; k++) {
@@ -3469,6 +3580,7 @@ static void raster(stats *st) {
                         if (opt_dither2 && opt_water4 && (fb_m[y0 + k][x] == 1 || fb_m[y0 + k][x] == 2)) opt_dither2 = 0;
                         if (opt_dither2 && fb_fine[y0 + k][x]) opt_dither2 = 0;
                         fb_l[y0 + k][x] = (uint8_t)level_of(s, x, y0 + k);
+                        fb_s[y0 + k][x] = (uint8_t)(s < 0 ? 0 : s > 250 ? 250 : s);
                         opt_dither2 = keep;
                     }
                 }
@@ -3505,7 +3617,7 @@ static void encode(void) {
         for (r = 0; r < 8; r++) {
             uint8_t b0 = 0, b1 = 0, b2 = 0, b3 = 0, c0 = 0, c1 = 0;
             for (c = 0; c < 8; c++) {
-                int m = fb_m[y0 + r][x0 + c], l = fb_l[y0 + r][x0 + c], bit = 0x80 >> c;
+                int m = opt_fam ? fb_e1[y0 + r][x0 + c] : fb_m[y0 + r][x0 + c], l = opt_fam ? fb_e3[y0 + r][x0 + c] : fb_l[y0 + r][x0 + c], bit = 0x80 >> c;
                 if (m & 1) b0 |= bit;
                 if (m & 2) b1 |= bit;
                 if (m & 4) b2 |= bit;
@@ -3591,6 +3703,12 @@ static int preview(int parity, uint8_t *rgb) {
             int k, o;
             uint8_t col[3];
             int b2 = b2_pixel(x, y);
+            if (opt_fam) {                               /* BG1 - BG3 (BG3's 0: COLDATA; BG1's 0: the backdrop), then INIDISP */
+                const uint8_t *mc = FAM_CG1[m], *sc3 = FAM_CG3[l];
+                if (m != fb_e1[y][x] || l != fb_e3[y][x]) bad++;
+                for (k = 0; k < 3; k++) { o = mc[k] - sc3[k]; o = o < 0 ? 0 : o; rgb[(y * SW + x) * 3 + k] = (uint8_t)((o * (fam_bright + 1) / 16) * 255 / 31); }
+                continue;
+            }
             if (m != fb_m[y][x] || l != fb_l[y][x]) bad++;
             if (b2 != fb_b[y][x] && (m == 0 || fb_b[y][x])) bad++;   /* BG2 read back through VRAM where BG1 lets it show */
             if (fb_o[y][x])                              /* the sprite layer over BG1, the light added (palettes 4-7) */
@@ -3608,8 +3726,10 @@ static int preview(int parity, uint8_t *rgb) {
 /* CGRAM as the SNES loads it (256 B, colours 0-127, BGR555): colour 0 black
  * (the backdrop and the masked side columns), BG3's palette 2 the light
  * (colours 8-11, 8 transparent), BG1's palette 2 the materials (32-47) */
+static void fam_cgram(uint8_t *cg);
 static void make_cgram(uint8_t *cg) {
     int i;
+    if (opt_fam) { fam_cgram(cg); return; }
     memset(cg, 0, 256);
     for (i = 1; i < 4; i++) {
         int v = ADD3[i][0] | ADD3[i][1] << 5 | ADD3[i][2] << 10;
@@ -3764,6 +3884,7 @@ static void tridump(const camera *c, int parity, const char *prefix) {
     FILE *f;
     if (opt_sky) { fprintf(stderr, "-tridump: the sky's bodies aren't the back end's yet: add -nosky\n"); exit(1); }
     if (sil_pal >= 0 && sil_mask) { fprintf(stderr, "-tridump: the hero's silhouette isn't the back end's yet\n"); exit(1); }
+    if (opt_fam) { fprintf(stderr, "-tridump: the colour families (-fam) aren't the back end's yet\n"); exit(1); }
     if (opt_dither != 1 || opt_dither2 != 1 || !opt_water4 || opt_swf != 4 || opt_swb != 3) {
         fprintf(stderr, "-tridump: the back end has the default dither and shadow window only\n"); exit(1);
     }
@@ -3975,6 +4096,7 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
         }
     }
     sky_fill();
+    if (opt_fam) { fam_palette(); fam_resolve(); }
     encode();
     n = record(parity, rec, prev_parity);
     bad = preview(parity, rgb);
@@ -4301,6 +4423,7 @@ static int usage(void) {
                     "      -volcano [X,Z,A] (a volcano: a crater's lava lake leaking down its side toward A degrees; 220,40,219)\n"
                     "      -flatmap L (a flat map wrapping both ways, C x C/2; latitude a sine band by z to L degrees; 0 the globe)\n"
                     "      -skyrows (the sky's shade by screen row, not elevation) -moon E (the moon's elongation, 1024ths, 475)\n"
+                    "      -fam (the pixel as a colour family and a shade: 8 families x 8 shades, BG3 subtracted; docs/3d-core.md)\n"
                     "      -moondays D (a lunar month in days, 8)\n"
                     "       r3d_ref [opts] mooncheck (the moon's phases and clock; -moonbreak fails it)\n"
                     "       r3d_ref [opts] animcheck (mesh sprite animation against a tick-by-tick reference; -worldbreak 4 fails it)\n"
@@ -4363,6 +4486,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-noglobe")) { opt_globe = 0; a++; continue; }
         if (!strcmp(argv[a], "-nosky")) { opt_sky = 0; a++; continue; }
         if (!strcmp(argv[a], "-tridump")) { opt_tridump = 1; a++; continue; }
+        if (!strcmp(argv[a], "-fam")) { opt_fam = 1; a++; continue; }
         if (!strcmp(argv[a], "-vtxlean")) { opt_vtxlean = 1; a++; continue; }
         if (!strcmp(argv[a], "-skyrows")) { opt_skyrows = 1; a++; continue; }
         if (!strcmp(argv[a], "-moonbreak")) { opt_moonbreak = 1; a++; continue; }
