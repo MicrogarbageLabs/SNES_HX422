@@ -1157,6 +1157,74 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   sky (the far land dithered with the backdrop from 128 cells): the sky is lighter than the land, so
   its dots read as noise in the snow and grass, as the far snow's dither had. 0: off (byte-identical).
   For the core: the pixel's depth through a small table to a shade subtract.
+- **No dither: `-solid` (John, 2026-11-09: "I don't like the dithering"):** with `-fam`, every
+  pixel takes one whole shade (rounded). A material blend takes the larger share, a see-through
+  cloud is drawn where it is half opaque or more, the levels (clouds, the moon) are rounded, and
+  there is no dusk blend. The sky is one family colour a row: the nearest to the old sky's, but
+  never darker than the row above. BG1's 16 colours stay fixed day and night, as in all of `-fam`.
+  For the core this is a mode bit: a fixed threshold in place of the pattern.
+  Clip `r3d_fam_solid.hxv` (`-fam -fixedlight -solid`). The dusk sky becomes two or three flat bands.
+  John meant the sky only: `-solidsky` applies just the sky part, and everything else keeps its
+  dither. Clip `r3d_fam_solidsky.hxv` (`-fam -fixedlight -solidsky`). The sky's colour stays in the
+  blue family, its shade rounded from the light, with the top lowered by night (`fam_skyhi`). The
+  nearest of all 64 colours had jumped hue through the change (blue, gray, red, beige: "mangled").
+  John found it worse.
+- **The sky on the backdrop: `-skybd` (John, 2026-11-09: "go back to not using BG1"):** BG1 leaves
+  the sky transparent. The backdrop (CGRAM 0) is set each frame so its brightest band is the old
+  palette's horizon sky. BG3's 4 shades subtract from it in bands by the light, darker going up, with
+  no dither. So the dusk fades through the old colours (blue, mauve, peach, navy).
+  - There is no HDMA for a per-line colour: the siphon uses all 8 channels. The cost is one CGRAM
+    word a frame.
+  - The stars and the moon are BG1's white.
+  - Index 0 had been the gray family's dark base, so gray shades 0-3 are gone. Rock's go to the blue
+    family's dark base (slate) and snow's to shade 4. BG1's 1-15 never change.
+  - `-nodusk` turns off the land's dusk blend.
+  - Clip `r3d_fam_skybd.hxv` (`-fam -fixedlight -skybd -nodusk`). The VLC plugin's frames match the
+    model's previews.
+  - `-skyflat` (John: "just make the sky one solid color"): no bands. Every sky pixel takes BG3's
+    index 0 (COLDATA), and the backdrop is the old sky at half its light. Clip `r3d_fam_skyflat.hxv`.
+- **The sky as a per-line gradient: `-skyline` (John, 2026-11-09):** the backdrop gets a colour on
+  every line, written by an HDMA channel taken from the siphon.
+  - The channel runs in mode 3 to $2121: it writes CGADD 0 twice, then the colour's two bytes. That
+    is 4 B a line, all 192 lines, so no mid-frame switch. The siphon drops to 20 B/line, about 2.3 KB
+    a game frame of the ~12 KB spare. Use channel 5, because channel 6 is the subtitle/moon band's.
+  - A line's colour is the old palette's sky at that row's elevation (`b2_skycol`, which follows the
+    pitch), worked back through the brightness and COLDATA. The sky's BG3 is 0.
+  - The result is a 15-bit gradient: no dither, no bands, and BG1's 1-15 never change.
+  - `<prefix>.bd` holds each frame's 192 backdrop words.
+  - Model only so far: the record, `r3d_hxv`, the player and the VLC plugin don't carry the table
+    yet. Preview `r3d_fam_skyline_preview.mp4` is made from the model's PNGs.
+  - `-farclean` now also applies under `-fam -skybd`/`-skyline`, not only `-split`. Past 40 cells a
+    snow pixel takes the larger material and the nearest whole shade: no dither in the far snow caps
+    (John: their distant dithering had come back).
+- **The gradient on BG2: `-skybg2` (John, 2026-11-09: "its own background", without using colour 0
+  "so we don't kill transparency"):**
+  - BG2 is one opaque tile everywhere, in BG2's colour 1. The HDMA channel rewrites that colour each
+    line (CGADD 17: $2121 twice, then $2122 twice, 4 B a line).
+  - BG2 sits below BG1 and is out of the colour math, so the line's colour is final before the
+    brightness. BG1's index 0 (transparent) is the sky and shows it.
+  - Showing something behind BG1 takes BG1's index 0, so the gray family's dark base (the backdrop
+    through index 0 before) needs another slot. It takes red's dark slot (index 2). Red keeps its
+    light base, and lava's crust, red's only dark, uses orange's dark. Rock and snow are back to
+    their grays.
+  - The backdrop (CGRAM 0) stays black for the side columns.
+  - BG2 also has room for detail later: a horizon or cloud strip in its other colours, over the
+    gradient.
+  - Preview `r3d_fam_skybg2_preview.mp4` (`-fam -fixedlight -skybg2 -splitmtn -nodusk`). Model only
+    so far.
+- **The mountains as `-split` had them: `-splitmtn` (John, 2026-11-09: "the mountains look worse …
+  r3d_split.hxv had fixed that"):**
+  - The cause: under `-fam`, rock was gray 1-5 and snow gray 3-7. They shared one gray ramp, so the
+    rock ran into the snow and the mountains read as one pale mass.
+  - `-split` had kept them apart: rock was a warm stone (21,17,12) and the snow white.
+  - Now rock takes shades 0-3 of the gray's dark slot, which `-skybg2` makes `-split`'s stone, and
+    snow is shades 5-7 (white).
+  - Tried first: rock in orange's browns, which came out too rusty.
+- **The sky's band darker than the one above it (fixed 2026-11-09):** a sky pixel counted as lifted
+  by the glow when its level times 16 was more than its light. A level rounded or dithered up made
+  the top half of every step a level brighter, so each band was lighter than the one below it toward
+  the horizon. Now only a level past the light's own ceiling counts. This changes every `-fam` clip's
+  sky (only there).
 - **Tried, not taken (yet):** `-fam -flatground` gives the flat land one exact shade a material
   (`FAM_FLAT`; models' shadows still scale it), and `-dry T` turns a world-fixed noise's share of
   the grass into dry grass (material 13, yellow 4) for variety (clips `r3d_fam_flat.hxv`,

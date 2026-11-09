@@ -196,6 +196,38 @@ static int opt_expose = 1, opt_expmax = 1024;
    families' tint and brightness), the haze, the sky's bodies. No exposure, no terrain shadow sweep, no
    cloud shadows on the ground; a model's shadow falls straight down, outlined by its faces up */
 static int opt_fixedlight = 0;
+/* -solid (-fam; John, 2026-11-09: "I don't like the dithering", and a sky band darker than the one above it
+   toward the horizon): no dither anywhere. Each pixel one whole shade (rounded), a material blend the larger
+   share, the sky one family colour a row (the nearest to the old sky's, never darker than the row above:
+   at night the nearest pairs had stepped down and back up), the levels (clouds, the moon) rounded, and no
+   dusk blend. The palette as -fam: BG1's 16 never change, only the 4 shades and the brightness */
+static int opt_solid = 0;
+/* -solidsky (John, 2026-11-09: "just no dithering for the sky"): only -solid's sky (one colour a row, never
+   darker than the row above); the land, water, objects and clouds keep their dither. -solid includes it */
+static int opt_solidsky = 0;
+/* -skybd (-fam; John, 2026-11-09: the sky in the families' colours looked worse, "go back to not using BG1"):
+   BG1 leaves the sky transparent: the backdrop, CGRAM 0, any colour, set each frame to the old palette's sky
+   (so the dusk fades as before), less BG3's 4 shades in bands by the light (darker up), no dither. Every HDMA
+   channel is the siphon's, so no per-line colour; this costs one CGRAM word a frame. The stars and the moon
+   are BG1's white. Index 0 was the gray family's dark base: gray shades 0-3 go (rock's to the blue's dark
+   base, slate; snow's to 4). BG1's 1-15 never change */
+static int opt_skybd = 0;
+static int opt_skyflat = 0;
+/* -skyline (-skybd; John, 2026-11-09: "smooth background gradients down the screen"): the backdrop a colour a
+   line, written by an HDMA channel taken from the siphon ($2121 twice, $2122 twice: 4 B a line, ~2.3 KB a
+   game frame of the ~12 KB spare). Each line's colour is the old palette's sky at that row's elevation
+   (b2_skycol: it follows the pitch), so the sky is a 15-bit gradient, no dither, no bands; BG1's 1-15 never
+   change. The sky's BG3 is 0 (COLDATA). <prefix>.bd: the 192 lines' backdrop words (BGR555, little end) */
+static int opt_skyline = 0;
+/* -skybg2 (John, 2026-11-09: the gradient on its own background, colour 0 left alone): the sky's gradient on
+   BG2, below BG1 and out of the colour math, one opaque tile everywhere in BG2's colour 1, which the HDMA
+   channel rewrites each line (CGADD 17: $2121 twice, $2122 twice). BG1's index 0 (transparent) shows it: the
+   sky. The gray family's dark base, which was the backdrop through index 0, takes red's dark slot (BG1 index
+   2); red keeps its light base, lava's crust (red's only dark) goes to orange's dark. Rock and snow are as
+   they were. The backdrop (CGRAM 0) stays black (the side columns). <prefix>.bd: BG2 colour 1 by line */
+static int opt_skybg2 = 0, opt_splitmtn = 0;
+static uint8_t fam_bdline[192][3];                             /* -skyflat (-skybd; John, 2026-11-09): the sky one colour, the old sky's at half its light, no bands */
+static int opt_nodusk = 0;                              /* -nodusk: no dusk blend on the land (John: "looks worse") */
 /* -split (John, 2026-11-09, after the families' dusk looked worse): BG1's 16 colours split, 7 for the
    terrain and 7 for the objects, so neither's colours touch the other's; each colour's 4 shades are the 4
    gray modifiers (BG3 + COLDATA) subtracted; the shades are baked (the fixed light, -fixedlight); day and
@@ -212,6 +244,12 @@ static int opt_farclean = 40;
    the terrain darkens toward the horizon, from N cells to 2 whole shades darker by 256 (the far ring's
    edge), in half shades. 0: off. For the core: the pixel's depth through a small table to a subtract */
 static int opt_hdark = 96;
+/* -skygrad (-split; John, 2026-11-09: "the sky has a band that is not really a gradient"): the sky's
+   shade in 16ths, dithered 4 x 4 between its two shades, instead of half shades on a checkerboard
+   (7 flat bands). 0 (-noskygrad): as before. For the core: the row's level through the 4 x 4 pattern */
+static int opt_skygrad = 1;
+static int opt_bg2sky = 1;                              /* -split: the sky on BG2 (see b2s_frame); -nobg2sky: BG1's backdrop, as before */
+static int opt_skylines = 1;                            /* -bg2sky: a line's colour dithered between lines (John, 2026-11-09); -noskylines: rounded */
 static void sun_q14(i64 cam_x, double *sv);
 static uint16_t NRM[1024];                              /* Q14 1/sqrt(1 + i/16) */
 #define AMB     4                                       /* moonlight, 16ths of a level */
@@ -3054,7 +3092,7 @@ static long tile_tested[RTX * RTY];                           /* the raster's wo
 
 static int level_of(int s, int x, int y) {
     int l;
-    if (!opt_dither) { l = (s + 8) >> 4; return l > 3 ? 3 : l; }
+    if (!opt_dither || opt_solid) { l = (s + 8) >> 4; return l > 3 ? 3 : l; }
     if (opt_dither2 == 2) {                              /* -dither2q: the 2 x 2 pattern in quarters, 13 shades */
         l = (s >> 4) + ((s & 15) > B2T[y & 1][x & 1]);
         return l > 3 ? 3 : l;
@@ -3349,13 +3387,13 @@ static void sky_bodies(uint8_t sky[SH][SW]) {
     }
     /* the stars, as the daylight goes: the brightest first. Snow and the light layer (-nomerge: the
        sun's colour, white at night) */
-    for (i = 0; i < NSTARS; i++) {
+    for (i = 0; i < NSTARS && !(opt_split && opt_bg2sky); i++) {   /* (-bg2sky: BG2's field instead) */
         int lv = star_lv[i] - (day_k > 32 ? (day_k - 32) / 21 : 0);
         if (lv <= 0) continue;
         sky_k = opt_skyk;
         sky_dir(star_hour(sky_camv.x) - star_ra[i], star_dec[i], sv);
         sky_k = 1.0;
-        if (sv[1] <= 0 || !sky_project(sv, &px, &py)) continue;
+        if (sv[1] <= BODY_LOW || !sky_project(sv, &px, &py)) continue;   /* (to BODY_LOW, as the sun and moon: the visible sky reaches below the true horizon where the world falls away; the land hides the rest. John, 2026-11-09) */
         x = (int)floor(px); y = (int)floor(py);
         if (x < 0 || x >= SW || y < 0 || y >= SH || !sky[y][x]) continue;
         fb_m[y][x] = (uint8_t)(opt_merge ? 14 : SUNC); fb_l[y][x] = (uint8_t)(lv > 3 ? 3 : lv);
@@ -3558,6 +3596,48 @@ static void fam_palette(void) {
                     if (e + sp < best) { best = e + sp; fam_skyA[si] = (uint8_t)i; fam_skyB[si] = (uint8_t)jj; fam_skyT[si] = (uint8_t)lrint(t * 16); }
                 }
         }
+        if (opt_skybg2) {                                /* -skybg2: gray's dark base in red's dark slot, the backdrop black */
+            static const uint8_t STONE[3] = { 21, 17, 12 };
+            memcpy(FAM_CG1[2], opt_splitmtn ? STONE : FAM_BASE[0], 3);
+            memset(FAM_CG1[0], 0, 3);
+        }
+        else if (opt_skybd) {                            /* -skybd: the backdrop out at the brightest band = the old horizon sky */
+            for (kk = 0; kk < 3; kk++) {
+                double t = fmin(31, PAL1[SKY][kk] + (opt_skyflat ? (ADD3[1][kk] + ADD3[2][kk]) / 2.0 : ADD3[3][kk])) * 16 / (fam_bright + 1) + FAM_CG3[0][kk];
+                FAM_CG1[0][kk] = (uint8_t)clamp31((int)lrint(t));
+            }
+        }
+        if (opt_skyline) {                               /* -skyline: the backdrop line by line */
+            int yy;
+            for (yy = 0; yy < SH; yy++) {
+                double c[3];
+                b2_skycol(yy, 0, c);
+                for (kk = 0; kk < 3; kk++)
+                    fam_bdline[yy][kk] = (uint8_t)clamp31((int)lrint(c[kk] * 16 / (fam_bright + 1) + (opt_skybg2 ? 0 : FAM_CG3[0][kk])));
+            }
+        }
+        if (opt_solidsky) {                              /* -solid(sky): one colour, the nearest, never darker than the light below */
+            double prev = -1;
+            for (si = 0; si <= 48; si++) {
+                double T[3], l = si / 16.0, e, lum, best;
+                static const double WT[3] = { 3, 4, 2 };
+                int l0 = (int)l, c = 0;
+                best = 1e18;
+                for (kk = 0; kk < 3; kk++) {
+                    double a = l0 >= 3 ? ADD3[3][kk] : ADD3[l0][kk] + (ADD3[l0 + 1][kk] - ADD3[l0][kk]) * (l - l0);
+                    T[kk] = fmin(31, PAL1[SKY][kk] + a);
+                }
+                for (i = 0; i < 64; i++) {
+                    lum = 3 * O[i][0] + 4 * O[i][1] + 2 * O[i][2];
+                    if (lum < prev) continue;
+                    for (e = 0, kk = 0; kk < 3; kk++) e += WT[kk] * (O[i][kk] - T[kk]) * (O[i][kk] - T[kk]);
+                    if (e < best) { best = e; c = i; }
+                }
+                if (best < 1e18) prev = 3 * O[c][0] + 4 * O[c][1] + 2 * O[c][2];
+                else c = fam_skyA[si - 1];               /* (nothing as bright: the row above's) */
+                fam_skyA[si] = fam_skyB[si] = (uint8_t)c; fam_skyT[si] = 0;
+            }
+        }
     }
 }
 /* -fam -flatground (John, 2026-11-09: no lighting on the terrain, variety instead, shadows still for
@@ -3582,6 +3662,90 @@ static void fam_pair(const double *T, uint8_t *A, uint8_t *B, uint8_t *t16) {   
             if (e < best) { best = e; *A = (uint8_t)i; *B = (uint8_t)j; *t16 = (uint8_t)lrint(t * 16); }
         }
 }
+/* ---- -bg2sky: the sky on BG2 (-split; John, 2026-11-09) ----
+ * BG1 leaves the sky transparent (index 0) and BG2, under it and out of the colour math, shows it: one
+ * colour a line (the old palette's sky by row, so the dusk fades as it did; on the SNES an HDMA channel
+ * writes BG2's index 1 each line, $2121 twice and $2122 twice) and white stars from a few dotted tiles,
+ * flipped, in a 32 x 8 strip (the tilemap's spare rows 24-31) that repeats every 64 lines and scrolls with
+ * the view: a fixed field that fakes the sky's turning. BG3's gray never reaches it, so the stars stay
+ * white at night. The place labels that had those rows are dropped for now. Here: the preview only (the
+ * record and the clip don't carry BG2 yet). */
+#define B2S_NT 6
+static uint8_t b2s_tile[B2S_NT][8][8];                  /* 0 blank; 1-5 a dot or two, each its level 1-3 */
+static uint8_t b2s_map[8][32];                          /* a tile | 0x40 h-flip | 0x80 v-flip */
+static int b2s_made, b2s_hofs, b2s_vofs, b2s_lose;
+static uint8_t b2s_line[SH][3];                         /* this frame's colour a line (5-bit) */
+static void b2s_make(void) {
+    int t, k, x, y;
+    memset(b2s_tile, 0, sizeof b2s_tile);
+    for (t = 1; t < B2S_NT; t++) {
+        int nd = 1 + (int)(hash2(t, 91) & 1);
+        for (k = 0; k < nd; k++) {
+            uint32_t h = hash2(t * 17 + k, 53);
+            int r = (int)((h >> 6) & 7);
+            b2s_tile[t][(h >> 3) & 7][h & 7] = (uint8_t)(r < 1 ? 3 : r < 4 ? 2 : 1);
+        }
+    }
+    for (y = 0; y < 8; y++)
+        for (x = 0; x < 32; x++) {
+            uint32_t h = hash2(y * 32 + x + 777, 61);
+            t = (h & 31) < 26 ? 0 : 1 + (int)((h >> 5) % (B2S_NT - 1));
+            b2s_map[y][x] = (uint8_t)(t | ((h >> 8) & 1 ? 0x40 : 0) | ((h >> 9) & 1 ? 0x80 : 0));
+        }
+    b2s_made = 1;
+}
+/* the frame's BG2: the lines' colours, the stars' scroll (the celestial equator's ra 0 point on the screen,
+   at a pixel a 1024th of a turn: the 256-pixel strip four times round) and how many levels the daylight hides */
+static void b2s_frame(void) {
+    double best = 1e9, bx = 0, by = 0, sv[3], px, py, col[3];
+    int a, y, k, br = getenv("SPLITB") && atoi(getenv("SPLITB"));
+    if (!b2s_made) b2s_make();
+    for (y = 0; y < SH; y++) {
+        b2_skycol(y, 0, col);
+        for (k = 0; k < 3; k++) {
+            static const int ORD8[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };   /* a line's threshold, 8ths: lines in an order that spreads them */
+            double c = br ? col[k] * 15 / fam_bright : col[k];   /* (SPLITB: the brightness would dim it twice) */
+            if (opt_skylines) {                          /* -skylines: between two of the 32 levels, the line takes the upper */
+                double f = floor(c);                     /* in proportion (still one solid colour a line): no 10-line bands */
+                b2s_line[y][k] = (uint8_t)clamp31((int)f + (c - f > (ORD8[y & 7] + 0.5) / 8));
+            } else
+                b2s_line[y][k] = (uint8_t)clamp31((int)lrint(c));
+        }
+    }
+    for (a = 0; a < 4; a++) {
+        sky_k = opt_skyk;
+        sky_dir(star_hour(sky_camv.x) - a * 256, 0, sv);
+        sky_k = 1.0;
+        if (sky_project(sv, &px, &py) && fabs(px - 120) < best) { best = fabs(px - 120); bx = px; by = py; }
+    }
+    b2s_hofs = ((int)floor(-bx) % 256 + 256) % 256;
+    b2s_vofs = ((int)floor(-by) % 64 + 64) % 64;
+    b2s_lose = day_k > 32 ? (day_k - 32) / 21 : 0;
+}
+static void b2s_pixel(int x, int y, uint8_t *c) {       /* BG2 at a screen pixel, 5-bit */
+    static const uint8_t STAR[4][3] = { { 0, 0, 0 }, { 20, 20, 23 }, { 26, 26, 28 }, { 31, 31, 31 } };
+    int mx = (x + b2s_hofs) & 255, my = (y + b2s_vofs) & 63, e = b2s_map[my >> 3][mx >> 3];
+    int tx = mx & 7, ty = my & 7, lv;
+    if (e & 0x40) tx = 7 - tx;
+    if (e & 0x80) ty = 7 - ty;
+    lv = b2s_tile[e & 7][ty][tx];
+    if (lv && lv - b2s_lose > 0) memcpy(c, STAR[lv], 3);
+    else memcpy(c, b2s_line[y], 3);
+}
+/* -split's picture as the SNES shows it: BG1's colour less BG3's gray, by the master brightness; where BG1
+   is transparent the backdrop (CGRAM 0) less the gray, or with -bg2sky BG2 (no colour math) */
+static void split_rgb(uint8_t *rgb) {
+    int x, y, k;
+    if (opt_bg2sky) b2s_frame();
+    for (y = 0; y < SH; y++)
+        for (x = 0; x < SW; x++) {
+            int sl = fb_e1[y][x], g = fb_e3[y][x] & 3;
+            uint8_t c[3];
+            if (opt_bg2sky && sl == 0) b2s_pixel(x, y, c);
+            else for (k = 0; k < 3; k++) { int v = FAM_CG1[sl][k] - FAM_CG3[g][k]; c[k] = (uint8_t)(v < 0 ? 0 : v); }
+            for (k = 0; k < 3; k++) rgb[(y * SW + x) * 3 + k] = (uint8_t)(c[k] * fam_bright / 15 * 255 / 31);
+        }
+}
 static void fam_resolve(void) {
     int x, y;
     if (opt_split) {                                     /* -split: a slot by terrain or object, a shade from the baked light */
@@ -3604,6 +3768,12 @@ static void fam_resolve(void) {
                     }
                     h = h < 0 ? 0 : h > 6 ? 6 : h;
                     v = fb_far[y][x] && m != SKY ? (h + 1) >> 1 : (h >> 1) + ((h & 1) && ((x + y) & 1));   /* (far: whole shades) */
+                    if (m == SKY && opt_skygrad) {               /* -skygrad: the sky in 16ths of a shade, the 4 x 4 pattern */
+                        int t = (s - 8) * 48 / 40 - 4;            /* (- 4: the old half shades rounded down; the same mean) */
+                        t = t < 0 ? 0 : t > 48 ? 48 : t;
+                        v = (t >> 4) + ((t & 15) > BAYER[y & 3][x & 3]);
+                    }
+                    if (m == SKY && opt_bg2sky) v = 3;           /* (-bg2sky: BG1 transparent, BG2's sky; BG3 no matter) */
                 }
                 if (v > 3) v = 3;
                 fb_e1[y][x] = (uint8_t)slot;
@@ -3614,7 +3784,10 @@ static void fam_resolve(void) {
     for (y = 0; y < SH; y++)
         for (x = 0; x < SW; x++) {
             int m = fb_m[y][x], s = fb_s[y][x], fam, lo, hi, v4, v, fine;
-            if (s == 255 || (m == SKY && fb_l[y][x] * 16 > s)) s = fb_l[y][x] * 16 + (fb_l[y][x] ? 8 : 0);   /* a level (a body, the glow) */
+            /* a level (a body, the glow). (The sky's own level is its light rounded or dithered, up to a level
+               above: only past that is it a glow. It was "> s": the top half of every step took a level more,
+               a band brighter than the one under it toward the horizon; John, 2026-11-09) */
+            if (s == 255 || (m == SKY && fb_l[y][x] * 16 > s + 15)) s = fb_l[y][x] * 16 + (fb_l[y][x] ? 8 : 0);
             if (s > 48) s = 48;
             fam = FAM_MAT[m].fam; lo = FAM_MAT[m].lo; hi = FAM_MAT[m].hi;
             if (m == SKY) { fam = fam_sky; hi = fam_skyhi; }
@@ -3628,7 +3801,7 @@ static void fam_resolve(void) {
                 int dq = (day_k + 16) / 32;              /*   dark end (the sun no longer dims them; John liked v2's dark */
                 v4 = lo * 16 + (v4 - lo * 16) * (2 + 6 * dq / 8) / 8;   /*   nights): a quarter of the shading kept, the */
             }                                            /*   daylight in eighths (a few steps a dusk) */
-            if (sun_warm > 0 && m != SKY && m != 1 && m != 2 && lo < hi && fb_s[y][x] != 255) {   /* the dusk's blend */
+            if (sun_warm > 0 && !opt_solid && !opt_nodusk && m != SKY && m != 1 && m != 2 && lo < hi && fb_s[y][x] != 255) {   /* the dusk's blend */
                 if (!fam_dok[m][s]) {
                     double T[3], vv = v4 / 16.0, wgt = sun_warm / 256.0;
                     int v0 = (int)vv, k;
@@ -3648,14 +3821,19 @@ static void fam_resolve(void) {
                     fam = code >> 3; v = code & 7;
                 }
             }
+            else if (m == SKY && fb_s[y][x] != 255 && opt_solidsky) {   /* -solidsky: the blue family only, its shade by the */
+                fam = FA_BLUE;                           /*   light, rounded (John, 2026-11-09: the nearest of all 64 a row jumped */
+                v = (v4 + 8) >> 4;                       /*   blue, gray, red, beige through the dusk). fam_skyhi lowers the top by night */
+            }
             else if (m == SKY && fb_s[y][x] != 255) {    /* the sky: its pair by its light, dithered 4 x 4 (fam_palette) */
                 int code = BAYER[y & 3][x & 3] < fam_skyT[s] ? fam_skyB[s] : fam_skyA[s];
                 fam = code >> 3; v = code & 7;
             }
             else if (m == 1 || m == 2) {                 /* water: its one shade, no light (no shimmer), going down two by night in */
                 int h = 2 * lo - ((256 - day_k) * 4 + 128) / 256;   /* half steps (a whole sea at once, a few times a dusk) */
-                v = (h >> 1) + ((h & 1) && ((x + y) & 1)) - (fb_sm[y][x] ? 1 : 0);   /* and a model's shadow one down */
+                v = (opt_solid ? (h + 1) >> 1 : (h >> 1) + ((h & 1) && ((x + y) & 1))) - (fb_sm[y][x] ? 1 : 0);   /* and a model's shadow one down */
             }
+            else if (opt_solid || fb_far[y][x]) v = (v4 + 8) >> 4;   /* -solid, and far snow (-farclean, John): the nearest whole shade */
             else if (fine) v = (v4 + BAYER[y & 3][x & 3]) >> 4;   /* the near ring's fine ground: 4 x 4 */
             else {                                       /* to the nearest half shade, a half a checkerboard (John: the */
                 int h = (v4 + 4) >> 3;                   /*   quarters' sparse dots read as a white shimmer by day) */
@@ -3663,6 +3841,19 @@ static void fam_resolve(void) {
             }
             if (v > 7) v = 7;
             if (v < 0) v = 0;
+            if (opt_skybd && m == SKY) {                 /* -skybd: transparent, the backdrop less a band's shade */
+                int b = fb_s[y][x] == 255 || opt_skyflat || opt_skyline ? 3 : fb_s[y][x] * 4 / 49;
+                fb_e1[y][x] = 0; fb_e3[y][x] = (uint8_t)(3 - b);
+                continue;
+            }
+            if (opt_skybg2 && v < 4 && (fam == FA_GRAY || fam == FA_RED)) {   /* -skybg2: gray's dark in red's slot */
+                fb_e1[y][x] = (uint8_t)(fam == FA_GRAY ? 2 : 2 * FA_ORANGE);
+                fb_e3[y][x] = (uint8_t)(3 - (v & 3));
+                continue;
+            }
+            if (opt_skybd && !opt_skybg2 && fam == FA_GRAY && v < 4) {  /* (index 0 is the sky's now) */
+                if (m == 10) fam = FA_BLUE; else v = 4;
+            }
             fb_e1[y][x] = (uint8_t)(2 * fam + (v >> 2));
             fb_e3[y][x] = (uint8_t)(3 - (v & 3));
         }
@@ -3729,14 +3920,14 @@ static void raster(stats *st) {
                         if (!inside(t, px, py)) continue;
                         if (t->terr) fb_cov[y][x] |= (uint8_t)(t->terr == 1 ? 1 : 2);
                         /* see-through: drawn on a/16 of the pixels, by the pattern turned and shifted by the cloud's offset */
-                        if (t->a < 16 && t->a <= DTH(x + (t->pat >> 2), y + 3 * t->pat + 1)) continue;
+                        if (t->a < 16 && t->a <= (opt_solid ? 7 : DTH(x + (t->pat >> 2), y + 3 * t->pat + 1))) continue;   /* (-solid: drawn where half or more) */
                         if (t->aplane) {   /* the opacity across the triangle, one more plane: drawn where it beats the pattern */
                             i64 al = t->al0q + ((t->aa16 * (px - t->x[0]) + t->ab16 * (py - t->y[0])) >> 16);
                             if (opt_alpersp) {
                                 i64 izp = t->iz0 + ((t->a16 * (px - t->x[0]) + t->b16 * (py - t->y[0])) >> 16);
                                 al = izp > 0 ? al / izp : 0;     /* (the core: the reciprocal it already has for Z) */
                             }
-                            if (al <= DTH(x + (t->pat >> 2), y + 3 * t->pat + 1) * 256 + 128) continue;
+                            if (al <= (opt_solid ? 7 : DTH(x + (t->pat >> 2), y + 3 * t->pat + 1)) * 256 + 128) continue;
                         }
                         st->inside++;
                         if (sil_pal >= 0 && t->m >= 16 && ((t->m - 16) >> 4) == sil_pal) fb_hm[y][x] = 1;   /* the hero, in front or not */
@@ -3747,7 +3938,7 @@ static void raster(stats *st) {
                         if (iz <= *z) continue;
                         *z = (uint16_t)iz;
                         /* -split -farclean: far snow, no dither (the larger share) */
-                        fb_far[y][x] = (uint8_t)(opt_split && opt_farclean && (t->m == 12 || t->m2 == 12) && iz * opt_farclean < 65536);
+                        fb_far[y][x] = (uint8_t)(opt_solid || ((opt_split || (opt_fam && opt_skybd)) && opt_farclean && (t->m == 12 || t->m2 == 12) && iz * opt_farclean < 65536));
                         fb_iz[y][x] = (uint16_t)iz;
                         if (t->mwplane) {                        /* -matblend: B where its share beats the pattern */
                             i64 w = t->mw0 + ((t->ma16 * (px - t->x[0]) + t->mb16 * (py - t->y[0])) >> 16);
@@ -3924,7 +4115,9 @@ static int preview(int parity, uint8_t *rgb) {
             uint8_t col[3];
             int b2 = b2_pixel(x, y);
             if (opt_fam) {                               /* BG1 - BG3 (BG3's 0: COLDATA; BG1's 0: the backdrop), then INIDISP */
-                const uint8_t *mc = FAM_CG1[m], *sc3 = FAM_CG3[l];
+                const uint8_t *mc = opt_skyline && m == 0 ? fam_bdline[y] : FAM_CG1[m], *sc3 = FAM_CG3[l];
+                static const uint8_t ZERO3[3] = { 0, 0, 0 };
+                if (opt_skybg2 && m == 0) sc3 = ZERO3;   /* (BG2: no colour math) */
                 if (m != fb_e1[y][x] || l != fb_e3[y][x]) bad++;
                 for (k = 0; k < 3; k++) { o = mc[k] - sc3[k]; o = o < 0 ? 0 : o; rgb[(y * SW + x) * 3 + k] = (uint8_t)((o * (fam_bright + 1) / 16) * 255 / 31); }
                 continue;
@@ -4321,11 +4514,25 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
     n = record(parity, rec, prev_parity);
     bad = preview(parity, rgb);
     if (n != REC_BYTES || bad) { fprintf(stderr, "layout round trip: %d bytes, %d pixels differ\n", n, bad); exit(1); }
+    if (opt_split) split_rgb(rgb);                       /* (the preview as the SNES shows -split) */
     snprintf(path, sizeof path, "%s.rec", prefix);
     f = fopen(path, "wb");
     if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
     fwrite(rec, 1, (size_t)n, f);
     fclose(f);
+    if (opt_skyline) {                                   /* -skyline: the backdrop's line table */
+        uint8_t bd[2 * SH];
+        int yy;
+        for (yy = 0; yy < SH; yy++) {
+            int v = fam_bdline[yy][0] | fam_bdline[yy][1] << 5 | fam_bdline[yy][2] << 10;
+            bd[2 * yy] = (uint8_t)v; bd[2 * yy + 1] = (uint8_t)(v >> 8);
+        }
+        snprintf(path, sizeof path, "%s.bd", prefix);
+        f = fopen(path, "wb");
+        if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
+        fwrite(bd, 1, sizeof bd, f);
+        fclose(f);
+    }
     snprintf(path, sizeof path, "%s.png", prefix);
     write_png(path, rgb, SW, SH, opt_scale);
     if (opt_tridump) tridump(c, parity, prefix);
@@ -4735,9 +4942,24 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-noshadow")) { opt_shadow = 0; a++; continue; }
         if (!strcmp(argv[a], "-noexpose")) { opt_expose = 0; a++; continue; }
         if (!strcmp(argv[a], "-fixedlight")) { opt_fixedlight = 1; a++; continue; }
+        if (!strcmp(argv[a], "-solid")) { opt_solid = opt_solidsky = 1; a++; continue; }
+        if (!strcmp(argv[a], "-solidsky")) { opt_solidsky = 1; a++; continue; }
+        if (!strcmp(argv[a], "-skybd")) { opt_skybd = 1; a++; continue; }
+        if (!strcmp(argv[a], "-nodusk")) { opt_nodusk = 1; a++; continue; }
+        if (!strcmp(argv[a], "-skybg2")) { opt_skybd = opt_skyline = opt_skybg2 = 1; a++; continue; }
+        if (!strcmp(argv[a], "-splitmtn")) {             /* -fam: the mountains as -split had them (John, 2026-11-09: "r3d_split */
+            FAM_MAT[10].lo = 0; FAM_MAT[10].hi = 3;      /*   fixed that"): rock in the gray's dark slot, which -skybg2 makes */
+            FAM_MAT[12].lo = 5;                          /*   -split's stone (21, 17, 12), apart from the snow; the snow white */
+            opt_splitmtn = 1; a++; continue;             /*   (its top three shades). (Orange's browns were too rusty) */
+        }
+        if (!strcmp(argv[a], "-skyline")) { opt_skybd = opt_skyline = 1; a++; continue; }
+        if (!strcmp(argv[a], "-skyflat")) { opt_skybd = opt_skyflat = 1; a++; continue; }
         if (!strcmp(argv[a], "-split")) { opt_split = opt_fam = opt_fixedlight = 1; a++; continue; }
         if (!strcmp(argv[a], "-farclean") && a + 1 < argc) { opt_farclean = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-hdark") && a + 1 < argc) { opt_hdark = atoi(argv[a + 1]); a += 2; continue; }
+        if (!strcmp(argv[a], "-noskygrad")) { opt_skygrad = 0; a++; continue; }
+        if (!strcmp(argv[a], "-nobg2sky")) { opt_bg2sky = 0; a++; continue; }
+        if (!strcmp(argv[a], "-noskylines")) { opt_skylines = 0; a++; continue; }
         if (!strcmp(argv[a], "-clouds")) { opt_clouds = 1; a++; continue; }
         if (!strcmp(argv[a], "-nomist")) { opt_mist = 0; a++; continue; }
         if (!strcmp(argv[a], "-sprites")) { opt_sprites = 1; a++; continue; }
