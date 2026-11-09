@@ -232,7 +232,18 @@ static int opt_skybg2 = 0, opt_splitmtn = 0;
    weighted SKYK (4) times as before, so close pairs win. Gray's dark base stays in red's slot (-skybg2's,
    for -splitmtn's stone); the backdrop black. Neither dark (gray's, red's) is a sky colour */
 static int opt_skyld = 0;
-static uint8_t fam_bdline[192][3];                             /* -skyflat (-skybd; John, 2026-11-09): the sky one colour, the old sky's at half its light, no bands */
+static uint8_t fam_bdline[192][3];
+/* -skytiles (John, 2026-11-09: "only two bands show during the day; use the extra background with a gradient
+   colour not linked to colour 0"): the sky on BG2, no HDMA. 15 solid tiles (colours 1-15 of BG2's palette 1,
+   CGRAM 17-31) and a map whose row R is band clamp(R - 7, 1, 15) in every column, set once by the player; BG2
+   under BG1 (whose index 0 is the sky) and out of the colour math. Band k spans the level camera's rows
+   8 (k - 1) .. 8 k - 1 (map pixel rows 64 more), and its colour is the old sky's at the band's middle: 15
+   bands from the zenith (29 degrees up) to the horizon, ~12 of them in a level view. BG2VOFS each frame puts
+   the map on the elevations (the pitch): the moon's 6 bytes carry it (WH2 8, WH3 247, HOFS 0). The colours
+   ride in the frame's CGRAM. <prefix>.b2r: the 192 rows' colours as BG2 shows them (the packer's check);
+   <prefix>.b2v: BG2VOFS */
+static int opt_skytiles = 0, fam_b2vofs = 0;
+static uint8_t fam_b2col[16][3];                             /* -skyflat (-skybd; John, 2026-11-09): the sky one colour, the old sky's at half its light, no bands */
 static int opt_nodusk = 0;                              /* -nodusk: no dusk blend on the land (John: "looks worse") */
 /* -split (John, 2026-11-09, after the families' dusk looked worse): BG1's 16 colours split, 7 for the
    terrain and 7 for the objects, so neither's colours touch the other's; each colour's 4 shades are the 4
@@ -3087,7 +3098,31 @@ static uint8_t fb_hm[SH][SW];
 static int sil_pal = -1, sil_mask, sil_vis, sil_drawn, opt_nosil = 0;
 static const uint8_t SIL_RGB[3] = { 20, 22, 27 };
 static uint8_t fb_m[SH][SW], fb_l[SH][SW], fb_cov[SH][SW];   /* fb_cov: inside a terrain triangle (bit 0) or scenery's, a forest's (bit 1): the holes check */
-static uint8_t fb_far[SH][SW];                          /* -split -farclean: a pixel past the distance (no dither) */
+static uint8_t fb_far[SH][SW];
+/* -skyscreen N (John, 2026-11-09: "the sun and moon and stars to properly fade behind the gradient"): the sky back
+   in BG1, a screen of it over what's behind. BG1's sky pixels are the horizon colour (the nearest of BG1's colours
+   to the old palette's horizon sky) or transparent; behind them the backdrop, the old zenith sky (a free colour a
+   frame), and the sun, the moon and the stars (on the cart BG2, out of the colour math). A row's share of horizon
+   pixels is the old sky's place there between the two, in 16ths, by a pattern: N 1 whole lines, 2 dashes 16 wide,
+   scattered. What is behind shows only through the transparent pixels, so the bodies fade as they sink into the
+   denser sky low down. fb_body: a body's pixel (its colour in fb_bodyc, as BG1 would show it, for the preview) */
+static int opt_skyscreen = 0;
+/* -sky3 (John, 2026-11-09: "the 3 gradient bands I could see like in r3d_world2048.hxv"): the sky as that clip had it,
+   three bands by elevation: the upper sky one colour, then a band of the two on alternate pixels, then the lower
+   sky's colour to the horizon. Both are the backdrop (colour 0, free a frame: the old sky low in the view) less a
+   BG3 shade: 0 below, and above the one that comes nearest the old sky up there (fam_sky3j). The edges at light
+   10 and 20 of 48 (rows 25 and 50 in a level view, where the old clip's were). The bodies stay in BG1, in front */
+static int opt_sky3 = 0, fam_sky3j = 1;
+/* -skydith (John, 2026-11-09: "like r3d_split.hxv since that works on our new palette, just make sure the gradient
+   is more correct even with the dithering"): -split's sky, the backdrop less BG3's shades dithered 4 x 4 in 16ths,
+   but true to the old palette's sky: the backdrop (colour 0, free a frame) is the old horizon sky through the
+   brightness, so shade 0 is the horizon, and each light's place along the four shades (the old sky's colour
+   there projected onto them, the nearest segment) is its mix. By night the old sky's spread narrows and so does
+   the mix (-split stretched every time over all four shades, its night by graying the shades). The bodies in BG1 */
+static int opt_skydith = 0;
+static uint8_t fam_dithU[49];                           /* a light's place along the shades, 16ths (0: the backdrop less COLDATA, 48: less shade 3) */
+static uint8_t fb_body[SH][SW], fb_bodyc[SH][SW][3];
+static uint8_t fam_scrA[3], fam_scrB = 0, fam_scrT[49];                          /* -split -farclean: a pixel past the distance (no dither) */
 static uint16_t fb_iz[SH][SW];                          /* -split -hdark: the pixel's depth (1/cells x 65536), 0: none drawn */
 static uint8_t fb_sm[SH][SW], fb_tw[SH][SW], fb_fine[SH][SW];                  /* for the checks: a model's shadow marked; a terrain triangle won (2: scenery, trees and rims; 3: a low wood's top) */
 static uint16_t fb_z[SH][SW];                                 /* and the depth */
@@ -3467,7 +3502,10 @@ static void sky_fill(void) {
     }
     if (opt_sky && sky_cam_ok) sky_bodies(sky);
     for (y = 0; y < SH; y++)                             /* (-fam) the bodies set levels, not light */
-        for (x = 0; x < SW; x++) if (sky[y][x] && fb_m[y][x] != SKY) fb_s[y][x] = 255;
+        for (x = 0; x < SW; x++) {
+            if (sky[y][x] && fb_m[y][x] != SKY) fb_s[y][x] = 255;
+            fb_body[y][x] = (uint8_t)(sky[y][x] && fb_m[y][x] != SKY);   /* (-skyscreen: behind the sky) */
+        }
 }
 
 /* ---- -fam: the colour families (docs/3d-core.md, "The palette: 8 colour families x 8 shades") ----
@@ -3550,13 +3588,20 @@ static void fam_palette(void) {
     }
     memcpy(FAM_CG1, FAM_BASE, sizeof FAM_CG1);
     for (k = 0; k < 3; k++) {                            /* the hue of the day's light, from the grass's colour now */
-        tint[k] = (double)PAL1[4][k] / GRASS_DAY[k];
+        /* (set_palette's grass before its rounding to 5 bits: from the rounded one the ratios wobbled as one
+           channel ticked before another, and COLDATA's blue went 3, 4, 3, 6, 5, 8, 5 through a sunset: the
+           sun, drawn less COLDATA alone, flickered; John, 2026-11-09) */
+        double day = PAL1_DAY[4][k], night = PAL1_DAY[4][k] * 85 / 256.0 + (k == 2), gc;
+        gc = (night * (256 - day_k) + day * day_k) / 256 + (k == 0 ? sun_warm * 3 / 256.0 : k == 2 ? -sun_warm * 2 / 256.0 : 0);
+        gc = gc < 0 ? 0 : gc > 31 ? 31 : gc;
+        tint[k] = gc / GRASS_DAY[k];
         if (tint[k] > tmax) tmax = tint[k];
-        g += PAL1[4][k]; gd += GRASS_DAY[k]; sk += PAL1[SKY][k]; skd += SKY_DAY[k];
+        g += gc; gd += GRASS_DAY[k]; sk += PAL1[SKY][k]; skd += SKY_DAY[k];
     }
     for (k = 0; k < 3; k++) {
         int wash = (int)lrint((1 - tint[k] / (tmax > 0 ? tmax : 1)) * 10);   /* subtract more of what the light lacks */
         for (j = 0; j < 4; j++) FAM_CG3[j][k] = (uint8_t)clamp31(FAM_OFF[j][k] + wash);
+        if (getenv("NOCOLDATA")) FAM_CG3[0][k] = 0;     /* (NOCOLDATA=1: COLDATA held at 0, the brightest shade and the sun by the brightness alone; John, 2026-11-09) */
     }
     /* (tried 2026-11-09: the wash x 16, the brightness by (g / gd)^0.8 and everything's dusk on that measure:
        the water went black at sunset and the sky's pairs went tan; back to these) */
@@ -3610,18 +3655,151 @@ static void fam_palette(void) {
                     if (e + sp < best) { best = e + sp; fam_skyA[si] = (uint8_t)i; fam_skyB[si] = (uint8_t)jj; fam_skyT[si] = (uint8_t)lrint(t * 16); }
                 }
         }
+        if (opt_skyscreen) {                             /* -skyscreen: the horizon colour, and each light's share of it */
+            double Z[3], Hc[3], best = 1e18;
+            static const double WT[3] = { 3, 4, 2 };
+            for (kk = 0; kk < 3; kk++) { Z[kk] = fmin(31, PAL1[SKY][kk] + ADD3[0][kk]); Hc[kk] = fmin(31, PAL1[SKY][kk] + ADD3[3][kk]); }
+            for (i = 0; i < 64; i++) {
+                double e = 0;
+                if (((i >> 3) < 2 && (i & 7) < 4)) continue;   /* (gray's, red's darks: moved; gray's 0-3 index 0) */
+                for (kk = 0; kk < 3; kk++) e += WT[kk] * (O[i][kk] - Hc[kk]) * (O[i][kk] - Hc[kk]);
+                if (e < best) { best = e; fam_scrB = (uint8_t)i; }
+            }
+            for (si = 0; si <= 48; si++) {
+                double l = si / 16.0, T[3], d2 = 0, dt = 0, t;
+                int l0 = (int)l;
+                for (kk = 0; kk < 3; kk++) {
+                    double a = l0 >= 3 ? ADD3[3][kk] : ADD3[l0][kk] + (ADD3[l0 + 1][kk] - ADD3[l0][kk]) * (l - l0);
+                    double u = O[fam_scrB][kk] - Z[kk];
+                    T[kk] = fmin(31, PAL1[SKY][kk] + a);
+                    d2 += WT[kk] * u * u; dt += WT[kk] * u * (T[kk] - Z[kk]);
+                }
+                t = d2 > 0 ? dt / d2 : 0;
+                t = t < 0 ? 0 : t > 1 ? 1 : t;
+                fam_scrT[si] = (uint8_t)lrint(t * 16);
+            }
+            for (kk = 0; kk < 3; kk++)                   /* the backdrop: the zenith, through the brightness and less COLDATA */
+                fam_scrA[kk] = (uint8_t)clamp31((int)lrint(Z[kk] * 16 / (fam_bright + 1) + FAM_CG3[0][kk]));
+        }
         if (opt_skybg2) {                                /* -skybg2: gray's dark base in red's dark slot, the backdrop black */
             static const uint8_t STONE[3] = { 21, 17, 12 };
             memcpy(FAM_CG1[2], opt_splitmtn ? STONE : FAM_BASE[0], 3);
             memset(FAM_CG1[0], 0, 3);
+            if (opt_skyscreen) memcpy(FAM_CG1[0], fam_scrA, 3);
         }
-        if (opt_skybd && !opt_skyline) {                 /* -skybd: the backdrop out at the brightest band = the old horizon sky */
+        if (opt_skydith) {                               /* -skydith: the backdrop the horizon; each light's place along the shades */
+            double C[4][3];
+            static const double WT[3] = { 3, 4, 2 };
+            int j, b0[3], dr, dg, db, bestbd[3];
+            double bestall = 1e18;
+            for (kk = 0; kk < 3; kk++)
+                b0[kk] = clamp31((int)lrint(fmin(31, PAL1[SKY][kk] + ADD3[3][kk]) * 16 / (fam_bright + 1) + FAM_CG3[0][kk]));
+            memcpy(bestbd, b0, sizeof bestbd);
+            for (dr = -3; dr <= 3; dr++)                 /* the backdrop: near the horizon's, the one whose shades fit the old sky best */
+                for (dg = -3; dg <= 3; dg++)              /*   over the lights a view shows (8-47) */
+                    for (db = -3; db <= 3; db++) {
+                        int bd[3] = { b0[0] + dr, b0[1] + dg, b0[2] + db }, sj;
+                        double tot = 0;
+                        if (bd[0] < 0 || bd[0] > 31 || bd[1] < 0 || bd[1] > 31 || bd[2] < 0 || bd[2] > 31) continue;
+                        for (j = 0; j < 4; j++)
+                            for (kk = 0; kk < 3; kk++) { double o = bd[kk] - FAM_CG3[j][kk]; C[j][kk] = (o < 0 ? 0 : o) * (fam_bright + 1) / 16; }
+                        for (sj = 8; sj <= 47 && tot < bestall; sj += 3) {
+                            double l = sj / 16.0, T[3], be = 1e18;
+                            int l0 = (int)l, jj2;
+                            for (kk = 0; kk < 3; kk++) {
+                                double aa = l0 >= 3 ? ADD3[3][kk] : ADD3[l0][kk] + (ADD3[l0 + 1][kk] - ADD3[l0][kk]) * (l - l0);
+                                T[kk] = fmin(31, PAL1[SKY][kk] + aa);
+                            }
+                            for (jj2 = 0; jj2 < 3; jj2++) {
+                                double d2 = 0, dt = 0, t, e = 0;
+                                for (kk = 0; kk < 3; kk++) { double u = C[jj2 + 1][kk] - C[jj2][kk]; d2 += WT[kk] * u * u; dt += WT[kk] * u * (T[kk] - C[jj2][kk]); }
+                                t = d2 > 0 ? dt / d2 : 0;
+                                t = t < 0 ? 0 : t > 1 ? 1 : t;
+                                for (kk = 0; kk < 3; kk++) { double q = C[jj2][kk] + t * (C[jj2 + 1][kk] - C[jj2][kk]) - T[kk]; e += WT[kk] * q * q; }
+                                if (e < be) be = e;
+                            }
+                            tot += be;
+                        }
+                        if (tot < bestall) { bestall = tot; memcpy(bestbd, bd, sizeof bestbd); }
+                    }
+            for (kk = 0; kk < 3; kk++) FAM_CG1[0][kk] = (uint8_t)bestbd[kk];
+            for (j = 0; j < 4; j++)
+                for (kk = 0; kk < 3; kk++) {
+                    double o = FAM_CG1[0][kk] - FAM_CG3[j][kk];
+                    C[j][kk] = (o < 0 ? 0 : o) * (fam_bright + 1) / 16;
+                }
+            for (si = 0; si <= 48; si++) {
+                double l = si / 16.0, T[3], best = 1e18, bu = 0;
+                int l0 = (int)l;
+                for (kk = 0; kk < 3; kk++) {
+                    double a = l0 >= 3 ? ADD3[3][kk] : ADD3[l0][kk] + (ADD3[l0 + 1][kk] - ADD3[l0][kk]) * (l - l0);
+                    T[kk] = fmin(31, PAL1[SKY][kk] + a);
+                }
+                for (j = 0; j < 3; j++) {                /* the segment j..j+1 nearest the old colour */
+                    double d2 = 0, dt = 0, t, e = 0;
+                    for (kk = 0; kk < 3; kk++) { double u = C[j + 1][kk] - C[j][kk]; d2 += WT[kk] * u * u; dt += WT[kk] * u * (T[kk] - C[j][kk]); }
+                    t = d2 > 0 ? dt / d2 : 0;
+                    t = t < 0 ? 0 : t > 1 ? 1 : t;
+                    for (kk = 0; kk < 3; kk++) { double q = C[j][kk] + t * (C[j + 1][kk] - C[j][kk]) - T[kk]; e += WT[kk] * q * q; }
+                    if (e < best - 1e-9) { best = e; bu = j + t; }
+                }
+                fam_dithU[si] = (uint8_t)lrint(bu * 16);
+            }
+            for (si = 47; si >= 0; si--)                 /* (never lighter above than below: the light only rises toward the horizon) */
+                if (fam_dithU[si] < fam_dithU[si + 1]) fam_dithU[si] = fam_dithU[si + 1];
+        }
+        else if (opt_sky3) {                             /* -sky3: the backdrop = the old sky at light 32 (the lower band); the upper's shade */
+            double Tl[3], Tu[3], best = 1e18;
+            int j;
+            for (kk = 0; kk < 3; kk++) {
+                Tl[kk] = fmin(31, PAL1[SKY][kk] + ADD3[2][kk]);
+                Tu[kk] = fmin(31, PAL1[SKY][kk] + (ADD3[0][kk] * 3 + ADD3[1][kk]) / 4.0);
+                FAM_CG1[0][kk] = (uint8_t)clamp31((int)lrint(Tl[kk] * 16 / (fam_bright + 1) + FAM_CG3[0][kk]));
+            }
+            for (j = 1; j < 4; j++) {
+                double e = 0;
+                for (kk = 0; kk < 3; kk++) {
+                    double o = FAM_CG1[0][kk] - FAM_CG3[j][kk];
+                    o = (o < 0 ? 0 : o) * (fam_bright + 1) / 16 - Tu[kk];
+                    e += o * o;
+                }
+                if (e < best) { best = e; fam_sky3j = j; }
+            }
+        }
+        else if (opt_skybd && !opt_skyline) {            /* -skybd: the backdrop out at the brightest band = the old horizon sky */
             for (kk = 0; kk < 3; kk++) {
                 double t = fmin(31, PAL1[SKY][kk] + (opt_skyflat ? (ADD3[1][kk] + ADD3[2][kk]) / 2.0 : ADD3[3][kk])) * 16 / (fam_bright + 1) + FAM_CG3[0][kk];
                 FAM_CG1[0][kk] = (uint8_t)clamp31((int)lrint(t));
             }
         }
-        if (opt_skyline) {                               /* -skyline: the backdrop line by line */
+        if (opt_skytiles) {                              /* -skytiles: the 15 bands' colours and BG2VOFS */
+            int k, yy;
+            double sum = 0;
+            int nsum = 0;
+            for (k = 1; k <= 15; k++) {
+                double l = (8 * (k - 1) + 4) * 48.0 / 120 / 16, a;
+                int l0 = (int)l;
+                for (kk = 0; kk < 3; kk++) {
+                    a = l0 >= 3 ? ADD3[3][kk] : ADD3[l0][kk] + (ADD3[l0 + 1][kk] - ADD3[l0][kk]) * (l - l0);
+                    fam_b2col[k][kk] = (uint8_t)clamp31((int)lrint(fmin(31, PAL1[SKY][kk] + a) * 16 / (fam_bright + 1)));
+                }
+            }
+            for (yy = 0; yy < 96; yy++) {               /* the level row each screen row sees (sky_shade's), the mean offset */
+                double sp, cp, t, w1, z1;
+                if (!sky_cam_ok || sky_camv.pitch == 0) { sum += 0; nsum++; continue; }
+                sp = SIN[sky_camv.pitch & 1023] / 16384.0; cp = SIN[(sky_camv.pitch + 256) & 1023] / 16384.0;
+                t = (96 - yy) / (double)opt_focal;
+                w1 = t * cp - sp; z1 = t * sp + cp;
+                if (z1 <= 1e-6) continue;
+                sum += (96 - opt_focal * (w1 / z1)) - yy; nsum++;
+            }
+            fam_b2vofs = ((int)lrint(nsum ? sum / nsum : 0) + 64 - 17) & 255;   /* map row = line + VOFS, line = row + 17 */
+            for (yy = 0; yy < SH; yy++) {
+                int R = ((yy + 17 + fam_b2vofs) & 255) >> 3, bk = R - 7 < 1 ? 1 : R - 7 > 15 ? 15 : R - 7;
+                memcpy(fam_bdline[yy], fam_b2col[bk], 3);
+            }
+        }
+        else if (opt_skyline) {                          /* -skyline: the backdrop line by line */
             int yy;
             for (yy = 0; yy < SH; yy++) {
                 double c[3];
@@ -3687,7 +3865,8 @@ static void fam_pair(const double *T, uint8_t *A, uint8_t *B, uint8_t *t16) {   
 #define B2S_NT 6
 static uint8_t b2s_tile[B2S_NT][8][8];                  /* 0 blank; 1-5 a dot or two, each its level 1-3 */
 static uint8_t b2s_map[8][32];                          /* a tile | 0x40 h-flip | 0x80 v-flip */
-static int b2s_made, b2s_hofs, b2s_vofs, b2s_lose;
+static int b2s_made, b2s_hofs, b2s_vofs;
+static double b2s_fade[4];                              /* a star level's share of white over the sky behind it (0..1; John, 2026-11-09: fade in and out with the sky, not pop) */
 static uint8_t b2s_line[SH][3];                         /* this frame's colour a line (5-bit) */
 static uint8_t b2s_ln3[3][SH][3];                       /* -skytv: each TV frame's table (the three the same without it) */
 static void b2s_make(void) {
@@ -3709,6 +3888,56 @@ static void b2s_make(void) {
         }
     b2s_made = 1;
 }
+/* -skyhsv (John, 2026-11-09, a routine ChatGPT gave him): the sky a lerp from a top colour to a bottom one
+   down the sky's rows, its hue then rotated by the time of day (the sunset turns the day's blue on through
+   violet and magenta to salmon, more toward the horizon), its value lowered by night. Floating here, so the
+   line dither does the rounding; on the cart a table a time step, made ahead in PSRAM. 0 (default): the
+   old palette's sky by row */
+static int opt_skyhsv = 0;
+static void rgb_hsv(const double *c, double *h, double *s, double *v) {   /* 0..1 in; h in degrees */
+    double mx = fmax(c[0], fmax(c[1], c[2])), mn = fmin(c[0], fmin(c[1], c[2])), d = mx - mn;
+    *v = mx; *s = mx > 0 ? d / mx : 0;
+    if (d <= 0) *h = 0;
+    else if (mx == c[0]) *h = 60 * fmod((c[1] - c[2]) / d + 6, 6);
+    else if (mx == c[1]) *h = 60 * ((c[2] - c[0]) / d + 2);
+    else *h = 60 * ((c[0] - c[1]) / d + 4);
+}
+static void hsv_rgb(double h, double s, double v, double *c) {
+    double f, p, q, t;
+    int i;
+    h = fmod(fmod(h, 360) + 360, 360) / 60;
+    i = (int)floor(h); f = h - i;
+    p = v * (1 - s); q = v * (1 - s * f); t = v * (1 - s * (1 - f));
+    switch (i % 6) {
+    case 0: c[0] = v; c[1] = t; c[2] = p; break;
+    case 1: c[0] = q; c[1] = v; c[2] = p; break;
+    case 2: c[0] = p; c[1] = v; c[2] = t; break;
+    case 3: c[0] = p; c[1] = q; c[2] = v; break;
+    case 4: c[0] = t; c[1] = p; c[2] = v; break;
+    default: c[0] = v; c[1] = p; c[2] = q; break;
+    }
+}
+static void b2s_hsvcol(int y, double *col) {             /* this line's sky, 0..31 (not rounded) */
+    /* fitted to the old palette's sky over the clip's flight (4,399 lines, 93 times of day; rms 0.97 of 31,
+       0.31 by day, 2.3 at sunset, where it runs a little bluer) */
+    static const double TOP[3] = { 6.40, 12.37, 26.70 }, BOT[3] = { 16.13, 22.22, 31 };
+    static const double A = 176.56, W0 = 0.786, C = 1.522, D = 0.277, PW = 1.236, N = 10.99, E = 0.326, VW = -0.296, SS = 0.682, WV = 0.847;
+    double g = sky_shade(y < 0 ? 0 : y >= SH ? SH - 1 : y) / 47.0, c[3], h, s, v;
+    double warm = sun_warm / 256.0, day = day_k / 256.0;
+    int k;
+    if (g > 1) g = 1;
+    for (k = 0; k < 3; k++) c[k] = (TOP[k] + (BOT[k] - TOP[k]) * g) / 31;
+    rgb_hsv(c, &h, &s, &v);
+    h += A * pow(warm, PW) * (W0 + (1 - W0) * g) + N * (1 - day);   /* the sunset: the blue on toward salmon; night a touch on */
+    s *= (1 - C * warm * g) * (1 + E * (1 - day));
+    s = s < 0 ? 0 : s > 1 ? 1 : s;
+    s += (SS - s) * warm * g;                             /* (the sunset's saturation toward SS low down) */
+    v *= 1 + VW * warm * g;
+    v = v > 1 ? 1 : v;
+    v *= D + (1 - D) * fmax(day, WV * warm);              /* the night: the value down; the warmth holds it up while the sun is low */
+    hsv_rgb(h, s, v, c);
+    for (k = 0; k < 3; k++) col[k] = c[k] * 31;
+}
 /* the frame's BG2: the lines' colours, the stars' scroll (the celestial equator's ra 0 point on the screen,
    at a pixel a 1024th of a turn: the 256-pixel strip four times round) and how many levels the daylight hides */
 static void b2s_frame(void) {
@@ -3717,7 +3946,7 @@ static void b2s_frame(void) {
     if (!b2s_made) b2s_make();
     for (y = 0; y < SH; y++) {
         int ph;
-        b2_skycol(y, 0, col);
+        if (opt_skyhsv) b2s_hsvcol(y, col); else b2_skycol(y, 0, col);
         for (ph = 0; ph < 3; ph++)
             for (k = 0; k < 3; k++) {
                 static const int ORD8[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };   /* a line's threshold, 8ths: lines in an order that spreads them */
@@ -3734,15 +3963,43 @@ static void b2s_frame(void) {
             }
         memcpy(b2s_line[y], b2s_ln3[opt_skyshow < 0 ? 0 : opt_skyshow][y], 3);
     }
-    for (a = 0; a < 4; a++) {
+    /* the stars' scroll by the sky's motion at the screen's centre (John, 2026-11-09: following one point's
+       projection ran fast off-centre and jumped when the nearest point changed): the star-sphere point that
+       was at the centre last frame, projected now; the strip moves by that, kept frame to frame (the core: an
+       accumulator). The sky turns about a level axis, so no fixed mapping of hour and declination to the
+       strip's x and y holds for every heading; this follows what the eye sees mid-screen */
+    {
+        static double acc_x, acc_y, prev_ra, prev_dec;
+        static int have_prev;
+        const camera *cv = &sky_camv;
+        double syw = SIN[cv->yaw & 1023] / 16384.0, cyw = SIN[(cv->yaw + 256) & 1023] / 16384.0;
+        double sp = SIN[cv->pitch & 1023] / 16384.0, cp = SIN[(cv->pitch + 256) & 1023] / 16384.0;
+        double w[3], phi, hr = star_hour(cv->x), s, u, dec, ha;
+        (void)a; (void)best; (void)bx; (void)by;
         sky_k = opt_skyk;
-        sky_dir(star_hour(sky_camv.x) - a * 256, 0, sv);
+        if (have_prev) {
+            sky_dir(hr - prev_ra, prev_dec, sv);
+            if (sky_project(sv, &px, &py) && fabs(px - 120) < 120 && fabs(py - 96) < 96) { acc_x -= px - 120; acc_y -= py - 96; }
+        }
+        /* the centre's ray (sky_project inverted at 120, 96), then sky_dir inverted: its hour angle, declination */
+        w[0] = cp * syw; w[1] = -sp; w[2] = cp * cyw;
+        phi = opt_globe ? sky_k * lat_raw(cam_zq / 256.0) : 0;
+        if (phi > 256) phi = 256;
+        if (phi < -256) phi = -256;
+        phi = -phi * 2 * M_PI / 1024;
+        s = sin(phi) * w[1] - cos(phi) * w[2];           /* sin(dec) */
+        u = cos(phi) * w[1] + sin(phi) * w[2];           /* cos(dec) cos(hour) */
+        dec = asin(s > 1 ? 1 : s < -1 ? -1 : s);
+        ha = atan2(-w[0], u);
+        prev_dec = dec * 1024 / (2 * M_PI); prev_ra = hr - ha * 1024 / (2 * M_PI); have_prev = 1;
         sky_k = 1.0;
-        if (sky_project(sv, &px, &py) && fabs(px - 120) < best) { best = fabs(px - 120); bx = px; by = py; }
+        b2s_hofs = ((int)floor(acc_x) % 256 + 256) % 256;
+        b2s_vofs = ((int)floor(acc_y) % 64 + 64) % 64;
     }
-    b2s_hofs = ((int)floor(-bx) % 256 + 256) % 256;
-    b2s_vofs = ((int)floor(-by) % 64 + 64) % 64;
-    b2s_lose = day_k > 32 ? (day_k - 32) / 21 : 0;
+    {   /* the level that went at (day_k - 32) / 21 a whole step at once now fades over that step: the brightest last */
+        double t = day_k > 32 ? (day_k - 32) / 21.0 : 0;
+        for (a = 1; a < 4; a++) b2s_fade[a] = a - t >= 1 ? 1 : a - t <= 0 ? 0 : a - t;
+    }
 }
 static int b2s_pixel(int x, int y, uint8_t *c) {        /* BG2 at a screen pixel, 5-bit; 1: a star */
     static const uint8_t STAR[4][3] = { { 0, 0, 0 }, { 20, 20, 23 }, { 26, 26, 28 }, { 31, 31, 31 } };
@@ -3751,7 +4008,12 @@ static int b2s_pixel(int x, int y, uint8_t *c) {        /* BG2 at a screen pixel
     if (e & 0x40) tx = 7 - tx;
     if (e & 0x80) ty = 7 - ty;
     lv = b2s_tile[e & 7][ty][tx];
-    if (lv && lv - b2s_lose > 0) { memcpy(c, STAR[lv], 3); return 1; }
+    if (lv && b2s_fade[lv] > 0) {                     /* the star: its white over this line's sky by its share (on the SNES: its
+                                                          entry written each line by the HDMA while a fade is on; white all night) */
+        int k;
+        for (k = 0; k < 3; k++) c[k] = (uint8_t)lrint(b2s_line[y][k] + b2s_fade[lv] * (STAR[lv][k] - b2s_line[y][k]));
+        return 1;
+    }
     memcpy(c, b2s_line[y], 3);
     return 0;
 }
@@ -3876,6 +4138,50 @@ static void fam_resolve(void) {
             }
             if (v > 7) v = 7;
             if (v < 0) v = 0;
+            if (opt_skyscreen && (m == SKY || fb_body[y][x])) {   /* -skyscreen: the horizon colour or a hole */
+                static const int ORD16[16] = { 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15 };
+                int sr = sky_shade(y), thr = opt_skyscreen == 2 ? ORD16[(y + 7 * (x >> 4)) & 15] : ORD16[y & 15];
+                if (sr > 48) sr = 48;
+                if (sr < 0) sr = 0;
+                if (fb_body[y][x]) {                     /* the body's colour, as BG1 would show it (BG2's on the cart) */
+                    int idx = (opt_skybg2 && v < 4 && fam == FA_GRAY) ? 2 : (opt_skybg2 && v < 4 && fam == FA_RED) ? 2 * FA_ORANGE : 2 * fam + (v >> 2), kk2;
+                    for (kk2 = 0; kk2 < 3; kk2++) {
+                        int o = FAM_CG1[idx][kk2] - FAM_CG3[3 - (v & 3)][kk2];
+                        fb_bodyc[y][x][kk2] = (uint8_t)(o < 0 ? 0 : o);
+                    }
+                }
+                if (fam_scrT[sr] > thr) {                /* the horizon colour */
+                    int i2 = fam_scrB, f2 = i2 >> 3, v2 = i2 & 7;
+                    fb_e1[y][x] = (uint8_t)(2 * f2 + (v2 >> 2));
+                    fb_e3[y][x] = (uint8_t)(3 - (v2 & 3));
+                } else { fb_e1[y][x] = 0; fb_e3[y][x] = 0; }
+                continue;
+            }
+            if (opt_skydith && fb_body[y][x] && m != SKY) {   /* -skydith: a body (the sun, the moon, a star) into the sky by its */
+                int sr = sky_shade(y), f16, u, k3;        /*   elevation (John, 2026-11-09: "bring the sun and moon onto the */
+                sr = sr < 0 ? 0 : sr > 48 ? 48 : sr;      /*   rendered layer"): all of it above light 20, 6/16 at the horizon, */
+                f16 = sr <= 20 ? 16 : 16 - (sr - 20) * 10 / 27;   /* the rest the sky's own pixels by the same 4 x 4 */
+                if (f16 <= BAYER[y & 3][x & 3]) {
+                    u = fam_dithU[sr];
+                    k3 = (u >> 4) + ((u & 15) > BAYER[y & 3][x & 3]);
+                    fb_e1[y][x] = 0; fb_e3[y][x] = (uint8_t)(k3 > 3 ? 3 : k3);
+                    continue;
+                }
+            }
+            if (opt_skydith && m == SKY) {               /* -skydith: the row's place along the shades, 4 x 4 */
+                int sr = sky_shade(y), u, k3;
+                sr = sr < 0 ? 0 : sr > 48 ? 48 : sr;
+                u = fam_dithU[sr];
+                k3 = (u >> 4) + ((u & 15) > BAYER[y & 3][x & 3]);
+                fb_e1[y][x] = 0; fb_e3[y][x] = (uint8_t)(k3 > 3 ? 3 : k3);
+                continue;
+            }
+            if (opt_sky3 && m == SKY) {                  /* -sky3: the three bands by the row's elevation */
+                int sr = sky_shade(y);
+                fb_e1[y][x] = 0;
+                fb_e3[y][x] = (uint8_t)(sr < 10 ? fam_sky3j : sr < 20 ? (((x + y) & 1) ? fam_sky3j : 0) : 0);
+                continue;
+            }
             if (opt_skybd && m == SKY) {                 /* -skybd: transparent, the backdrop less a band's shade */
                 int b = fb_s[y][x] == 255 || opt_skyflat || opt_skyline ? 3 : fb_s[y][x] * 4 / 49;
                 fb_e1[y][x] = 0; fb_e3[y][x] = (uint8_t)(3 - b);
@@ -3905,6 +4211,11 @@ static void fam_cgram(uint8_t *cg) {                    /* (make_cgram's, -fam) 
         int v = FAM_CG3[i][0] | FAM_CG3[i][1] << 5 | FAM_CG3[i][2] << 10;
         cg[2 * (PAL * 4 + i)] = (uint8_t)v; cg[2 * (PAL * 4 + i) + 1] = (uint8_t)(v >> 8);
     }
+    if (opt_skytiles)                                    /* -skytiles: BG2's palette 1, the bands (17-31) */
+        for (i = 1; i <= 15; i++) {
+            int v = fam_b2col[i][0] | fam_b2col[i][1] << 5 | fam_b2col[i][2] << 10;
+            cg[2 * (16 + i)] = (uint8_t)v; cg[2 * (16 + i) + 1] = (uint8_t)(v >> 8);
+        }
     {                                                    /* word 126 COLDATA (BG3's index 0), 127 the brightness, bit 7 subtract */
         int v = FAM_CG3[0][0] | FAM_CG3[0][1] << 5 | FAM_CG3[0][2] << 10;
         cg[252] = (uint8_t)v; cg[253] = (uint8_t)(v >> 8);
@@ -4153,6 +4464,7 @@ static int preview(int parity, uint8_t *rgb) {
                 const uint8_t *mc = opt_skyline && m == 0 ? fam_bdline[y] : FAM_CG1[m], *sc3 = FAM_CG3[l];
                 static const uint8_t ZERO3[3] = { 0, 0, 0 };
                 if (opt_skyline && opt_skybg2 && m == 0) sc3 = ZERO3;   /* (-skybg2: no colour math) */
+                if (opt_skyscreen && m == 0 && fb_body[y][x]) { mc = fb_bodyc[y][x]; sc3 = ZERO3; }   /* (-skyscreen: a body behind the hole; BG2's, out of the math) */
                 if (m != fb_e1[y][x] || l != fb_e3[y][x]) bad++;
                 for (k = 0; k < 3; k++) { o = mc[k] - sc3[k]; o = o < 0 ? 0 : o; rgb[(y * SW + x) * 3 + k] = (uint8_t)((o * (fam_bright + 1) / 16) * 255 / 31); }
                 continue;
@@ -4555,7 +4867,21 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
     if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
     fwrite(rec, 1, (size_t)n, f);
     fclose(f);
-    if (opt_skyline) {                                   /* -skyline: the backdrop's line table */
+    if (opt_skytiles) {                                  /* -skytiles: what BG2 shows by row, and its VOFS */
+        uint8_t bd[2 * SH + 2];
+        int yy;
+        for (yy = 0; yy < SH; yy++) {
+            int v = fam_bdline[yy][0] | fam_bdline[yy][1] << 5 | fam_bdline[yy][2] << 10;
+            bd[2 * yy] = (uint8_t)v; bd[2 * yy + 1] = (uint8_t)(v >> 8);
+        }
+        bd[2 * SH] = (uint8_t)fam_b2vofs; bd[2 * SH + 1] = 0;
+        snprintf(path, sizeof path, "%s.b2r", prefix);
+        f = fopen(path, "wb");
+        if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
+        fwrite(bd, 1, sizeof bd, f);
+        fclose(f);
+    }
+    else if (opt_skyline) {                              /* -skyline: the backdrop's line table */
         uint8_t bd[2 * SH];
         int yy;
         for (yy = 0; yy < SH; yy++) {
@@ -4981,6 +5307,10 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-solidsky")) { opt_solidsky = 1; a++; continue; }
         if (!strcmp(argv[a], "-skybd")) { opt_skybd = 1; a++; continue; }
         if (!strcmp(argv[a], "-nodusk")) { opt_nodusk = 1; a++; continue; }
+        if (!strcmp(argv[a], "-skyscreen") && a + 1 < argc) { opt_skyscreen = atoi(argv[a + 1]); opt_skybg2 = 1; a += 2; continue; }
+        if (!strcmp(argv[a], "-skydith")) { opt_skydith = opt_skybd = opt_skybg2 = 1; a++; continue; }
+        if (!strcmp(argv[a], "-sky3")) { opt_sky3 = opt_skybd = opt_skybg2 = 1; a++; continue; }
+        if (!strcmp(argv[a], "-skytiles")) { opt_skytiles = opt_skyline = opt_skybg2 = opt_skybd = 1; a++; continue; }
         if (!strcmp(argv[a], "-skybands")) { opt_skybd = opt_skybg2 = 1; a++; continue; }   /* (John, 2026-11-09: "banded for now"): -skybd's 4 bands on the backdrop, gray's dark in red's slot */
         if (!strcmp(argv[a], "-skyramp")) { opt_skyld = 2; opt_skybg2 = 1; a++; continue; }
         if (!strcmp(argv[a], "-skyld")) { opt_skyld = opt_skybg2 = 1; a++; continue; }
@@ -4999,6 +5329,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-nobg2sky")) { opt_bg2sky = 0; a++; continue; }
         if (!strcmp(argv[a], "-noskylines")) { opt_skylines = 0; a++; continue; }
         if (!strcmp(argv[a], "-noskytv")) { opt_skytv = 0; a++; continue; }
+        if (!strcmp(argv[a], "-skyhsv")) { opt_skyhsv = 1; a++; continue; }
         if (!strcmp(argv[a], "-skyshow") && a + 1 < argc) { opt_skyshow = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-clouds")) { opt_clouds = 1; a++; continue; }
         if (!strcmp(argv[a], "-nomist")) { opt_mist = 0; a++; continue; }
@@ -5979,10 +6310,20 @@ int main(int argc, char **argv) {
             c.yaw = (768 - ang) & 1023;                    /* along the circle */
             c.pitch = opt_fpitch;
             if (opt_forestpath) forest_route(&c, f, n);   /* -forestpath: low over the forests instead */
+            if (getenv("FLY_CAM")) {                    /* FLY_CAM=x,z,alt,yaw,pitch: the camera held still (a time-lapse; alt in cells over the ground) */
+                double fx = 0, fz = 0, fa = 8; int fyw = 0, fpt = 0;
+                sscanf(getenv("FLY_CAM"), "%lf,%lf,%lf,%d,%d", &fx, &fz, &fa, &fyw, &fpt);
+                c.x = (i64)(fx * 256); c.z = (i64)(fz * 256);
+                c.y = rground8(c.x, c.z) * HS / 256 + (i64)(fa * 256);
+                c.yaw = fyw & 1023; c.pitch = fpt;
+            }
             snprintf(pre, sizeof pre, "%s/f%03d", argv[a + 1], f);
             snprintf(what, sizeof what, "f%03d", f);
-            if (opt_sun) sun_tod = (int)((opt_time + (i64)f * 1024 * opt_days / n) & 1023);   /* the day turns over the flight */
-            moon_elapsed = (double)f * 1024 * opt_days / n;
+            {   /* the day turns over the flight; FLY_DAYS: a fraction of a day (0: the time held) */
+                double days = getenv("FLY_DAYS") ? atof(getenv("FLY_DAYS")) : opt_days;
+                if (opt_sun) sun_tod = ((int)floor(opt_time + (double)f * 1024 * days / n) % 1024 + 1024) % 1024;
+                moon_elapsed = (double)f * 1024 * days / n;
+            }
             wind_x = (i64)f * opt_wind; wind_z = (i64)f * opt_wind / 2;   /* the clouds drift */
             if (opt_sprites) {                             /* the core steps the sprites; the game places the ship */
                 if (!f) fly_sprites_init(); else moam_step();

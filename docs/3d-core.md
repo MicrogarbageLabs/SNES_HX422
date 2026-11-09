@@ -1275,6 +1275,104 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   - The player needs nothing new: it is a plain families clip, and the backdrop's CGRAM word rides
     with the frame's CGRAM run.
   - Clip `r3d_sky_bands.hxv` (`-fam -fixedlight -skybands -splitmtn -nodusk`).
+  - Only 2 bands showed by day. The 4 spanned the whole sky, zenith to horizon, and a level view sees
+    its lower half.
+- **The sky's bands on BG2: `-skytiles` (John, 2026-11-09: "use the extra background with a gradient
+  colour not linked to colour 0"):** no HDMA.
+  - **Layer:** BG2 under BG1 (whose index 0 is the sky), out of the colour math.
+  - **Tiles and map:**
+    - 15 solid tiles in BG2's palette 1 (colours 1-15, CGRAM 17-31).
+    - The map's row R is band clamp(R - 7, 1, 15) in every column.
+    - The player makes both once (`hx_fmv2.c`, header +223 with the moon's +219).
+  - **Bands:**
+    - Band k spans the level camera's rows 8(k-1) to 8k-1, 15 bands from 29 degrees up to the horizon.
+    - A level view shows about 12 of them.
+    - Each band's colour is the old sky's at its middle, worked back through the brightness, in the
+      frame's CGRAM.
+  - **Each frame:**
+    - BG2VOFS puts the map on the elevations, from the pitch's mean offset over the upper rows.
+    - It rides in the moon's 6 bytes: WH2 8, WH3 247, HOFS 0, VOFS.
+    - The moon's window and flip path carry it; that path worked on the cart.
+  - **Checks:**
+    - `r3d_hxv` reads BG2 back through the map, tiles, VOFS and CGRAM on every row of every frame
+      against the model (`fNNN.b2r`). `-break 4` (VOFS off by one) fails.
+    - VLC plugin = model on all 600 frames (within 1/255).
+    - `r3d_sky_bands.hxv` still packs byte-identically.
+    - ROMs build.
+    - Not yet run in the emulator or on the cart.
+  - **For the core:** BG2 is the place labels' band and VRAM has no free 2 KB map. There the bands
+    would need the map's spare rows 24-31 and a VOFS change mid-picture, or the labels moved. This is
+    the 192hq player's layout only.
+  - Clip `r3d_sky_tiles.hxv` (`-fam -fixedlight -skytiles -splitmtn -nodusk`); preview
+    `r3d_sky_tiles_preview.mp4`.
+- **Videos without the compressed day (2026-11-09).** The test flight packs a whole day into 30 s.
+  `fly` now takes two environment variables:
+  - `FLY_DAYS`: days over the flight, as a fraction (0: the time held).
+  - `FLY_CAM=x,z,alt,yaw,pitch`: the camera held still (alt in cells over the ground; a negative pitch
+    looks up), for a time-lapse.
+  - `SKYDBG=1` prints the sun's and moon's screen places and headings each frame, to aim one.
+  - `r3d_flythrough.mp4`: the flight at a held mid-afternoon (`FLY_DAYS=0`, `-time 100`).
+  - `r3d_sun_moon_timelapse.mp4`: a still camera facing the sunset (`FLY_CAM=128,128,12,705,-43`,
+    `-time 120`, `FLY_DAYS=0.273`, `-moon 90`, no sprites or clouds). The sun comes down and sets, the
+    stars come out, and a waxing crescent about 2 hours behind follows it down. Both use
+    `-fam -fixedlight -skytiles -splitmtn -nodusk`.
+- **The sun's colour flickered through the fade** (John, 2026-11-09).
+  - The sun is orange's light base less COLDATA (BG3's 0), then the brightness. COLDATA's wash came
+    from the light's hue as ratios of `PAL1[4]`, the grass already rounded to 5 bits. As one channel
+    ticked before another the ratios wobbled: blue went 3, 4, 3, 6, 5, 8, 5 over a sunset.
+  - Now the tint and the brightness use set_palette's grass before the rounding. In the time-lapse,
+    COLDATA turns back 3 times, down from 31.
+  - The sun's colour over the time-lapse:
+    - Before: 23 steps, 19 of them reversing.
+    - Now: 19 steps, 3 reversing.
+    - With `NOCOLDATA=1` (COLDATA held at 0, the brightest shade and the sun by the brightness alone,
+      the tint in BG3's 1-3): 6 steps, none reversing.
+  - The BG2 sky never used COLDATA: BG2 is out of the colour math, and its colours are its own
+    palette, set each frame.
+  - Videos: `r3d_sun_moon_timelapse.mp4` (the fix) and `r3d_sun_moon_timelapse_nocoldata.mp4`.
+- **The bodies behind the sky: `-skyscreen N` (John, 2026-11-09: "I really want the sun and moon and
+  stars to properly fade behind the gradient").** The sky is back in BG1, as a screen over what's
+  behind.
+  - **BG1's sky pixels:** each is the horizon colour or transparent. The horizon colour is the nearest
+    of BG1's colours to the old horizon sky.
+  - **Behind BG1:** the backdrop, a free colour each frame, set to the old zenith sky. In front of it,
+    the sun, the moon and the stars (BG2's on the cart, out of the colour math).
+  - **Pattern:** a row's share of horizon pixels is the old sky's place between the two there, in
+    16ths. N = 1 is whole lines in a 16-line order; N = 2 is dashes 16 wide, scattered.
+  - **The fade:** the bodies show only through the holes, so they fade as they sink into the denser
+    sky low down. The stars thin out the same way.
+  - **Gray's dark** stays in red's slot (`-skybg2`'s remap), so colour 0 is free.
+  - **Weak spot, the dusk:** BG1's colour nearest the peach horizon is a beige, so the lines show
+    against the red zenith. The sun's glow isn't drawn in this mode.
+  - **For the cart:** the bodies would move to BG2 (the moon's path does the moon; the sun and the
+    stars are not done yet).
+  - Videos: `r3d_sky_screen_lines.mp4` and `r3d_sky_screen_dashes.mp4` (the time-lapse camera,
+    `NOCOLDATA=1`).
+  - John found both bad. A BG2 star field (stars in 8x8 cells, 4 base tiles with flips, band colours
+    in palettes) was planned and not built.
+- **`-sky3`, world2048's three bands:** the backdrop less one shade above, mixed, then 0. It didn't
+  show its bands in the flight (stopped).
+- **`-skydith`, `-split`'s sky made true (John, 2026-11-09: "like r3d_split.hxv since that works on our
+  new palette, just make sure the gradient is more correct even with the dithering"):**
+  - **Mechanism:** the backdrop less BG3's shades, dithered 4x4 in 16ths, as `-split` had it.
+  - **Backdrop:** colour 0, free each frame. It is chosen within ±3 of the old horizon sky (through
+    the brightness), to the one whose 4 shades best fit the old sky over lights 8-47.
+  - **Each light's mix:** the old sky's colour there projected onto the nearest segment of the
+    shades, never lighter above than below.
+  - **Night:** the old sky's spread narrows, and so does the mix. `-split` stretched every time of day
+    over all 4 shades and made night by graying the shades.
+  - **Error:** the sky's 4x4 means against the old colours (`-skytiles`' exact bands) are within
+    0.58 of 31 on average over the day. It was 1.0 with the backdrop at the horizon's colour, where
+    the day's blue came out 2.5 short, because the shades take blue off too.
+  - It is a plain families clip: no player change.
+  - **The bodies in the sky's dither** (John, 2026-11-09: "bring the sun and moon onto the rendered
+    layer"):
+    - A sun, moon or star pixel keeps its colour on f/16 of the 4x4 pattern, and the rest are the
+      sky's own pixels there.
+    - f is 16 above light 20, falling to 6 at the horizon.
+    - So they fade into the gradient as they sink and still show down to the hills. Above, they're
+      unchanged.
+  - Clip `r3d_sky_dith.hxv`; videos `r3d_sky_dith_flight.mp4` and `r3d_sky_dith_timelapse.mp4`.
 - **The mountains as `-split` had them: `-splitmtn` (John, 2026-11-09: "the mountains look worse …
   r3d_split.hxv had fixed that"):**
   - The cause: under `-fam`, rock was gray 1-5 and snow gray 3-7. They shared one gray ramp, so the

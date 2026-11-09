@@ -73,6 +73,7 @@ u16 hx_fmv2_runs(const u8 *hd) {
      * siphon is 3,416 B a pass; the backdrop out of the subtract. The standalone loop only */
     hx_fv2_grad = hd[222] == 1 ? 1 : 0;
     if (hd[222] > 1 || (hx_fv2_grad && !hx_fv2_fam)) return HX_ST_FORMAT;
+    if (hd[223] > 1 || (hd[223] && !hd[219])) return HX_ST_FORMAT;   /* the sky's bands on BG2 ride the moon's path */
     if (hx_fv2_moon || hx_fv2_fam) {
         if (boxn != (hx_fv2_moon ? 6 : 0) + (hx_fv2_fam ? 4 : 0)) return HX_ST_FORMAT;
     } else if (boxn != 0 && boxn != 4) return HX_ST_FORMAT;
@@ -329,12 +330,33 @@ u16 hx_fmv2_prep(const char *path, u16 sub, u16 audio) {
         REGW(0x002116) = 0x7800;
         dma7(0x09, 0x18, zsrc, 2048);    /* fixed source: $7F to both bytes */
         hx_fv2_zero = 0;
-        for (r = 0; r < 4; r++) {
-            REGW(0x002116) = 0x7800 + r * 32;
-            dma7(0x01, 0x18, msrc + 1824UL + r * 8, 8);
+        if (hd[223] == 1) {
+            /* the sky's bands (r3d_ref -skytiles, +223): 15 solid tiles at $ED00 (872-886) in
+             * colours 1-15, and map row R every column band clamp(R - 7, 1, 15), palette 1 (CGRAM
+             * 17-31, with each frame's CGRAM). The moon's 6 bytes scroll it (VOFS) */
+            u16 c, k, e;
+            REG(0x002115) = 0x80;
+            REGW(0x002116) = 0x7680;
+            for (c = 1; c <= 15; c++) {
+                e = (u16)((c & 1 ? 0x00FF : 0) | (c & 2 ? 0xFF00 : 0));
+                for (k = 0; k < 8; k++) REGW(0x002118) = e;
+                e = (u16)((c & 4 ? 0x00FF : 0) | (c & 8 ? 0xFF00 : 0));
+                for (k = 0; k < 8; k++) REGW(0x002118) = e;
+            }
+            REGW(0x002116) = 0x7800;
+            for (r = 0; r < 32; r++) {
+                c = r < 8 ? 1 : r > 22 ? 15 : r - 7;
+                e = (u16)((871 + c) | (1u << 10));
+                for (k = 0; k < 32; k++) REGW(0x002118) = e;
+            }
+        } else {
+            for (r = 0; r < 4; r++) {
+                REGW(0x002116) = 0x7800 + r * 32;
+                dma7(0x01, 0x18, msrc + 1824UL + r * 8, 8);
+            }
+            REGW(0x002116) = 0x7680;
+            dma7(0x01, 0x18, msrc + 1856UL, 384);
         }
-        REGW(0x002116) = 0x7680;
-        dma7(0x01, 0x18, msrc + 1856UL, 384);
         hx_fv2_tmon = 0x03;              /* BG1 + BG2 on main: the masks do the rest */
     }
 

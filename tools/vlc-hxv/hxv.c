@@ -28,6 +28,9 @@
  *         BG1 + backdrop, clamped at 0 (CGADSUB $A1); BG3's 0 -> COLDATA, and
  *         COLDATA and the master brightness are the 4 bytes before V0's runs
  *         (after the moon's), as the cart writes them at the flip.
+ *    sky header +223 = 1 (r3d_ref -skytiles, with +219): BG2 is the sky, 15 solid tiles at 
+ *         and a map whose row R is band clamp(R - 7, 1, 15), palette 1, made here as the cart
+ *         makes them; scrolled by the moon's 6 bytes (VOFS), the bands' colours in CGRAM 17-31.
  *    gradient header +222 = 1 (r3d_ref -skybg2): BG1's 0 shows the backdrop, CGRAM 0, which
  *         HDMA channel 5 rewrites every line from a WRAM table (runs with target 2: 192 rows of
  *         0, 0, the colour, into the buffer of the frame's parity), outside the colour math.
@@ -609,8 +612,19 @@ static int Open(vlc_object_t *obj) {
                 if (p->boxb != (p->fam ? 10u : 6u)) { free(st); msg_Err(d, "hxv: a moon clip without its 6 bytes"); goto fail; }
                 p->moon = true;
                 for (unsigned k = 0; k < 1024; k++) p->vram[0x7800 + k] = 0x7F7F;
-                for (unsigned r = 0; r < 4; r++) put_words(p->vram, 0x7800 + r * 32, st + 1824 + r * 8, 8);
-                put_words(p->vram, 0x7680, st + 1856, 384);
+                if (hd[223] == 1) {       /* the sky's 15 bands (r3d_ref -skytiles): made as the cart makes them */
+                    for (unsigned c = 1; c <= 15; c++)
+                        for (unsigned r = 0; r < 8; r++) {
+                            p->vram[0x7680 + (c - 1) * 16 + r] = (uint16_t)((c & 1 ? 0x00FF : 0) | (c & 2 ? 0xFF00 : 0));
+                            p->vram[0x7680 + (c - 1) * 16 + 8 + r] = (uint16_t)((c & 4 ? 0x00FF : 0) | (c & 8 ? 0xFF00 : 0));
+                        }
+                    for (unsigned r = 0; r < 32; r++)
+                        for (unsigned c = 0; c < 32; c++)
+                            p->vram[0x7800 + r * 32 + c] = (uint16_t)((871 + (r < 8 ? 1 : r > 22 ? 15 : r - 7)) | 1u << 10);
+                } else {
+                    for (unsigned r = 0; r < 4; r++) put_words(p->vram, 0x7800 + r * 32, st + 1824 + r * 8, 8);
+                    put_words(p->vram, 0x7680, st + 1856, 384);
+                }
             }
             for (unsigned k = 0; k < MAXTRK; k++) {
                 tag(p->subtag[k], st + 1728 + k * 4);
