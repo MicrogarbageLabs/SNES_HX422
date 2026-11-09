@@ -1241,6 +1241,64 @@ from the PC emulator's core by `emu/r3d_flight.c`, `bkg.wav` under it) has it on
    missed by 0.018 ns in the mixer). The setup's multiplier is pipelined (operands, two
    half-products, sum): unpipelined it missed 96 MHz by 4.2 ns.
    The triangle list is a test harness: the real front end streams geometry from the terrain per
-   band and never stores triangles. Next, 3b: the setup (camera-space vertices to these triangles),
-   then the transform, then the terrain and the block cull.
+   band and never stores triangles.
+   **Step 3b, built: the setup**, on a microcoded geometry engine (2026-11-08). The scene is now a
+   frame of camera-space triangles, the model's `triangle()` calls (`r3d_ref -tridump` also writes
+   `fNNN.vtx`, R3V1: the .tri's header plus haze_k and the focal length; 41 B a call: a band byte,
+   flags, material, light, three vertices cx, cy, cz s24 and w s16, the blend or opacity value;
+   `-vtxlean` leaves out calls that touch no band). The core does the rest of `triangle()`: the near
+   clip (`cut`), `project` (recip30), `setup` (facing away, the guard band, the bounds, the Z plane,
+   the blend or opacity plane, the haze), then 3a's raster. The band byte (the bands the call's
+   pieces touch) stands in for the block cull: a call outside the band costs one byte read; `$3CFA`
+   bit 3 ignores it, and the picture must be the same.
+   - The specification: `r3v_tris` in `emu/r3d_back.h` (the model's code, its widths). `r3d_backcheck
+     -v`: on five 40-frame flights (and a 1.5-cell walk, which clips) every call set up gives exactly
+     the model's triangles (435,653 calls, 155,656 triangles on the all-features flight) and the
+     records match. Planted faults in it: the haze, a cut point's w, the guard band (the last only
+     with the band bytes ignored: a call past the guard band touches no band).
+   - `r3d_vtxgen`: random scenes (on the screen, across the near plane, past the guard band, behind,
+     slivers, both planes, strong haze) and their records by the specification, for the benches.
+   - **Fixed-function first, then microcode.** The setup as plain RTL (a 40 x 28 multiplier, recip30
+     with its table, the corners in registers) passed the bench but took the 3D core to 15,006 LE (97%)
+     and missed timing by 0.7-1.0 ns from congestion, leaving nothing for the transform. So the front
+     end is a small machine (John's choice, 2026-11-08): **`hx_3d_geo.v`**, an accumulator machine
+     with a 128 x 48 register file (constants preloaded; the reader writes the frame's, the band's and
+     the call's values), 512 x 36 microcode, one adder, the 40 x 28 multiplier (five clocks), recip30
+     with its table computed (2^20 / m by division, 2 bits a clock: no M9K), three index registers.
+     Three stages (microcode, operand, execute); a taken jump costs two clocks. The instruction set,
+     the program (314 words: entry, the corner loop, project, cut, setup) and a simulator are
+     `emu/r3d_geo.h`; `r3d_geocheck` runs the program on every call of the flights and the random
+     scenes and requires exactly `r3v_tris`'s triangles (2.1 million calls, all exact) and writes
+     `hx_3d_geo_uc.hex` and `hx_3d_geo_rf.hex`. The simulator checks the pipeline's rules, each bought
+     for 96 MHz: no RF word read in the three instructions after its write (the write lands a clock
+     after execute: written straight from execute it missed by 0.26 ns, no seed closing it), no index
+     in the two after its SETX, only LD shifts (RF, adder and shifter in one clock missed by 5.9 ns).
+     Two simulation traps found on the way: an `always @*` in iverilog doesn't run until an input
+     changes, so the engine's fetch address and its result stayed X (they're continuous assignments).
+   - ~300-420 engine clocks a call, and the 41 bytes a call-band read (~370 clocks) don't overlap it:
+     at `+cart` the forest frames take 57-61 ms against 42-44 fixed-function, past the 50 ms frame.
+     A test-harness cost (the real front end streams terrain vertices, shared), but reading the next
+     call while the engine works is the obvious speed-up.
+   - Fit with the engine: 13,865 LE (90%), 56/56 M9K, slack +0.149 ns at seed 3.
+   - **The 3D core's mixer is cut down (John, 2026-11-08):** music and voice lines only (`hx_mix`
+     `LITE`, set by `HX_CORE3D`): the voices and stream lanes stay bit-exact (mix_ref scenes 1-5 pass
+     with `-DMIX_LITE`; the full mixer, unchanged, passes all ten); the control engine (handles, plays,
+     envelopes, steering, the pitch override) and the effects engine (echo, reverb) are gone; `$3C6x`
+     and `$3CEx` do nothing in the 3D core and a play reads back $FF (dropped, never voice 0, the
+     music's). Sound effects on the overworld will be the SNES APU's (later). The fit: **11,320 LE
+     (73%), 44/56 M9K, 26 multiplier elements, slack +0.102 ns at seed 3**: 2,545 LE and 12 M9K for
+     the geometry engine.
+   - **Where a frame's time goes** (`r3d_cost`, the core's engine program and raster rules on the
+     model's dumps; the model tags each call's kind in the .vtx's byte 7): on the forest route the
+     ground is 43.5%, pine crowns 23.7%, pine trunks 13.9% (for 84 visible pixels a frame), the low
+     woods 5.6%, the fixed work 12%; the engine is ~80% of the frame, the raster ~8%; 36.8 ms average,
+     54.6 ms worst, past the 50 ms frame. Projection is 36% (23,421 a frame, ~55 clocks each, half of
+     it recip30). A cache of projected corners, a band's, simulated: 32 entries hit 61%, 64 entries
+     65% (saves 23.5%: 28.2 ms average), 512 entries 69% (25%): a small cache takes nearly all of it.
+     Next: that cache (a scene format with numbered vertices; the cache in the engine's register file,
+     tagged by vertex number), then recip30's table back in an M9K.
+   Test ROM **C6** (`hx422_c6.sfc` + `r3dvert.vtx`, C5's scene as camera-space triangles, 113 KB): ALL
+   OK in the emulator (2026-11-08). C5 needs the 3a core (the core no longer reads R3T1).
+   Next, 3c: the transform (world to camera space, the curve) in microcode, then the terrain and the
+   block cull.
 5. **Terrain streaming** and LOD.

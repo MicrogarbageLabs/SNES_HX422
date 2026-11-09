@@ -1,19 +1,28 @@
 `timescale 1 ns / 1 ns
 // ============================================================
-//  hx_3d_rast.v -- the 3D core's back end, step 3a (docs/3d-core.md): a
-//  scene of set-up triangles on the second bus (r3d_ref -tridump's .tri)
-//  rastered band by band into on-chip Z and colour, shaded, dithered and
-//  encoded into the player's ring, frame after frame. The specification is
-//  emu/r3d_back.h (r3b_render), byte for byte; tb/hx_3d_rast_tb.v checks the
-//  ring against the model's own records.
+//  hx_3d_rast.v -- the 3D core's renderer, steps 3a and 3b (docs/3d-core.md):
+//  a scene of camera-space triangles on the second bus (r3d_ref -tridump's
+//  .vtx, R3V1) clipped at the near plane, projected and set up by the
+//  geometry engine (hx_3d_geo.v, microcoded), then rastered band by band
+//  into on-chip Z and colour, shaded, dithered and encoded into the
+//  player's ring, frame after frame. The specification is emu/r3d_back.h
+//  and emu/r3d_geo.h (g_render), byte for byte; tb/hx_3d_rast_tb.v checks
+//  the ring against the model's own records and against the
+//  specification's for random scenes.
 //
 //  Frame n: parity n & 1 (the scene's own parity is the model's; the core
 //  draws the layout of the frame it's on), slot n mod nring. Six bands of
 //  32 lines in the SNES's order. A band:
-//    - its 32 rows of the sky's light into registers, its RAMs cleared;
-//    - pass A: each triangle that draws (the bounds first: one that misses
-//      the band costs 4 bytes read), set up (ten products on one
-//      multiplier), then a pixel a clock over its bounds in the band;
+//    - its 32 rows of the sky's light into registers, its RAMs cleared, its
+//      rows into the engine's registers;
+//    - pass A: each triangle() call that draws: its band byte (outside the
+//      band, one byte read; nomask: every call), its 40 other bytes into the
+//      engine's registers as they arrive, then the engine's program (the
+//      model's triangle() and setup(): the corners in front projected, an
+//      edge across the near plane cut, the 3 or 4 corners set up as one or
+//      two triangles, those culled, off the screen or not in the band
+//      dropped), each triangle it hands over rastered a pixel a clock over
+//      its bounds in the band;
 //    - pass B: the shadow casters the same way, marking;
 //    - the 120 tiles encoded into the slot (8 pixels read, 6 bytes written
 //      a tile row).
@@ -25,7 +34,7 @@
 //  shadowed, each dithered as r3b_level); the band's RAMs read. Stage 2: the
 //  Z test (strictly nearer) and the write. Pass B's stage 2: the mark where
 //  the surface lies in the caster's depth window. A triangle's pixels never
-//  repeat inside the pipeline, and the next triangle's fetch drains it.
+//  repeat inside the pipeline, and the drain after it finishes them.
 //
 //  The band's RAMs, addressed {row, x}: Z 8192 x 16, colour 8192 x 10
 //  ({material, lit level, shadowed level, plain ground, mark}).
@@ -39,6 +48,7 @@ module hx_3d_rast (
   input       [7:0] nring,
   input      [15:0] used,
   input       [7:0] scene_hi,      // the scene at scene_hi x 2 KB
+  input             nomask,        // the band bytes ignored (a test: the picture must be the same)
   output reg [15:0] written = 16'd0,
   output reg [15:0] t_last = 16'd0,   // the last frame's time, 1024 clocks a unit
   output reg [15:0] t_max = 16'd0,
@@ -52,11 +62,15 @@ module hx_3d_rast (
 );
 
   localparam [18:0] SLOT = 19'd38400;
+  localparam [18:0] CALL = 19'd41;      // a triangle() call's bytes
+  // the engine's registers the reader writes (emu/r3d_geo.h)
+  localparam [6:0] R_F16 = 7'd24, R_HAZEK = 7'd25, R_Y0 = 7'd26, R_Y31 = 7'd27, R_FLAGS = 7'd28, R_V0 = 7'd40;
 
   // ---- states ----
   localparam S_IDLE = 5'd0, S_HDR = 5'd1, S_BAND = 5'd2, S_SKY = 5'd3, S_CLR = 5'd4, S_TRI = 5'd5,
-             S_BBOX = 5'd6, S_REST = 5'd7, S_SET = 5'd8, S_RAST = 5'd9, S_DRAIN = 5'd10, S_ENC = 5'd11,
-             S_ENCRD = 5'd12, S_ENCWR = 5'd13, S_CG = 5'd14, S_DONE = 5'd15, S_BUS = 5'd16;
+             S_MASK = 5'd6, S_REST = 5'd7, S_SET = 5'd8, S_RAST = 5'd9, S_DRAIN = 5'd10, S_ENC = 5'd11,
+             S_ENCRD = 5'd12, S_ENCWR = 5'd13, S_CG = 5'd14, S_DONE = 5'd15, S_BUS = 5'd16,
+             S_GEO = 5'd17, S_NEXT = 5'd18, S_GWAIT = 5'd19, S_HDRW = 5'd20, S_BANDW = 5'd21;
   reg  [4:0] st = S_IDLE, ret = S_IDLE;
   reg  [7:0] rd = 8'd0;                 // the last byte read
 
@@ -67,30 +81,71 @@ module hx_3d_rast (
   wire       par = n[0];
   wire [18:0] scene = {scene_hi, 11'd0};
 
-  reg [15:0] nd = 16'd0, ns = 16'd0;
+  reg [15:0] nd = 16'd0, ns = 16'd0, haze_k = 16'd0, f16 = 16'd0;
   reg  [2:0] j = 3'd0;                  // the band in order
   wire [2:0] band = par ? (j == 3'd5 ? 3'd0 : j + 3'd1) : j;
   wire [7:0] y0 = {band, 5'd0};
   reg  [5:0] sky [0:31];
   reg [12:0] cnt = 13'd0;               // a byte, pixel or clear counter
-  reg [15:0] ti = 16'd0;                // the triangle
+  reg [15:0] ti = 16'd0;                // the call
   reg [18:0] tp = 19'd0;                // its address
-  reg  [7:0] tb [0:47];                 // its bytes
   wire       passb = ti >= nd;
 
-  // ---- the triangle's fields ----
-  wire [7:0] px0 = tb[0], px1 = tb[1], py0 = tb[2], py1 = tb[3];
-  wire signed [23:0] vx0 = {tb[6], tb[5], tb[4]},   vy0 = {tb[9], tb[8], tb[7]};
-  wire signed [23:0] vx1 = {tb[12], tb[11], tb[10]}, vy1 = {tb[15], tb[14], tb[13]};
-  wire signed [23:0] vx2 = {tb[18], tb[17], tb[16]}, vy2 = {tb[21], tb[20], tb[19]};
-  wire       [15:0] iz0 = {tb[23], tb[22]};
-  wire signed [31:0] a16 = {tb[27], tb[26], tb[25], tb[24]}, b16 = {tb[31], tb[30], tb[29], tb[28]};
-  wire signed [15:0] mw0 = {tb[33], tb[32]};
-  wire signed [31:0] ma16 = {tb[37], tb[36], tb[35], tb[34]}, mb16 = {tb[41], tb[40], tb[39], tb[38]};
-  wire [3:0] t_m = tb[42][3:0], t_m2 = tb[42][7:4];
-  wire [7:0] t_f = tb[43], t_s = tb[44], t_a = tb[45], t_pat = tb[46];
-  wire [1:0] t_terr = tb[47][1:0], t_shadow = tb[47][3:2];
-  wire       t_fine = tb[47][4], t_mwp = tb[47][5], t_ap = tb[47][6];
+  // ---- the geometry engine ----
+  reg         g_start = 1'b0, g_rdone = 1'b0;
+  reg         x_we = 1'b0;
+  reg   [6:0] x_wa = 7'd0;
+  reg  [47:0] x_wd = 48'd0;
+  wire        g_busy, o_we, g_rgo;
+  wire  [4:0] o_f;
+  wire [47:0] o_d;
+  hx_3d_geo geo (.clk(clk), .start(g_start), .busy(g_busy), .ext_we(x_we), .ext_wa(x_wa), .ext_wd(x_wd),
+    .out_we(o_we), .out_f(o_f), .out_d(o_d), .rast_go(g_rgo), .rast_done(g_rdone));
+
+  // the call's bytes into the engine's registers: 1-6 FLAGS..PAT (7 none), then each vertex's cx, cy,
+  // cz (3 bytes, signed) and w (2) into V0 + 4 k
+  reg  [23:0] asm_ = 24'd0;             // the field so far (little-endian: shifted in from the top)
+  reg   [3:0] vo = 4'd0;                // the byte in the vertex (0-10)
+  reg   [6:0] vbase = 7'd0;             // the vertex's registers
+  wire [23:0] asm_n = {rd, asm_[23:8]};
+
+  // ---- the set-up triangle the raster takes (the engine's OUT fields) ----
+  reg  [7:0] px0 = 8'd0, px1 = 8'd0, py0 = 8'd0, py1 = 8'd0;
+  reg signed [23:0] vx0 = 24'sd0, vy0 = 24'sd0, vx1 = 24'sd0, vy1 = 24'sd0, vx2 = 24'sd0, vy2 = 24'sd0;
+  reg [15:0] iz0 = 16'd0;
+  reg signed [31:0] a16 = 32'sd0, b16 = 32'sd0, ma16 = 32'sd0, mb16 = 32'sd0;
+  reg signed [15:0] mw0 = 16'sd0;
+  reg  [3:0] t_m = 4'd0, t_m2 = 4'd0;
+  reg  [7:0] t_f = 8'd0, t_s = 8'd0, t_a = 8'd0, t_pat = 8'd0;
+  reg  [1:0] t_terr = 2'd0, t_shadow = 2'd0;
+  reg        t_fine = 1'b0, t_mwp = 1'b0, t_ap = 1'b0;
+  always @(posedge clk)
+    if (o_we) case (o_f)
+      5'd0:  px0 <= o_d[7:0];
+      5'd1:  px1 <= o_d[7:0];
+      5'd2:  py0 <= o_d[7:0];
+      5'd3:  py1 <= o_d[7:0];
+      5'd4:  vx0 <= o_d[23:0];
+      5'd5:  vy0 <= o_d[23:0];
+      5'd6:  vx1 <= o_d[23:0];
+      5'd7:  vy1 <= o_d[23:0];
+      5'd8:  vx2 <= o_d[23:0];
+      5'd9:  vy2 <= o_d[23:0];
+      5'd10: iz0 <= o_d[15:0];
+      5'd11: a16 <= o_d[31:0];
+      5'd12: b16 <= o_d[31:0];
+      5'd13: mw0 <= o_d[15:0];
+      5'd14: ma16 <= o_d[31:0];
+      5'd15: mb16 <= o_d[31:0];
+      5'd16: t_s <= o_d[7:0];
+      5'd17: begin t_m <= o_d[3:0]; t_m2 <= o_d[7:4]; end
+      5'd18: t_f <= o_d[7:0];
+      5'd19: t_a <= o_d[7:0];
+      5'd20: t_pat <= o_d[7:0];
+      5'd21: begin t_terr <= o_d[1:0]; t_shadow <= o_d[3:2]; t_fine <= o_d[4]; t_mwp <= o_d[5]; end
+      5'd22: t_ap <= o_d[0];
+      default: ;
+    endcase
 
   wire [7:0] ya = (py0 > y0) ? py0 : y0;
   wire [7:0] yb = (py1 < y0 + 8'd31) ? py1 : y0 + 8'd31;
@@ -103,9 +158,9 @@ module hx_3d_rast (
   wire signed [24:0] dx1 = vx2 - vx1, dy1 = vy2 - vy1;
   wire signed [24:0] dx2 = vx0 - vx2, dy2 = vy0 - vy2;
 
-  // ---- setup: ten products on one multiplier, pipelined (96 MHz): the operands registered, the
-  // two halves of the 32-bit one multiplied apart and registered, then summed: step k's operands
-  // are product k in pr at step k + 3 ----
+  // ---- the raster's setup: ten products on one multiplier, pipelined (96 MHz): the operands
+  // registered, the two halves of the 32-bit one multiplied apart and registered, then summed: step
+  // k's operands are product k in pr at step k + 3 ----
   reg  signed [31:0] ma;                // (combinational: the step's operands)
   reg  signed [24:0] mb;
   reg  signed [31:0] ma_q = 32'sd0;
@@ -174,7 +229,7 @@ module hx_3d_rast (
   // ---- the band's RAMs ----
   reg [15:0] zram [0:8191];
   reg  [9:0] cram [0:8191];
-  reg [12:0] raddr = 13'd0, waddr = 13'd0;
+  reg [12:0] waddr = 13'd0;
   reg [15:0] zq = 16'd0, zwd = 16'd0;
   reg  [9:0] cq = 10'd0, cwd = 10'd0;
   reg        zwe = 1'b0, cwe = 1'b0;
@@ -218,14 +273,14 @@ module hx_3d_rast (
   reg  [9:0] p = 10'd0;                 // the screen tile
   reg  [1:0] tr = 2'd0;                 // its row in the band
   reg  [4:0] tc = 5'd0;                 // its column
-  reg  [2:0] rr = 2'd0;                 // the pixel row in it
+  reg  [2:0] rr8 = 3'd0;                // the pixel row in it
   reg  [3:0] ec = 4'd0;                 // the pixel read (0-7), and one after for the RAM
   reg  [7:0] eb0, eb1, eb2, eb3, ec0, ec1;
   reg  [2:0] ew = 3'd0;                 // the byte written (0-5)
   reg [15:0] o1 = 16'd0, o3 = 16'd0;
   wire [7:0] ex_rd = {tc, ec[2:0] - 3'd1};      // the column of the pixel arriving (read a clock ago)
-  wire [7:0] ey_rd = y0 + {tr, rr};
-  wire [4:0] er    = {tr, rr};
+  wire [7:0] ey_rd = y0 + {tr, rr8};
+  wire [4:0] er    = {tr, rr8};
 
   assign raddr_n = rastclk ? {rrow, x} : {er, tc, ec[2:0]};
 
@@ -248,10 +303,13 @@ module hx_3d_rast (
   task bus_wr(input [18:0] a, input [7:0] d, input [4:0] back);
     begin b2_req <= 1'b1; b2_we <= 1'b1; b2_addr <= a; b2_wdata <= d; ret <= back; st <= S_BUS; end
   endtask
+  task rf_wr(input [6:0] a, input [47:0] d);
+    begin x_we <= 1'b1; x_wa <= a; x_wd <= d; end
+  endtask
 
-  integer k;
   always @(posedge clk) begin
     zwe <= 1'b0; cwe <= 1'b0;
+    x_we <= 1'b0; g_start <= 1'b0; g_rdone <= 1'b0;
     // stage 2: the band's RAMs answered for the pixel stage 1 registered
     if (s1_v && !s1_b && s1_iz > zq) begin
       zwe <= 1'b1; cwe <= 1'b1; waddr <= s1_a; zwd <= s1_iz; cwd <= s1_c;
@@ -274,16 +332,21 @@ module hx_3d_rast (
         if ((n - used) < {8'd0, nring} && nring != 8'd0) begin
           tclk <= 26'd0; cnt <= 13'd0; st <= S_HDR;
         end
-      S_HDR: begin                                       // the counts: scene + 4 .. 7
-        if (cnt != 13'd0) case (cnt[2:0])
-          3'd1: nd[7:0] <= rd;  3'd2: nd[15:8] <= rd;
-          3'd3: ns[7:0] <= rd;  default: ns[15:8] <= rd;
+      S_HDR: begin                                       // scene + 4 .. 13: the counts, haze_k, f16
+        if (cnt != 13'd0) case (cnt[3:0])
+          4'd1: nd[7:0] <= rd;      4'd2: nd[15:8] <= rd;
+          4'd3: ns[7:0] <= rd;      4'd4: ns[15:8] <= rd;
+          4'd7: haze_k[7:0] <= rd;  4'd8: haze_k[15:8] <= rd;
+          4'd9: f16[7:0] <= rd;     4'd10: f16[15:8] <= rd;
+          default: ;
         endcase
-        if (cnt == 13'd4) begin j <= 3'd0; st <= S_BAND; end
-        else begin cnt <= cnt + 13'd1; bus_rd(scene + 19'd4 + {16'd0, cnt[2:0]}, S_HDR); end
+        if (cnt == 13'd10) begin rf_wr(R_HAZEK, {32'd0, haze_k}); st <= S_HDRW; end
+        else begin cnt <= cnt + 13'd1; bus_rd(scene + 19'd4 + {15'd0, cnt[3:0]}, S_HDR); end
       end
+      S_HDRW: begin rf_wr(R_F16, {32'd0, rd, f16[7:0]}); j <= 3'd0; st <= S_BAND; end
 
-      S_BAND: begin cnt <= 13'd0; st <= S_SKY; end
+      S_BAND: begin cnt <= 13'd0; rf_wr(R_Y0, {40'd0, y0}); st <= S_BANDW; end
+      S_BANDW: begin rf_wr(R_Y31, {40'd0, y0 + 8'd31}); st <= S_SKY; end
       S_SKY: begin                                       // the band's 32 rows of sky light
         if (cnt != 13'd0) sky[cnt[4:0] - 5'd1] <= rd[5:0];
         if (cnt == 13'd32) begin cnt <= 13'd0; st <= S_CLR; end
@@ -295,21 +358,34 @@ module hx_3d_rast (
         if (cnt == 13'd8191) begin ti <= 16'd0; tp <= scene + 19'd512; st <= S_TRI; end
       end
 
-      S_TRI:                                             // the next triangle, or the band's tiles
-        if (ti == nd + ns) begin p <= {band, 7'd0} - {band, 3'd0}; tr <= 2'd0; tc <= 5'd0; rr <= 3'd0; st <= S_ENC; end
-        else begin cnt <= 13'd0; st <= S_BBOX; end
-      S_BBOX: begin                                      // its bounds (bytes 0-3): in the band?
-        if (cnt != 13'd0) tb[cnt[1:0] - 2'd1] <= rd;     // (byte cnt - 1 arrived)
-        if (cnt == 13'd4) begin                          // (rd is py1, still on its way into tb[3])
-          if (rd < y0 || tb[2] > y0 + 8'd31) begin ti <= ti + 16'd1; tp <= tp + 19'd48; st <= S_TRI; end
-          else begin cnt <= 13'd4; st <= S_REST; end
-        end else begin cnt <= cnt + 13'd1; bus_rd(tp + {16'd0, cnt[2:0]}, S_BBOX); end
+      S_TRI:                                             // the next call, or the band's tiles
+        if (ti == nd + ns) begin p <= {band, 7'd0} - {band, 3'd0}; tr <= 2'd0; tc <= 5'd0; rr8 <= 3'd0; st <= S_ENC; end
+        else bus_rd(tp, S_MASK);
+      S_MASK:                                            // its band byte: in the band?
+        if (!nomask && !rd[band]) st <= S_NEXT;
+        else begin cnt <= 13'd1; vo <= 4'd0; vbase <= R_V0; bus_rd(tp + 19'd1, S_REST); end
+      S_REST: begin                                      // byte cnt arrived: into the engine's registers
+        if (cnt <= 13'd6) rf_wr(R_FLAGS + cnt[6:0] - 7'd1, {40'd0, rd});
+        else if (cnt >= 13'd8) begin
+          asm_ <= asm_n;
+          vo <= (vo == 4'd10) ? 4'd0 : vo + 4'd1;
+          if (vo == 4'd10) vbase <= vbase + 7'd4;
+          case (vo)
+            4'd2:  rf_wr(vbase,        {{24{asm_n[23]}}, asm_n});
+            4'd5:  rf_wr(vbase + 7'd1, {{24{asm_n[23]}}, asm_n});
+            4'd8:  rf_wr(vbase + 7'd2, {{24{asm_n[23]}}, asm_n});
+            4'd10: rf_wr(vbase + 7'd3, {{32{asm_n[23]}}, asm_n[23:8]});
+            default: ;
+          endcase
+        end
+        if (cnt == 13'd40) st <= S_GEO;
+        else begin cnt <= cnt + 13'd1; bus_rd(tp + {13'd0, cnt[5:0]} + 19'd1, S_REST); end
       end
-      S_REST: begin                                      // bytes 4-47
-        if (cnt != 13'd4) tb[cnt[5:0] - 6'd1] <= rd;
-        if (cnt == 13'd48) begin sk <= 4'd0; st <= S_SET; end
-        else begin cnt <= cnt + 13'd1; bus_rd(tp + {13'd0, cnt[5:0]}, S_REST); end
-      end
+      S_GEO: begin g_start <= 1'b1; st <= S_GWAIT; end   // (the last register written last clock)
+      S_GWAIT:                                           // the engine: a triangle to draw, or done
+        if (g_rgo && !g_rdone) begin sk <= 4'd0; st <= S_SET; end
+        else if (!g_busy && !g_start) st <= S_NEXT;
+      S_NEXT: begin ti <= ti + 16'd1; tp <= tp + CALL; st <= S_TRI; end
 
       S_SET: begin                                       // ten products: step k's is in pr at step k + 3
         sk <= sk + 4'd1;
@@ -364,7 +440,7 @@ module hx_3d_rast (
           E0 <= E0 + EX0; E1 <= E1 + EX1; E2 <= E2 + EX2; S <= S + SX; W <= W + WX;
         end
       end
-      S_DRAIN: begin ti <= ti + 16'd1; tp <= tp + 19'd48; st <= S_TRI; end   // (stage 2 lands this clock)
+      S_DRAIN: begin g_rdone <= 1'b1; st <= S_GWAIT; end   // (stage 2 lands this clock); the engine goes on
 
       S_ENC: begin                                       // a tile row: its offsets, then 8 pixels read
         o1 <= o1_n; o3 <= o3_n; ec <= 4'd0; st <= S_ENCRD;
@@ -382,16 +458,16 @@ module hx_3d_rast (
       S_ENCWR: begin                                     // the row's 6 bytes
         ew <= ew + 3'd1;
         case (ew)
-          3'd0: bus_wr(slot_a + {3'd0, o1} + {15'd0, rr, 1'b0},         eb0, S_ENCWR);
-          3'd1: bus_wr(slot_a + {3'd0, o1} + {15'd0, rr, 1'b1},         eb1, S_ENCWR);
-          3'd2: bus_wr(slot_a + {3'd0, o1} + 19'd16 + {15'd0, rr, 1'b0}, eb2, S_ENCWR);
-          3'd3: bus_wr(slot_a + {3'd0, o1} + 19'd16 + {15'd0, rr, 1'b1}, eb3, S_ENCWR);
-          3'd4: bus_wr(slot_a + {3'd0, o3} + {15'd0, rr, 1'b0},         ec0, S_ENCWR);
-          3'd5: bus_wr(slot_a + {3'd0, o3} + {15'd0, rr, 1'b1},         ec1, S_ENCWR);
+          3'd0: bus_wr(slot_a + {3'd0, o1} + {15'd0, rr8, 1'b0},         eb0, S_ENCWR);
+          3'd1: bus_wr(slot_a + {3'd0, o1} + {15'd0, rr8, 1'b1},         eb1, S_ENCWR);
+          3'd2: bus_wr(slot_a + {3'd0, o1} + 19'd16 + {15'd0, rr8, 1'b0}, eb2, S_ENCWR);
+          3'd3: bus_wr(slot_a + {3'd0, o1} + 19'd16 + {15'd0, rr8, 1'b1}, eb3, S_ENCWR);
+          3'd4: bus_wr(slot_a + {3'd0, o3} + {15'd0, rr8, 1'b0},         ec0, S_ENCWR);
+          3'd5: bus_wr(slot_a + {3'd0, o3} + {15'd0, rr8, 1'b1},         ec1, S_ENCWR);
           default: begin                                 // the next row, tile, tile row or band
-            if (rr != 3'd7) begin rr <= rr + 3'd1; st <= S_ENC; end
+            if (rr8 != 3'd7) begin rr8 <= rr8 + 3'd1; st <= S_ENC; end
             else begin
-              rr <= 3'd0; p <= p + 10'd1;
+              rr8 <= 3'd0; p <= p + 10'd1;
               if (tc != 5'd29) begin tc <= tc + 5'd1; st <= S_ENC; end
               else begin
                 tc <= 5'd0;

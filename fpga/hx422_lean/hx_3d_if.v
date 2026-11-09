@@ -55,13 +55,14 @@ module hx_3d_if (
   wire in_hit  = b32 & (a[12:11] == 2'b00);               // $6000-$67FF
   wire res_hit = b32 & (a[12:9] == 4'b0100);              // $6800-$69FF
 
-  // ---- step 2: the delivery. $3CFA bit 0 on, bit 1 the test pattern, bit 2 (step 3a) the scene;
+  // ---- step 2: the delivery. $3CFA bit 0 on, bit 1 the test pattern, bit 2 (step 3a) the scene
+  // (step 3b: an R3V1 scene, camera-space triangles), bit 3 its band bytes ignored (a test);
   // $3CFB-$3CFD the ring's base on the second bus, $3CFE its slots, $3CFF the scene's address in
   // 2 KB units. While on, the core fills the ring (hx_3d_gen.v: the pattern; hx_3d_rast.v: the
   // scene rendered) and is the other end of the player's mailbox at $2BC0 (the ARM's for a file,
   // hx_fmv.c): it reads the count the player writes at $2BC0-$2BC1 (taken at the high byte), and
   // answers $2BCC-$2BCD (the frames written), $2BCE (0) and $2BCF (1: running) itself ----
-  reg        d_on = 1'b0, d_pat = 1'b0, d_scene = 1'b0;
+  reg        d_on = 1'b0, d_pat = 1'b0, d_scene = 1'b0, d_nomask = 1'b0;   // (bit 3, step 3b: the scene's band bytes ignored)
   reg [18:0] d_base = 19'd0;
   reg  [7:0] d_nring = 8'd0, d_scene_hi = 8'd0;
   reg  [7:0] used_lo = 8'd0;
@@ -74,7 +75,7 @@ module hx_3d_if (
   always @(posedge clk) begin
     if (wr_end & pg2_hit) begin
       case (a[3:0])
-        4'hA: begin d_on <= din[0]; d_pat <= din[1]; d_scene <= din[2]; end
+        4'hA: begin d_on <= din[0]; d_pat <= din[1]; d_scene <= din[2]; d_nomask <= din[3]; end
         4'hB: d_base[7:0]   <= din;
         4'hC: d_base[15:8]  <= din;
         4'hD: d_base[18:16] <= din[2:0];
@@ -95,7 +96,7 @@ module hx_3d_if (
     .b2_req(g_req), .b2_addr(g_addr), .b2_wdata(g_wdata), .b2_ack(b2_ack & on_pat)
   );
   hx_3d_rast rast (
-    .clk(clk), .on(on_scene), .base(d_base), .nring(d_nring), .used(used), .scene_hi(d_scene_hi),
+    .clk(clk), .on(on_scene), .base(d_base), .nring(d_nring), .used(used), .scene_hi(d_scene_hi), .nomask(d_nomask),
     .written(r_written), .t_last(t_last), .t_max(t_max),
     .b2_req(r_req), .b2_we(r_we), .b2_addr(r_addr), .b2_wdata(r_wdata), .b2_ack(b2_ack & on_scene), .b2_rdata(b2_rdata)
   );

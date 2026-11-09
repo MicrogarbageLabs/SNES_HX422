@@ -105,6 +105,11 @@
 // ============================================================
 module hx_mix #(
   parameter BRINGUP  = 1,                 // 0: no pass length or pass count readback (rev 0.54)
+  // 1: the 3D core's mixer (docs/3d-core.md): the voices and the stream lanes only (music on
+  // voices 0-1, voice lines on 2, written by the 65816), no control engine (handles, plays,
+  // envelopes, steering, the pitch override) and no effects engine. $3C6x and $3CEx stay
+  // claimed but do nothing and read 0. What's left is bit-exact to the full mixer.
+  parameter LITE     = 0,
   parameter ROM_FILE = "hx_mix_rom.hex",
   parameter EXP_FILE = "hx_mix_exp.hex",
   parameter FX_FILE  = "hx_fx_ucode.hex",
@@ -148,8 +153,8 @@ module hx_mix #(
   assign reg_hit = ~addr_q[22] & (pg_m | pg_s | pg_t | pg_f);
   wire   reg_wr  = wr_end & reg_hit & pg_m;
   wire   str_wr  = wr_end & reg_hit & pg_s;
-  wire   tg_wr   = wr_end & reg_hit & pg_t;
-  wire   fx_wr   = wr_end & reg_hit & pg_f;
+  wire   tg_wr   = (LITE == 0) & wr_end & reg_hit & pg_t;
+  wire   fx_wr   = (LITE == 0) & wr_end & reg_hit & pg_f;
 
   // the mixer's own fetches, and the effects' when they run (never both)
   reg        mr_req = 1'b0;
@@ -501,14 +506,20 @@ module hx_mix #(
   end
 
   wire fx_done;
-  hx_fx #(.UC_FILE(FX_FILE)) fx (
-    .clk(clk), .pg_we(fx_wr & (addr_q[3:0] <= 4'h4)),
-    .pg_a(addr_q[2:0]), .din(din),
-    .start(st == S_FX0), .done(fx_done),
-    .e_l(s_el), .e_r(s_er), .e_rv(s_rv),
-    .add_v(fx_add), .add_side(fx_side), .add_d(fx_d),
-    .m_req(fx_req), .m_addr(fx_addr), .m_we(fx_we), .m_wdata(fx_wdata),
-    .m_ack(mx_ack), .m_rdata(mx_rdata));
+  generate if (LITE == 0) begin : g_fx
+    hx_fx #(.UC_FILE(FX_FILE)) fx (
+      .clk(clk), .pg_we(fx_wr & (addr_q[3:0] <= 4'h4)),
+      .pg_a(addr_q[2:0]), .din(din),
+      .start(st == S_FX0), .done(fx_done),
+      .e_l(s_el), .e_r(s_er), .e_rv(s_rv),
+      .add_v(fx_add), .add_side(fx_side), .add_d(fx_d),
+      .m_req(fx_req), .m_addr(fx_addr), .m_we(fx_we), .m_wdata(fx_wdata),
+      .m_ack(mx_ack), .m_rdata(mx_rdata));
+  end else begin : g_nofx                  // LITE: no effects (done at once, nothing added)
+    assign fx_done = 1'b1;
+    assign fx_add = 1'b0; assign fx_side = 1'b0; assign fx_d = 20'sd0;
+    assign fx_req = 1'b0; assign fx_addr = 19'd0; assign fx_we = 1'b0; assign fx_wdata = 8'd0;
+  end endgenerate
 
   // ---- the sequencer ------------------------------------------------------
   always @(posedge clk) begin
@@ -728,7 +739,7 @@ module hx_mix #(
       S_NEXT: if (!(v == {passes[1:0], 2'b11} && env_req)) begin   // (the last job still running: wait)
         v  <= v + 4'd1;
         st <= (v == 4'd15) ? S_FX0 : S_VCHK;
-        if (v == {passes[1:0], 2'b11}) begin env_req <= 1'b1; env_grp <= passes[1:0]; end   // this pass's group: the engine's job
+        if (LITE == 0 && v == {passes[1:0], 2'b11}) begin env_req <= 1'b1; env_grp <= passes[1:0]; end   // this pass's group: the engine's job (LITE: none)
       end
 
       // ---- the envelope engine: this pass's group, a voice at a time ----
@@ -905,13 +916,19 @@ module hx_mix #(
       default: c_srd = 32'd0;
     endcase
   end
-  hx_mctl #(.UC_FILE(CTL_FILE)) ctl (
-    .clk(clk),
-    .va_req(c_req), .va_we(c_we), .va_addr(c_addr), .va_wd(c_wd), .va_gnt(c_gnt), .va_rd(qa_raw),
-    .h_addr(h_ra), .h_rd(hq), .h_rq(h_rq), .h_ok(h_ok),
-    .x_addr(cx_addr), .x_rd(cx_rd),
-    .s_addr(c_sa), .s_voice(c_sv), .s_wd(c_swd), .s_we(c_swe), .s_rd(c_srd),
-    .jobs(env_req | (rq_n != 5'd0)), .idle(c_idle));
+  generate if (LITE == 0) begin : g_ctl
+    hx_mctl #(.UC_FILE(CTL_FILE)) ctl (
+      .clk(clk),
+      .va_req(c_req), .va_we(c_we), .va_addr(c_addr), .va_wd(c_wd), .va_gnt(c_gnt), .va_rd(qa_raw),
+      .h_addr(h_ra), .h_rd(hq), .h_rq(h_rq), .h_ok(h_ok),
+      .x_addr(cx_addr), .x_rd(cx_rd),
+      .s_addr(c_sa), .s_voice(c_sv), .s_wd(c_swd), .s_we(c_swe), .s_rd(c_srd),
+      .jobs(env_req | (rq_n != 5'd0)), .idle(c_idle));
+  end else begin : g_noctl                 // LITE: no control engine (idle, touching nothing)
+    assign c_req = 1'b0; assign c_we = 1'b0; assign c_addr = 9'd0; assign c_wd = 32'd0;
+    assign h_ra = 11'd0; assign h_rq = 1'b0; assign cx_addr = 8'd0;
+    assign c_sa = 5'd0; assign c_sv = 4'd0; assign c_swd = 32'd0; assign c_swe = 1'b0; assign c_idle = 1'b1;
+  end endgenerate
   // waiting for the engine: the bench's "the 65816 waits for the play machine"
   wire ctl_busy = (rq_n != 5'd0) | ~c_idle;
 
@@ -994,7 +1011,7 @@ module hx_mix #(
   always @* begin
     if (pg_t)
     case (addr_q[3:0])
-      4'h0: dout = tg_last;
+      4'h0: dout = (LITE != 0) ? 8'hFF : tg_last;   // LITE: every play is dropped (not "voice 0", the music's)
       4'h7: dout = dropped;
       4'hF: dout = (BRINGUP == 0) ? 8'h00 : vh_q;   // a bring-up tool (rev 0.57)
       default: dout = 8'h00;

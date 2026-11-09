@@ -48,7 +48,14 @@ module hx_mix_tb;
 `ifndef CTL_HEX
 `define CTL_HEX "../hx_mctl_ucode.hex"
 `endif
-  hx_mix #(.ROM_FILE("../hx_mix_rom.hex"), .EXP_FILE("../hx_mix_exp.hex"), .FX_FILE("../hx_fx_ucode.hex"), .CTL_FILE(`CTL_HEX)) dut (
+// -DMIX_LITE: the 3D core's mixer (scenes 1-5 only: no handles, envelopes or effects)
+`ifdef MIX_LITE
+`define TB_LITE 1
+`else
+`define TB_LITE 0
+`endif
+  hx_mix #(.ROM_FILE("../hx_mix_rom.hex"), .EXP_FILE("../hx_mix_exp.hex"), .FX_FILE("../hx_fx_ucode.hex"), .CTL_FILE(`CTL_HEX),
+           .LITE(`TB_LITE)) dut (
     .clk(clk), .addr_q(addr), .wr_end(wr_end), .din(din),
     .reg_hit(m_hit), .dout(m_dout), .tick(tick), .mix_en(mix_en),
     .out_l(out_l), .out_r(out_r),

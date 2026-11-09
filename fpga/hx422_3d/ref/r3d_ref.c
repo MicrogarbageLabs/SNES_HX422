@@ -927,6 +927,9 @@ static int ntri;
 static int cur_fine = 0, cur_sea = 0;
 static int opt_seabias = 0;   /* -seabias N: a sea triangle's depth counts iz >> N nearer (it wins near-ties with the ground under it) */
 static int cur_a = 16, cur_pat = 0, cur_terr = 1, cur_shadow = 0;   /* the next triangles' opacity, pattern offset, terrain flag, shadow */
+/* what the next triangles are, for measuring only (the .vtx's byte 7, r3d_cost): the core ignores it */
+enum { K_GROUND, K_PINE, K_TRUNK, K_BROAD, K_WOOD, K_CLOUD, K_SPRITE, K_OTHER };
+static int cur_kind = K_GROUND;
 static int opt_matblend, opt_halfmix;                     /* (defined with the mix maps) */
 static int opt_kshift = 0, opt_gouraud = 0;   /* -gouraud: the light per vertex, a plane across the triangle */
 static int opt_mbswitch = 0;                              /* -mbswitch: the material blend switches at halfway in the slide (the old way) */
@@ -1048,12 +1051,59 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
 /* a triangle in camera space: all in front, set up; all behind, gone;
  * across the near plane, cut into the 3 or 4 corners in front (in order, so
  * the winding holds) and set up as one or two triangles */
+/* -tridump's .vtx (step 3b): each triangle() call while vd_on, as the core's setup takes it (tridump has
+   the format); vd_rec fills one, vd_band ORs in the bands the set-up pieces touch */
+#define VTX_B 41
+static int vd_on = 0, vd_n = 0, vd_cap = 0;
+static uint8_t *vd_buf;
+static void vd_put(uint8_t *p, int64_t v, int n) { int i; for (i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+static int vd_fits(int64_t v, int bits) { return v >= -((int64_t)1 << (bits - 1)) && v < ((int64_t)1 << (bits - 1)); }
+static void vd_rec(const vtx *const *v, int m, int s) {
+    uint8_t *b;
+    int k, mm = m & 15, m2 = (m >> 4) & 15, mwp = opt_matblend && m2 && m2 != mm;
+    int flat = opt_flatground && (cur_terr == 1 || cur_terr == 3) && !cur_sea;
+    if (m >> 16 || s < 0 || s > 255 || opt_gouraud || opt_alpersp || opt_seabias || !opt_clip) {
+        fprintf(stderr, "-tridump: a triangle() the core's setup doesn't take (m %x s %d; -gouraud, -alpersp, -seabias, -noclip)\n", m, s);
+        exit(1);
+    }
+    if (vd_n == vd_cap) { vd_cap = vd_cap ? vd_cap * 2 : 8192; vd_buf = (uint8_t *)realloc(vd_buf, (size_t)vd_cap * VTX_B); }
+    b = vd_buf + (size_t)vd_n++ * VTX_B;
+    memset(b, 0, VTX_B);
+    if (opt_merge) { if (mm == 14) mm = 9; if (m2 == 14) m2 = 9; }
+    b[1] = (uint8_t)(cur_terr | cur_shadow << 2 | (cur_fine || flat) << 4 | mwp << 5 | flat << 6);
+    b[2] = (uint8_t)(mm | m2 << 4); b[3] = (uint8_t)(m >> 8); b[4] = (uint8_t)s; b[5] = (uint8_t)cur_a; b[6] = (uint8_t)cur_pat;
+    b[7] = (uint8_t)cur_kind;                            /* (measuring only) */
+    for (k = 0; k < 3; k++) {
+        int w = mwp ? v[k]->mw : v[k]->al;
+        if (!vd_fits(v[k]->cx, 24) || !vd_fits(v[k]->cy, 24) || !vd_fits(v[k]->cz, 24) || !vd_fits(w, 16)) {
+            fprintf(stderr, "-tridump: a camera-space vertex past its fields\n"); exit(1);
+        }
+        vd_put(b + 8 + 11 * k, v[k]->cx, 3); vd_put(b + 11 + 11 * k, v[k]->cy, 3); vd_put(b + 14 + 11 * k, v[k]->cz, 3);
+        vd_put(b + 17 + 11 * k, w, 2);
+    }
+}
+
 static void triangle(const vtx *a, const vtx *b, const vtx *c, int m, int s, stats *st) {
     const vtx *v[3];
     vtx p[4];
     int i, n = 0, in = 0;
     v[0] = a; v[1] = b; v[2] = c;
     st->gen++;
+    if (vd_on) {                                            /* (the pieces' bands: those set up from here) */
+        uint8_t *r;
+        int t0 = ntri;
+        vd_rec(v, m, s);
+        r = vd_buf + (size_t)(vd_n - 1) * VTX_B;
+        vd_on = 0;
+        triangle(a, b, c, m, s, st);
+        vd_on = 1;
+        st->gen--;
+        for (i = t0; i < ntri; i++) {
+            int y;
+            for (y = tris[i].py0 >> 5; y <= tris[i].py1 >> 5; y++) r[0] |= (uint8_t)(1 << y);
+        }
+        return;
+    }
     for (i = 0; i < 3; i++) in += v[i]->cz >= ZNEAR;
     if (in == 0 || (in < 3 && !opt_clip)) { st->near++; return; }
     if (in == 3) {
@@ -2283,7 +2333,14 @@ static void fblock(const camera *c, int x0, int z0, int B, int f, const int *nbr
     }
 }
 static int opt_pinesquare = 0;                           /* -pinesquare: every tree square to the world (before 2026-11-08) */
-static void forest_tree(const camera *c, int x, int z, int f, double r, stats *st) {
+static void forest_tree_(const camera *c, int x, int z, int f, double r, stats *st);
+static void forest_tree(const camera *c, int x, int z, int f, double r, stats *st) {   /* (its kind, for measuring) */
+    int was = cur_kind;
+    cur_kind = FPINE(f) && !opt_cellforest ? K_PINE : K_BROAD;
+    forest_tree_(c, x, z, f, r, st);
+    cur_kind = was;
+}
+static void forest_tree_(const camera *c, int x, int z, int f, double r, stats *st) {
     int pine = FPINE(f) && !opt_cellforest, R = pine ? PINE_R : TREE_R;
     int H = fheight[f], g = CELL(hgtg, x, z), lid = pine ? g : g + ffloor[f], base, tip, k;
     double FD = pine ? PINE_FADE : 6, fade = r < R - FD ? 1.0 : (R - r) / FD, jx, jz, jh, w, ox, oz, thin = 1;
@@ -2326,6 +2383,7 @@ static void forest_tree(const camera *c, int x, int z, int f, double r, stats *s
         static const double SX[4] = { -1, 1, 1, -1 }, SZ[4] = { -1, -1, 1, 1 };
         double tw = 0.15;                                 /* half its width, cells: a few pixels at the walk camera */
         cur_terr = 2;
+        cur_kind = K_TRUNK;
         for (k = 0; k < 4; k++) {
             int k2 = (k + 1) & 3;
             double out[3] = { (SX[k] + SX[k2]) / 2, 0, (SZ[k] + SZ[k2]) / 2 };
@@ -2334,6 +2392,7 @@ static void forest_tree(const camera *c, int x, int z, int f, double r, stats *s
             ftri(c, ax, az, g - 1, bx, bz, g - 1, bx, bz, base + 1, out, 9, st);
             ftri(c, ax, az, g - 1, bx, bz, base + 1, ax, az, base + 1, out, 9, st);
         }
+        cur_kind = K_PINE;
     }
     /* each pine turned by one of 8 steps of a quarter turn (its cell's hash): with every pyramid square to
        the world, a face toward one way was lit alike on every tree, and along some views the whole wood
@@ -2903,10 +2962,15 @@ static void gather(const camera *c, stats *st) {
             }
 #undef VIS
     }
+    cur_kind = K_CLOUD;
     if (opt_clouds) sky_objects(c, st);
+    cur_kind = K_WOOD;                                    /* (forest_tree sets its own) */
     if (opt_canopy && nforest) forest_mesh(c, st);
+    cur_kind = K_SPRITE;
     if (opt_sprites && nmoam) mesh_sprites(c, st);
+    cur_kind = K_OTHER;
     if (nfsnap) fog_zones(c, st);
+    cur_kind = K_GROUND;
 }
 
 /* ============================================================ raster */
@@ -3670,8 +3734,18 @@ static void stats_add(stats *a, const stats *b) {
             plane, or the opacity plane's al0q, aa16, ab16); 42 m | m2 << 4; 43 f; 44 s; 45 a; 46 pat;
             47 terr | shadow << 2 | fine << 4 | mwplane << 5 | aplane << 6
    What the back end doesn't do yet refuses the dump: a triangle with both planes, the light plane
-   (-gouraud), -alpersp, the sprite layer, the hero's silhouette, -seabias, the sky's bodies (-nosky). */
-static int opt_tridump = 0;
+   (-gouraud), -alpersp, the sprite layer, the hero's silhouette, -seabias, the sky's bodies (-nosky).
+   Step 3b's input, <prefix>.vtx: the frame's triangle() calls, before the near clip, the projection and
+   the setup, which the core does (emu/r3d_back.h's r3v_setup). The header as the .tri's but "R3V1",
+   [4] the calls that draw, [6] the casters', [10] u16 haze_k, [12] u16 the focal length x 16; then 41 B
+   a call, those that draw first:
+     0 the bands its set-up pieces touch (bit b: band b; 0 none: culled, behind, off); 1 terr | shadow << 2
+     | fine << 4 | mwplane << 5 | nohaze << 6 (-flatground's land); 2 m | m2 << 4 (merged); 3 f; 4 s, before
+     the haze; 5 a; 6 pat; 7 the kind (measuring only, r3d_cost; the core ignores it); 8 + 11 k, vertex k: cx, cy, cz (s24, camera space), w (s16: mw if mwplane,
+     else al).
+   The band byte stands in for the block cull (the core skips a call outside its band at one byte read);
+   the core must draw the same with it ignored. -vtxlean leaves out the calls with none. */
+static int opt_tridump = 0, opt_vtxlean = 0;
 #define TRI_B 48
 static void put_le(uint8_t *p, i64 v, int n) { int i; for (i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i)); }
 static int fits(i64 v, int bits) { return v >= -((i64)1 << (bits - 1)) && v < ((i64)1 << (bits - 1)); }
@@ -3709,7 +3783,34 @@ static void tridump(const camera *c, int parity, const char *prefix) {
     memset(&st, 0, sizeof st);
     band_rows_set(0); vset_clear(); ntri = 0;
     for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
+    vd_n = 0; vd_on = 1;
     gather(c, &st);
+    vd_on = 0;
+    /* the .vtx: the same header (R3V1, haze_k at 10, f16 at 12), the triangle() calls, those that
+       draw first */
+    memset(hd, 0, sizeof hd);
+    memcpy(hd, "R3V1", 4);
+    hd[8] = (uint8_t)parity;
+    put_le(hd + 10, haze_k, 2); put_le(hd + 12, (i64)opt_focal * 16, 2);
+    for (y = 0; y < SH; y++) { int s = sky_shade(y); hd[16 + y] = (uint8_t)(s > 47 ? 47 : s); }
+    make_cgram(hd + 256);
+    snprintf(path, sizeof path, "%s.vtx", prefix);
+    f = fopen(path, "wb");
+    if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
+    fwrite(hd, 1, sizeof hd, f);
+    for (pass = 0; pass < 2; pass++)
+        for (i = 0; i < vd_n; i++) {
+            const uint8_t *r = vd_buf + (size_t)i * VTX_B;
+            if (!((r[1] >> 2) & 3) != !pass) continue;
+            if (opt_vtxlean && !r[0]) continue;
+            fwrite(r, 1, VTX_B, f);
+            n[pass]++;
+        }
+    fseek(f, 4, SEEK_SET);
+    put_le(hd + 4, n[0], 2); put_le(hd + 6, n[1], 2);
+    fwrite(hd + 4, 1, 4, f);
+    fclose(f);
+    n[0] = n[1] = 0;
     memset(hd, 0, sizeof hd);
     memcpy(hd, "R3T1", 4);
     hd[8] = (uint8_t)parity;
@@ -4262,6 +4363,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-noglobe")) { opt_globe = 0; a++; continue; }
         if (!strcmp(argv[a], "-nosky")) { opt_sky = 0; a++; continue; }
         if (!strcmp(argv[a], "-tridump")) { opt_tridump = 1; a++; continue; }
+        if (!strcmp(argv[a], "-vtxlean")) { opt_vtxlean = 1; a++; continue; }
         if (!strcmp(argv[a], "-skyrows")) { opt_skyrows = 1; a++; continue; }
         if (!strcmp(argv[a], "-moonbreak")) { opt_moonbreak = 1; a++; continue; }
         if (!strcmp(argv[a], "-nobg2")) { opt_bg2 = 0; a++; continue; }

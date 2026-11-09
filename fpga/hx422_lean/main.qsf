@@ -528,6 +528,7 @@ set_global_assignment -name VERILOG_FILE hx_ae_if.v
 set_global_assignment -name VERILOG_FILE hx_3d_if.v
 set_global_assignment -name VERILOG_FILE hx_3d_gen.v
 set_global_assignment -name VERILOG_FILE hx_3d_rast.v
+set_global_assignment -name VERILOG_FILE hx_3d_geo.v
 set_global_assignment -name VERILOG_FILE hx_mul.v
 set_global_assignment -name VERILOG_FILE hx_win.v
 set_global_assignment -name VERILOG_FILE hx_fstream.v

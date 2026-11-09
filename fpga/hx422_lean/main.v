@@ -153,6 +153,12 @@ localparam BRINGUP_ON = 1;
 `else
 localparam BRINGUP_ON = 0;
 `endif
+// the 3D core's mixer: music and voice lines only, no control or effects engine (hx_mix LITE)
+`ifdef HX_CORE3D
+localparam MIX_LITE = 1;
+`else
+localparam MIX_LITE = 0;
+`endif
 
 wire CLK2;
 wire DCM_RST = 1'b0;
@@ -763,7 +769,7 @@ wire       MIX_HIT, MIX_EN;
 wire [7:0] mix_dout;
 wire signed [15:0] MIX_L, MIX_R;
 
-hx_mix #(.BRINGUP(BRINGUP_ON)) mix (
+hx_mix #(.BRINGUP(BRINGUP_ON), .LITE(MIX_LITE)) mix (
   .clk(CLK2),
   .addr_q(ADDR_q),
   .wr_end(SNES_WR_end),

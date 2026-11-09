@@ -1,0 +1,118 @@
+/* r3d_geocheck.c -- the geometry engine's program (emu/r3d_geo.h) against the setup's specification
+ * (emu/r3d_back.h, r3v_tris, itself checked against the model by r3d_backcheck -v).
+ *   r3d_geocheck <dir> N            the model's frames: <dir>/fNNN.vtx and .prec (r3d_ref -tridump)
+ *   r3d_geocheck -s a.vtx a.prec    one scene (r3d_vtxgen's)
+ *   r3d_geocheck -hex <folder>      write hx_3d_geo_uc.hex (the microcode) and hx_3d_geo_rf.hex (the
+ *                                   register file's first contents) for hx_3d_geo.v
+ * Every call, run with the band all the screen, must hand the raster exactly the triangles r3v_tris
+ * sets up, in order; the scene rendered through the engine band by band must be the record, with the
+ * band bytes and without. It reports the engine's clocks (an estimate) a call.
+ *   gcc -O2 -o r3d_geocheck r3d_geocheck.c
+ * Public domain (CC0). No warranty. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../../../emu/r3d_geo.h"
+
+static uint8_t *slurp(const char *p, uint32_t *n) {
+    FILE *f = fopen(p, "rb");
+    uint8_t *b;
+    long l;
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); l = ftell(f); fseek(f, 0, SEEK_SET);
+    b = (uint8_t *)malloc((size_t)l);
+    if (fread(b, 1, (size_t)l, f) != (size_t)l) { fclose(f); free(b); return NULL; }
+    fclose(f);
+    *n = (uint32_t)l;
+    return b;
+}
+
+typedef struct { r3b_tri t[4]; int n; } pieces;
+static void grab(const g_mach *m, void *ctx) {
+    pieces *p = (pieces *)ctx;
+    if (p->n < 4) g_tri(m, &p->t[p->n]);
+    p->n++;
+}
+
+static long calls, tris, cyc_all;
+static int scene(const char *vp, const char *pp) {
+    static uint8_t rec[R3B_REC];
+    static g_mach m;
+    uint32_t nv, np, i, k;
+    uint8_t *sc = slurp(vp, &nv), *pr = slurp(pp, &np);
+    int nd, ns, bad = 0, mask;
+    if (!sc || !pr || np != R3B_REC || nv < R3B_HDR || memcmp(sc, "R3V1", 4)) { fprintf(stderr, "%s: missing or not a scene\n", vp); exit(2); }
+    nd = sc[4] | sc[5] << 8; ns = sc[6] | sc[7] << 8;
+    g_init(&m);
+    g_load_frame(&m, sc[12] | sc[13] << 8, sc[10] | sc[11] << 8);
+    g_load_band(&m, 0, 191);
+    for (i = 0; i < (uint32_t)(nd + ns); i++) {
+        const uint8_t *r = sc + R3B_HDR + i * R3V_REC;
+        r3b_tri want[2];
+        pieces got;
+        int n = r3v_tris(r, sc[10] | sc[11] << 8, sc[12] | sc[13] << 8, want);
+        got.n = 0;
+        g_load_call(&m, r);
+        m.cycles = 0;
+        g_run(&m, grab, &got);
+        cyc_all += m.cycles; calls++; tris += n;
+        if (got.n != n) { if (bad++ < 4) printf("%s: call %u: the engine gave %d triangles, the setup %d\n", vp, i, got.n, n); continue; }
+        for (k = 0; k < (uint32_t)n; k++) {
+            uint8_t a[R3B_TRI], b[R3B_TRI];
+            int q;
+            r3b_put(&got.t[k], a); r3b_put(&want[k], b);
+            if (memcmp(a, b, R3B_TRI)) {
+                if (bad++ < 4) {
+                    printf("%s: call %u piece %u differs:\n  engine ", vp, i, k);
+                    for (q = 0; q < R3B_TRI; q++) printf("%02x", a[q]);
+                    printf("\n  setup  ");
+                    for (q = 0; q < R3B_TRI; q++) printf("%02x", b[q]);
+                    printf("\n");
+                }
+                break;
+            }
+        }
+    }
+    for (mask = 0; mask < 2; mask++) {
+        uint32_t d = 0;
+        memset(rec, 0xA5, sizeof rec);
+        if (g_render(sc, nv, rec, -1, mask) < 0) { fprintf(stderr, "%s: not a scene\n", vp); exit(2); }
+        for (k = 0; k < R3B_REC; k++) d += rec[k] != pr[k];
+        if (d) { bad++; printf("%s: rendered through the engine%s, %u bytes differ\n", vp, mask ? " (no band bytes)" : "", d); }
+    }
+    free(sc); free(pr);
+    return bad;
+}
+
+int main(int argc, char **argv) {
+    int bad = 0, f, n;
+    g_assemble();
+    if (argc == 3 && !strcmp(argv[1], "-hex")) {
+        char p[600];
+        FILE *o;
+        int i;
+        snprintf(p, sizeof p, "%s/hx_3d_geo_uc.hex", argv[2]);
+        o = fopen(p, "w"); if (!o) { fprintf(stderr, "can't write %s\n", p); return 2; }
+        for (i = 0; i < G_MAXPC; i++) fprintf(o, "%09llx\n", (unsigned long long)(i < g_ncode ? g_word(&g_code[i]) : 0));
+        fclose(o);
+        snprintf(p, sizeof p, "%s/hx_3d_geo_rf.hex", argv[2]);
+        o = fopen(p, "w"); if (!o) { fprintf(stderr, "can't write %s\n", p); return 2; }
+        for (i = 0; i < 128; i++) fprintf(o, "%012llx\n", (unsigned long long)(g_rf_init(i) & 0xFFFFFFFFFFFFULL));
+        fclose(o);
+        printf("r3d_geocheck: %d words of microcode (entry %d) and the register file written to %s\n", g_ncode, g_entry, argv[2]);
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "-s")) bad = scene(argv[2], argv[3]);
+    else if (argc == 3) {
+        n = atoi(argv[2]);
+        for (f = 0; f < n; f++) {
+            char a[600], b[600];
+            snprintf(a, sizeof a, "%s/f%03d.vtx", argv[1], f);
+            snprintf(b, sizeof b, "%s/f%03d.prec", argv[1], f);
+            bad += scene(a, b);
+        }
+    } else { fprintf(stderr, "r3d_geocheck <dir> N | -s a.vtx a.prec | -hex <folder>\n"); return 2; }
+    printf("r3d_geocheck: %d words of microcode; %ld calls, %ld triangles, ~%ld clocks a call: %s\n",
+           g_ncode, calls, tris, calls ? cyc_all / calls : 0, bad ? "FAIL" : "PASS");
+    return bad ? 1 : 0;
+}

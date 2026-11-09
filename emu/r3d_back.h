@@ -1,17 +1,23 @@
 /* ============================================================
- *  r3d_back.h -- the 3D core's back end, step 3a (docs/3d-core.md): a frame
- *  of set-up triangles (a scene, as r3d_ref -tridump writes it) rastered,
- *  depth-tested, shaded, dithered and encoded into a record in the 192hq
- *  player's layout, band by band, as hx_3d_rast.v does it. The
- *  specification for the RTL (its bench checks the second bus against
- *  this) and the PC emulator's back end. r3d_backcheck (fpga/hx422_3d/ref)
- *  checks it against the model's own records.
+ *  r3d_back.h -- the 3D core's renderer as the RTL does it (docs/3d-core.md):
+ *  step 3a's back end (a frame of set-up triangles rastered, depth-tested,
+ *  shaded, dithered and encoded into a record in the 192hq player's layout,
+ *  band by band) and step 3b's setup in front of it (a frame of camera-space
+ *  triangles clipped at the near plane, projected and set up). The
+ *  specification for the RTL (its benches check the second bus against this)
+ *  and the PC emulator's renderer. r3d_backcheck (fpga/hx422_3d/ref) checks
+ *  it against the model's own triangles and records.
  *
- *  The scene (little-endian; the model's tridump has the details):
- *    [0] "R3T1"  [4] u16 nd, the triangles that draw  [6] u16 ns, the shadow
- *    casters  [8] parity  [16] 192 B the sky's light a row  [256] 256 B CGRAM
- *    [512] nd + ns triangles of 48 B. A triangle may be see-through: a/16 of
- *    its pixels, or by an opacity plane (the clouds' fade); the pattern decides.
+ *  Two kinds of scene, as r3d_ref -tridump writes them (little-endian; the
+ *  model's tridump has the details):
+ *    R3T1 (.tri, step 3a): [0] "R3T1"  [4] u16 nd, the triangles that draw
+ *      [6] u16 ns, the shadow casters  [8] parity  [16] 192 B the sky's light
+ *      a row  [256] 256 B CGRAM  [512] nd + ns triangles of 48 B, set up. A
+ *      triangle may be see-through: a/16 of its pixels, or by an opacity
+ *      plane (the clouds' fade); the pattern decides.
+ *    R3V1 (.vtx, step 3b): the same header, [10] u16 haze_k, [12] u16 the
+ *      focal length x 16; [512] nd + ns triangle() calls of 41 B: the bands
+ *      they touch, flags, material, light, three camera-space vertices.
  *
  *  A band is 32 lines (six, in the order the SNES needs them: even frames
  *  rows 0-5, odd 1-5 then 0). Per band, on chip: Z (16 bits a pixel) and
@@ -36,6 +42,9 @@
 #define R3B_HDR    512
 #define R3B_REC    34816u
 #define R3B_AMB    4          /* moonlight: a shadowed pixel keeps this and 6/16 of the rest */
+#define R3V_REC    41
+#define R3V_ZNEAR  256
+#define R3V_GUARD  (16384 * 16)
 
 static const uint8_t R3B_BAYER[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
 static const uint8_t R3B_B2T[2][2] = { { 2, 10 }, { 14, 6 } };
@@ -85,6 +94,26 @@ static void r3b_get(const uint8_t *b, r3b_tri *t) {
     t->aplane = (b[47] >> 6) & 1;   /* (then the plane at 32-41 is the opacity's: never both) */
 }
 
+/* the inverse, a set-up triangle into the .tri's 48 B (the check compares the setup's with the model's) */
+static void r3b_put(const r3b_tri *t, uint8_t *b) {
+    int k, i;
+    int64_t f[4];
+    memset(b, 0, R3B_TRI);
+    b[0] = (uint8_t)t->px0; b[1] = (uint8_t)t->px1; b[2] = (uint8_t)t->py0; b[3] = (uint8_t)t->py1;
+    for (k = 0; k < 3; k++)
+        for (i = 0; i < 3; i++) { b[4 + 6 * k + i] = (uint8_t)(t->x[k] >> (8 * i)); b[7 + 6 * k + i] = (uint8_t)(t->y[k] >> (8 * i)); }
+    b[22] = (uint8_t)t->iz0; b[23] = (uint8_t)(t->iz0 >> 8);
+    f[0] = t->a16; f[1] = t->b16; f[2] = t->ma16; f[3] = t->mb16;
+    for (i = 0; i < 4; i++) {
+        int o = i < 2 ? 24 + 4 * i : 34 + 4 * (i - 2);
+        for (k = 0; k < 4; k++) b[o + k] = (uint8_t)(f[i] >> (8 * k));
+    }
+    b[32] = (uint8_t)t->mw0; b[33] = (uint8_t)(t->mw0 >> 8);
+    b[42] = (uint8_t)(t->m | t->m2 << 4); b[43] = (uint8_t)t->f; b[44] = (uint8_t)t->s; b[45] = (uint8_t)t->a;
+    b[46] = (uint8_t)t->pat;
+    b[47] = (uint8_t)(t->terr | t->shadow << 2 | t->fine << 4 | t->mwplane << 5 | t->aplane << 6);
+}
+
 /* the pixel centre (x, y) inside: each edge's function >= 0, 0 only on a top or left edge */
 static int r3b_inside(const r3b_tri *t, int64_t px, int64_t py) {
     int e;
@@ -102,90 +131,232 @@ static int64_t r3b_plane(int64_t v0, int64_t a16, int64_t b16, const r3b_tri *t,
     return v0 + ((a16 * (px - t->x[0]) + b16 * (py - t->y[0])) >> 16);   /* (floor: an arithmetic shift) */
 }
 
-/* the scene (len bytes) into rec (R3B_REC) in parity par's layout (-1: the scene's own; the core
-   draws a static scene in the layout of the frame it's on); 0, or -1 if it isn't a scene */
-static int r3b_render(const uint8_t *sc, uint32_t len, uint8_t *rec, int par) {
-    static uint16_t Z[R3B_BAND][R3B_W];
-    static uint8_t M[R3B_BAND][R3B_W], LL[R3B_BAND][R3B_W], LS[R3B_BAND][R3B_W], T1[R3B_BAND][R3B_W], MK[R3B_BAND][R3B_W];
-    int nd, ns, parity, j, band, i, x, y;
-    if (len < R3B_HDR || memcmp(sc, "R3T1", 4)) return -1;
-    nd = sc[4] | sc[5] << 8; ns = sc[6] | sc[7] << 8; parity = par < 0 ? sc[8] & 1 : par & 1;
-    if (len < R3B_HDR + (uint32_t)(nd + ns) * R3B_TRI) return -1;
-    for (j = 0; j < 6; j++) {
-        int y0, tr;
-        band = parity ? (j + 1) % 6 : j;
-        y0 = band * R3B_BAND;
-        memset(Z, 0, sizeof Z); memset(M, 0, sizeof M); memset(LL, 0, sizeof LL);
-        memset(LS, 0, sizeof LS); memset(T1, 0, sizeof T1); memset(MK, 0, sizeof MK);
-        for (i = 0; i < nd + ns; i++) {
-            r3b_tri t;
-            int ya, yb;
-            r3b_get(sc + R3B_HDR + (uint32_t)i * R3B_TRI, &t);
-            if (t.py1 < y0 || t.py0 > y0 + R3B_BAND - 1) continue;   /* not this band's */
-            ya = t.py0 > y0 ? t.py0 : y0;
-            yb = t.py1 < y0 + R3B_BAND - 1 ? t.py1 : y0 + R3B_BAND - 1;
-            for (y = ya; y <= yb; y++)
-                for (x = t.px0; x <= t.px1; x++) {
-                    int64_t px = (int64_t)x * 16 + 8, py = (int64_t)y * 16 + 8, iz;
-                    int r = y - y0;
-                    if (i < nd) {                                    /* a triangle that draws */
-                        int s;
-                        if (!r3b_inside(&t, px, py)) continue;
-                        if (t.a < 16 && t.a <= R3B_B2T[(x + (t.pat >> 2)) & 1][(y + 3 * t.pat + 1) & 1]) continue;
-                        if (t.aplane && r3b_plane(t.mw0, t.ma16, t.mb16, &t, px, py)
-                                        <= R3B_B2T[(x + (t.pat >> 2)) & 1][(y + 3 * t.pat + 1) & 1] * 256 + 128) continue;
-                        iz = r3b_plane(t.iz0, t.a16, t.b16, &t, px, py);
-                        if (iz < 1) iz = 1;
-                        if (iz > 65535) iz = 65535;
-                        if (r3b_break == 1 ? iz < Z[r][x] : iz <= Z[r][x]) continue;
-                        Z[r][x] = (uint16_t)iz;
-                        if (t.mwplane) {
-                            int64_t w = r3b_plane(t.mw0, t.ma16, t.mb16, &t, px, py);
-                            M[r][x] = (uint8_t)(w > R3B_B2T[x & 1][y & 1] * 256 + 128 ? t.m2 : t.m);
-                        } else
-                            M[r][x] = (uint8_t)(t.f > R3B_B2T[x & 1][y & 1] ? t.m2 : t.m);
-                        tr = M[r][x] == 1 || M[r][x] == 2 || t.fine;   /* water and the near ground: the 4 x 4 */
-                        s = t.s;
-                        LL[r][x] = (uint8_t)r3b_level(s, x, y, tr);
-                        if (s > R3B_AMB) s = R3B_AMB + ((s - R3B_AMB) * 6 >> 4);
-                        LS[r][x] = (uint8_t)r3b_level(s, x, y, tr);
-                        T1[r][x] = t.terr == 1;
-                    } else {                                         /* a caster */
-                        int64_t zp = Z[r][x];
-                        if (!zp || !r3b_inside(&t, px, py)) continue;
-                        iz = r3b_plane(t.iz0, t.a16, t.b16, &t, px, py);
-                        if (t.shadow == 2 && !T1[r][x] && r3b_break != 2) continue;
-                        if (zp <= iz + (iz >> (r3b_break == 4 ? 3 : 4)) + 2 && zp >= iz - (iz >> 3) - 2) MK[r][x] = 1;
-                    }
-                }
-        }
-        /* the band's tiles */
-        for (i = 0; i < 4 * 30; i++) {
-            int p = band * 120 + i, tx = (p % 30) * 8, ty = (p / 30) * 8, rr, c;
-            uint32_t o1, o3;
-            r3b_at(parity, p, &o1, &o3);
-            for (rr = 0; rr < 8; rr++) {
-                uint8_t b0 = 0, b1 = 0, b2 = 0, b3 = 0, c0 = 0, c1 = 0;
-                int yy = ty + rr, r = yy - y0;
-                for (c = 0; c < 8; c++) {
-                    int xx = tx + c, m = M[r][xx], l, bit = 0x80 >> c;
-                    if (m) l = MK[r][xx] ? LS[r][xx] : LL[r][xx];
-                    else { m = 15; l = r3b_level(sc[16 + yy], xx + (r3b_break == 3), yy, 0); }   /* the sky */
-                    if (m & 1) b0 |= bit;
-                    if (m & 2) b1 |= bit;
-                    if (m & 4) b2 |= bit;
-                    if (m & 8) b3 |= bit;
-                    if (l & 1) c0 |= bit;
-                    if (l & 2) c1 |= bit;
-                }
-                rec[o1 + 2 * rr] = b0; rec[o1 + 2 * rr + 1] = b1;
-                rec[o1 + 16 + 2 * rr] = b2; rec[o1 + 16 + 2 * rr + 1] = b3;
-                rec[o3 + 2 * rr] = c0; rec[o3 + 2 * rr + 1] = c1;
+/* ---- a band ---- */
+static uint16_t r3b_Z[R3B_BAND][R3B_W];
+static uint8_t r3b_M[R3B_BAND][R3B_W], r3b_LL[R3B_BAND][R3B_W], r3b_LS[R3B_BAND][R3B_W];
+static uint8_t r3b_T1[R3B_BAND][R3B_W], r3b_MK[R3B_BAND][R3B_W];
+
+static void r3b_clear(void) {
+    memset(r3b_Z, 0, sizeof r3b_Z); memset(r3b_M, 0, sizeof r3b_M); memset(r3b_LL, 0, sizeof r3b_LL);
+    memset(r3b_LS, 0, sizeof r3b_LS); memset(r3b_T1, 0, sizeof r3b_T1); memset(r3b_MK, 0, sizeof r3b_MK);
+}
+
+/* one set-up triangle into the band at y0: one that draws, or a caster */
+static void r3b_draw(const r3b_tri *t, int caster, int y0) {
+    int ya, yb, x, y;
+    if (t->py1 < y0 || t->py0 > y0 + R3B_BAND - 1) return;    /* not this band's */
+    ya = t->py0 > y0 ? t->py0 : y0;
+    yb = t->py1 < y0 + R3B_BAND - 1 ? t->py1 : y0 + R3B_BAND - 1;
+    for (y = ya; y <= yb; y++)
+        for (x = t->px0; x <= t->px1; x++) {
+            int64_t px = (int64_t)x * 16 + 8, py = (int64_t)y * 16 + 8, iz;
+            int r = y - y0;
+            if (!caster) {
+                int s, tr;
+                if (!r3b_inside(t, px, py)) continue;
+                if (t->a < 16 && t->a <= R3B_B2T[(x + (t->pat >> 2)) & 1][(y + 3 * t->pat + 1) & 1]) continue;
+                if (t->aplane && r3b_plane(t->mw0, t->ma16, t->mb16, t, px, py)
+                                 <= R3B_B2T[(x + (t->pat >> 2)) & 1][(y + 3 * t->pat + 1) & 1] * 256 + 128) continue;
+                iz = r3b_plane(t->iz0, t->a16, t->b16, t, px, py);
+                if (iz < 1) iz = 1;
+                if (iz > 65535) iz = 65535;
+                if (r3b_break == 1 ? iz < r3b_Z[r][x] : iz <= r3b_Z[r][x]) continue;
+                r3b_Z[r][x] = (uint16_t)iz;
+                if (t->mwplane) {
+                    int64_t w = r3b_plane(t->mw0, t->ma16, t->mb16, t, px, py);
+                    r3b_M[r][x] = (uint8_t)(w > R3B_B2T[x & 1][y & 1] * 256 + 128 ? t->m2 : t->m);
+                } else
+                    r3b_M[r][x] = (uint8_t)(t->f > R3B_B2T[x & 1][y & 1] ? t->m2 : t->m);
+                tr = r3b_M[r][x] == 1 || r3b_M[r][x] == 2 || t->fine;   /* water and the near ground: the 4 x 4 */
+                s = t->s;
+                r3b_LL[r][x] = (uint8_t)r3b_level(s, x, y, tr);
+                if (s > R3B_AMB) s = R3B_AMB + ((s - R3B_AMB) * 6 >> 4);
+                r3b_LS[r][x] = (uint8_t)r3b_level(s, x, y, tr);
+                r3b_T1[r][x] = t->terr == 1;
+            } else {
+                int64_t zp = r3b_Z[r][x];
+                if (!zp || !r3b_inside(t, px, py)) continue;
+                iz = r3b_plane(t->iz0, t->a16, t->b16, t, px, py);
+                if (t->shadow == 2 && !r3b_T1[r][x] && r3b_break != 2) continue;
+                if (zp <= iz + (iz >> (r3b_break == 4 ? 3 : 4)) + 2 && zp >= iz - (iz >> 3) - 2) r3b_MK[r][x] = 1;
             }
         }
+}
+
+/* the band's 120 tiles into the record; sky: the scene's 192 rows of light */
+static void r3b_encode(const uint8_t *sky, int parity, int band, uint8_t *rec) {
+    int i, y0 = band * R3B_BAND;
+    for (i = 0; i < 4 * 30; i++) {
+        int p = band * 120 + i, tx = (p % 30) * 8, ty = (p / 30) * 8, rr, c;
+        uint32_t o1, o3;
+        r3b_at(parity, p, &o1, &o3);
+        for (rr = 0; rr < 8; rr++) {
+            uint8_t b0 = 0, b1 = 0, b2 = 0, b3 = 0, c0 = 0, c1 = 0;
+            int yy = ty + rr, r = yy - y0;
+            for (c = 0; c < 8; c++) {
+                int xx = tx + c, m = r3b_M[r][xx], l, bit = 0x80 >> c;
+                if (m) l = r3b_MK[r][xx] ? r3b_LS[r][xx] : r3b_LL[r][xx];
+                else { m = 15; l = r3b_level(sky[yy], xx + (r3b_break == 3), yy, 0); }   /* the sky */
+                if (m & 1) b0 |= bit;
+                if (m & 2) b1 |= bit;
+                if (m & 4) b2 |= bit;
+                if (m & 8) b3 |= bit;
+                if (l & 1) c0 |= bit;
+                if (l & 2) c1 |= bit;
+            }
+            rec[o1 + 2 * rr] = b0; rec[o1 + 2 * rr + 1] = b1;
+            rec[o1 + 16 + 2 * rr] = b2; rec[o1 + 16 + 2 * rr + 1] = b3;
+            rec[o3 + 2 * rr] = c0; rec[o3 + 2 * rr + 1] = c1;
+        }
+    }
+}
+
+/* ---- step 3b: the setup, from camera space (the model's triangle(), project(), cut(), setup()) ---- */
+static uint16_t r3v_rtab[512];                             /* 2^20 / m, m = 512..1023 (12 bits) */
+static int64_t r3v_recip30(int64_t z) {                    /* ~2^30 / z, z > 0 */
+    int k = 0;
+    int64_t m = z, t;
+    if (!r3v_rtab[0]) { int i; for (i = 0; i < 512; i++) r3v_rtab[i] = (uint16_t)((1u << 20) / (512u + (unsigned)i)); }
+    while (m >= 1024) { m >>= 1; k++; }
+    while (m < 512)   { m <<= 1; k--; }
+    t = r3v_rtab[m - 512];
+    return (10 - k) >= 0 ? (t << (10 - k)) : (t >> (k - 10));
+}
+
+typedef struct { int64_t cx, cy, cz, w, x, y, iz; } r3v_v;   /* camera space, then Q4 screen */
+static long r3v_n_clip, r3v_n_clipw, r3v_n_guard, r3v_n_back;   /* what a check exercised: calls cut at the
+                                                                   near plane (with a w changing), pieces
+                                                                   off the guard band, facing away */
+
+static void r3v_project(r3v_v *v, int64_t f16) {
+    int64_t r = r3v_recip30(v->cz);
+    v->x = 120 * 16 + ((v->cx * f16 * r) >> 30);
+    v->y = 96 * 16 - ((v->cy * f16 * r) >> 30);
+    r >>= 6;
+    v->iz = r < 1 ? 1 : r > 65535 ? 65535 : r;
+}
+
+/* where the edge a (in front) -> b (behind) crosses z = ZNEAR */
+static r3v_v r3v_cut(const r3v_v *a, const r3v_v *b, int64_t f16) {
+    r3v_v p;
+    int64_t t16 = ((a->cz - R3V_ZNEAR) * r3v_recip30(a->cz - b->cz)) >> 14;
+    if (t16 > 65536) t16 = 65536;
+    p.cx = a->cx + (((b->cx - a->cx) * t16) >> 16);
+    p.cy = a->cy + (((b->cy - a->cy) * t16) >> 16);
+    p.cz = R3V_ZNEAR;
+    p.w = r3b_break == 6 ? a->w : a->w + (((b->w - a->w) * t16) >> 16);
+    r3v_project(&p, f16);
+    return p;
+}
+
+/* three projected vertices of call r (41 B) into t; 1 if it's kept (not facing away, a sliver or off) */
+static int r3v_setup(const r3v_v *v0, const r3v_v *v1, const r3v_v *v2, const uint8_t *r, int haze_k, r3b_tri *t) {
+    int64_t D, mnx, mxx, mny, mxy, na, nb, rD, haze;
+    int s, mwp = (r[1] >> 5) & 1;
+    D = (v1->x - v0->x) * (v2->y - v0->y) - (v2->x - v0->x) * (v1->y - v0->y);
+    if (D < 16) { r3v_n_back++; return 0; }                     /* facing away, or a sliver */
+    mnx = v0->x; if (v1->x < mnx) mnx = v1->x; if (v2->x < mnx) mnx = v2->x;
+    mxx = v0->x; if (v1->x > mxx) mxx = v1->x; if (v2->x > mxx) mxx = v2->x;
+    mny = v0->y; if (v1->y < mny) mny = v1->y; if (v2->y < mny) mny = v2->y;
+    mxy = v0->y; if (v1->y > mxy) mxy = v1->y; if (v2->y > mxy) mxy = v2->y;
+    if (mnx < -R3V_GUARD || mxx > R3V_GUARD || mny < -R3V_GUARD || mxy > R3V_GUARD) {   /* the guard band */
+        r3v_n_guard++;
+        if (r3b_break != 7) return 0;
+    }
+    t->px0 = (int)((mnx - 8 + 15) >> 4); t->px1 = (int)((mxx - 8) >> 4);   /* pixel centres inside */
+    t->py0 = (int)((mny - 8 + 15) >> 4); t->py1 = (int)((mxy - 8) >> 4);
+    if (t->px0 < 0) t->px0 = 0;
+    if (t->py0 < 0) t->py0 = 0;
+    if (t->px1 > R3B_W - 1) t->px1 = R3B_W - 1;
+    if (t->py1 > R3B_H - 1) t->py1 = R3B_H - 1;
+    if (t->px0 > t->px1 || t->py0 > t->py1) return 0;
+    t->x[0] = v0->x; t->x[1] = v1->x; t->x[2] = v2->x;
+    t->y[0] = v0->y; t->y[1] = v1->y; t->y[2] = v2->y;
+    t->iz0 = v0->iz;
+    na = (v1->iz - v0->iz) * (v2->y - v0->y) - (v2->iz - v0->iz) * (v1->y - v0->y);
+    nb = (v2->iz - v0->iz) * (v1->x - v0->x) - (v1->iz - v0->iz) * (v2->x - v0->x);
+    rD = r3v_recip30(D);
+    t->a16 = (int32_t)((na * rD) >> 14);                         /* (the back end's planes are 32 bits) */
+    t->b16 = (int32_t)((nb * rD) >> 14);
+    t->mwplane = mwp;
+    t->aplane = !mwp && (v0->w < 4096 || v1->w < 4096 || v2->w < 4096);
+    t->mw0 = t->ma16 = t->mb16 = 0;
+    if (t->mwplane || t->aplane) {                               /* the blend plane, or the opacity's */
+        int64_t qa = (v1->w - v0->w) * (v2->y - v0->y) - (v2->w - v0->w) * (v1->y - v0->y);
+        int64_t qb = (v2->w - v0->w) * (v1->x - v0->x) - (v1->w - v0->w) * (v2->x - v0->x);
+        t->mw0 = (int16_t)v0->w;
+        t->ma16 = (int32_t)((qa * rD) >> 14); t->mb16 = (int32_t)((qb * rD) >> 14);
+    }
+    haze = (r[1] >> 6) & 1 ? 0 : (((v0->cz + v1->cz + v2->cz) >> (r3b_break == 5 ? 9 : 8)) * haze_k) >> 8;
+    s = r[4] + (int)haze;
+    t->s = s > 48 ? 48 : s;
+    t->m = r[2] & 15; t->m2 = r[2] >> 4; t->f = r[3]; t->a = r[5]; t->pat = r[6];
+    t->terr = r[1] & 3; t->shadow = (r[1] >> 2) & 3; t->fine = (r[1] >> 4) & 1;
+    return 1;
+}
+
+/* call r into its set-up pieces (0-2), in the model's order: all three in front, set up; all behind,
+   none; across the near plane, the 3 or 4 corners in front in order, one or two triangles */
+static int r3v_tris(const uint8_t *r, int haze_k, int f16, r3b_tri out[2]) {
+    r3v_v v[3], p[4];
+    int i, n = 0, in = 0, k = 0;
+    for (i = 0; i < 3; i++) {
+        v[i].cx = r3b_s(r + 8 + 11 * i, 3); v[i].cy = r3b_s(r + 11 + 11 * i, 3); v[i].cz = r3b_s(r + 14 + 11 * i, 3);
+        v[i].w = r3b_s(r + 17 + 11 * i, 2);
+        in += v[i].cz >= R3V_ZNEAR;
+    }
+    if (in == 0) return 0;
+    if (in == 3) {
+        for (i = 0; i < 3; i++) { p[i] = v[i]; r3v_project(&p[i], f16); }
+        return r3v_setup(&p[0], &p[1], &p[2], r, haze_k, &out[0]);
+    }
+    r3v_n_clip++;
+    if (v[0].w != v[1].w || v[1].w != v[2].w) r3v_n_clipw++;
+    for (i = 0; i < 3; i++) {
+        const r3v_v *u = &v[i], *w = &v[i == 2 ? 0 : i + 1];
+        int ui = u->cz >= R3V_ZNEAR, wi = w->cz >= R3V_ZNEAR;
+        if (ui) { p[n] = *u; r3v_project(&p[n], f16); n++; }
+        if (ui && !wi) p[n++] = r3v_cut(u, w, f16);
+        if (!ui && wi) p[n++] = r3v_cut(w, u, f16);
+    }
+    k += r3v_setup(&p[0], &p[1], &p[2], r, haze_k, &out[k]);
+    if (n == 4) k += r3v_setup(&p[0], &p[2], &p[3], r, haze_k, &out[k]);
+    return k;
+}
+
+/* the scene (len bytes) into rec (R3B_REC) in parity par's layout (-1: the scene's own; the core
+   draws a static scene in the layout of the frame it's on); 0, or -1 if it isn't a scene. An R3V1
+   scene's band bytes skip the calls outside a band unless nomask (the picture must be the same) */
+static int r3b_render_x(const uint8_t *sc, uint32_t len, uint8_t *rec, int par, int nomask) {
+    int nd, ns, parity, j, band, i, v;
+    if (len < R3B_HDR) return -1;
+    if (!memcmp(sc, "R3T1", 4)) v = 0;
+    else if (!memcmp(sc, "R3V1", 4)) v = 1;
+    else return -1;
+    nd = sc[4] | sc[5] << 8; ns = sc[6] | sc[7] << 8; parity = par < 0 ? sc[8] & 1 : par & 1;
+    if (len < R3B_HDR + (uint32_t)(nd + ns) * (v ? R3V_REC : R3B_TRI)) return -1;
+    for (j = 0; j < 6; j++) {
+        band = parity ? (j + 1) % 6 : j;
+        r3b_clear();
+        for (i = 0; i < nd + ns; i++) {
+            if (!v) {
+                r3b_tri t;
+                r3b_get(sc + R3B_HDR + (uint32_t)i * R3B_TRI, &t);
+                r3b_draw(&t, i >= nd, band * R3B_BAND);
+            } else {
+                const uint8_t *r = sc + R3B_HDR + (uint32_t)i * R3V_REC;
+                r3b_tri t[2];
+                int k, n;
+                if (!nomask && !((r[0] >> band) & 1)) continue;
+                n = r3v_tris(r, sc[10] | sc[11] << 8, sc[12] | sc[13] << 8, t);
+                for (k = 0; k < n; k++) r3b_draw(&t[k], i >= nd, band * R3B_BAND);
+            }
+        }
+        r3b_encode(sc + 16, parity, band, rec);
     }
     memcpy(rec + 34560, sc + 256, 256);
     return 0;
 }
+static int r3b_render(const uint8_t *sc, uint32_t len, uint8_t *rec, int par) { return r3b_render_x(sc, len, rec, par, 0); }
 
 #endif
