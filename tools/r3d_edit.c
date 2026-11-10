@@ -80,6 +80,19 @@ static int ed_cells = 0, ed_cells_lod;             /* C: 1 the squares view, 2 t
                                                       its corners share, else its first's: as drawn without the blend; John, 2026-11-10: "keep
                                                       the triangles in unblended mode"); C: the squares view (John, 2026-11-10: "no dithering at all so I can paint square by
                                                       square"): a square (x..x+s, z..z+s at its level) one flat colour, its low corner's material */
+/* K: the levels' layout, to compare walking (John, 2026-11-10: "The LOD can still be kind of wonky"): ring 0's
+   and 1's reach and the slides' widths. Measured in the game's walking view: now, 5-9% of ring 0's ground on
+   the screen unslid; A (wider, gentle slides) 15-30%, the rings' steps' changes a little under now's, +6-13%
+   triangles; B (wider, short slides) 60-87%, the steps' changes more */
+static const struct { int r0, r1, w0, w1; const char *name; } LODP[3] = {
+    { 20, 56, 10, 24, "now (20, 56)" }, { 28, 64, 16, 26, "A: wider, gentle slides (28, 64)" }, { 28, 64, 12, 26, "B: wider, more ground still (28, 64)" },
+};
+static int ed_lodp = 0;
+static void lodp_apply(void) {
+    RING_OUT[0] = LODP[ed_lodp].r0; RING_IN[1] = LODP[ed_lodp].r0;
+    RING_OUT[1] = LODP[ed_lodp].r1; RING_IN[2] = LODP[ed_lodp].r1;
+    MORPH_W[0] = LODP[ed_lodp].w0; MORPH_W[1] = LODP[ed_lodp].w1;
+}
 static int ed_lod = 1, ed_lodr = 64, ed_nrings0, ed_ring0;   /* (ed_lodr: levels off, the finest level's reach) */       /* L: the game's levels, or the finest level alone to LOD_OFF_R cells (John, 2026-11-10: "so I don't have to move to see glitches") */
 #define LOD_OFF_R ed_lodr                          /* L steps 64, 128, 256 cells (MAXTRI above: 2 x 256 x 256 x 2 at most) */
 static int ed_edges = 1, ed_hero = 1, ed_marks = 0;   /* ed_marks: the edited ground marked (V; off: John, 2026-11-10, "blue lines over it") */
@@ -363,6 +376,7 @@ static void compose(void) {
                         nu_label(t->r, cx, cz, kk, cx[0] + cx[1] + cx[2], cz[0] + cz[1] + cz[2], P, &ml);
                     }
                     if (!om && (ml == 5 || ml == 6)) ml = 4;   /* (the grass's shades one: its shading is the blend's) */
+                    if (!om && ml == 8 && CELL(fmask, t->x[0], t->z[0])) ml = 7;   /* (and the forest floor's: 8 in a forest) */
                     c = mat_rgb(om ? om : ml);
                 } else
                 c = mat_rgb(om ? om : CELL(matL[t->r], X, Z));
@@ -516,6 +530,7 @@ static void panel(HDC dc) {
     LINE("sculpting: materials %s (M)", ed_automat ? "follow the generator's rules" : "stay as they are");
     if (ed_cells) LINE("view: %s, no dither (C)  edges %s (G)  X flips a quad", ed_cells == 1 ? "SQUARES" : "FLAT TRIANGLES", ed_edges ? "on" : "off");
     else LINE("view: %s (B)  edges %s (G)  C: squares, then flat triangles", ed_view == 0 ? "game blend" : ed_view == 1 ? "exact corners" : ed_view == 2 ? "quad mix" : "plain", ed_edges ? "on" : "off");
+    LINE("levels' layout: %s (K)", LODP[ed_lodp].name);
     LINE("trees %s (T)  rings on %s (H)  levels %s (L)", opt_trees ? "on" : "off", ed_hero ? "hero ahead" : "camera", ed_lod ? "on" : ed_lodr == 64 ? "OFF: finest to 64" : ed_lodr == 128 ? "OFF: finest to 128" : "OFF: finest to 256");
     LINE("nudge %s (N): vertices onto the borders, every level", opt_nudge ? "ON" : "off");
     y += 6;
@@ -729,10 +744,14 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 snprintf(ed_msg, sizeof ed_msg, "quad (%d, %d): its diagonal %s", X & (GN - 1), Z & (GN - 1), nd == 2 ? "a-d" : "b-c");
             }
         }
+        else if (wp == 'K') {                    /* the levels' layout (with the levels on) */
+            if (!ed_lod) snprintf(ed_msg, sizeof ed_msg, "the layouts: with the levels on (L)");
+            else { ed_lodp = (ed_lodp + 1) % 3; lodp_apply(); snprintf(ed_msg, sizeof ed_msg, "levels: %s", LODP[ed_lodp].name); }
+        }
         else if (wp == 'L') {                    /* the levels on/off: off, ring 0 alone, wider, no slide */
             if (ed_lod) { ed_lod = 0; ed_lodr = 64; ed_nrings0 = nrings; ed_ring0 = RING_OUT[0]; nrings = 1; }   /* on, off 64, off 128, off 256, on */
             else if (ed_lodr < 256) ed_lodr *= 2;
-            else { ed_lod = 1; nrings = ed_nrings0; RING_OUT[0] = ed_ring0; }
+            else { ed_lod = 1; nrings = ed_nrings0; RING_OUT[0] = ed_ring0; lodp_apply(); }
             if (!ed_lod) RING_OUT[0] = ed_lodr;
             snprintf(ed_msg, sizeof ed_msg, ed_lod ? "levels on: as the game" : "levels off: the finest level to %d cells (L: further)", ed_lodr);
         }
@@ -766,7 +785,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
     char *argv[] = { "r3d", "-clouds", "-volcano", "-worldc", "2048", "-curvc", "-flatmap", "60",
                      "-sunk", "0.25", "-skyk", "0.03125",
                      "-fam", "-fixedlight", "-skydith", "-skyhorizon", "-skycurve", "-splitmtn", "-nodusk",
-                     "-graymtn", "-tall", "-grassbake", "-mbsoft", "4", "-mbfam", "-flatground", "emu", NULL };
+                     "-graymtn", "-tall", "-grassbake", "-mbsoft", "4", "-mbfam", "-flatground", "-despeckle", "8", "emu", NULL };
     WNDCLASSA wc;
     RECT wr = { 0, 0, WW, VH };
     MSG msg;
@@ -778,7 +797,8 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
         GetModuleFileNameA(NULL, p, MAX_PATH);
         if ((s = strrchr(p, '\\'))) { *s = 0; if ((s = strrchr(p, '\\'))) { strcpy(s, "\\tools\\r3d_edits.txt"); ed_path = p; } }
     }
-    r3d_ref_main(27, argv);
+    if (getenv("R3D_EDIT_DESPECKLE")) argv[27] = getenv("R3D_EDIT_DESPECKLE");   /* (R3D_EDIT_DESPECKLE=0: the generator's spots as they were) */
+    r3d_ref_main(29, argv);
     opt_bands = 0; opt_adaptive = 0; opt_sprites = 0;
     ed_kfly = opt_curv; ed_kwalk = ed_kfly / 4;
     ed_soft = opt_mbsoft;
@@ -793,7 +813,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
     ed_hf = malloc(GN * GN * sizeof *ed_hf);
     { int i; for (i = 0; i < GN * GN; i++) ed_hf[i] = hraw[i]; }
     if (matedit_n) { lod_maps(); cull_maps(); nudge_classes(); mix_maps(); nudge_bake(); snprintf(ed_msg, sizeof ed_msg, "%d edited cells loaded", matedit_n); }
-    else snprintf(ed_msg, sizeof ed_msg, "no edits yet");
+    else snprintf(ed_msg, sizeof ed_msg, "no edits yet; %ld cells despeckled", despeckle_n);
     if (getenv("R3D_EDIT_CAM")) {   /* R3D_EDIT_CAM=x,z,height,yaw,pitch: the panel's first line (to look again at a view) */
         double x = 0, z = 0, h = 14; int yaw = 0, pitch = 59;
         sscanf(getenv("R3D_EDIT_CAM"), "%lf,%lf,%lf,%d,%d", &x, &z, &h, &yaw, &pitch);

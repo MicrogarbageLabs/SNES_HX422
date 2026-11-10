@@ -395,9 +395,9 @@ static void world_bake(void) {
     char *argv[] = { "r3d", "-clouds", "-volcano", "-worldc", "2048", "-curvc", "-flatmap", "60",
                      "-sunk", "0.25", "-skyk", "0.03125",
                      "-fam", "-fixedlight", "-skydith", "-skyhorizon", "-skycurve", "-splitmtn", "-nodusk",
-                     "-graymtn", "-tall", "-grassbake", "-mbsoft", "4", "-mbfam", "-matedit", edits, "emu", NULL };   /* (gray ranges, peaks 1.67x, the grass's light baked, soft borders, one pair a coast: John, 2026-11-09/10) */
+                     "-graymtn", "-tall", "-grassbake", "-mbsoft", "4", "-mbfam", "-despeckle", "8", "-matedit", edits, "emu", NULL };   /* (gray ranges, peaks 1.67x, the grass's light baked, soft borders, one pair a coast: John, 2026-11-09/10) */
     DWORD t0 = GetTickCount();
-    r3d_ref_main(28, argv);
+    r3d_ref_main(30, argv);
     opt_bands = 0; opt_adaptive = 0; opt_sprites = 1;   /* as the live viewer renders */
     kfly = opt_curv; kwalk = kfly / 4;
     w_reset();

@@ -1574,9 +1574,53 @@ so we could create clean contours around things"):**
   (+2.5%), SRAM reads 147 -> 154 KB a frame; clocks 1.42 M -> 1.47 M (+3%). Hardware: a byte a vertex a level for
   the offsets (signed 16ths of the step, x and z), two adds a vertex before the transform, and in the slide the
   coarse ends' offsets as the heights; the moved points' heights baked.
-- 316,506 vertices move over the four levels. Holes: 2 one-pixel ones in 16 frames (0 without), at the shore:
-  likely a sliver set-up drops (two snapped vertices nearly together).
+- 316,506 vertices move over the four levels.
+- Holes at the shore (one pixel, the sky through; John, 2026-11-10, light blue specks on the shoreline): three
+  places a moved vertex had two grounds. By the sea the bilinear of the true ground (hraw) dips under the sea
+  where a cell round it does, and the drawn ground (hgt) doesn't, so its land triangles (hg) and its coast's
+  (hr) met apart: a vertex over the sea now has one (hr = hg). The open sea (all three under) was drawn at hg,
+  over the sea by a shore: flat at the sea's level now, as the coast's sea. And a triangle was land, coast or
+  open sea by the grid's heights while a moved vertex can cross the sea's level: by the moved heights now,
+  and land drawn at hr. Holes in 16 frames, before -> now: the volcano lake walking 26 -> 0, the big lake
+  0 -> 0, the lake at (200, 0) 60 -> 2 (2 without -nudge too), the east shore, camera still, 2 -> 0.
+- The forest's floor (John, 2026-11-10, "the forest floor does not nudge"): `-grassbake` draws it as grass in
+  rings 0-1 (`fgr`), so the nudge had no border there. With `-nudge` it is its own class (its two shades one;
+  8 is dark rock too, so only in a forest's mask), `fgr` is off, and its edge is a line like the rest.
 - The editor shows it with N; the emulator doesn't use it yet.
+
+**The lava's pattern (John, 2026-11-10, "Could I get the lava cleaned up"):** `vo_mat` chose hot (11) or crust
+(13) by each cell's hash, so neighbours flipped at random and the flow was spikes (worse nudged: a border at
+every flip). Now shapes a few cells across: the hot core a band down the flow's middle (f < 0.55 - 0.35 x
+along, its edge wavering by a 4-cell noise), narrowing as it cools; the crust's cracks and the lake's glow
+where another 4-cell noise is high. The flow twice as wide by the crater (half width 2.6 + 0.1 x (r - rim),
+was 1.3 + 0.09 x it: crust, core and crust each two cells or more, so the nudge draws each border as a line;
+a cell-wide band has two borders, and a vertex goes onto one), the core's edge wavering less (0.12 x the
+noise, was 0.3: it broke for a cell and the quads there flipped hot and crust). Despeckling may turn a lava
+speck to the other lava (never the flow's outline).
+
+**The levels' layout, measured in the walking view (John, 2026-11-10: "The LOD can still be kind of wonky"):**
+- The rings sit on the hero; ring 0 reaches 20 cells and slides to level 1 from 4 to 14 cells out
+  (`MORPH_W[0]` 10, full at 20 - 4 - 2). The camera is 18 cells behind the hero, so nearly all the ground on the
+  screen is ring 0 in its slide: of ring 0's pixels 5-9% unslid (the start, the east shore, inland). As the hero
+  walks that ground keeps sliding.
+- `-rings 28,64 -morphw A,26,40`: ring 0 to 28 cells, ring 1 to 64 (its slide must start past ring 0's edge:
+  `-rings 28,56` with ring 1's 24-cell slide cracked, 70 one-pixel holes in 16 frames; `-morphw` sets the slides).
+  A = 16: 15-30% unslid, the rings' steps (camera still) change 338 / 1,201 pixels against now's 444 / 1,286;
+  A = 12: 60-87% unslid, 700 / 1,837 / 1,152 against 444 / 1,286 / 1,302. Triangles drawn +6-13% either way.
+- The editor's K switches now / A (16) / B (12) to compare walking; the emulator keeps now's until one's chosen.
+
+**Small spots: `-despeckle N` (John, 2026-11-10: "intelligent patching of small spots ... small amounts of a
+non mountain texture on the side of the mountain"):** at the bake, before the hand edits. The materials as
+drawn (the grass's shades one, the forest floor's one). 1) A cell with at most one 4-neighbour of its own
+class takes its 8 neighbours' commonest, where 4 or more agree (slivers, lone cells; twice). 2) A 4-connected
+patch of at most N cells takes the commonest material on its rim. Water and the lava are kept (and a patch
+by the water: a beach). 3) By the sea's level (John, 2026-11-10, "the closing of small triangles": a
+three-cell pond in a beach, one unit under the sea): a patch of at most N cells under the sea in the land
+comes up to the sea's level in the land's commonest material round it; an islet of at most N cells in the
+water goes just under it as shallow water (the lava kept). The changed cells' light and grass share
+re-baked; trees stay. Cells changed over the
+map: 9,808 (N 4), 11,899 (N 8; 12,386 with the ponds and islets), 16,540 (N 16) of 4.2 M. The editor and the emulator bake with `-despeckle 8`
+(the editor: `R3D_EDIT_DESPECKLE=0` to see the generator's spots).
 
 **The terrain editor: `tools/r3d_edit.c` (John, 2026-11-10: "a terrain editing tool so I can go around with
 the mouse and if necessary correct vertex materials ... move around in 3d with the tool and select vertices or

@@ -350,7 +350,8 @@ static double vo_flow(double r, double a, double *along) {
     *along = (r - VO_RC) / (VO_FLOW - VO_RC);
     if (r < VO_RC - 1 || r > VO_FLOW || cos(a) <= 0) return 9;
     lat = r * sin(a) - 3.0 * sin(r * 0.33) * (r - VO_RC) / (VO_FLOW - VO_RC);   /* the path winds more as it goes */
-    hw = 1.3 + 0.09 * (r - VO_RC);
+    hw = 2.6 + 0.1 * (r - VO_RC);                      /* (half its width: wider, so crust, core and crust are two cells or more each and nudged
+                                                            make lines: John, 2026-11-10, "not a smooth contour still"; was 1.3 + 0.09) */
     return fabs(lat) / hw;
 }
 static double vo_height(int x, int z, double h) {
@@ -369,15 +370,20 @@ static double vo_height(int x, int z, double h) {
     return h;
 }
 /* the volcano's material for a cell, or -1 for the ground's own */
+/* (John, 2026-11-10, "Could I get the lava cleaned up": the hot and the crust were a cell's hash each, so
+   neighbours flipped at random and the flow was spikes, worse nudged. Now shapes a few cells across: the
+   hot core a band down the flow's middle, narrowing as it cools, its edge wavering by a 4-cell noise; the
+   crust's cracks and the lake's glow where another such noise is high) */
 static int vo_mat(int x, int z, int h) {
-    double r, a, along, f;
-    uint32_t n = hash2(x * 31 + 7, z * 17 + 3) & 255;
+    double r, a, along, f, v, w;
     vo_polar(x, z, &r, &a);
-    if (r < VO_RC - 2) return n < (r > VO_RC - 3.2 ? 200 : 70) ? 11 : 13;   /* the lake: crust, cracks glowing; hot at its shore */
+    v = vnoise(x / 4.0 + 11.3, z / 4.0 + 2.9, GN / 4);
+    w = vnoise(x / 4.0 + 5.1, z / 4.0 + 8.7, GN / 4);
+    if (r < VO_RC - 2) return r > VO_RC - 3.2 || v > 0.62 ? 11 : 13;   /* the lake: crust, glowing cracks; hot at its shore */
     f = vo_flow(r, a, &along);
     if (f < 1 && h >= SEA) {
-        if (f < 0.45 && (along < 0.55 || n < 90)) return 11;   /* the flow's hot middle, cooling into cracks */
-        return n < 40 ? 11 : 13;
+        if (f < 0.55 - 0.3 * along + 0.12 * (v - 0.5)) return 11;   /* the flow's hot middle, cooling as it goes (its edge wavering a little: not broken) */
+        return w > 0.72 ? 11 : 13;                       /* the crust, a crack glowing here and there */
     }
     if (r < VO_R) return 10;                             /* the cone: bare rock */
     return -1;
@@ -649,6 +655,134 @@ static int tri_lone(int ax, int az, int bx, int bz, int qx, int qz, int *X, int 
 static int tri_override(int ax, int az, int bx, int bz, int qx, int qz) {
     int X, Z, k = tri_lone(ax, az, bx, bz, qx, qz, &X, &Z);
     return k < 0 ? 0 : (CELL(tov, X, Z) >> (4 * k)) & 15;
+}
+/* ---- -despeckle N: small spots of a contrasting material cleaned up (John, 2026-11-10: "intelligent patching of
+ * small spots ... on the edge of things like mountain transitions or small amounts of a non mountain texture
+ * on the side of the mountain") ----
+ * At the bake, before the hand edits: the materials as drawn (the grass's shades one, the forest floor's one),
+ * 1) a cell with at most one 4-neighbour of its own takes its 8 neighbours' commonest (a sliver, a lone
+ * cell); 2) a 4-connected patch of at most N cells takes the commonest material round it. Water (1, 2) and,
+ * with -volcano, the lava (11, 13) are left as they are and only counted. The changed cells re-baked (their
+ * light, the grass's share). Trees stay where they were (fmask) */
+static int opt_despeckle = 0;
+static long despeckle_n;
+static int ds_cls(int m, int f) { return m == 5 || m == 6 ? 4 : m == 8 && f ? 7 : m; }   /* (f: in a forest; 8 is dark rock too) */
+static int ds_keep(int m) { return m <= 2 || (opt_volcano && (m == 11 || m == 13)); }
+static int ds_lava(int m) { return opt_volcano && (m == 11 || m == 13); }   /* (a lava speck: to the other lava only, the flow's outline kept) */
+static void ds_set(int x, int z, int m) {
+    if (CELL(mat, x, z) == m) return;
+    CELL(mat, x, z) = (uint8_t)m;
+    despeckle_n++;
+}
+static void cell_rebake(int x, int z, int domat);
+static void height_set(int x, int z, int h);
+/* 3) by the sea's level (John, 2026-11-10, "the closing of small triangles": a three-cell pond in a beach): a
+   4-connected patch of at most N cells under the sea in the land, a pond, comes up to the sea's level in
+   the land's commonest material round it; a patch over it in the water, an islet, goes just under it as
+   shallow water. The lava is left as it is */
+static void ds_sea(uint8_t *chg) {
+    int *stk = malloc(sizeof(int) * GN * GN), *lab = calloc(GN * GN, sizeof(int)), i, k;
+    for (i = 0; i < GN * GN; i++) {
+        int under = hraw[i] < SEA, n = 0, sp = 0, cnt[16] = { 0 }, best = -1, j, lava = 0;
+        static const int DX[4] = { -1, 1, 0, 0 }, DZ[4] = { 0, 0, -1, 1 };
+        if (lab[i]) continue;
+        stk[sp++] = i; lab[i] = 1;
+        for (j = 0; j < sp; j++) {                       /* (the whole patch: a big one labelled once) */
+            int q = stk[j], qx = q % GN, qz = q / GN;
+            n++;
+            lava |= ds_keep(mat[q]) && mat[q] > 2;
+            for (k = 0; k < 4; k++) {
+                int nn = ((qz + DZ[k]) & (GN - 1)) * GN + ((qx + DX[k]) & (GN - 1));
+                if (!lab[nn] && (hraw[nn] < SEA) == under) { lab[nn] = 1; stk[sp++] = nn; }
+            }
+        }
+        if (n > opt_despeckle || lava) continue;
+        for (j = 0; j < sp; j++) {                       /* the rim's materials (its 8 neighbours off it) */
+            int q = stk[j], qx = q % GN, qz = q / GN, dx, dz;
+            for (dz = -1; dz <= 1; dz++)
+                for (dx = -1; dx <= 1; dx++) {
+                    int nn = ((qz + dz) & (GN - 1)) * GN + ((qx + dx) & (GN - 1));
+                    if ((hraw[nn] < SEA) != under) cnt[mat[nn]]++;
+                }
+        }
+        for (k = 0; k < 16; k++) if (cnt[k] && (under ? k > 2 : k <= 2) && (best < 0 || cnt[k] > cnt[best])) best = k;
+        if (best < 0 || (under && ds_keep(best))) continue;
+        for (j = 0; j < sp; j++) {
+            int q = stk[j], qx = q % GN, qz = q / GN, dx, dz;
+            height_set(qx, qz, under ? SEA : SEA - 1);
+            if (mat[q] != best) { mat[q] = (uint8_t)best; }
+            despeckle_n++;
+            for (dz = -1; dz <= 1; dz++) for (dx = -1; dx <= 1; dx++) chg[((qz + dz) & (GN - 1)) * GN + ((qx + dx) & (GN - 1))] = 1;   /* (their light: the slopes round them) */
+        }
+    }
+    free(stk); free(lab);
+}
+static void despeckle(void) {
+    static uint8_t chg[GN * GN];
+    int *stk, *lab, x, z, i, k, pass;
+    despeckle_n = 0;
+    if (opt_despeckle <= 0) return;
+    memset(chg, 0, sizeof chg);
+    for (pass = 0; pass < 2; pass++)                     /* 1) slivers and lone cells (twice: a two-cell sliver) */
+        for (z = 0; z < GN; z++)
+            for (x = 0; x < GN; x++) {
+                static const int DX[8] = { -1, 1, 0, 0, -1, 1, -1, 1 }, DZ[8] = { 0, 0, -1, 1, -1, -1, 1, 1 };
+                int m = CELL(mat, x, z), c = ds_cls(m, CELL(fmask, x, z)), same = 0, cnt[16] = { 0 }, best = -1;
+                if (ds_keep(m) && !ds_lava(m)) continue;
+                for (k = 0; k < 4; k++) same += ds_cls(CELL(mat, x + DX[k], z + DZ[k]), CELL(fmask, x + DX[k], z + DZ[k])) == c;
+                if (same > 1) continue;
+                for (k = 0; k < 8; k++) cnt[CELL(mat, x + DX[k], z + DZ[k])]++;
+                for (k = 0; k < 16; k++) if (ds_cls(k, k == 8 && c == 7) != c && cnt[k] && (best < 0 || cnt[k] > cnt[best])) best = k;
+                if (best < 0 || cnt[best] < 4 || (ds_lava(m) ? !ds_lava(best) : ds_keep(best))) continue;   /* (a clear majority round it, not water; lava to lava) */
+                ds_set(x, z, best); chg[z * GN + x] = 1;
+            }
+    stk = malloc(sizeof(int) * GN * GN); lab = calloc(GN * GN, sizeof(int));
+    for (i = 0; i < GN * GN; i++) {                      /* 2) small patches */
+        int c, n = 0, sp = 0, cnt[16] = { 0 }, best = -1, j;
+        if (lab[i] || (ds_keep(mat[i]) && !ds_lava(mat[i]))) continue;
+        c = ds_cls(mat[i], fmask[i]);
+        stk[sp++] = i; lab[i] = 1;
+        while (sp && n <= opt_despeckle) {               /* (stops counting past N: a big patch isn't touched) */
+            int q = stk[--sp], qx = q % GN, qz = q / GN;
+            static const int DX[4] = { -1, 1, 0, 0 }, DZ[4] = { 0, 0, -1, 1 };
+            n++;
+            for (k = 0; k < 4; k++) {
+                int nn = ((qz + DZ[k]) & (GN - 1)) * GN + ((qx + DX[k]) & (GN - 1));
+                if (!lab[nn] && (!ds_keep(mat[nn]) || ds_lava(mat[nn])) && ds_cls(mat[nn], fmask[nn]) == c) { lab[nn] = 1; stk[sp++] = nn; }
+            }
+        }
+        if (n > opt_despeckle) {                         /* big: label the rest of it, so it isn't walked again */
+            while (sp) {
+                int q = stk[--sp], qx = q % GN, qz = q / GN;
+                static const int DX[4] = { -1, 1, 0, 0 }, DZ[4] = { 0, 0, -1, 1 };
+                for (k = 0; k < 4; k++) {
+                    int nn = ((qz + DZ[k]) & (GN - 1)) * GN + ((qx + DX[k]) & (GN - 1));
+                    if (!lab[nn] && (!ds_keep(mat[nn]) || ds_lava(mat[nn])) && ds_cls(mat[nn], fmask[nn]) == c) { lab[nn] = 1; stk[sp++] = nn; }
+                }
+            }
+            continue;
+        }
+        /* small: the commonest material on its rim (the 8 neighbours of its cells, not its own class) */
+        sp = 0; stk[sp++] = i; lab[i] = 2;
+        for (j = 0; j < sp; j++) {
+            int q = stk[j], qx = q % GN, qz = q / GN, dx, dz;
+            for (dz = -1; dz <= 1; dz++)
+                for (dx = -1; dx <= 1; dx++) {
+                    int nn = ((qz + dz) & (GN - 1)) * GN + ((qx + dx) & (GN - 1));
+                    if (ds_cls(mat[nn], fmask[nn]) == c && (!ds_keep(mat[nn]) || ds_lava(mat[nn]))) {
+                        if (lab[nn] != 2 && !dx != !dz) { lab[nn] = 2; stk[sp++] = nn; }   /* (4-connected: its own) */
+                    } else cnt[mat[nn]]++;
+                }
+        }
+        for (k = 0; k < 16; k++) if (cnt[k] && (best < 0 || cnt[k] > cnt[best])) best = k;
+        if (best < 0 || (ds_lava(mat[i]) ? !ds_lava(best) : ds_keep(best))) continue;   /* (a patch by the water stays: a beach, a reed bed; lava to lava) */
+        for (j = 0; j < sp; j++) { ds_set(stk[j] % GN, stk[j] / GN, best); chg[stk[j]] = 1; }
+    }
+    free(stk); free(lab);
+    ds_sea(chg);
+    for (z = 0; z < GN; z++)                             /* the changed cells' light, the grass's share */
+        for (x = 0; x < GN; x++)
+            if (chg[z * GN + x]) cell_rebake(x, z, 0);
 }
 /* a cell's height (the true ground; the drawn ground and a forest's floor from it) */
 static void height_set(int x, int z, int h) {
@@ -1486,7 +1620,8 @@ static long nudge_moved;
 static int nu_cls0(int r, int x, int z) {
     int m = CELL(matL[r], x, z);
     if (m == 5 || m == 6) m = 4;
-    if (opt_grassbake && CELL(fmask, x, z) && (m == 7 || m == 8)) m = 4;
+    if (m == 8 && CELL(fmask, x, z)) m = 7;              /* (the forest's floor: its two shades one (8 is dark rock too, outside a forest); not grass, as -grassbake's
+                                                            blend has it near: John, 2026-11-10, "the forest floor does not nudge") */
     if (opt_water) { if (CELL(hraw, x, z) >= SEA) { if (m <= 2) m = 3; } else if (m > 2) m = 2; }
     return m;
 }
@@ -1567,7 +1702,13 @@ static npos nu_at(int r, int x, int z) {                 /* a level-r vertex at 
     npos p;
     int s = 1 << r, ox = CELL(nox[r], x, z), oz = CELL(noz[r], x, z);
     p.x = x + ox * s / 16.0; p.z = z + oz * s / 16.0;
-    if (ox || oz) { p.hr = nu_h(hraw, p.x, p.z); p.hg = nu_h(hgt, p.x, p.z); }
+    if (ox || oz) {
+        p.hg = nu_h(hgt, p.x, p.z);
+        /* one ground a vertex: over the sea its true ground is the drawn one (the bilinear of the true ground
+           dips under the sea by a cell that does, and its land triangles, drawn at hg, and its coast's, at hr,
+           met apart: one-pixel holes at the shore, the sky through them) */
+        p.hr = CELL(hraw, x, z) >= SEA ? p.hg : nu_h(hraw, p.x, p.z);
+    }
     else { p.hr = CELL(hraw, x, z); p.hg = CELL(hgt, x, z); }
     return p;
 }
@@ -1619,6 +1760,13 @@ static int nu_label(int r, const int *cx, const int *cz, const int *kk, int mx, 
             n4 += g == 4; n5 += g == 5;
         }
         if (n5 > n4) best = 5;
+    }
+    if (best == 7) {                                     /* the forest's floor: its shade most of its corners have */
+        for (k = 0; k < 3; k++) {
+            int g = slide && t >= 0.5 ? CELL(matL[r + 1], ccx[k], ccz[k]) : CELL(matL[r], cx[k], cz[k]);
+            n4 += g == 7; n5 += g == 8;
+        }
+        if (n5 > n4) best = 8;
     }
     *m = best;
     return 1;
@@ -1722,6 +1870,7 @@ static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, i
          * over it; the Z test cuts the shoreline where the ground crosses
          * the sea, along the triangle, not along the grid */
         int below = (CELL(hraw, ax, az) < SEA) + (CELL(hraw, bx, bz) < SEA) + (CELL(hraw, qx, qz) < SEA);
+        if (nud) below = (P[0].hr < SEA) + (P[1].hr < SEA) + (P[2].hr < SEA);   /* (-nudge: by the moved ground: a moved vertex can cross the sea's level) */
         if (opt_water && below && below < 3) {
             va = transform(c, ax, az, CELL(hraw, ax, az));
             vb = transform(c, bx, bz, CELL(hraw, bx, bz));
@@ -1744,7 +1893,8 @@ static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, i
     va = transform(c, ax, az, CELL(hgt, ax, az));
     vb = transform(c, bx, bz, CELL(hgt, bx, bz));
     vq = transform(c, qx, qz, CELL(hgt, qx, qz));
-    if (nud) { va = nu_tf(c, &P[0], P[0].hg); vb = nu_tf(c, &P[1], P[1].hg); vq = nu_tf(c, &P[2], P[2].hg); }
+    if (nud && below3) { va = nu_tf(c, &P[0], SEA); vb = nu_tf(c, &P[1], SEA); vq = nu_tf(c, &P[2], SEA); }   /* (the open sea flat, as the coast's: hg by a shore isn't) */
+    else if (nud) { va = nu_tf(c, &P[0], P[0].hr); vb = nu_tf(c, &P[1], P[1].hr); vq = nu_tf(c, &P[2], P[2].hr); }   /* (one ground a vertex, as the coast's) */
     MBSET();
     if (!(opt_qlight && opt_mix && r)) LTK(lkind);
     cur_sea = opt_water && below3;                       /* the open sea */
@@ -1810,7 +1960,7 @@ static void mix_maps(void) {
         for (z = rg_z0; z < rg_z1; z++)                  /* per vertex: the two commonest and the second's share */
             for (x = rg_x0; x < rg_x1; x++) {
                 int cnt[16] = { 0 }, m1 = CELL(matL[r], x, z), m2 = -1, sum = 0, ng = 0;
-                int fgr = opt_grassbake && r <= 1;        /* the near rings: a forest's floor is grass (below) */
+                int fgr = opt_grassbake && r <= 1 && !opt_nudge;   /* the near rings: a forest's floor is grass (below; -nudge: its own, its edge a line) */
                 /* -mbfam: a vertex above the sea is drawn only as ground, where water is sand anyway (sandify), and
                    one below it as sea, where land is shallow water (waterify; its ground under the sea, sand): its
                    mix counted so, the coast's corners carry two materials, not water, sand and grass (a triangle
@@ -5659,6 +5809,7 @@ static void init(void) {
     set_palette(0);
     for (k = 0; k < 256; k++) { c = k; for (i = 0; i < 8; i++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1; crc_tab[k] = c; }
     bake();
+    despeckle();
     matedit_load();
     lod_maps();
     cull_maps();
@@ -5832,6 +5983,10 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-mbsoft") && a + 1 < argc) { opt_mbsoft = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-mbfam")) { opt_mbfam = 1; a++; continue; }
         if (!strcmp(argv[a], "-nudge")) { opt_nudge = 1; a++; continue; }
+        if (!strcmp(argv[a], "-despeckle") && a + 1 < argc) { opt_despeckle = atoi(argv[a + 1]); a += 2; continue; }
+        if (!strcmp(argv[a], "-morphw") && a + 1 < argc) {   /* -morphw A,B,C: the slides' widths, rings 0-2 (cells; a ring's slide must start past the ring inside it) */
+            sscanf(argv[a + 1], "%d,%d,%d", &MORPH_W[0], &MORPH_W[1], &MORPH_W[2]); a += 2; continue;
+        }
         if (!strcmp(argv[a], "-matedit") && a + 1 < argc) { opt_matedit = argv[a + 1]; a += 2; continue; }
         if (!strcmp(argv[a], "-tall")) { opt_tall = 1; hs_unit = 40; a++; continue; }
         if (!strcmp(argv[a], "-dry") && a + 1 < argc) { opt_dry = atof(argv[a + 1]); a += 2; continue; }
