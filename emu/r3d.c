@@ -381,23 +381,31 @@ static void deliver(void) {
 
 /* ---- the core configured ---- */
 static void world_bake(void) {
+    /* the terrain editor's edits (tools/r3d_edit.c): tools/r3d_edits.txt in the repo this was built from */
+    static char edits[600];
+    char *s1, *s2;
+    snprintf(edits, sizeof edits, "%s", __FILE__);
+    s1 = strrchr(edits, 92); s2 = strrchr(edits, '/');
+    if (s2 > s1) s1 = s2;
+    if (s1) { *s1 = 0; s2 = strrchr(edits, 92); s1 = strrchr(edits, '/'); if (s2 > s1) s1 = s2; }
+    if (s1) strcpy(s1 + 1, "tools/r3d_edits.txt"); else snprintf(edits, sizeof edits, "tools/r3d_edits.txt");
     /* the look as the model has it now (John, 2026-11-09): the colour families, no sun lighting on the land,
        the dithered sky true to the old colours, its horizon on the globe's and bent with it, the mountains'
        stone and snow, no dusk blend. r3dlive.hxv must be a families clip (r3d_hxv -live on a -fam flight) */
     char *argv[] = { "r3d", "-clouds", "-volcano", "-worldc", "2048", "-curvc", "-flatmap", "60",
                      "-sunk", "0.25", "-skyk", "0.03125",
                      "-fam", "-fixedlight", "-skydith", "-skyhorizon", "-skycurve", "-splitmtn", "-nodusk",
-                     "-graymtn", "-tall", "-grassbake", "emu", NULL };   /* (gray ranges, peaks 1.67x, the grass's light baked: John, 2026-11-09) */
+                     "-graymtn", "-tall", "-grassbake", "-mbsoft", "4", "-mbfam", "-matedit", edits, "emu", NULL };   /* (gray ranges, peaks 1.67x, the grass's light baked, soft borders, one pair a coast: John, 2026-11-09/10) */
     DWORD t0 = GetTickCount();
-    r3d_ref_main(23, argv);
+    r3d_ref_main(28, argv);
     opt_bands = 0; opt_adaptive = 0; opt_sprites = 1;   /* as the live viewer renders */
     kfly = opt_curv; kwalk = kfly / 4;
     w_reset();
     w_choose_pass();
     pass_build();
     world_ready = 1;
-    hx_log("3D core: the world baked (%d x %d cells, curvature k %d flying, %d on foot) in %lu ms",
-           GN, GN, kfly, kwalk, (unsigned long)(GetTickCount() - t0));
+    hx_log("3D core: the world baked (%d x %d cells, curvature k %d flying, %d on foot) in %lu ms; %d edited cells (%s)",
+           GN, GN, kfly, kwalk, (unsigned long)(GetTickCount() - t0), matedit_n, edits);
 }
 
 void r3d_power(void) {

@@ -12,8 +12,8 @@
  *  moves, collides, follows and renders.
  *
  *  Pad (walk_controls() and controls() turn it into the core's pad word):
- *    on foot: the d-pad walks the hero that way on the screen (it turns to
- *    face it), L R turn the camera round it, A runs (John, 2026-11-09)
+ *    on foot: the d-pad walks the hero that way on the screen (it faces it
+ *    at once, one of 8), L R turn the camera round it, A runs (John, 2026-11-09)
  *    flying:  Up Down forward, back; Left Right turn; L R step aside;
  *    A boost; Y B climb, descend
  *    Y + Up/Down on foot: tilt the camera behind the hero (kept)
@@ -61,7 +61,7 @@
 
 enum { WALK, RISE, FLY, LAND };
 
-static const u8 preset0[9] = { 1, 40, 6, 16, 0, 6, 0, 1, 24 };     /* the hero: walk, 9.4 cells a second, x1.5 running; turns 16 a step (HERO_TURN) */
+static const u8 preset0[9] = { 1, 40, 6, 16, 0, 6, 0, 1, 24 };     /* the hero: walk, 9.4 cells a second, x1.5 running (its turn unused on foot: the game sets its heading) */
 static const u8 preset1[9] = { 2, 128, 4, 4, 64, 20, 1, 2, 32 };   /* the airship: 30 cells a second, x2 boost */
 static const u8 shapes[21] = { 1, 5, 5, 0, 22, 0, 0,               /* 0 the hero: a cylinder */
                                0, 26, 10, 0, 10, 0, 0,             /* 1 the hull */
@@ -107,17 +107,18 @@ s16 tilt;
 #define WALK_PITCH 59
 
 /* on foot the camera orbits (mode 2): its own heading, L/R turn it; the d-pad's direction is the
-   camera's, and the game steers the hero toward it through the core's turn and forward (as a player
-   would): turn while off by more than half a step, walk while within 90 degrees */
+   camera's. The hero faces it at once, one of the 8 (John, 2026-11-09: "instead of taking time to
+   rotate, could the hero immediately face one of the 8 directions"): the game writes its heading
+   into the sprite table (the table is the game's; the core reads it every step) and presses
+   forward. (Its shape is a cylinder, so a snap can't swing it into anything.) */
 u16 cam_yaw;
 #define CAM_TURN  6                      /* 1024ths a frame: ~127 degrees a second */
-#define HERO_TURN 16                     /* the hero's preset: 1024ths a step */
 
 static void cam_put(void) { Q(0) = (u8)cam_yaw; Q(1) = (u8)(cam_yaw >> 8); }
 
 static u16 walk_controls(u16 held) {
-    u16 c = 0, hy, d;
-    s16 dir = -1, diff;
+    u16 c, hy;
+    s16 dir = -1;
     if (held & HX_PAD_L) cam_yaw -= CAM_TURN;
     if (held & HX_PAD_R) cam_yaw += CAM_TURN;
     cam_yaw &= 1023;
@@ -127,13 +128,10 @@ static u16 walk_controls(u16 held) {
     else if (held & HX_PAD_RIGHT) dir = 256;
     else if (held & HX_PAD_LEFT)  dir = 768;
     if (dir < 0) return 0;
-    hy = (u16)T(HERO + 9) | ((u16)T(HERO + 10) << 8);
-    d = (u16)(cam_yaw - 256 + (u16)dir - hy + 512) & 1023;   /* the heading to take, less the hero's, + 512 */
-    diff = (s16)d - 512;
-    if (diff > HERO_TURN / 2) c |= HX_PAD_RIGHT;
-    else if (diff < -(HERO_TURN / 2)) c |= HX_PAD_LEFT;
-    if (diff > -256 && diff < 256) c |= HX_PAD_Y;  /* forward */
-    if (held & HX_PAD_A) c |= HX_PAD_B;             /* run */
+    hy = (u16)(cam_yaw - 256 + (u16)dir) & 1023;   /* the heading: the camera's forward, turned by the pad */
+    T(HERO + 9) = (u8)hy; T(HERO + 10) = (u8)(hy >> 8);
+    c = HX_PAD_Y;                                  /* forward */
+    if (held & HX_PAD_A) c |= HX_PAD_B;            /* run */
     return c;
 }
 

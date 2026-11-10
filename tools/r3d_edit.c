@@ -1,0 +1,823 @@
+/* ============================================================
+ *  r3d_edit.c -- the 3D world's terrain editor (John, 2026-11-10: "a
+ *  terrain editing tool so I can go around with the mouse and if necessary
+ *  correct vertex materials ... move around in 3d with the tool and select
+ *  vertices or triangles").
+ *
+ *  The reference model itself (fpga/hx422_3d/ref/r3d_ref.c, included) draws
+ *  the view, with the emulator's world (emu/r3d.c's options), so what you
+ *  see is the game's picture. Its pick hooks say which ground triangle drew
+ *  each pixel (tsrc, fb_tid). Edits are vertex materials over the
+ *  generator's, saved to tools/r3d_edits.txt ("x z material" lines); the
+ *  model (-matedit) and the emulator load that file after the bake.
+ *
+ *  Build:  tools\r3d-edit.bat   (gcc, -mwindows; GN 2048 as the emulator)
+ *  Run:    build\r3d_edit.exe [edits file]
+ *
+ *  Keys (also in the window):
+ *    W A S D move, R F up / down, Q E turn, right-drag look, wheel speed,
+ *    Shift fast.  Left click select (Shift adds / removes), Ctrl+left drag
+ *    paints the current material.  Tab vertex / triangle / sculpt mode.  1-9, 0 the
+ *    material; Enter applies it to the selection; Del puts the selection
+ *    back to the generator's.  [ ] the brush (cells).  B blend view, N the nudge (vertices onto borders), G the
+ *    triangles' edges, C the squares view (flat, no dither: paint square by square; the finest level alone),
+ *    C again the flat triangles view (each triangle one colour; X flips the quad's diagonal under the mouse),
+ *    V the edited ground marked, T trees, L the levels (off: the finest level alone, to
+ *    64 cells), H the rings on a hero ahead (as the game) or
+ *    on the camera.  Ctrl+Z undo, Ctrl+S save.  Esc clears the selection.
+ *  Sculpt mode (the heights): left-drag; 1 raise, 2 lower, 3 smooth, 4 flatten (to the height where the
+ *    stroke began); [ ] the radius, - = the strength; M: the materials follow the generator's rules where
+ *    the ground moves (on), or stay as painted. A stroke is one undo.
+ *
+ *  Public domain (CC0). No warranty.
+ * ============================================================ */
+#define R3D_EMU 1                                  /* (the model's "emu" mode: init, then the caller drives it) */
+#ifndef GN
+#define GN 2048
+#endif
+#define MAXTRI (1 << 19)                           /* the finest level to 256 cells (L): more triangles than the core's store */
+#define VISN 160                                   /* (and a ring that many blocks across) */
+#define main r3d_ref_main
+#include "../fpga/hx422_3d/ref/r3d_ref.c"
+#undef main
+
+#include <windows.h>
+#include <windowsx.h>
+
+#define K      4                                   /* the view's scale */
+#define VW     (SW * K)
+#define VH     (SH * K)
+#define PANEL  360
+#define WW     (VW + PANEL)
+#define HERO_BACK 18                               /* the game's: the rings on the hero, 18 cells ahead */
+
+/* ---- the materials offered (keys 1-9, 0) ---- */
+static const struct { int m; const char *name; } MATS[10] = {
+    { 1, "deep water" }, { 2, "shallow water" }, { 3, "sand" }, { 4, "grass" }, { 7, "forest floor" },
+    { 9, "dirt" }, { 10, "rock" }, { 14, "gray rock" }, { 12, "snow" }, { 13, "dry grass" },
+};
+static const char *MNAME[16] = { "none", "deep water", "shallow", "sand", "grass", "grass 2", "dark grass", "forest",
+                                 "dark forest", "dirt", "rock", "dark rock", "snow", "dry grass", "gray rock", "sky" };
+
+/* ---- the state ---- */
+static camera ed_cam;
+static int ed_mode = 0;                            /* 0 vertex, 1 triangle, 2 sculpt (the heights) */
+static int ed_sc = 0;                              /* the sculpt tool: 0 raise, 1 lower, 2 smooth, 3 flatten */
+static int ed_rad = 5;                             /* the sculpt brush's radius, cells */
+static double ed_str = 0.5;                        /* its strength: height units a tick at its centre */
+static int ed_scx, ed_scz;                         /* the stroke's centre: where the mouse put it (not the ground rising under a still mouse) */
+static int ed_automat = 1;                         /* sculpting: the materials follow the generator's rules (M) */
+static int ed_sculpting, ed_ftarget, ed_hdirty;    /* a stroke on; flatten's height; heights changed (culling's boxes) */
+static float *ed_hf;                               /* the heights as the brushes move them (fractions kept) */
+static uint8_t *ed_orig_h;                         /* the generator's heights (hraw) */
+static uint32_t *ed_stamp; static uint32_t ed_stroke;   /* a cell's height kept for undo once a stroke */
+static const char *SCNAME[4] = { "raise", "lower", "smooth", "flatten" };
+static int ed_mat = 2;                             /* index into MATS */
+static int ed_brush = 0;                           /* cells round a painted vertex */
+static int ed_view = 0;                            /* 0 the game's blend, 1 exact corners (-mbsoft 0), 2 the quad mix, 3 plain */
+static int ed_soft;                                /* the game's -mbsoft */
+static int ed_cells = 0, ed_cells_lod;             /* C: 1 the squares view, 2 the flat triangles view (a triangle one colour, the material two of
+                                                      its corners share, else its first's: as drawn without the blend; John, 2026-11-10: "keep
+                                                      the triangles in unblended mode"); C: the squares view (John, 2026-11-10: "no dithering at all so I can paint square by
+                                                      square"): a square (x..x+s, z..z+s at its level) one flat colour, its low corner's material */
+static int ed_lod = 1, ed_lodr = 64, ed_nrings0, ed_ring0;   /* (ed_lodr: levels off, the finest level's reach) */       /* L: the game's levels, or the finest level alone to LOD_OFF_R cells (John, 2026-11-10: "so I don't have to move to see glitches") */
+#define LOD_OFF_R ed_lodr                          /* L steps 64, 128, 256 cells (MAXTRI above: 2 x 256 x 256 x 2 at most) */
+static int ed_edges = 1, ed_hero = 1, ed_marks = 0;   /* ed_marks: the edited ground marked (V; off: John, 2026-11-10, "blue lines over it") */
+static int ed_nchg, ed_nhid;                       /* the last edit: cells changed; of them, ones the sea's rule hides */
+static double ed_speed = 0.5;                      /* cells a tick */
+static int ed_kfly, ed_kwalk;
+static const char *ed_path = "tools/r3d_edits.txt";
+static int ed_dirty_save = 0;
+static uint8_t ed_rgb[SW * SH * 3];
+static uint32_t ed_px[VW * VH];
+static int ed_mx = -1, ed_my = -1;                 /* the mouse in the view */
+static double ed_ms;
+static char ed_msg[256] = "";
+
+static uint8_t *ed_orig;                           /* the generator's materials */
+typedef struct { int r, x, z; } evert;
+typedef struct { int r, x[3], z[3]; } etri;
+#define MAXSEL 4096
+static evert sel_v[MAXSEL]; static int nsel_v;
+static etri sel_t[MAXSEL]; static int nsel_t;
+static int hov_tid = -1, hov_corner = -1;
+
+/* undo: cell, its material (kind 0) or height (1) before; groups end with a mark */
+typedef struct { int32_t cell; int16_t was; uint8_t kind; } undo_t;
+static undo_t *ed_undo; static int nundo, cap_undo;
+static int bb_x0, bb_z0, bb_x1, bb_z1, bb_on;     /* the cells changed since the last recompute */
+
+/* ---- the edits ---- */
+static void undo_push2(int32_t cell, int16_t was, int kind) {
+    if (nundo == cap_undo) { cap_undo = cap_undo ? cap_undo * 2 : 65536; ed_undo = realloc(ed_undo, cap_undo * sizeof *ed_undo); }
+    ed_undo[nundo].cell = cell; ed_undo[nundo].was = was; ed_undo[nundo].kind = (uint8_t)kind; nundo++;
+}
+static void undo_push(int32_t cell, int16_t was) { undo_push2(cell, was, 0); }
+static void undo_mark(void) { if (nundo && ed_undo[nundo - 1].cell != -1) undo_push(-1, 0); }
+
+static void bb_add(int x, int z) {
+    if (!bb_on) { bb_x0 = bb_x1 = x; bb_z0 = bb_z1 = z; bb_on = 1; return; }
+    if (x < bb_x0) bb_x0 = x;
+    if (x > bb_x1) bb_x1 = x;
+    if (z < bb_z0) bb_z0 = z;
+    if (z > bb_z1) bb_z1 = z;
+}
+static void cell_set(int x, int z, int m, int rec) {
+    int32_t i = ((z & (GN - 1)) * GN) + (x & (GN - 1));
+    if (mat[i] == m) return;
+    if (rec) undo_push(i, mat[i]);
+    mat[i] = (uint8_t)m;
+    ed_nchg++;
+    if (opt_water && (hraw[i] >= SEA ? m == 1 || m == 2 : m > 2)) ed_nhid++;   /* water above the sea draws as sand, land below it as water */
+    bb_add(x, z);
+    ed_dirty_save = 1;
+}
+/* a vertex at level r stands for the s x s cells round it (lod_maps' block); the brush widens it */
+static void vert_paint(int r, int x, int z, int m) {
+    int s = 1 << r, i, j, b = ed_brush, o = ed_cells == 1 ? 0 : s / 2;   /* (the squares view: the square's own cells, from its low corner) */
+    for (j = -o - b; j < s - o + b; j++)
+        for (i = -o - b; i < s - o + b; i++) {
+            if (b && ed_cells != 1 && i * i + j * j > (s / 2 + b) * (s / 2 + b) + 1) continue;
+            cell_set(x + i, z + j, m < 0 ? ed_orig[((z + j) & (GN - 1)) * GN + ((x + i) & (GN - 1))] : m, 1);
+        }
+}
+/* a finest-level triangle's own material (m 0: none); its quad's diagonal kept while it has one */
+static int tri_own(const int *x, const int *z, int m) {
+    int X, Z, k = tri_lone(x[0], z[0], x[1], z[1], x[2], z[2], &X, &Z), id;
+    uint16_t v;
+    if (k < 0) return 0;
+    id = ((Z & (GN - 1)) * GN) + (X & (GN - 1));
+    v = (uint16_t)((tov[id] & ~(15 << (4 * k))) | m << (4 * k));
+    if (v != tov[id]) { undo_push2(id, (int16_t)tov[id], 2); tov[id] = v; ed_nchg++; ed_dirty_save = 1; }
+    {
+        uint8_t d = v ? (uint8_t)((k == 1 || k == 2) ? 2 : 1) : 0;   /* (b's and c's: the a-d diagonal) */
+        if (d != tdg[id]) { undo_push2(id, tdg[id], 3); tdg[id] = d; }
+    }
+    if (m && opt_water && (hraw[id] >= SEA ? m == 1 || m == 2 : m > 2)) ed_nhid++;
+    return 1;
+}
+/* the levels and the blend again round what changed (the widest window: 8 cells, lod_maps' ring 3 block) */
+static void recompute(void) {
+    if (!bb_on) return;
+    rg_x0 = (bb_x0 - 16) & ~7; rg_z0 = (bb_z0 - 16) & ~7;
+    rg_x1 = ((bb_x1 + 24) & ~7); rg_z1 = ((bb_z1 + 24) & ~7);
+    if (rg_x1 - rg_x0 > GN) { rg_x0 = 0; rg_x1 = GN; }
+    if (rg_z1 - rg_z0 > GN) { rg_z0 = 0; rg_z1 = GN; }
+    lod_maps();
+    nudge_classes();
+    mix_maps();
+    nudge_bake();
+    if (ed_hdirty) { cull_maps(); ed_hdirty = 0; }      /* (the heights moved: the blocks' boxes; all of them, ~20 ms) */
+    if (opt_nudge) nudge_bounds();
+    rg_x0 = 0; rg_z0 = 0; rg_x1 = GN; rg_z1 = GN;
+    bb_on = 0;
+}
+/* the light (and the grass's share) again round the cells x0..x1, z0..x1 */
+static void relight(int x0, int z0, int x1, int z1) {
+    int x, z;
+    for (z = z0 - 1; z <= z1 + 1; z++) for (x = x0 - 1; x <= x1 + 1; x++) cell_rebake(x, z, 0);
+}
+/* ---- the sculpt brush: one tick at (cx, cz), cells ---- */
+static void sculpt_tick(int cx, int cz) {
+    int R = ed_rad, i, j, changed = 0;
+    for (j = -R; j <= R; j++)
+        for (i = -R; i <= R; i++) {
+            int x = cx + i, z = cz + j, id = ((z & (GN - 1)) * GN) + (x & (GN - 1)), h;
+            double d = sqrt((double)i * i + (double)j * j) / (R + 0.5), w, v = ed_hf[id];
+            if (d >= 1) continue;
+            w = 0.5 + 0.5 * cos(d * M_PI);                 /* the falloff: 1 at the centre, 0 at the rim */
+            if (ed_sc == 0) v += ed_str * w;
+            else if (ed_sc == 1) v -= ed_str * w;
+            else if (ed_sc == 2) {
+                double a = (ed_hf[((z & (GN - 1)) * GN) + ((x - 1) & (GN - 1))] + ed_hf[((z & (GN - 1)) * GN) + ((x + 1) & (GN - 1))]
+                          + ed_hf[(((z - 1) & (GN - 1)) * GN) + (x & (GN - 1))] + ed_hf[(((z + 1) & (GN - 1)) * GN) + (x & (GN - 1))]) / 4;
+                v += (a - v) * 0.5 * w * (ed_str > 1 ? 1 : ed_str);
+            } else v += (ed_ftarget - v) * 0.35 * w * (ed_str > 1 ? 1 : ed_str);
+            v = v < 0 ? 0 : v > 255 ? 255 : v;
+            ed_hf[id] = (float)v;
+            h = (int)lrint(v);
+            if (h != hraw[id]) {
+                if (ed_stamp[id] != ed_stroke) { ed_stamp[id] = ed_stroke; undo_push2(id, hraw[id], 1); }
+                height_set(x, z, h);
+                changed = 1;
+                bb_add(x, z);
+            }
+        }
+    if (!changed) return;
+    ed_dirty_save = 1; ed_hdirty = 1;
+    relight(cx - R, cz - R, cx + R, cz + R);
+    if (ed_automat)                                    /* the materials by the rules where the ground moved */
+        for (j = -R; j <= R; j++)
+            for (i = -R; i <= R; i++) {
+                int x = cx + i, z = cz + j, id = ((z & (GN - 1)) * GN) + (x & (GN - 1)), m0 = mat[id];
+                if (ed_stamp[id] != ed_stroke) continue;  /* (the cells this stroke moved) */
+                cell_rebake(x, z, 1);
+                if (mat[id] != m0) { int m1 = mat[id]; mat[id] = (uint8_t)m0; cell_set(x, z, m1, 1); }
+            }
+    recompute();
+}
+static void do_undo(void) {
+    if (!nundo) { snprintf(ed_msg, sizeof ed_msg, "nothing to undo"); return; }
+    if (ed_undo[nundo - 1].cell == -1) nundo--;
+    while (nundo && ed_undo[nundo - 1].cell != -1) {
+        undo_t u = ed_undo[--nundo];
+        if (u.kind == 1) { height_set(u.cell % GN, u.cell / GN, u.was); ed_hf[u.cell] = u.was; ed_hdirty = 1; }
+        else if (u.kind == 2) tov[u.cell] = (uint16_t)u.was;
+        else if (u.kind == 3) tdg[u.cell] = (uint8_t)u.was;
+        else mat[u.cell] = (uint8_t)u.was;
+        bb_add(u.cell % GN, u.cell / GN);
+    }
+    ed_dirty_save = 1;
+    if (ed_hdirty && bb_on) relight(bb_x0, bb_z0, bb_x1, bb_z1);
+    recompute();
+    snprintf(ed_msg, sizeof ed_msg, "undone");
+}
+static void save(void) {
+    FILE *f = fopen(ed_path, "w");
+    int i, n = 0;
+    if (!f) { snprintf(ed_msg, sizeof ed_msg, "can't write %s", ed_path); return; }
+    fprintf(f, "# r3d_edit: the ground over the generator's: heights (h x z height, the true ground) and vertex materials\n"
+               "# (x z material); r3d_ref -matedit, the emulator\n");
+    for (i = 0; i < GN * GN; i++)
+        if (hraw[i] != ed_orig_h[i]) { fprintf(f, "h %d %d %d\n", i % GN, i / GN, hraw[i]); n++; }
+    for (i = 0; i < GN * GN; i++)
+        if (mat[i] != ed_orig[i]) { fprintf(f, "%d %d %d\n", i % GN, i / GN, mat[i]); n++; }
+    for (i = 0; i < GN * GN; i++) {                     /* the triangles' own materials, their quads' diagonals */
+        int k;
+        for (k = 0; k < 4; k++) if ((tov[i] >> (4 * k)) & 15) { fprintf(f, "t %d %d %d %d\n", i % GN, i / GN, k, (tov[i] >> (4 * k)) & 15); n++; }
+        if (tdg[i]) fprintf(f, "d %d %d %d\n", i % GN, i / GN, tdg[i] == 2);
+    }
+    fclose(f);
+    ed_dirty_save = 0;
+    snprintf(ed_msg, sizeof ed_msg, "saved %d edited cells", n);
+}
+
+/* ---- the picture ---- */
+static void view_opts(void) {
+    opt_matblend = ed_view <= 1;
+    opt_mix = ed_view != 3;
+    if (opt_mbsoft != (ed_view == 1 ? 0 : ed_soft)) {   /* the vertices' blend baked again, all of it */
+        opt_mbsoft = ed_view == 1 ? 0 : ed_soft;
+        mix_maps();
+    }
+}
+static void render(void) {
+    static uint8_t rec[REC_BYTES];
+    stats st;
+    int i;
+    LARGE_INTEGER q0, q1, qf;
+    QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+    view_opts();
+    {   /* the curvature by the height over the ground (the emulator's blend: k/4 on the ground to k at 110) */
+        double alt = (ed_cam.y - (double)ground8(ed_cam.x, ed_cam.z) * HS / 256) / 256.0, t = (alt - 14) / (110 - 14);
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        opt_curv = (int)lrint(ed_kwalk + (ed_kfly - ed_kwalk) * t);
+    }
+    ring_on = ed_hero;
+    ring_x = ed_cam.x + (i64)(HERO_BACK * 256.0 * SIN[ed_cam.yaw & 1023] / 16384.0);
+    ring_z = ed_cam.z + (i64)(HERO_BACK * 256.0 * SIN[(ed_cam.yaw + 256) & 1023] / 16384.0);
+    memset(&st, 0, sizeof st);
+    band_rows_set(0);
+    vset_clear();
+    ntri = 0;
+    for (i = 0; i < RTX * RTY; i++) nbin[i] = 0;
+    gather(&ed_cam, &st);
+    raster(&st);
+    silhouette();
+    sky_fill();
+    if (opt_fam) { fam_palette(); fam_resolve(); }
+    encode();
+    record(0, rec, -1);
+    preview(0, ed_rgb);
+    if (opt_split) split_rgb(ed_rgb);
+    QueryPerformanceCounter(&q1);
+    ed_ms = (q1.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart;
+}
+
+static int same_tri(const tsrc_t *a, const etri *b) {
+    int i, j, hit = 0;
+    if (a->r != b->r) return 0;
+    for (i = 0; i < 3; i++) for (j = 0; j < 3; j++) if (a->x[i] == b->x[j] && a->z[i] == b->z[j]) { hit++; break; }
+    return hit == 3;
+}
+static int has_vert(const tsrc_t *a, const evert *v) {
+    int i;
+    if (a->r != v->r) return 0;
+    for (i = 0; i < 3; i++) if (((a->x[i] - v->x) & (GN - 1)) == 0 && ((a->z[i] - v->z) & (GN - 1)) == 0) return 1;
+    return 0;
+}
+/* a vertex on the screen (window pixels): 0 behind the camera */
+static int vert_screen(int r, int x, int z, int *sx, int *sy) {
+    vtx v;
+    if (opt_nudge) { npos p = nu_at(r, x, z); v = nu_tf(&ed_cam, &p, p.hg); }   /* (where -nudge moved it) */
+    else v = transform(&ed_cam, x, z, CELL(hgt, x, z));
+    if (v.cz < ZNEAR) return 0;
+    project(&v);
+    *sx = (int)(v.x * K / 16); *sy = (int)(v.y * K / 16);
+    return 1;
+}
+/* the square a ground triangle lies in: its level's grid cell under the centroid */
+static void tri_square(const tsrc_t *t, int *X, int *Z) {
+    int s = 1 << t->r, mx = t->x[0] + t->x[1] + t->x[2], mz = t->z[0] + t->z[1] + t->z[2];
+    *X = (int)floor(mx / 3.0 / s) * s; *Z = (int)floor(mz / 3.0 / s) * s;
+}
+static uint32_t mat_rgb(int m) {
+    const uint8_t *c = m == 14 ? GRAYSTONE : PAL1_DAY[m & 15];
+    return (uint32_t)((c[0] * 8) << 16 | (c[1] * 8) << 8 | c[2] * 8);
+}
+static void put(int x, int y, uint32_t c) { if (x >= 0 && y >= 0 && x < VW && y < VH) ed_px[y * VW + x] = c; }
+static void marker(int sx, int sy, int r, uint32_t c) {   /* a square, two pixels of c inside one of black */
+    int i, k;
+    for (k = 0; k < 3; k++)
+        for (i = -r + k; i <= r - k; i++) {
+            uint32_t q = k == 2 ? 0 : c;
+            put(sx + i, sy - r + k, q); put(sx + i, sy + r - k, q); put(sx - r + k, sy + i, q); put(sx + r - k, sy + i, q);
+        }
+    put(sx, sy, c); put(sx + 1, sy, c); put(sx, sy + 1, c); put(sx + 1, sy + 1, c);
+}
+static uint32_t tint(uint32_t c, uint32_t t) {
+    int r = ((c >> 16 & 255) + (t >> 16 & 255)) / 2, g = ((c >> 8 & 255) + (t >> 8 & 255)) / 2, b = ((c & 255) + (t & 255)) / 2;
+    return (uint32_t)(r << 16 | g << 8 | b);
+}
+static void compose(void) {
+    int x, y, i, k;
+    for (y = 0; y < SH; y++)
+        for (x = 0; x < SW; x++) {
+            const uint8_t *p = ed_rgb + (y * SW + x) * 3;
+            uint32_t c = (uint32_t)(p[0] << 16 | p[1] << 8 | p[2]);
+            int tid = fb_tid[y][x], sel = 0, hov = 0;
+            if (tid >= 0 && tsrc[tid].r >= 0) {
+                for (i = 0; i < nsel_t && !sel; i++) sel = same_tri(&tsrc[tid], &sel_t[i]);
+                if (hov_tid >= 0 && ed_mode == 1) hov = same_tri(&tsrc[tid], (const etri *)&tsrc[hov_tid]);
+            }
+            if (ed_cells && tid >= 0 && tsrc[tid].r >= 0) {   /* the squares view: flat, its square's material */
+                const tsrc_t *t = &tsrc[tid];
+                int X, Z, om = t->r ? 0 : tri_override(t->x[0], t->z[0], t->x[1], t->z[1], t->x[2], t->z[2]);
+                tri_square(t, &X, &Z);
+                if (ed_cells == 2) {                   /* the flat triangles: the material two corners share; -nudge's: a border's, at its centroid */
+                    int ml, ll, cx[3] = { t->x[0], t->x[1], t->x[2] }, cz[3] = { t->z[0], t->z[1], t->z[2] }, kk[3] = { 0, 0, 0 }, q;
+                    npos P[3];
+                    tri_ml(t->r, t->x[0], t->z[0], t->x[1], t->z[1], t->x[2], t->z[2], X, Z, &ml, &ll);
+                    if (opt_nudge) {
+                        for (q = 0; q < 3; q++) P[q] = nu_at(t->r, cx[q], cz[q]);
+                        nu_label(t->r, cx, cz, kk, cx[0] + cx[1] + cx[2], cz[0] + cz[1] + cz[2], P, &ml);
+                    }
+                    if (!om && (ml == 5 || ml == 6)) ml = 4;   /* (the grass's shades one: its shading is the blend's) */
+                    c = mat_rgb(om ? om : ml);
+                } else
+                c = mat_rgb(om ? om : CELL(matL[t->r], X, Z));
+                if (ed_mode == 0 && ed_cells == 1) {
+                    for (i = 0; i < nsel_v && !sel; i++) sel = sel_v[i].r == t->r && sel_v[i].x == (X & (GN - 1)) && sel_v[i].z == (Z & (GN - 1));
+                    if (hov_tid >= 0) { int hx, hz; tri_square(&tsrc[hov_tid], &hx, &hz); hov = tsrc[hov_tid].r == t->r && hx == X && hz == Z; }
+                }
+            }
+            if (ed_marks && tid >= 0 && tsrc[tid].r >= 0) {   /* an edited corner: the triangle striped cyan */
+                const tsrc_t *t = &tsrc[tid];
+                int e = 0;
+                if (!t->r && tri_override(t->x[0], t->z[0], t->x[1], t->z[1], t->x[2], t->z[2])) e = 1;
+                for (i = 0; i < 3; i++) {              /* 1 a material edited, 2 only a height */
+                    int id = (t->z[i] & (GN - 1)) * GN + (t->x[i] & (GN - 1));
+                    if (mat[id] != ed_orig[id]) e = 1;
+                    else if (!e && hraw[id] != ed_orig_h[id]) e = 2;
+                }
+                if (e == 1 && ((x + y) & 3) == 0) c = 0x00FFFF;
+                if (e == 2 && !(x & 3) && !(y & 3)) c = 0xFFFF80;
+            }
+            if (sel) c = tint(c, 0xFF40FF);
+            else if (hov) c = tint(c, 0xFFFFFF);
+            for (k = 0; k < K * K; k++) ed_px[(y * K + k / K) * VW + x * K + k % K] = c;
+            if (ed_edges && ed_cells == 1 && tid >= 0 && tsrc[tid].r >= 0) {   /* the squares view: the squares' edges */
+                int tr = x + 1 < SW ? fb_tid[y][x + 1] : tid, tb = y + 1 < SH ? fb_tid[y + 1][x] : tid, X, Z, X2, Z2;
+                tri_square(&tsrc[tid], &X, &Z);
+                if (tr >= 0 && tsrc[tr].r >= 0) { tri_square(&tsrc[tr], &X2, &Z2); if (X2 != X || Z2 != Z) for (k = 0; k < K; k++) ed_px[(y * K + k) * VW + x * K + K - 1] = 0x202020; }
+                if (tb >= 0 && tsrc[tb].r >= 0) { tri_square(&tsrc[tb], &X2, &Z2); if (X2 != X || Z2 != Z) for (k = 0; k < K; k++) ed_px[(y * K + K - 1) * VW + x * K + k] = 0x202020; }
+            } else if (ed_edges && tid >= 0 && tsrc[tid].r >= 0) {   /* a ground triangle's edge: its neighbour another triangle */
+                int tr = x + 1 < SW ? fb_tid[y][x + 1] : tid, tb = y + 1 < SH ? fb_tid[y + 1][x] : tid;
+                uint32_t e = 0x202020;
+                if (tr >= 0 && tr != tid && tsrc[tr].r >= 0 && !same_tri(&tsrc[tid], (const etri *)&tsrc[tr]))
+                    for (k = 0; k < K; k++) ed_px[(y * K + k) * VW + x * K + K - 1] = e;
+                if (tb >= 0 && tb != tid && tsrc[tb].r >= 0 && !same_tri(&tsrc[tid], (const etri *)&tsrc[tb]))
+                    for (k = 0; k < K; k++) ed_px[(y * K + K - 1) * VW + x * K + k] = e;
+            }
+        }
+    for (i = 0; i < nsel_v && ed_cells != 1; i++) {
+        int sx, sy;
+        if (vert_screen(sel_v[i].r, sel_v[i].x, sel_v[i].z, &sx, &sy)) marker(sx, sy, 9, 0xFF40FF);
+    }
+    if (ed_mode == 0 && ed_cells != 1 && hov_tid >= 0 && hov_corner >= 0) {
+        int sx, sy;
+        if (vert_screen(tsrc[hov_tid].r, tsrc[hov_tid].x[hov_corner], tsrc[hov_tid].z[hov_corner], &sx, &sy)) marker(sx, sy, 8, 0xFFFFFF);
+    }
+    if (ed_mode == 2 && hov_tid >= 0 && hov_corner >= 0) {   /* the sculpt brush: its rim, dots on the ground */
+        int cx = tsrc[hov_tid].x[hov_corner], cz = tsrc[hov_tid].z[hov_corner], a;
+        for (a = 0; a < 48; a++) {
+            int x = (int)lrint(cx + (ed_rad + 0.5) * cos(a * M_PI / 24)), z = (int)lrint(cz + (ed_rad + 0.5) * sin(a * M_PI / 24)), sx, sy;
+            vtx v = transform(&ed_cam, x, z, CELL(hgt, x, z));
+            if (v.cz < ZNEAR) continue;
+            project(&v);
+            sx = (int)(v.x * K / 16); sy = (int)(v.y * K / 16);
+            put(sx, sy, 0xFFFF40); put(sx + 1, sy, 0xFFFF40); put(sx, sy + 1, 0xFFFF40); put(sx + 1, sy + 1, 0xFFFF40);
+        }
+        { int sx, sy; if (vert_screen(tsrc[hov_tid].r, cx, cz, &sx, &sy)) marker(sx, sy, 5, 0xFFFF40); }
+    }
+}
+
+/* ---- the pick ---- */
+static void pick(void) {
+    int px = ed_mx / K, py = ed_my / K, k, best = -1;
+    long bd = 0;
+    hov_tid = hov_corner = -1;
+    if (ed_mx < 0 || px < 0 || py < 0 || px >= SW || py >= SH) return;
+    if (fb_tid[py][px] < 0 || tsrc[fb_tid[py][px]].r < 0) return;
+    hov_tid = fb_tid[py][px];
+    for (k = 0; k < 3; k++) {
+        int sx, sy;
+        long d;
+        if (!vert_screen(tsrc[hov_tid].r, tsrc[hov_tid].x[k], tsrc[hov_tid].z[k], &sx, &sy)) continue;
+        d = (long)(sx - ed_mx) * (sx - ed_mx) + (long)(sy - ed_my) * (sy - ed_my);
+        if (best < 0 || d < bd) { best = k; bd = d; }
+    }
+    hov_corner = best < 0 ? 0 : best;
+}
+static void select_click(int add) {
+    int i;
+    if (hov_tid < 0) { if (!add) nsel_v = nsel_t = 0; return; }
+    if (ed_mode == 0) {
+        evert v = { tsrc[hov_tid].r, tsrc[hov_tid].x[hov_corner] & (GN - 1), tsrc[hov_tid].z[hov_corner] & (GN - 1) };
+        if (ed_cells == 1) { int X, Z; tri_square(&tsrc[hov_tid], &X, &Z); v.x = X & (GN - 1); v.z = Z & (GN - 1); }   /* (the square) */
+        if (!add) nsel_v = 0;
+        for (i = 0; i < nsel_v; i++)
+            if (sel_v[i].r == v.r && sel_v[i].x == v.x && sel_v[i].z == v.z) { sel_v[i] = sel_v[--nsel_v]; return; }
+        if (nsel_v < MAXSEL) sel_v[nsel_v++] = v;
+    } else {
+        etri t;
+        memcpy(&t, &tsrc[hov_tid], sizeof t);
+        if (!add) nsel_t = 0;
+        for (i = 0; i < nsel_t; i++) if (same_tri(&tsrc[hov_tid], &sel_t[i])) { sel_t[i] = sel_t[--nsel_t]; return; }
+        if (nsel_t < MAXSEL) sel_t[nsel_t++] = t;
+    }
+}
+static int ed_nfar;                                /* the last triangle edit: far triangles (coarser levels) left */
+static void edit_msg(const char *what) {
+    if (ed_nfar && !ed_nchg) snprintf(ed_msg, sizeof ed_msg, "%s: too far (come closer: a triangle's own material is the finest level's)", what);
+    else if (!ed_nchg) snprintf(ed_msg, sizeof ed_msg, "%s: no change (already that)", what);
+    else if (ed_nhid) snprintf(ed_msg, sizeof ed_msg, "%s: %d cells, %d hidden by the sea level", what, ed_nchg, ed_nhid);
+    else snprintf(ed_msg, sizeof ed_msg, "%s: %d cells changed", what, ed_nchg);
+}
+static void apply_sel(int m) {                      /* m < 0: the generator's; the mode's selection */
+    int i, k;
+    ed_nchg = ed_nhid = 0;
+    undo_mark();
+    ed_nfar = 0;
+    if (ed_mode == 0) for (i = 0; i < nsel_v; i++) vert_paint(sel_v[i].r, sel_v[i].x, sel_v[i].z, m);
+    else for (i = 0; i < nsel_t; i++) {                 /* the triangle alone: its own material (the finest level) */
+        if (sel_t[i].r) { ed_nfar++; continue; }
+        tri_own(sel_t[i].x, sel_t[i].z, m < 0 ? 0 : m);
+    }
+    undo_mark();
+    recompute();
+}
+static int paint_last_r = -1, paint_last_x, paint_last_z;
+static void paint_here(void) {
+    int k;
+    if (hov_tid < 0) return;
+    ed_nchg = ed_nhid = 0;
+    if (ed_mode == 0) {
+        int r = tsrc[hov_tid].r, x = tsrc[hov_tid].x[hov_corner], z = tsrc[hov_tid].z[hov_corner];
+        if (ed_cells == 1) tri_square(&tsrc[hov_tid], &x, &z);
+        if (r == paint_last_r && x == paint_last_x && z == paint_last_z) return;
+        paint_last_r = r; paint_last_x = x; paint_last_z = z;
+        vert_paint(r, x, z, MATS[ed_mat].m);
+    } else {                                         /* the triangle alone */
+        ed_nfar = 0;
+        if (tsrc[hov_tid].r) ed_nfar = 1;
+        else tri_own(tsrc[hov_tid].x, tsrc[hov_tid].z, MATS[ed_mat].m);
+    }
+    recompute();
+    if (ed_nchg || ed_nfar) edit_msg(MATS[ed_mat].name);
+}
+
+/* ---- the panel ---- */
+static void panel(HDC dc) {
+    char b[256];
+    int y = 8, i, k;
+    RECT rc = { VW, 0, WW, VH };
+    HBRUSH bg = CreateSolidBrush(RGB(32, 32, 36));
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(230, 230, 230));
+#define LINE(...) do { snprintf(b, sizeof b, __VA_ARGS__); TextOutA(dc, VW + 10, y, b, (int)strlen(b)); y += 17; } while (0)
+    LINE("camera %.1f, %.1f  height %.1f  yaw %d pitch %d", ed_cam.x / 256.0, ed_cam.z / 256.0,
+         (ed_cam.y - (double)ground8(ed_cam.x, ed_cam.z) * HS / 256) / 256.0, ed_cam.yaw, ed_cam.pitch > 512 ? ed_cam.pitch - 1024 : ed_cam.pitch);
+    LINE("render %.0f ms  speed %.2f  k %d", ed_ms, ed_speed, opt_curv);
+    if (ed_mode == 2) LINE("mode: SCULPT (Tab)   %s (1-4)  radius %d%s ( [ ] )  strength %.2f ( - = )", SCNAME[ed_sc], ed_rad, ed_rad ? "" : " (one vertex)", ed_str);
+    else LINE("mode: %s (Tab)   brush %d (  [ ]  )", ed_mode ? "TRIANGLE" : "VERTEX", ed_brush);
+    LINE("sculpting: materials %s (M)", ed_automat ? "follow the generator's rules" : "stay as they are");
+    if (ed_cells) LINE("view: %s, no dither (C)  edges %s (G)  X flips a quad", ed_cells == 1 ? "SQUARES" : "FLAT TRIANGLES", ed_edges ? "on" : "off");
+    else LINE("view: %s (B)  edges %s (G)  C: squares, then flat triangles", ed_view == 0 ? "game blend" : ed_view == 1 ? "exact corners" : ed_view == 2 ? "quad mix" : "plain", ed_edges ? "on" : "off");
+    LINE("trees %s (T)  rings on %s (H)  levels %s (L)", opt_trees ? "on" : "off", ed_hero ? "hero ahead" : "camera", ed_lod ? "on" : ed_lodr == 64 ? "OFF: finest to 64" : ed_lodr == 128 ? "OFF: finest to 128" : "OFF: finest to 256");
+    LINE("nudge %s (N): vertices onto the borders, every level", opt_nudge ? "ON" : "off");
+    y += 6;
+    for (i = 0; i < 10 && ed_mode == 2; i++) {        /* sculpting: the tools where the materials were */
+        snprintf(b, sizeof b, "%s", i < 4 ? "" : " ");
+        if (i < 4) { snprintf(b, sizeof b, "%d  %s%s", i + 1, SCNAME[i], i == ed_sc ? "   <" : ""); TextOutA(dc, VW + 38, y, b, (int)strlen(b)); }
+        y += 17;
+    }
+    for (i = 0; i < 10 && ed_mode != 2; i++) {
+        const uint8_t *c = MATS[i].m == 14 ? GRAYSTONE : PAL1_DAY[MATS[i].m];
+        RECT sw = { VW + 10, y, VW + 30, y + 15 };
+        HBRUSH br = CreateSolidBrush(RGB(c[0] * 8, c[1] * 8, c[2] * 8));
+        FillRect(dc, &sw, br);
+        DeleteObject(br);
+        if (i == ed_mat) { HBRUSH w = CreateSolidBrush(RGB(255, 255, 255)); FrameRect(dc, &sw, w); DeleteObject(w); }
+        snprintf(b, sizeof b, "%d  %s%s", (i + 1) % 10, MATS[i].name, i == ed_mat ? "   <" : "");
+        TextOutA(dc, VW + 38, y, b, (int)strlen(b));
+        y += 17;
+    }
+    y += 6;
+    if (ed_mode == 2) LINE("left-drag sculpts   edited marks %s (V)", ed_marks ? "on" : "off");
+    else LINE("selected: %d %s (Enter applies)   edited marks %s (V)", ed_mode ? nsel_t : nsel_v, ed_mode ? "triangles" : "vertices", ed_marks ? "on" : "off");
+    if (hov_tid >= 0) {
+        const tsrc_t *t = &tsrc[hov_tid];
+        int A, B, cx[3], cz[3], r = t->r;
+        for (k = 0; k < 3; k++) { cx[k] = t->x[k]; cz[k] = t->z[k]; }
+        opt_matblend = 1;
+        mb_pair(r, cx, cz, &A, &B);
+        view_opts();
+        y += 6;
+        if (ed_cells == 1) { int X, Z; tri_square(t, &X, &Z); LINE("square (%d, %d): %s, level %d", X & (GN - 1), Z & (GN - 1), MNAME[CELL(matL[r], X, Z)], r); }
+        LINE("triangle: level %d (step %d)%s", r, 1 << r, r ? "  (far: come closer to give it its own)" : "");
+        { int om = r ? 0 : tri_override(t->x[0], t->z[0], t->x[1], t->z[1], t->x[2], t->z[2]); if (om) LINE("  its own material: %s", MNAME[om]); }
+        LINE("  its pair: %s / %s", MNAME[A], MNAME[B]);
+        for (k = 0; k < 3; k++) {
+            int x = t->x[k], z = t->z[k];
+            SetTextColor(dc, ed_mode == 0 && k == hov_corner ? RGB(255, 255, 140) : RGB(230, 230, 230));
+            LINE("  %c (%d, %d) h %d%s", 'a' + k, x & (GN - 1), z & (GN - 1), CELL(hraw, x, z), CELL(hraw, x, z) < SEA ? " (under the sea)" : "");
+            LINE("     cell %s%s, level %s", MNAME[CELL(mat, x, z)],
+                 CELL(mat, x, z) != ed_orig[(z & (GN - 1)) * GN + (x & (GN - 1))] ? " (edited)" : "", MNAME[CELL(matL[r], x, z)]);
+            LINE("     blend %s %d/16 + %s %d/16", MNAME[CELL(vm1[r], x, z)], 16 - CELL(vw[r], x, z), MNAME[CELL(vm2[r], x, z)], CELL(vw[r], x, z));
+        }
+        SetTextColor(dc, RGB(230, 230, 230));
+    }
+    y = VH - 17 * 9;
+    SetTextColor(dc, RGB(160, 160, 170));
+    LINE("WASD move, R/F up/down, Q/E turn");
+    LINE("right-drag look, wheel speed, Shift fast");
+    LINE("click select, Shift+click add/remove (Tab: sculpt)");
+    LINE("Ctrl+drag paint, Enter apply (a triangle: just it)");
+    LINE("Del: selection back to the generator's");
+    LINE("Esc clear, Ctrl+Z undo, Ctrl+S save");
+    SetTextColor(dc, ed_dirty_save ? RGB(255, 200, 120) : RGB(160, 160, 170));
+    { const char *f = strrchr(ed_path, '\\'); LINE("%s%s", ed_dirty_save ? "unsaved edits: " : "edits: ", f ? f + 1 : ed_path); }
+    SetTextColor(dc, RGB(140, 220, 255));
+    LINE("%s", ed_msg);
+#undef LINE
+}
+
+/* ---- the window ---- */
+static HWND ed_wnd;
+static int ed_need = 1, ed_rdrag, ed_lx, ed_ly;
+static void paint(HWND w) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(w, &ps), mdc = CreateCompatibleDC(dc);
+    HBITMAP bm = CreateCompatibleBitmap(dc, WW, VH), old = SelectObject(mdc, bm);
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = VW; bi.bmiHeader.biHeight = -VH;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    SetDIBitsToDevice(mdc, 0, 0, VW, VH, 0, 0, 0, VH, ed_px, &bi, DIB_RGB_COLORS);
+    SelectObject(mdc, GetStockObject(DEFAULT_GUI_FONT));
+    panel(mdc);
+    BitBlt(dc, 0, 0, WW, VH, mdc, 0, 0, SRCCOPY);
+    SelectObject(mdc, old); DeleteObject(bm); DeleteDC(mdc);
+    EndPaint(w, &ps);
+}
+static void refresh(void) {
+    render();
+    pick();
+    compose();
+    InvalidateRect(ed_wnd, NULL, FALSE);
+}
+static int key(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+static void tick(void) {
+    double sp = ed_speed * (key(VK_SHIFT) ? 4 : 1), fx = SIN[ed_cam.yaw & 1023] / 16384.0, fz = SIN[(ed_cam.yaw + 256) & 1023] / 16384.0;
+    int moved = 0;
+    if (GetForegroundWindow() != ed_wnd) goto out;     /* (the keys only when it's in front) */
+    if (key('W')) { ed_cam.x += (i64)(fx * sp * 256); ed_cam.z += (i64)(fz * sp * 256); moved = 1; }
+    if (key('S')) { ed_cam.x -= (i64)(fx * sp * 256); ed_cam.z -= (i64)(fz * sp * 256); moved = 1; }
+    if (key('D')) { ed_cam.x += (i64)(fz * sp * 256); ed_cam.z -= (i64)(fx * sp * 256); moved = 1; }
+    if (key('A')) { ed_cam.x -= (i64)(fz * sp * 256); ed_cam.z += (i64)(fx * sp * 256); moved = 1; }
+    if (key('R')) { ed_cam.y += (i64)(sp * 256 * HS / 24); moved = 1; }
+    if (key('F')) { ed_cam.y -= (i64)(sp * 256 * HS / 24); moved = 1; }
+    if (key('Q')) { ed_cam.yaw = (ed_cam.yaw - 8) & 1023; moved = 1; }
+    if (key('E')) { ed_cam.yaw = (ed_cam.yaw + 8) & 1023; moved = 1; }
+    if (moved) {
+        i64 fl = ground8(ed_cam.x, ed_cam.z) * HS / 256 + 2 * 256;   /* not under the ground */
+        if (ed_cam.y < fl) ed_cam.y = fl;
+        ed_need = 1;
+    }
+out:
+    if (ed_sculpting) {
+        sculpt_tick(ed_scx, ed_scz);
+        ed_need = 1;
+    }
+    if (ed_need) { ed_need = 0; refresh(); }
+}
+static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_PAINT: paint(w); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_TIMER: tick(); return 0;
+    case WM_MOUSEMOVE: {
+        int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        if (ed_rdrag) {
+            int p = ed_cam.pitch > 512 ? ed_cam.pitch - 1024 : ed_cam.pitch;
+            ed_cam.yaw = (ed_cam.yaw + (x - ed_lx)) & 1023;
+            p += (y - ed_ly);
+            p = p < -200 ? -200 : p > 250 ? 250 : p;
+            ed_cam.pitch = p & 1023;
+            ed_lx = x; ed_ly = y; ed_need = 1;
+            return 0;
+        }
+        ed_mx = x < VW ? x : -1; ed_my = y;
+        pick();
+        if (ed_sculpting && hov_tid >= 0) { ed_scx = tsrc[hov_tid].x[hov_corner]; ed_scz = tsrc[hov_tid].z[hov_corner]; }   /* (the stroke follows the mouse) */
+        if ((wp & MK_LBUTTON) && (wp & MK_CONTROL)) { paint_here(); ed_need = 1; return 0; }
+        compose();
+        InvalidateRect(w, NULL, FALSE);
+        return 0;
+    }
+    case WM_LBUTTONDOWN:
+        SetFocus(w);
+        if (ed_mode == 2) {                              /* a stroke: from here until the button comes up */
+            if (hov_tid >= 0) {
+                undo_mark();
+                ed_stroke++;
+                ed_scx = tsrc[hov_tid].x[hov_corner]; ed_scz = tsrc[hov_tid].z[hov_corner];
+                ed_ftarget = CELL(hraw, ed_scx, ed_scz);
+                ed_sculpting = 1;
+                SetCapture(w);
+                snprintf(ed_msg, sizeof ed_msg, "%s ...", SCNAME[ed_sc]);
+            }
+        }
+        else if (wp & MK_CONTROL) { undo_mark(); paint_last_r = -1; paint_here(); }
+        else select_click((wp & MK_SHIFT) != 0);
+        ed_need = 1;
+        return 0;
+    case WM_LBUTTONUP:
+        if (ed_sculpting) { ed_sculpting = 0; undo_mark(); ReleaseCapture(); snprintf(ed_msg, sizeof ed_msg, "%s: done (Ctrl+Z undoes the stroke)", SCNAME[ed_sc]); ed_need = 1; }
+        else if (wp & MK_CONTROL) undo_mark();
+        return 0;
+    case WM_RBUTTONDOWN: ed_rdrag = 1; ed_lx = GET_X_LPARAM(lp); ed_ly = GET_Y_LPARAM(lp); SetCapture(w); return 0;
+    case WM_RBUTTONUP: ed_rdrag = 0; ReleaseCapture(); return 0;
+    case WM_MOUSEWHEEL:
+        ed_speed *= GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1.25 : 0.8;
+        if (ed_speed < 0.05) ed_speed = 0.05;
+        if (ed_speed > 8) ed_speed = 8;
+        ed_need = 1;
+        return 0;
+    case WM_KEYDOWN: {
+        int ctrl = key(VK_CONTROL);
+        /* a held key repeats: only the brush's and the strength's keys step on with it; a toggle once a press
+           (John, 2026-11-10: C held went round its three views and back) */
+        if (((lp >> 30) & 1) && wp != VK_OEM_4 && wp != VK_OEM_6 && wp != VK_OEM_MINUS && wp != VK_OEM_PLUS) return 0;
+        if (ctrl && wp == 'Z') do_undo();
+        else if (ctrl && wp == 'S') save();
+        else if (wp >= '1' && wp <= '4' && ed_mode == 2) ed_sc = (int)wp - '1';
+        else if (wp >= '0' && wp <= '9') ed_mat = wp == '0' ? 9 : (int)wp - '1';
+        else if (wp == VK_TAB) { ed_mode = (ed_mode + 1) % 3; ed_sculpting = 0; nsel_v = nsel_t = 0; }   /* (a mode's selection not left tinted in the next) */
+        else if (wp == 'M') ed_automat ^= 1;
+        else if (wp == VK_OEM_MINUS) { ed_str /= 1.5; if (ed_str < 0.1) ed_str = 0.1; }
+        else if (wp == VK_OEM_PLUS) { ed_str *= 1.5; if (ed_str > 8) ed_str = 8; }
+        else if (wp == VK_RETURN && ed_mode == 2) ;
+        else if (wp == VK_RETURN) {
+            if (!(ed_mode ? nsel_t : nsel_v)) snprintf(ed_msg, sizeof ed_msg, "nothing selected (click a %s first)", ed_mode ? "triangle" : "vertex");
+            else { apply_sel(MATS[ed_mat].m); edit_msg(MATS[ed_mat].name); }
+        }
+        else if (wp == VK_DELETE) { apply_sel(-1); edit_msg("back to the generator's"); }
+        else if (wp == 'V') ed_marks ^= 1;
+        else if (wp == VK_ESCAPE) nsel_v = nsel_t = 0;
+        else if (wp == VK_OEM_4 && ed_mode == 2) { if (ed_rad > 0) ed_rad--; }   /* (0: one vertex) */
+        else if (wp == VK_OEM_6 && ed_mode == 2) { if (ed_rad < 40) ed_rad++; }
+        else if (wp == VK_OEM_4) { if (ed_brush) ed_brush--; }
+        else if (wp == VK_OEM_6) { if (ed_brush < 12) ed_brush++; }
+        else if (wp == 'B') ed_view = (ed_view + 1) % 4;
+        else if (wp == 'G') ed_edges ^= 1;
+        else if (wp == 'T') opt_trees ^= 1;
+        else if (wp == 'H') ed_hero ^= 1;
+        else if (wp == 'C') {                    /* the squares, then the flat triangles; the finest level alone with them */
+            int was = ed_cells;
+            ed_cells = (ed_cells + 1) % 3;
+            nsel_v = nsel_t = 0;
+            if (ed_cells && !was) { ed_cells_lod = ed_lod; if (ed_lod) { ed_lod = 0; ed_nrings0 = nrings; ed_ring0 = RING_OUT[0]; nrings = 1; RING_OUT[0] = LOD_OFF_R; } }
+            else if (!ed_cells && ed_cells_lod && !ed_lod) { ed_lod = 1; nrings = ed_nrings0; RING_OUT[0] = ed_ring0; }
+            snprintf(ed_msg, sizeof ed_msg, ed_cells == 1 ? "squares: flat, no dither; paint square by square" : ed_cells == 2 ? "flat triangles: each one colour, its quad's diagonal (X flips it)" : "the blended look");
+        }
+        else if (wp == 'X') {                    /* the quad under the mouse: its diagonal the other way (the finest level) */
+            int X, Z, k, id;
+            if (hov_tid < 0 || tsrc[hov_tid].r || (k = tri_lone(tsrc[hov_tid].x[0], tsrc[hov_tid].z[0], tsrc[hov_tid].x[1], tsrc[hov_tid].z[1], tsrc[hov_tid].x[2], tsrc[hov_tid].z[2], &X, &Z)) < 0)
+                snprintf(ed_msg, sizeof ed_msg, "flip: point at a near (finest-level) quad");
+            else {
+                uint8_t nd = (k == 1 || k == 2) ? 1 : 2;   /* (it's a-d now: b-c; and the other way) */
+                id = ((Z & (GN - 1)) * GN) + (X & (GN - 1));
+                undo_mark();
+                if (tov[id]) { undo_push2(id, (int16_t)tov[id], 2); tov[id] = 0; }   /* (its triangles' own materials: gone with them) */
+                undo_push2(id, tdg[id], 3); tdg[id] = nd;
+                undo_mark();
+                ed_dirty_save = 1;
+                snprintf(ed_msg, sizeof ed_msg, "quad (%d, %d): its diagonal %s", X & (GN - 1), Z & (GN - 1), nd == 2 ? "a-d" : "b-c");
+            }
+        }
+        else if (wp == 'L') {                    /* the levels on/off: off, ring 0 alone, wider, no slide */
+            if (ed_lod) { ed_lod = 0; ed_lodr = 64; ed_nrings0 = nrings; ed_ring0 = RING_OUT[0]; nrings = 1; }   /* on, off 64, off 128, off 256, on */
+            else if (ed_lodr < 256) ed_lodr *= 2;
+            else { ed_lod = 1; nrings = ed_nrings0; RING_OUT[0] = ed_ring0; }
+            if (!ed_lod) RING_OUT[0] = ed_lodr;
+            snprintf(ed_msg, sizeof ed_msg, ed_lod ? "levels on: as the game" : "levels off: the finest level to %d cells (L: further)", ed_lodr);
+        }
+        else if (wp == 'N') {                    /* -nudge: the vertices onto the borders (the finest level) */
+            opt_nudge ^= 1;
+            nudge_classes();
+            mix_maps();
+            nudge_bake();
+            if (opt_nudge) nudge_bounds();
+            snprintf(ed_msg, sizeof ed_msg, opt_nudge ? "nudge on: %ld vertices on borders" : "nudge off", nudge_moved);
+        }
+        else return 0;
+        ed_need = 1;
+        return 0;
+    }
+    case WM_CLOSE:
+        if (ed_dirty_save) {
+            int a = MessageBoxA(w, "Save the edits first?", "r3d_edit", MB_YESNOCANCEL | MB_ICONQUESTION);
+            if (a == IDCANCEL) return 0;
+            if (a == IDYES) save();
+        }
+        DestroyWindow(w);
+        return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcA(w, m, wp, lp);
+}
+
+int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
+    /* the emulator's world (emu/r3d.c world_bake), the edits loaded below */
+    char *argv[] = { "r3d", "-clouds", "-volcano", "-worldc", "2048", "-curvc", "-flatmap", "60",
+                     "-sunk", "0.25", "-skyk", "0.03125",
+                     "-fam", "-fixedlight", "-skydith", "-skyhorizon", "-skycurve", "-splitmtn", "-nodusk",
+                     "-graymtn", "-tall", "-grassbake", "-mbsoft", "4", "-mbfam", "-flatground", "emu", NULL };
+    WNDCLASSA wc;
+    RECT wr = { 0, 0, WW, VH };
+    MSG msg;
+    (void)hp; (void)show;
+    if (cmd && *cmd) { static char p[512]; snprintf(p, sizeof p, "%s", cmd); if (p[0] == '"') { memmove(p, p + 1, strlen(p)); p[strcspn(p, "\"")] = 0; } ed_path = p; }
+    else {   /* the repo's: build\r3d_edit.exe -> tools\r3d_edits.txt */
+        static char p[MAX_PATH + 64];
+        char *s;
+        GetModuleFileNameA(NULL, p, MAX_PATH);
+        if ((s = strrchr(p, '\\'))) { *s = 0; if ((s = strrchr(p, '\\'))) { strcpy(s, "\\tools\\r3d_edits.txt"); ed_path = p; } }
+    }
+    r3d_ref_main(27, argv);
+    opt_bands = 0; opt_adaptive = 0; opt_sprites = 0;
+    ed_kfly = opt_curv; ed_kwalk = ed_kfly / 4;
+    ed_soft = opt_mbsoft;
+    /* the generator's materials, then the edits over them (matedit_load, as -matedit does) */
+    ed_orig = malloc(GN * GN);
+    memcpy(ed_orig, mat, GN * GN);
+    ed_orig_h = malloc(GN * GN);
+    memcpy(ed_orig_h, hraw, GN * GN);
+    ed_stamp = calloc(GN * GN, sizeof *ed_stamp);
+    opt_matedit = ed_path;
+    matedit_load();
+    ed_hf = malloc(GN * GN * sizeof *ed_hf);
+    { int i; for (i = 0; i < GN * GN; i++) ed_hf[i] = hraw[i]; }
+    if (matedit_n) { lod_maps(); cull_maps(); nudge_classes(); mix_maps(); nudge_bake(); snprintf(ed_msg, sizeof ed_msg, "%d edited cells loaded", matedit_n); }
+    else snprintf(ed_msg, sizeof ed_msg, "no edits yet");
+    if (getenv("R3D_EDIT_CAM")) {   /* R3D_EDIT_CAM=x,z,height,yaw,pitch: the panel's first line (to look again at a view) */
+        double x = 0, z = 0, h = 14; int yaw = 0, pitch = 59;
+        sscanf(getenv("R3D_EDIT_CAM"), "%lf,%lf,%lf,%d,%d", &x, &z, &h, &yaw, &pitch);
+        ed_cam.x = (i64)(x * 256); ed_cam.z = (i64)(z * 256); ed_cam.yaw = yaw & 1023; ed_cam.pitch = pitch & 1023;
+        ed_cam.y = ground8(ed_cam.x, ed_cam.z) * HS / 256 + (i64)(h * 256);
+    } else
+    {   /* the game's start, by the volcano (snes/r3d_game: 181.6, 9.0, facing 913), from behind */
+        double x = 0xB5A4 / 256.0, z = 0x0908 / 256.0;
+        int yaw = 913;
+        ed_cam.yaw = yaw; ed_cam.pitch = 59;
+        ed_cam.x = (i64)((x - HERO_BACK * SIN[yaw] / 16384.0) * 256);
+        ed_cam.z = (i64)((z - HERO_BACK * SIN[(yaw + 256) & 1023] / 16384.0) * 256);
+        ed_cam.y = rground8(ed_cam.x, ed_cam.z) * HS / 256 + 14 * 256;
+    }
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = wproc; wc.hInstance = hi; wc.lpszClassName = "r3d_edit";
+    wc.hCursor = LoadCursor(NULL, IDC_CROSS);
+    RegisterClassA(&wc);
+    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX, FALSE);
+    ed_wnd = CreateWindowA("r3d_edit", "r3d_edit -- HX-422 terrain", WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX,
+                           CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top, NULL, NULL, hi, NULL);
+    ShowWindow(ed_wnd, SW_SHOW);
+    SetTimer(ed_wnd, 1, 30, NULL);
+    refresh();
+    while (GetMessageA(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+    return 0;
+}

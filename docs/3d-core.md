@@ -1505,6 +1505,145 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   - The change is spread over 16 cells (`PINE_TRUNK_BAND`, was 8).
   - A far trunk's foot reaches as far down as the crown would have sunk, so it stands on the coarse
     rings' lower ground instead of over a gap.
+- **Soft material borders: `-mbsoft W` (John, 2026-11-09: "popping around the coast to grass ... a sawtooth
+  border"):**
+  - At the finest level each vertex was all one material: a hard edge, the blend's ramp a cell wide, a
+    sawtooth on a diagonal coast. Each coarser level counted its own block, so its border was softer and
+    elsewhere, and it jumped as the ground changed level.
+  - Now every vertex's pair and share come from at least a W x W window centred on it, at every level. With
+    W 4 a border is the same dithered gradient, about 4 cells wide, up to ring 2. It applies to every
+    border (coast, forest, rock, the snow line). With `-grassbake` the grass counts as one material there.
+  - At a lake's shore, camera still, rings moving: changed pixels 1,569 -> 1,434, and the sand/grass border
+    no longer among them. The emulator bakes with `-mbsoft 4`.
+- **Triangles that agree at a corner: `-mbfam` (John, 2026-11-10: "two triangles in a quad area are not textured
+  the same in places ... a sawtooth pattern of beach and grass"):**
+  - A triangle carries two materials (its pair) and each corner's share of the second. A corner whose own
+    mix holds a material outside the pair shows it as the first, so where three meet, each triangle drops a
+    different one and a vertex can be sand in one triangle and grass in the next.
+  - Measured over the whole map at level 0 (with `-mbsoft 4`): 5% of the vertices had triangles that disagree.
+    Most were at grass/grass-shade/sand corners: `-grassbake` made the grass two materials (4, 5), so every
+    grass border had three.
+  - In `mb_pair`: a triangle with grass and something else takes the grass as one material, in the shade
+    most of its corners' grass is. In `mb_share`, a corner's share of it is all its grass. What's left
+    between two triangles is a grass shade, not grass against sand.
+  - In `mix_maps`: a vertex above the sea counts water in its window as sand (it is drawn only as ground,
+    where water shows as sand anyway). One below counts land as shallow water. A coast corner then carries
+    two materials, not three.
+  - Vertices whose triangles show different materials at level 0, ignoring the grass shade: 120,600 ->
+    42,700; level 1: 57,000 -> 24,600. What's left is mostly forest/grass/rock and snow corners on the
+    mountains.
+  - The same in `mb_pair` for the water and the sand (1, 2, 3), with land in the triangle: one material,
+    sand. The ground draws all three as sand and the sea all as shallow water, but the pair told them apart.
+    Below a steep shore one triangle of a quad took (rock, water), the next (rock, sand), and a rock corner's
+    sand share showed in one and not the other: teeth of sand up the volcano's foot (John, 2026-11-10,
+    coast1.png, "I moved and still see it"). After: an even dithered band. The solid sand at the waterline is
+    a little narrower: the old pairs turned those corners' grass share into sand.
+  - Hardware: the merges are compares in the triangle's pair and share set-up. No new vertex data.
+  - The emulator bakes with `-mbfam`.
+
+**Vertices onto the borders: `-nudge`, every level (John, 2026-11-10: "nudge the vertices of the mesh triangles
+so we could create clean contours around things"):**
+- The idea: a border on the grid is a staircase, because the triangles' edges run along the grid. Move the
+  vertices next to a border onto it, and the edges run along the border. A triangle with corners of two
+  materials then lies on one side, so it's drawn solid: no blend, no dither, a line.
+- The border, at each level: each vertex votes for its class (its own 6, its 4 neighbours a step away 1
+  each); the votes are bilinear between vertices, and a border is where two classes' votes tie. Classes are
+  the level's materials as drawn: the grass shades one, a forest's floor grass, water above the sea sand and
+  land below it water.
+- The snap (`nudge_bake`): every mesh edge whose ends are two classes crosses the border where the votes tie,
+  linearly between its ends. The end nearer the crossing goes onto it (at half way, the lower class's end),
+  and a vertex taking several crossings goes to their mean, within half a step. Every edge across a border
+  then has an end on it. A first try moved each vertex by Newton steps to its nearest border; it left teeth
+  where a quad's diagonal crossed a border with neither end close, and a 1-cell sand strip has two borders.
+- A quad's diagonal (`nu_ad`, also what `diag_ad` gives under `-nudge`): one whose ends are one class, where
+  there is one. A rule on the classes: no bit to store.
+- A border triangle's material (`nu_label`): the class with the most votes at its centroid.
+- The slide: a vertex goes from its level's moved point to where the next level puts it (a coarse vertex's
+  moved point, the mean of a coarse side's ends or of a coarse quad's diagonal's), its heights the ground's at
+  both ends, as the heights slide now. A border triangle's votes slide from its level's to the next level's by
+  the same k, its candidates its corners' classes and the coarse triangle's under it. Nothing switches as the
+  rings move.
+- The vertices' blend is their own material at every level (the borders are lines; the grass keeps its baked
+  shade).
+- Culling (`nudge_bounds`): a block's box widened to hold its vertices where they're moved and where the next
+  level puts them, and those heights, baked. `cull 300` with `-nudge`: every picture identical.
+- Measured at the shore, rings moving, camera still (`FLY_HERO=18,0.47`), changed pixels: 450 without, 2,450
+  with the finest level alone, 887 with every level. What's left is the borders creeping a little as they slide
+  between the levels' shapes: thin lines, no blocks.
+- Cost, that view: triangles generated 46,995 -> 50,220 (+7%, the widened boxes), drawn 17,331 -> 17,759
+  (+2.5%), SRAM reads 147 -> 154 KB a frame; clocks 1.42 M -> 1.47 M (+3%). Hardware: a byte a vertex a level for
+  the offsets (signed 16ths of the step, x and z), two adds a vertex before the transform, and in the slide the
+  coarse ends' offsets as the heights; the moved points' heights baked.
+- 316,506 vertices move over the four levels. Holes: 2 one-pixel ones in 16 frames (0 without), at the shore:
+  likely a sliver set-up drops (two snapped vertices nearly together).
+- The editor shows it with N; the emulator doesn't use it yet.
+
+**The terrain editor: `tools/r3d_edit.c` (John, 2026-11-10: "a terrain editing tool so I can go around with
+the mouse and if necessary correct vertex materials ... move around in 3d with the tool and select vertices or
+triangles"):**
+- `tools3d-edit.bat` builds and starts it. A Windows window: the model itself draws the view with the
+  emulator's world, so it is the game's picture (no sprites), and a panel on the right.
+- The pick: the model notes each set-up triangle's source (`tsrc`: a ground triangle's level and grid
+  corners) and per pixel the triangle drawn there (`fb_tid`). A hover or a click is the ground triangle under
+  the mouse; in vertex mode its corner nearest the mouse on the screen.
+- A vertex at level r stands for the s x s cells round it (s = 2^r, `lod_maps`' block), so an edit to a far,
+  coarse vertex sets that block; the brush (`[ ]`) widens it by n cells.
+- The panel: the hovered triangle's level and its pair (`mb_pair`), and each corner's cell, its level's
+  material and its blend (`vm1`/`vm2`/`vw`).
+- Views (B): the game's blend (`-mbsoft 4`); exact corners (`-mbsoft 0`: a vertex all its own material, a
+  triangle blending only between its corners); the quad mix; plain. Under the game's blend one painted
+  vertex shows at 1/16 (its 4 x 4 window), so a correction there wants a patch or the brush.
+- Edits go to `tools/r3d_edits.txt`: "x z material" lines, cells, only the cells that differ from the
+  generator. `-matedit FILE` loads them after the bake and before the maps (`matedit_load`); the emulator
+  loads that file from the repo it was built from, and logs how many cells it loaded.
+- After an edit the levels and the blend are made again round it only (`rg_x0..rg_z1`: `lod_maps` and
+  `mix_maps` by region, 16 cells round, on an 8-cell grid).
+- Under the sea any land material shows as shallow water (the coast's rule), and above it water as sand:
+  the panel says how many of an edit's cells the sea level hides. Forests aren't edited.
+- The edited ground is marked: cyan stripes where a corner's material changed, yellow dots where only its
+  height did (V).
+- Sculpt mode (Tab, the third mode; John, 2026-11-10: "pull up and down mountains"): left-drag raises (1),
+  lowers (2), smooths (3) or flattens to the stroke's first height (4), with a cosine falloff over the radius
+  (`[ ]`), the strength (`- =`) height units a tick at the centre. The stroke's centre stays where the mouse
+  put it, not on the ground rising under a still mouse. A stroke is one undo.
+- A height change: `height_set` (the true ground; the drawn ground at least the sea; a forest's floor), then
+  `cell_rebake` round it: the light (`shd`), the grass's share, and with M (on) the material by `bake()`'s
+  rules (a forest's band outside a forest is grass). `bake()` makes those before `-tall` stretches the
+  heights, so it keeps them (`hpg`, `hpr`) and an edited cell's are taken back (`h_pre`). Re-baking every
+  cell gives the generator's exactly (0 cells differ). Then the levels, the blend, the nudge and the culling
+  boxes (`cull_maps`).
+- A triangle's own material (John, 2026-11-10: "I just want to be able to assign one small triangle by
+  pressing enter"): in triangle mode, Enter (or Ctrl+drag) gives the selected finest-level triangles a
+  material of their own, drawn solid in them alone; their corners, so their neighbours, don't change. `tov`
+  holds a quad's four possible triangles' (named by the corner off the diagonal), `tdg` the diagonal kept for
+  them; a far (coarser) triangle is refused ("come closer"). Past ring 0 the coarse levels draw the corners'
+  blend, so it shows near the hero only. Del clears it. In the file: "t x z corner material", "d x z
+  diagonal". Hardware: a byte a quad (two nibbles) and a compare at set-up.
+- The squares view (C; John, 2026-11-10: "no dithering at all so I can paint square by square and then
+  reblend"): each square of the grid (x..x+s at its level) one flat colour, the material of its low corner's
+  vertex (a triangle's own, where it has one), no light, no dither, the squares' edges drawn. Painting there
+  is by square: a click selects one, Enter or Ctrl+drag sets its cells (the brush widens it). It turns the
+  levels off (L) while it's on. C again: the blended look, made from the squares as they are (the levels
+  and the blend are made again after every edit). In the game blend a lone square shows at 1/16 (the 4 x 4
+  window); exact corners (B) shows it whole.
+- C again: the flat triangles view: each triangle one colour, the material two of its corners share
+  (`tri_ml`), as the ground is drawn without the blend, its edges and its quad's diagonal shown. A quad's
+  diagonal is its own (a-d where those two corners share a material and b, c don't; else b-c; `-nudge`:
+  one that doesn't cross a border), so a 45-degree border either way is a straight line; what steps is a
+  lone corner (one corner of A, three of B: both splits are B's, so the A goes). X flips the diagonal of the
+  quad under the mouse (finest level; kept as a "d" line, `tdg`; its triangles' own materials cleared).
+- L: the levels off (ring 0 alone, to 64 cells, no slide) or on, to see a level's glitches without moving.
+- The sculpt brush goes down to radius 0: one vertex (the 6 triangles round it move: a height is a vertex's).
+- The edits file has heights too: "h x z height" lines (the true ground), applied first, then their cells'
+  light, then the material lines. The trees stand on the moved ground (`hgtg`), and the emulator's walkable
+  map (`pass_build`, from the heights after the edits load) follows it. The editor doesn't show walkability.
+
+**Flat water, measured (2026-11-10):** blocks (8 x 8 quads) all under the sea and one material, or level land
+of one material, could be drawn as a fan of their 32 edge segments, not 128 triangles. The terrain's drawn
+triangles in them: the start (forest) 0%; the east shore 8%; the volcano lake 21%; over the big lake 58%
+(saving ~39% of the frame's triangles there); inland 0%; flying high 0%. Almost none beyond level 0: a
+coarse block of open water nearly always has a shallow/deep gradient or a shore in it. The heaviest frames
+(forests) gain nothing, so not done now.
 
 **The player and the PC viewer (2026-11-09):**
 - `tools/r3d_hxv.c`: a flight whose CGRAM has byte 254's bit 7 is a families clip: header +221 = 1,

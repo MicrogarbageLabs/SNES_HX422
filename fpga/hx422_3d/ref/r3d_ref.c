@@ -192,6 +192,7 @@ static int opt_graymtn = 0, opt_tall = 0;
    and the morph slides the shares between levels, so nothing flips. The core: as the material blend is */
 static int opt_grassbake = 0;
 static uint8_t gshare[GN * GN];                          /* a grass cell's share of 5, 16ths (-grassbake) */
+static uint8_t hpg[GN * GN], hpr[GN * GN];               /* the heights (drawn, true) bake() made the light and materials from: before -tall */
 static int cur_land = 0;                                 /* (the ground's grid triangles: a 14 is gray rock) */
 /* -dry T (John, 2026-11-09: variety instead of lighting): grass cells where a world-fixed noise (32- and
    8-cell scales) passes T become dry grass, material 13 (not with -volcano, whose crust it is); the map
@@ -464,6 +465,7 @@ static void bake(void) {
                 CELL(gshare, x, z) = (uint8_t)(w < 0 ? 0 : w > 16 ? 16 : lrint(w));
                 CELL(mat, x, z) = 4;
             }
+    memcpy(hpg, hgt, sizeof hpg); memcpy(hpr, hraw, sizeof hpr);   /* (for cell_rebake, the editor's) */
     if (opt_tall) {                                      /* -tall: the land's heights for the new unit */
         double a = (185.0 - 185.0 * 24 / HS) / (185.0 * 185.0);
         for (z = 0; z < GN; z++)
@@ -563,13 +565,134 @@ static void bake(void) {
 /* 2^30 / z, z > 0: normalise z to a 10-bit mantissa m (512..1023) and an
  * exponent k (z ~ m * 2^k, low bits dropped), then 2^20/m from the table,
  * shifted by 10 - k. One table, a leading-zero count and two shifters. */
+/* the region lod_maps and mix_maps compute (cells, x0 <= x < x1; wrapping): all of it but in the terrain
+   editor, which recomputes round an edit */
+static int rg_x0 = 0, rg_z0 = 0, rg_x1 = GN, rg_z1 = GN;
+
+/* -matedit FILE: hand edits to the ground (tools/r3d_edit.c writes it), over the generator's: lines
+   "x z material", "h x z height" (the true ground, as hraw), "t x z corner material" (a triangle's own, below)
+   and "d x z diagonal" (a quad's, kept: 1 a-d, 0 b-c), cells; '#' a comment. A missing file is no edits. Applied after the
+   bake, before the maps, so the levels, the blend and the edits' neighbours all follow */
+static const char *opt_matedit;
+static int matedit_n;
+/* ---- hand-edited heights (the terrain editor's brushes) ----
+ * bake() makes the light (shd) and the materials from the heights before -tall stretches them (kept: hpg,
+ * hpr), so a cell whose height is changed is re-baked from those, an edited one's taken back to that scale
+ * (h_pre: -tall's map inverted). cell_rebake: its light, the grass's share, and with domat its material by bake()'s rules (a
+ * forest's band outside a forest is grass: the forests stay where the generator put them) */
+static double h_pre(double h) {
+    double a, b;
+    if (!opt_tall || h <= SEA) return h;
+    a = (185.0 - 185.0 * 24 / HS) / (185.0 * 185.0); b = 24.0 / HS;
+    return SEA + (-b + sqrt(b * b + 4 * a * (h - SEA))) / (2 * a);
+}
+static void cell_rebake(int x, int z, int domat) {
+    double sl = sqrt(0.55 * 0.55 + 0.75 * 0.75 + 0.35 * 0.35);
+    double sun[3] = { -0.55 / sl, 0.75 / sl, -0.35 / sl };
+    double h = CELL(hpg, x, z), h0 = CELL(hpr, x, z);
+    double gx = (CELL(hpg, x + 1, z) - CELL(hpg, x - 1, z)) * HS / 512.0;
+    double gz = (CELL(hpg, x, z + 1) - CELL(hpg, x, z - 1)) * HS / 512.0;
+    double nl = sqrt(gx * gx + 1 + gz * gz), b = (-gx * sun[0] + sun[1] - gz * sun[2]) / nl, slope = sqrt(gx * gx + gz * gz);
+    int m = CELL(mat, x, z), n = (int)(hash2(x * 7, z * 13) & 3);
+    if (b < 0) b = 0;
+    if (domat) {
+        if (h0 < SEA)          m = h0 < SEA - 15 ? 1 : 2;
+        else if (h < SEA + 5)  m = 3;
+        else if (slope > 1.1)  m = h > 170 ? DROCK : 10;
+        else if (h < 95)       m = n ? 4 : 5;
+        else if (h < 125)      m = n ? 5 : 6;
+        else if (h < 155)      m = CELL(fmask, x, z) ? (n ? 7 : 8) : 5;
+        else if (h < 195)      m = slope > 0.6 ? DROCK : 10;
+        else                   m = 12;
+        if (opt_dry > 0 && !opt_volcano && (m == 4 || m == 5 || m == 6)
+            && 0.65 * vnoise(x / 32.0, z / 32.0, GN / 32) + 0.35 * vnoise(x / 8.0, z / 8.0, GN / 8) > opt_dry)
+            m = 13;
+        if (opt_graymtn && m == 10 && vnoise(x / 256.0 + 3.7, z / 256.0 + 9.2, GN / 256) > 0.5) m = 14;
+        if (opt_volcano && opt_merge) { int vm = vo_mat(x, z, (int)lrint(h)); if (vm >= 0) m = vm; }
+    }
+    CELL(shd, x, z) = (uint8_t)(m <= 2 ? 22 : (int)(b * 40.0 + 0.5));
+    if (opt_grassbake && (m == 4 || m == 5 || m == 6)) {
+        double lit = (CELL(shd, x, z) - 14) / 22.0, w;
+        lit = lit < 0 ? 0 : lit > 1 ? 1 : lit;
+        w = 13 * (1 - lit) + 5 * (vnoise(x / 16.0 + 4.1, z / 16.0 + 7.7, GN / 16) - 0.5) + (h >= 95 ? 3 : 0);
+        CELL(gshare, x, z) = (uint8_t)(w < 0 ? 0 : w > 16 ? 16 : lrint(w));
+        m = 4;
+    }
+    if (domat) CELL(mat, x, z) = (uint8_t)m;
+}
+/* ---- a triangle's own material (the terrain editor; John, 2026-11-10: "I just want to be able to assign one
+ * small triangle") ----
+ * A triangle's colours come from its corners, so a vertex's material shows in all six triangles round it.
+ * Here a finest-level triangle can have a material of its own, drawn solid in it alone. A quad (x, z its low
+ * corner) has four possible triangles, named by the corner off the diagonal (a (x, z), b (x+1, z), c (x, z+1),
+ * d (x+1, z+1): the a-d diagonal's two are b's and c's, the b-c's a's and d's); tov holds a material a nibble
+ * for each (0 none), tdg the diagonal kept for it (1 b-c, 2 a-d), so a later edit doesn't turn the quad's
+ * triangles. The finest level only: past ring 0 the coarse levels draw the corners' blend. Hardware: a quad's
+ * byte (two nibbles, as the diagonal it's drawn with; 2 bytes here) and a compare in the triangle's set-up */
+static uint16_t tov[GN * GN];
+static uint8_t tdg[GN * GN];
+/* a finest-level triangle by its corners: its quad and the corner off its diagonal (0..3), or -1 */
+static int tri_lone(int ax, int az, int bx, int bz, int qx, int qz, int *X, int *Z) {
+    int xs[3] = { ax, bx, qx }, zs[3] = { az, bz, qz }, x0 = ax, z0 = az, x1 = ax, z1 = az, k, have = 0, miss;
+    for (k = 1; k < 3; k++) {
+        if (xs[k] < x0) x0 = xs[k];
+        if (xs[k] > x1) x1 = xs[k];
+        if (zs[k] < z0) z0 = zs[k];
+        if (zs[k] > z1) z1 = zs[k];
+    }
+    if (x1 - x0 != 1 || z1 - z0 != 1) return -1;
+    for (k = 0; k < 3; k++) have |= 1 << ((xs[k] - x0) + 2 * (zs[k] - z0));
+    miss = 15 & ~have;
+    *X = x0; *Z = z0;
+    return miss == 8 ? 0 : miss == 1 ? 3 : miss == 2 ? 2 : miss == 4 ? 1 : -1;
+}
+static int tri_override(int ax, int az, int bx, int bz, int qx, int qz) {
+    int X, Z, k = tri_lone(ax, az, bx, bz, qx, qz, &X, &Z);
+    return k < 0 ? 0 : (CELL(tov, X, Z) >> (4 * k)) & 15;
+}
+/* a cell's height (the true ground; the drawn ground and a forest's floor from it) */
+static void height_set(int x, int z, int h) {
+    h = h < 0 ? 0 : h > 255 ? 255 : h;
+    CELL(hraw, x, z) = (uint8_t)h;
+    CELL(hgt, x, z) = (uint8_t)(h < SEA ? SEA : h);
+    CELL(hgtg, x, z) = CELL(hgt, x, z);
+    CELL(hpr, x, z) = (uint8_t)lrint(h_pre(h));
+    CELL(hpg, x, z) = (uint8_t)lrint(h_pre(CELL(hgt, x, z)));
+}
+static void matedit_load(void) {
+    FILE *f;
+    char ln[256];
+    int x, z, m, pass;
+    matedit_n = 0;
+    if (!opt_matedit || !(f = fopen(opt_matedit, "r"))) return;
+    for (pass = 0; pass < 3; pass++) {                   /* the heights, their cells' light, then the materials */
+        rewind(f);
+        while (fgets(ln, sizeof ln, f)) {
+            if (ln[0] == '#') continue;
+            if (ln[0] == 'h') {
+                if (pass == 2 || sscanf(ln + 1, "%d %d %d", &x, &z, &m) != 3) continue;
+                if (pass == 0) { height_set(x, z, m); matedit_n++; }
+                else { int i, j; for (j = -1; j <= 1; j++) for (i = -1; i <= 1; i++) cell_rebake(x + i, z + j, 0); }
+            } else if (ln[0] == 't') {
+                int k;
+                if (pass == 2 && sscanf(ln + 1, "%d %d %d %d", &x, &z, &k, &m) == 4 && k >= 0 && k < 4 && m >= 0 && m < 16) {
+                    CELL(tov, x, z) = (uint16_t)((CELL(tov, x, z) & ~(15 << (4 * k))) | m << (4 * k)); matedit_n++;
+                }
+            } else if (ln[0] == 'd') {
+                if (pass == 2 && sscanf(ln + 1, "%d %d %d", &x, &z, &m) == 3) CELL(tdg, x, z) = (uint8_t)(m ? 2 : 1);
+            } else if (pass == 2 && sscanf(ln, "%d %d %d", &x, &z, &m) == 3 && m >= 0 && m < 16) { CELL(mat, x, z) = (uint8_t)m; matedit_n++; }
+        }
+    }
+    fclose(f);
+}
 static void lod_maps(void) {
     int r, x, z, i, j;
-    memcpy(matL[0], mat, sizeof mat); memcpy(shdL[0], shd, sizeof shd);
+    for (z = rg_z0; z < rg_z1; z++)
+        for (x = rg_x0; x < rg_x1; x++) { CELL(matL[0], x, z) = CELL(mat, x, z); CELL(shdL[0], x, z) = CELL(shd, x, z); }
     for (r = 1; r < NLV; r++) {
         int sz = 1 << r;
-        for (z = 0; z < GN; z++)
-            for (x = 0; x < GN; x++) {
+        for (z = rg_z0; z < rg_z1; z++)
+            for (x = rg_x0; x < rg_x1; x++) {
                 int cnt[16] = { 0 }, best = CELL(mat, x, z), sum = 0;
                 if (!opt_lodmat) { CELL(matL[r], x, z) = CELL(mat, x, z); CELL(shdL[r], x, z) = CELL(shd, x, z); continue; }
                 for (j = -sz / 2; j < sz - sz / 2; j++)
@@ -583,8 +706,8 @@ static void lod_maps(void) {
          * coarse triangle dithers the two, so on average it shows what the
          * fine cells under it show and a ring stepping over it changes the
          * texture, not the colour. Baked: a table, nothing to compute. */
-        for (z = 0; z < GN; z += sz)
-            for (x = 0; x < GN; x += sz) {
+        for (z = rg_z0 & ~(sz - 1); z < rg_z1; z += sz)
+            for (x = rg_x0 & ~(sz - 1); x < rg_x1; x += sz) {
                 int cnt[16] = { 0 }, m1 = -1, m2 = -1, f, sum;
                 for (j = 0; j < sz; j++)
                     for (i = 0; i < sz; i++) cnt[CELL(mat, x + i, z + j)]++;
@@ -1076,8 +1199,15 @@ static int vset_add(const void *vp) {
    default; far trees are thinned instead (forest_tree) */
 static int opt_bands = 6, opt_bandr = 1, band_rows = 0, band_y0 = 0, band_y1 = 192;   /* passes (0: one, -onepass); band_rows: this pass's render rows (0: all), band_y0/1 its pixel rows, for box_out */
 
+#ifndef MAXTRI                          /* (the terrain editor's is bigger: the finest level far out) */
 #define MAXTRI 65536
+#endif
 static tri tris[MAXTRI];
+/* the terrain editor's pick (tools/r3d_edit.c, John 2026-11-10): each set-up triangle's source, a ground
+   triangle's level and grid corners (r -1: not the ground), and per pixel the triangle drawn there (-1 none) */
+typedef struct { int r, x[3], z[3]; } tsrc_t;
+static tsrc_t cur_src = { -1, { 0 }, { 0 } }, tsrc[MAXTRI];
+static int32_t fb_tid[SH][SW];
 static int ntri;
 static int cur_fine = 0, cur_sea = 0;
 static int opt_seabias = 0;   /* -seabias N: a sea triangle's depth counts iz >> N nearer (it wins near-ties with the ground under it) */
@@ -1198,6 +1328,7 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
             i = -1;
         }
     if (i == -1) { st->kept++; st->verts += vset_add(v0) + vset_add(v1) + vset_add(v2); }
+    tsrc[ntri] = cur_src;
     i = ntri++;
     (void)i;
     st->drawn++;
@@ -1322,12 +1453,187 @@ static i64 ring_x, ring_z;
 static int nrings = NLV;                                /* -rings3: 3 (ring 2 the last, to 128 cells, centred on 4 cells as before) */
 static int morph_k(const camera *c, int r, int x, int z);
 static void morph_v(const uint8_t *ha, int r, int x, int z, int k, int kind, int *h8, int *l);
+static uint8_t vm1[NLV][GN * GN], vm2[NLV][GN * GN], vw[NLV][GN * GN];
+
+/* ---- -nudge: vertices on the material borders, every level ----
+ * John, 2026-11-10: "nudge the vertices of the mesh triangles so we could create clean contours around things".
+ * A border on the grid is a staircase: a triangle's edges run along the grid, so a border between two
+ * materials steps from vertex to vertex (and the blend smears the steps). Instead, the vertices next to a
+ * border move onto it (an offset baked a vertex a level, x and z in 16ths of the level's step, within half a
+ * step), so triangle edges lie along it; a triangle that still has corners of two materials lies on one side,
+ * and is drawn solid in the material there. No blend at a border, no dither: a line.
+ *   The border, at each level: each vertex votes for its class (its own 6, its 4 neighbours a step away 1
+ * each: a lone vertex keeps a small diamond); between vertices the votes are bilinear; the border between two
+ * classes is where their votes tie. Classes: the level's materials as drawn (the grass's shades one, a forest's
+ * floor grass with -grassbake, water above the sea sand and land below it water, as -mbfam).
+ *   The snap (nudge_bake): every mesh edge whose ends are two classes crosses their border where the votes tie
+ * (linear between its ends); the end nearer the crossing goes onto it (at half way, the lower class's end), and
+ * a vertex taking more than one crossing goes to their mean. So every edge across a border has an end on it
+ * (snap marching squares, on the grid's own topology). A quad's diagonal (nu_ad): one whose ends are one class,
+ * where there is one; a rule on the classes, no bit to store.
+ *   A border triangle's material (nu_label): the class with the most votes at its centroid, the same field.
+ *   The slide (geomorphing): a vertex goes from its own level's moved point to where the coarse level puts it
+ * (a coarse vertex's moved point, a coarse side's two ends' mean, a coarse quad's diagonal's), its height the
+ * ground's at both ends, as the heights slide now; and a border triangle's votes go from its level's to the
+ * coarse level's by the same k, so nothing switches as the rings move. The vertices' blend is their own
+ * material at every level (the borders are lines; the grass keeps its baked shade).
+ *   The hardware: per vertex a byte a level (the offsets), and in the slide the coarse ends' offsets as the
+ * heights now; two adds before the transform. The heights at the moved points baked (here: bilinear at use). */
+static int opt_nudge = 0;
+static int8_t nox[NLV][GN * GN], noz[NLV][GN * GN];     /* 16ths of the level's step */
+static uint8_t ncl[NLV][GN * GN], nmv[NLV][GN * GN];    /* the class; moved onto a border */
+static long nudge_moved;
+static int nu_cls0(int r, int x, int z) {
+    int m = CELL(matL[r], x, z);
+    if (m == 5 || m == 6) m = 4;
+    if (opt_grassbake && CELL(fmask, x, z) && (m == 7 || m == 8)) m = 4;
+    if (opt_water) { if (CELL(hraw, x, z) >= SEA) { if (m <= 2) m = 3; } else if (m > 2) m = 2; }
+    return m;
+}
+static int nu_vote(int r, int x, int z, int A) {
+    int s = 1 << r;
+    const uint8_t *c = ncl[r];
+    return 6 * (CELL(c, x, z) == A) + (CELL(c, x - s, z) == A) + (CELL(c, x + s, z) == A)
+         + (CELL(c, x, z - s) == A) + (CELL(c, x, z + s) == A);
+}
+static double nu_v(int r, double px, double pz, int A) { /* A's vote at a point (cells), bilinear on level r */
+    int s = 1 << r, X = (int)floor(px / s) * s, Z = (int)floor(pz / s) * s;
+    double fx = (px - X) / s, fz = (pz - Z) / s;
+    return (nu_vote(r, X, Z, A) * (1 - fx) + nu_vote(r, X + s, Z, A) * fx) * (1 - fz)
+         + (nu_vote(r, X, Z + s, A) * (1 - fx) + nu_vote(r, X + s, Z + s, A) * fx) * fz;
+}
+/* a level-r quad's diagonal (x, z its low corner): a-d (1) or b-c (0). One that doesn't cross a border where
+   there is one; else gather's rule on the materials */
+static int nu_ad(int r, int x, int z) {
+    int s = 1 << r, na = CELL(ncl[r], x, z) == CELL(ncl[r], x + s, z + s), nb = CELL(ncl[r], x + s, z) == CELL(ncl[r], x, z + s);
+    if (na != nb) return na;
+    return opt_tri && CELL(matL[r], x, z) == CELL(matL[r], x + s, z + s) && CELL(matL[r], x + s, z) != CELL(matL[r], x, z + s);
+}
+/* the classes (after lod_maps, before mix_maps: its quad halves take nu_ad's diagonals) */
+static void nudge_classes(void) {
+    int r, x, z;
+    for (r = 0; r < NLV; r++) {
+        int s = 1 << r;
+        for (z = (rg_z0 & ~(s - 1)) - 3 * s; z < rg_z1 + 3 * s; z += s)
+            for (x = (rg_x0 & ~(s - 1)) - 3 * s; x < rg_x1 + 3 * s; x += s) CELL(ncl[r], x, z) = (uint8_t)nu_cls0(r, x, z);
+    }
+}
+static void nudge_bake(void) {
+    int r, x, z, i;
+    nudge_moved = 0;
+    for (r = 0; r < NLV; r++) {
+        int s = 1 << r;
+        for (z = rg_z0 & ~(s - 1); z < rg_z1; z += s)
+            for (x = rg_x0 & ~(s - 1); x < rg_x1; x += s) {
+                int A = CELL(ncl[r], x, z), ux[8], uz[8], nu = 0, n = 0;
+                double sx = 0, sz = 0, ox, oz;
+                CELL(nox[r], x, z) = 0; CELL(noz[r], x, z) = 0; CELL(nmv[r], x, z) = 0;
+                if (!opt_nudge) continue;
+                ux[nu] = x - s; uz[nu++] = z; ux[nu] = x + s; uz[nu++] = z; ux[nu] = x; uz[nu++] = z - s; ux[nu] = x; uz[nu++] = z + s;
+                if (nu_ad(r, x, z)) { ux[nu] = x + s; uz[nu++] = z + s; }             /* (v the quad's a) */
+                if (!nu_ad(r, x - s, z)) { ux[nu] = x - s; uz[nu++] = z + s; }        /* (b) */
+                if (!nu_ad(r, x, z - s)) { ux[nu] = x + s; uz[nu++] = z - s; }        /* (c) */
+                if (nu_ad(r, x - s, z - s)) { ux[nu] = x - s; uz[nu++] = z - s; }     /* (d) */
+                for (i = 0; i < nu; i++) {
+                    int B = CELL(ncl[r], ux[i], uz[i]), ga, gb;
+                    double t;
+                    if (B == A) continue;
+                    ga = nu_vote(r, x, z, A) - nu_vote(r, x, z, B);
+                    gb = nu_vote(r, ux[i], uz[i], A) - nu_vote(r, ux[i], uz[i], B);
+                    t = ga > 0 && gb < 0 ? (double)ga / (ga - gb) : 0.5;
+                    if (t > 0.5 || (t == 0.5 && A > B)) continue;   /* the other end's */
+                    sx += t * (ux[i] - x); sz += t * (uz[i] - z); n++;
+                }
+                if (!n) continue;
+                ox = sx / n / s; oz = sz / n / s;
+                {
+                    int qx = (int)lrint(ox * 16), qz = (int)lrint(oz * 16);
+                    CELL(nox[r], x, z) = (int8_t)(qx < -8 ? -8 : qx > 8 ? 8 : qx);
+                    CELL(noz[r], x, z) = (int8_t)(qz < -8 ? -8 : qz > 8 ? 8 : qz);
+                }
+                CELL(nmv[r], x, z) = 1;
+                nudge_moved++;
+            }
+    }
+}
+/* a point of the ground: cells, and its heights (true ground and drawn ground, height units) */
+typedef struct { double x, z, hr, hg; } npos;
+static double nu_h(const uint8_t *ha, double px, double pz) {
+    int X = (int)floor(px), Z = (int)floor(pz);
+    double fx = px - X, fz = pz - Z;
+    return (CELL(ha, X, Z) * (1 - fx) + CELL(ha, X + 1, Z) * fx) * (1 - fz) + (CELL(ha, X, Z + 1) * (1 - fx) + CELL(ha, X + 1, Z + 1) * fx) * fz;
+}
+static npos nu_at(int r, int x, int z) {                 /* a level-r vertex at its moved point */
+    npos p;
+    int s = 1 << r, ox = CELL(nox[r], x, z), oz = CELL(noz[r], x, z);
+    p.x = x + ox * s / 16.0; p.z = z + oz * s / 16.0;
+    if (ox || oz) { p.hr = nu_h(hraw, p.x, p.z); p.hg = nu_h(hgt, p.x, p.z); }
+    else { p.hr = CELL(hraw, x, z); p.hg = CELL(hgt, x, z); }
+    return p;
+}
+static npos nu_slid(int r, int x, int z, int k) {        /* ... slid k/256 of the way to where level r + 1 has it */
+    npos f = nu_at(r, x, z), c, e1, e2;
+    int s = 1 << r, S = 2 * s, ox, oz;
+    double t = k / 256.0;
+    if (!k || r >= NLV - 1) return f;
+    ox = (x & (S - 1)) != 0; oz = (z & (S - 1)) != 0;
+    if (!ox && !oz) c = nu_at(r + 1, x, z);
+    else {
+        if (ox && !oz) { e1 = nu_at(r + 1, x - s, z); e2 = nu_at(r + 1, x + s, z); }
+        else if (!ox && oz) { e1 = nu_at(r + 1, x, z - s); e2 = nu_at(r + 1, x, z + s); }
+        else {
+            int X = x - s, Z = z - s;
+            if (nu_ad(r + 1, X, Z)) { e1 = nu_at(r + 1, X, Z); e2 = nu_at(r + 1, X + S, Z + S); }
+            else { e1 = nu_at(r + 1, X + S, Z); e2 = nu_at(r + 1, X, Z + S); }
+        }
+        c.x = (e1.x + e2.x) / 2; c.z = (e1.z + e2.z) / 2; c.hr = (e1.hr + e2.hr) / 2; c.hg = (e1.hg + e2.hg) / 2;
+    }
+    f.x += (c.x - f.x) * t; f.z += (c.z - f.z) * t; f.hr += (c.hr - f.hr) * t; f.hg += (c.hg - f.hg) * t;
+    return f;
+}
+static vtx nu_tf(const camera *c, const npos *p, double h) {
+    return transform_q(c, (i64)llround(p->x * 256), (i64)llround(p->z * 256), (i64)llround(h * 256));
+}
+static void coarse_tri(int r, int mx, int mz, int *cx, int *cz);
+/* a border triangle's material: the class with the most votes at its centroid (its corners where they are
+   now), the votes slid from level r's to level r + 1's by its mean k; candidates its corners' classes and,
+   in the slide, the coarse triangle's under it. 0: not a border (all one class) */
+static int nu_label(int r, const int *cx, const int *cz, const int *kk, int mx, int mz, const npos *P, int *m) {
+    int cand[6], nc = 0, k, j, best = -1, n4 = 0, n5 = 0, ccx[3], ccz[3], slide = r < NLV - 1 && (kk[0] | kk[1] | kk[2]);
+    double px = (P[0].x + P[1].x + P[2].x) / 3, pz = (P[0].z + P[1].z + P[2].z) / 3, t = (kk[0] + kk[1] + kk[2]) / 768.0, bv = -1;
+    for (k = 0; k < 3; k++) cand[nc++] = CELL(ncl[r], cx[k], cz[k]);
+    if (slide) { coarse_tri(r, mx, mz, ccx, ccz); for (k = 0; k < 3; k++) cand[nc++] = CELL(ncl[r + 1], ccx[k], ccz[k]); }
+    for (k = 1; k < nc && cand[k] == cand[0]; k++) ;
+    if (k == nc) return 0;
+    for (k = 0; k < nc; k++) {
+        double v;
+        for (j = 0; j < k; j++) if (cand[j] == cand[k]) break;
+        if (j < k) continue;
+        v = nu_v(r, px, pz, cand[k]);
+        if (slide) v += (nu_v(r + 1, px, pz, cand[k]) - v) * t;
+        if (v > bv) { bv = v; best = cand[k]; }
+    }
+    if (best == 4) {                                     /* the grass: the shade most of its corners have */
+        for (k = 0; k < 3; k++) {
+            int g = slide && t >= 0.5 ? CELL(vm1[r + 1], ccx[k], ccz[k]) : CELL(vm1[r], cx[k], cz[k]);
+            n4 += g == 4; n5 += g == 5;
+        }
+        if (n5 > n4) best = 5;
+    }
+    *m = best;
+    return 1;
+}
 static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, int qz, int s, stats *st);
 static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, int qz, int s, stats *st) {
+    cur_src.r = s == 1 ? 0 : s == 2 ? 1 : s == 4 ? 2 : 3;   /* (the editor's pick) */
+    cur_src.x[0] = ax; cur_src.z[0] = az; cur_src.x[1] = bx; cur_src.z[1] = bz; cur_src.x[2] = qx; cur_src.z[2] = qz;
     cur_land = 1; grid_tri0(c, ax, az, bx, bz, qx, qz, s, st); cur_land = 0;
+    cur_src.r = -1;
 }
 static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, int qz, int s, stats *st) {
     int t, mx, mz, x0, z0, m, l, r = s == 1 ? 0 : s == 2 ? 1 : s == 4 ? 2 : 3, mbw[3] = { 0, 0, 0 }, mbon = 0, lkind, below3 = 0;
+    int nud = opt_nudge, nub = 0, nub_m = 0, nk[3] = { 0, 0, 0 };   /* -nudge: the vertices moved; a border triangle */
+    npos P[3];
     i64 cr = (i64)(bx - ax) * (qz - az) - (i64)(bz - az) * (qx - ax);
 #define MBSET() do { if (mbon) { va.mw = mbw[0]; vb.mw = mbw[1]; vq.mw = mbw[2]; } } while (0)
 #define LTSET(A, B, Q) do { if (opt_gouraud) { va.lt = (A) * 256; vb.lt = (B) * 256; vq.lt = (Q) * 256; } } while (0)
@@ -1354,6 +1660,16 @@ static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, i
         m = A == B ? A : A | B << 4 | 8 << 8;            /* (f: any non-zero, so the coast's remap keeps both) */
         mbon = 1;
     }
+    if (nud) {   /* -nudge: the corners where they are (slid, in the slide); a border triangle solid */
+        int cx[3] = { ax, bx, qx }, cz[3] = { az, bz, qz }, k;
+        if (opt_morph && r < nrings - 1) for (k = 0; k < 3; k++) nk[k] = morph_k(c, r, cx[k], cz[k]);
+        for (k = 0; k < 3; k++) P[k] = nu_slid(r, cx[k], cz[k], nk[k]);
+        if (nu_label(r, cx, cz, nk, mx, mz, P, &nub_m)) { m = nub_m; mbon = 0; nub = 1; }
+    }
+    if (!r) {   /* the editor's: a triangle's own material, solid (as a border triangle) */
+        int om = tri_override(ax, az, bx, bz, qx, qz);
+        if (om) { m = nub_m = om; mbon = 0; nub = 1; }
+    }
     if (opt_morph && r < nrings - 1) {
         int ka = morph_k(c, r, ax, az), kb = morph_k(c, r, bx, bz), kq = morph_k(c, r, qx, qz);
         if (ka | kb | kq) {
@@ -1364,7 +1680,7 @@ static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, i
             /* past halfway the triangle takes the coarse level's colours (its quad's
              * mix there): a triangle at a time, as the camera moves, not a strip at once */
             if (opt_mix && ka + kb + kq >= 3 * 128) m = quad_mix(r + 1, x0 & ~(2 * s - 1), z0 & ~(2 * s - 1), mx, mz);
-            if (opt_matblend && (opt_mbswitch ? ka + kb + kq >= 3 * 128 : 1)) {
+            if (opt_matblend && (opt_mbswitch ? ka + kb + kq >= 3 * 128 : 1) && !nub) {   /* (-nudge: a border triangle stays solid) */
                 /* in the slide: the coarse triangle's pair, and each vertex's share of B slid
                  * from its own level's to the coarse level's by the vertex's own k, as its
                  * height is, so the border softens with distance instead of switching a
@@ -1378,19 +1694,23 @@ static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, i
                 }
                 m = A == B ? A : A | B << 4 | 8 << 8;
             }
+            if (nub) { m = nub_m; mbon = 0; }
             kind = (m & 15) <= 2 ? 1 : 0;
             morph_v(hraw, r, ax, az, ka, kind, &ha, &la);
             morph_v(hraw, r, bx, bz, kb, kind, &hb, &lb);
             morph_v(hraw, r, qx, qz, kq, kind, &hq, &lq);
+            if (nud) { ha = (int)lrint(P[0].hr * 256); hb = (int)lrint(P[1].hr * 256); hq = (int)lrint(P[2].hr * 256); }
             lo = ha < hb ? ha : hb; lo = lo < hq ? lo : hq;
             hi = ha > hb ? ha : hb; hi = hi > hq ? hi : hq;
             if (!opt_water || hi >= sea8) {
-                va = transform8(c, ax, az, ha); vb = transform8(c, bx, bz, hb); vq = transform8(c, qx, qz, hq);
+                if (nud) { va = nu_tf(c, &P[0], P[0].hr); vb = nu_tf(c, &P[1], P[1].hr); vq = nu_tf(c, &P[2], P[2].hr); }
+                else { va = transform8(c, ax, az, ha); vb = transform8(c, bx, bz, hb); vq = transform8(c, qx, qz, hq); }
                 MBSET(); LTSET(la, lb, lq);
                 triangle(&va, &vb, &vq, sandify(m), ((la + lb + lq) * 171) >> 9, st);
             }
             if (opt_water && lo < sea8) {
-                va = transform(c, ax, az, SEA); vb = transform(c, bx, bz, SEA); vq = transform(c, qx, qz, SEA);
+                if (nud) { va = nu_tf(c, &P[0], SEA); vb = nu_tf(c, &P[1], SEA); vq = nu_tf(c, &P[2], SEA); }
+                else { va = transform(c, ax, az, SEA); vb = transform(c, bx, bz, SEA); vq = transform(c, qx, qz, SEA); }
                 MBSET(); LTK(2);
                 cur_sea = 1; triangle(&va, &vb, &vq, waterify(m), tri_l(r, ax, az, bx, bz, qx, qz, 2), st); cur_sea = 0;
             }
@@ -1406,11 +1726,13 @@ static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, i
             va = transform(c, ax, az, CELL(hraw, ax, az));
             vb = transform(c, bx, bz, CELL(hraw, bx, bz));
             vq = transform(c, qx, qz, CELL(hraw, qx, qz));
+            if (nud) { va = nu_tf(c, &P[0], P[0].hr); vb = nu_tf(c, &P[1], P[1].hr); vq = nu_tf(c, &P[2], P[2].hr); }
             MBSET(); LTK((m & 15) <= 2 ? 1 : 0);
             triangle(&va, &vb, &vq, sandify(m), tri_l(r, ax, az, bx, bz, qx, qz, (m & 15) <= 2 ? 1 : 0), st);
             va = transform(c, ax, az, SEA);
             vb = transform(c, bx, bz, SEA);
             vq = transform(c, qx, qz, SEA);
+            if (nud) { va = nu_tf(c, &P[0], SEA); vb = nu_tf(c, &P[1], SEA); vq = nu_tf(c, &P[2], SEA); }
             MBSET(); LTK(2);
             cur_sea = 1; triangle(&va, &vb, &vq, waterify(m), tri_l(r, ax, az, bx, bz, qx, qz, 2), st); cur_sea = 0;
             return;
@@ -1422,6 +1744,7 @@ static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, i
     va = transform(c, ax, az, CELL(hgt, ax, az));
     vb = transform(c, bx, bz, CELL(hgt, bx, bz));
     vq = transform(c, qx, qz, CELL(hgt, qx, qz));
+    if (nud) { va = nu_tf(c, &P[0], P[0].hg); vb = nu_tf(c, &P[1], P[1].hg); vq = nu_tf(c, &P[2], P[2].hg); }
     MBSET();
     if (!(opt_qlight && opt_mix && r)) LTK(lkind);
     cur_sea = opt_water && below3;                       /* the open sea */
@@ -1447,6 +1770,7 @@ static int opt_morph = 1;
 static int MORPH_W[3] = { 10, 24, 40 };                  /* the slide's width, cells (rings 0, 1, 2) */
 
 static int diag_ad(int r, int x, int z, int s) {         /* the quad at (x, z), step s, split a-d? (gather's rule) */
+    if (opt_nudge) return nu_ad(r, x, z);                /* (-nudge's: a diagonal that doesn't cross a border) */
     return opt_tri && CELL(matL[r], x, z) == CELL(matL[r], x + s, z + s) && CELL(matL[r], x + s, z) != CELL(matL[r], x, z + s);
 }
 
@@ -1472,42 +1796,53 @@ static int diag_ad(int r, int x, int z, int s) {         /* the quad at (x, z), 
  *   vertex 2 more bytes a level. */
 static int opt_halfmix = 0, opt_matblend = 1;   /* the material blend is the default (-nomatblend: the quad mix) */
 static uint16_t qmixh[NLV][GN * GN][2];
-static uint8_t vm1[NLV][GN * GN], vm2[NLV][GN * GN], vw[NLV][GN * GN];
 
+/* -mbsoft W (John, 2026-11-09: "popping around the coast to grass ... a sawtooth border"): every vertex's pair and
+   share from at least a W x W window centred on it, at every level. The finest level had each vertex all one
+   material (a hard edge, the blend's ramp a cell wide: a sawtooth on a diagonal coast) and each coarser level its
+   own block's counts (softer, and the border elsewhere), so the border jumped as the ground changed level. With
+   W 4 the border is the same soft dithered gradient, ~4 cells wide, wherever it's drawn up to ring 2 */
+static int opt_mbsoft = 0, opt_mbfam = 0;          /* (-mbfam: below, with mb_pair) */
 static void mix_maps(void) {
     int r, x, z, i, j, k;
     for (r = 0; r < NLV; r++) {
-        int sz = 1 << r;
-        for (z = 0; z < GN; z++)                         /* per vertex: the two commonest and the second's share */
-            for (x = 0; x < GN; x++) {
+        int sz = 1 << r, W = sz > opt_mbsoft ? sz : opt_mbsoft, NW = W * W;
+        for (z = rg_z0; z < rg_z1; z++)                  /* per vertex: the two commonest and the second's share */
+            for (x = rg_x0; x < rg_x1; x++) {
                 int cnt[16] = { 0 }, m1 = CELL(matL[r], x, z), m2 = -1, sum = 0, ng = 0;
                 int fgr = opt_grassbake && r <= 1;        /* the near rings: a forest's floor is grass (below) */
-                for (j = -sz / 2; j < sz - sz / 2; j++)
-                    for (i = -sz / 2; i < sz - sz / 2; i++) {
+                /* -mbfam: a vertex above the sea is drawn only as ground, where water is sand anyway (sandify), and
+                   one below it as sea, where land is shallow water (waterify; its ground under the sea, sand): its
+                   mix counted so, the coast's corners carry two materials, not water, sand and grass (a triangle
+                   takes two, and each dropped a different one: John, 2026-11-10, a sawtooth of beach and grass) */
+                int side = opt_mbfam && opt_water ? (CELL(hraw, x, z) >= SEA ? 1 : 2) : 0;
+                if (side) m1 = side == 1 ? (m1 <= 2 ? 3 : m1) : (m1 > 2 ? 2 : m1);
+                for (j = -W / 2; j < W - W / 2; j++)      /* (the level's block; -mbsoft: at least W x W, centred) */
+                    for (i = -W / 2; i < W - W / 2; i++) {
                         int cm = CELL(mat, x + i, z + j), sh = CELL(gshare, x + i, z + j);
                         if (fgr && CELL(fmask, x + i, z + j) && (cm == 7 || cm == 8)) { cm = 4; sh = 12; }
-                        if (opt_grassbake && cm == 4) {      /* -grassbake: a grass cell counts as the nearer of 4 and 5 */
-                            sum += sh; ng++;
-                            if (sh >= 8) cm = 5;
-                        }
+                        if (side) cm = side == 1 ? (cm <= 2 ? 3 : cm) : (cm > 2 ? 2 : cm);   /* -mbfam: the vertex's side of the sea */
+                        if (opt_grassbake && cm == 4) { sum += sh; ng++; continue; }   /* -grassbake: the grass apart (below) */
                         cnt[cm]++;
                     }
-                if (opt_grassbake && (m1 == 4 || (fgr && CELL(fmask, x, z) && (m1 == 7 || m1 == 8)))) m1 = cnt[5] > cnt[4] ? 5 : 4;
-                if (!r) { memset(cnt, 0, sizeof cnt); cnt[m1] = 1; }   /* the finest: the vertex's own cell, as matL[0] */
+                if (opt_grassbake && (m1 == 4 || (fgr && CELL(fmask, x, z) && (m1 == 7 || m1 == 8))))
+                    m1 = ng && (sum + ng / 2) / ng >= 8 ? 5 : 4;   /* a grass vertex: the nearer of 4 and 5 to its share */
+                if (ng) cnt[m1 == 4 || m1 == 5 ? m1 : (sum + ng / 2) / ng >= 8 ? 5 : 4] += ng;   /* the grass one material here */
+                if ((!r && !opt_mbsoft) || opt_nudge) { memset(cnt, 0, sizeof cnt); cnt[m1] = 1; }   /* (-nudge: the borders are lines) */   /* the finest: the vertex's own cell, as matL[0] */
                 for (k = 0; k < 16; k++) if (k != m1 && cnt[k] && (m2 < 0 || cnt[k] > cnt[m2])) m2 = k;
                 CELL(vm1[r], x, z) = (uint8_t)m1;
                 CELL(vm2[r], x, z) = (uint8_t)(m2 < 0 ? m1 : m2);
-                CELL(vw[r], x, z) = (uint8_t)(m2 < 0 ? 0 : (cnt[m2] * 16 + sz * sz / 2) / (sz * sz));
-                if (opt_grassbake && ng == sz * sz) {    /* all grass here: the pair (4, 5), the block's mean share of 5, */
-                    int mean = (sum + sz * sz / 2) / (sz * sz);   /*   the nearer one first: by a forest, whose pair is */
+                CELL(vw[r], x, z) = (uint8_t)(m2 < 0 ? 0 : (cnt[m2] * 16 + NW / 2) / NW);
+                if (opt_grassbake && ng == NW) {          /* all grass here: the pair (4, 5), the block's mean share of 5, */
+                    int mean = (sum + NW / 2) / NW;      /*   the nearer one first: by a forest, whose pair is */
                     CELL(vm2[r], x, z) = (uint8_t)(m1 == 5 ? 4 : 5);   /* (forest, this one), the grass shows about its */
                     CELL(vw[r], x, z) = (uint8_t)(m1 == 5 ? 16 - mean : mean);   /* baked shade, not a light strip that came
                                                     and went with the level (John, 2026-11-09: popping at a forest edge) */
                 }
             }
         if (!r) continue;
-        for (z = 0; z < GN; z += sz)                     /* per quad half */
-            for (x = 0; x < GN; x += sz) {
+        for (z = rg_z0 & ~(sz - 1); z < rg_z1; z += sz)   /* per quad half */
+            for (x = rg_x0 & ~(sz - 1); x < rg_x1; x += sz) {
                 int c2[2][16] = { { 0 } }, h, ad = diag_ad(r, x, z, sz);
                 for (j = 0; j < sz; j++)
                     for (i = 0; i < sz; i++) {
@@ -1539,14 +1874,50 @@ static int quad_mix(int r, int X, int Z, int mx, int mz) {
 }
 
 /* -matblend: a vertex's share of material B at level r (16ths) */
+/* -mbfam (John, 2026-11-10: "two triangles in a quad area are not textured the same ... a sawtooth pattern of beach
+   and grass"): -grassbake made the grass two materials (4, 5: its baked shade), so every border of grass had three
+   meeting, and a triangle takes two: each dropped a different one, and a vertex could be sand in one triangle and
+   grass in the next (5% of the vertices, measured; most at grass-shade-sand corners). A triangle with grass and
+   something else takes the grass as one material, in the shade most of its corners' grass is, and a vertex's share
+   of it is all its grass; the step left between two triangles is a grass shade, not grass against sand.
+   The same for the water and the sand (1, 2, 3): the ground draws all three as sand, and the sea all as shallow
+   water, but a triangle's pair told them apart, so below a steep shore one triangle of a quad took (rock, water),
+   the next (rock, sand), and a rock corner's sand share showed in one and not the other: teeth of sand up the
+   slope (John, 2026-11-10, coast1.png). With land in it, a triangle takes them as one, sand */
+static int mb_gm;                                        /* (the last mb_pair merged: 1 the grass, 2 the water and sand) */
+#define MB_G(m) (opt_mbfam && ((m) == 4 || (m) == 5))
+#define MB_S(m) (opt_mbfam && opt_water && (m) >= 1 && (m) <= 3)
 static int mb_share(int r, int x, int z, int B) {
     int a = CELL(vm1[r], x, z), b = CELL(vm2[r], x, z), w = CELL(vw[r], x, z);
+    if ((mb_gm & 1) && MB_G(B)) return (MB_G(a) ? 16 - w : 0) + (MB_G(b) && b != a ? w : 0);
+    if ((mb_gm & 2) && MB_S(B)) return (MB_S(a) ? 16 - w : 0) + (MB_S(b) && b != a ? w : 0);
     return a == B ? 16 - w : (b == B && b != a) ? w : 0;
 }
 /* the pair (A, B) for three corners at level r */
 static void mb_pair(int r, const int *cx, const int *cz, int *A, int *B) {
-    int m1[3], m2[3], w2[3], k, cnt[16] = { 0 }, best = -1;
+    int m1[3], m2[3], w2[3], k, cnt[16] = { 0 }, best = -1, g = 0, t4 = 0, t5 = 0, sw = 0, so = 0;
     for (k = 0; k < 3; k++) { m1[k] = CELL(vm1[r], cx[k], cz[k]); m2[k] = CELL(vm2[r], cx[k], cz[k]); w2[k] = CELL(vw[r], cx[k], cz[k]); }
+    mb_gm = 0;
+    if (opt_mbfam) {                                     /* grass and something else: the grass one material */
+        for (k = 0; k < 3; k++) {
+            if (!MB_G(m1[k]) || (w2[k] && !MB_G(m2[k]))) g = 1;
+            if (m1[k] == 4) t4 += 16 - w2[k]; else if (m1[k] == 5) t5 += 16 - w2[k];
+            if (w2[k] && m2[k] != m1[k]) { if (m2[k] == 4) t4 += w2[k]; else if (m2[k] == 5) t5 += w2[k]; }
+        }
+        if (g && (t4 || t5)) {
+            int tone = t5 > t4 ? 5 : 4;
+            for (k = 0; k < 3; k++) { if (MB_G(m1[k])) m1[k] = tone; if (MB_G(m2[k])) m2[k] = tone; }
+            mb_gm = 1;
+        }
+        for (k = 0; k < 3; k++) {                        /* the water and sand, with land: one material, sand */
+            if (MB_S(m1[k]) || (w2[k] && MB_S(m2[k]))) sw = 1;
+            if (!MB_S(m1[k]) || (w2[k] && !MB_S(m2[k]))) so = 1;
+        }
+        if (sw && so) {
+            for (k = 0; k < 3; k++) { if (MB_S(m1[k])) m1[k] = 3; if (MB_S(m2[k])) m2[k] = 3; }
+            mb_gm |= 2;
+        }
+    }
     *A = (m1[0] == m1[1] || m1[0] == m1[2]) ? m1[0] : (m1[1] == m1[2] ? m1[1] : m1[0]);
     for (k = 0; k < 3; k++) {
         if (m1[k] != *A) cnt[m1[k]] += 2;
@@ -1678,6 +2049,34 @@ static void cull_maps(void) {
     }
 }
 
+/* -nudge: a block's box widened to hold its vertices where they are moved (at their level and, for the slide,
+   where the next level puts them): cells out from the block, and the heights there (baked, as the box) */
+static uint8_t npad[NLV][GN * GN / 64], nbmin[NLV][GN * GN / 64], nbmax[NLV][GN * GN / 64];
+static void nudge_bounds(void) {
+    int r, bx, bz, i, j;
+    for (r = 0; r < NLV; r++) {
+        int w = CB << r, nb = GN / w, s = 1 << r;
+        for (bz = (rg_z0 >> (3 + r)) - 1; bz <= ((rg_z1 - 1) >> (3 + r)) + 1; bz++)
+            for (bx = (rg_x0 >> (3 + r)) - 1; bx <= ((rg_x1 - 1) >> (3 + r)) + 1; bx++) {
+                int k = (bz & (nb - 1)) * nb + (bx & (nb - 1)), lo = 255, hi = 0;
+                double d = 0;
+                for (j = 0; j <= w; j += s)
+                    for (i = 0; i <= w; i += s) {
+                        int x = bx * w + i, z = bz * w + j, e;
+                        for (e = 0; e < 2; e++) {
+                            npos p = e ? nu_slid(r, x, z, 256) : nu_at(r, x, z);
+                            double dd = fabs(p.x - x) > fabs(p.z - z) ? fabs(p.x - x) : fabs(p.z - z);
+                            if (dd > d) d = dd;
+                            if ((int)floor(p.hr) < lo) lo = (int)floor(p.hr);
+                            if ((int)ceil(p.hg) > hi) hi = (int)ceil(p.hg);
+                        }
+                    }
+                npad[r][k] = (uint8_t)ceil(d);
+                nbmin[r][k] = (uint8_t)(lo < bmin[r][k] ? lo : bmin[r][k]);
+                nbmax[r][k] = (uint8_t)(hi > bmax[r][k] ? hi : bmax[r][k]);
+            }
+    }
+}
 
 /* the box [X0, X1] x [Z0, Z1] cells, heights lo..hi: 1 if it is surely off the screen */
 static int box_out(const camera *c, int X0, int X1, int Z0, int Z1, int lo, int hi) {
@@ -3106,7 +3505,9 @@ static void near_ring(const camera *c, stats *st) {
 static int opt_sky, sky_cam_ok;                           /* (the sky's bodies: defined with the sky fill) */
 static camera sky_camv;
 static void sky_dip_set(const camera *c);              /* (-skyhorizon: with the sky) */
+#ifndef VISN
 #define VISN 48
+#endif
 static void gather(const camera *c, stats *st) {
     int cx = (int)(((ring_on ? ring_x : c->x) >> 8) & ~(i64)3) + opt_snap, cz = (int)(((ring_on ? ring_z : c->z) >> 8) & ~(i64)3) + opt_snap;
     int r, x, z;
@@ -3142,7 +3543,8 @@ static void gather(const camera *c, stats *st) {
                     int X0 = bx * w, Z0 = bz * w, k = (bz & (nb - 1)) * nb + (bx & (nb - 1));
                     if (X0 >= hx0 && X0 + w <= hx1 && Z0 >= hz0 && Z0 + w <= hz1) { vis[bz - vbz][bx - vbx] = 0; continue; }
                     st->blocks += opt_cull; st->sram += 2 * opt_cull;   /* (its bounds, 2 B) */
-                    vis[bz - vbz][bx - vbx] = !(opt_cull && box_out(c, X0, X0 + w, Z0, Z0 + w, bmin[r][k], bmax[r][k]));
+                    vis[bz - vbz][bx - vbx] = !(opt_cull && (opt_nudge ? box_out(c, X0 - npad[r][k], X0 + w + npad[r][k], Z0 - npad[r][k], Z0 + w + npad[r][k], nbmin[r][k], nbmax[r][k])
+                                                                       : box_out(c, X0, X0 + w, Z0, Z0 + w, bmin[r][k], bmax[r][k])));   /* (-nudge: half a step out) */
                     st->bculled += !vis[bz - vbz][bx - vbx];
                 }
         }
@@ -3156,8 +3558,10 @@ static void gather(const camera *c, stats *st) {
                 /* the diagonal: a-d when those two corners share a material and
                  * b, c don't, so a border runs along it rather than in steps
                  * (a rule on the vertex materials: no bit to store) */
-                if (opt_tri && CELL(matL[r], x, z) == CELL(matL[r], x + s, z + s)
-                    && CELL(matL[r], x + s, z) != CELL(matL[r], x, z + s)) {
+                int ad = opt_tri && CELL(matL[r], x, z) == CELL(matL[r], x + s, z + s) && CELL(matL[r], x + s, z) != CELL(matL[r], x, z + s);
+                if (opt_nudge) ad = nu_ad(r, x, z);      /* -nudge: a diagonal that doesn't cross a border where it can */
+                if (!r && CELL(tdg, x, z)) ad = CELL(tdg, x, z) - 1;   /* (kept for a triangle's own material) */
+                if (ad) {
                     grid_tri(c, x, z, x, z + s, x + s, z + s, s, st);
                     grid_tri(c, x, z, x + s, z + s, x + s, z, s, st);
                 } else {
@@ -4409,7 +4813,7 @@ static void raster(stats *st) {
             for (k = 0; k < RT; k++) {
                 int x;
                 if (y0 + k >= SH) break;
-                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_s[y0 + k][x] = 255; fb_cov[y0 + k][x] = 0; fb_o[y0 + k][x] = 0; fb_hm[y0 + k][x] = 0; fb_far[y0 + k][x] = 0; fb_iz[y0 + k][x] = 0; }
+                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_s[y0 + k][x] = 255; fb_cov[y0 + k][x] = 0; fb_o[y0 + k][x] = 0; fb_hm[y0 + k][x] = 0; fb_far[y0 + k][x] = 0; fb_iz[y0 + k][x] = 0; fb_tid[y0 + k][x] = -1; }
             }
             memset(fs, 0, sizeof fs); memset(smask, 0, sizeof smask);
             for (k = 0; k < nbin[b]; k++) {
@@ -4443,6 +4847,7 @@ static void raster(stats *st) {
                         if (t->sea && opt_seabias) { iz += iz >> opt_seabias; if (iz > 65535) iz = 65535; }
                         if (iz <= *z) continue;
                         *z = (uint16_t)iz;
+                        fb_tid[y][x] = bin[b][k];                /* (the editor's pick) */
                         /* -split -farclean: far snow, no dither (the larger share) */
                         fb_far[y][x] = (uint8_t)(opt_solid || ((opt_split || (opt_fam && (opt_skybd || opt_skyld))) && opt_farclean && (t->m == 12 || t->m2 == 12) && iz * opt_farclean < 65536));
                         fb_iz[y][x] = (uint16_t)iz;
@@ -5254,9 +5659,13 @@ static void init(void) {
     set_palette(0);
     for (k = 0; k < 256; k++) { c = k; for (i = 0; i < 8; i++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1; crc_tab[k] = c; }
     bake();
+    matedit_load();
     lod_maps();
     cull_maps();
+    nudge_classes();
     mix_maps();
+    nudge_bake();
+    if (opt_nudge) nudge_bounds();
     cloud_map();
     build_meshes();
     tilemap();
@@ -5420,6 +5829,10 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-flatground")) { opt_flatground = 1; a++; continue; }
         if (!strcmp(argv[a], "-graymtn")) { opt_graymtn = 1; a++; continue; }
         if (!strcmp(argv[a], "-grassbake")) { opt_grassbake = 1; a++; continue; }
+        if (!strcmp(argv[a], "-mbsoft") && a + 1 < argc) { opt_mbsoft = atoi(argv[a + 1]); a += 2; continue; }
+        if (!strcmp(argv[a], "-mbfam")) { opt_mbfam = 1; a++; continue; }
+        if (!strcmp(argv[a], "-nudge")) { opt_nudge = 1; a++; continue; }
+        if (!strcmp(argv[a], "-matedit") && a + 1 < argc) { opt_matedit = argv[a + 1]; a += 2; continue; }
         if (!strcmp(argv[a], "-tall")) { opt_tall = 1; hs_unit = 40; a++; continue; }
         if (!strcmp(argv[a], "-dry") && a + 1 < argc) { opt_dry = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-forestr") && a + 1 < argc) {

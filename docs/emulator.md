@@ -32,7 +32,7 @@ It swaps a 3D core in (`hx_core_swap("fpga_hx422_3d.bi3")`: any core file named 
 emulator's 3D core; the file needn't exist), writes the spec's tables as a game would, and walks.
 
 Pad (John, 2026-11-08; on foot 2026-11-09): on foot the d-pad walks the hero that way on the screen
-(it turns to face it; diagonals too), L and R turn the camera round it (camera mode 2, orbit), A runs.
+(it faces that way at once, one of 8), L and R turn the camera round it (camera mode 2, orbit), A runs.
 Flying: Up and Down forward and back, Left and Right turn, L and R step aside, A boosts, Y and B
 climb and descend. X boards the airship or lands it;
 SELECT (held) fast time; on foot, Y held turns Up and Down into the camera's tilt behind the hero
@@ -121,8 +121,10 @@ Not checked here: anything that needs the pad (sound handles, effects, the examp
   - Each record carries their 4 bytes (COLDATA's three writes, the brightness) between V2 and V0.
     The player under a game already applies them.
   - `r3dlive.hxv` must be a families clip (header +221). `emu/build.ps1` makes it again when it isn't.
-  - `-graymtn -tall -grassbake` too: gray ranges, peaks 1.67x, the grass's light baked
-    (docs/3d-core.md).
+  - `-graymtn -tall -grassbake -mbsoft 4 -mbfam` too: gray ranges, peaks 1.67x, the grass's light baked,
+    soft material borders, neighbouring triangles agreeing at a shared corner (docs/3d-core.md).
+  - `-matedit tools/r3d_edits.txt` too: the terrain editor's corrections (tools3d-edit.bat;
+    docs/3d-core.md), from the repo the DLL was built from. Restart bsnes-plus after saving edits.
   - `r3d_game` starts with the ground flat (the mountains keep their shading); START toggles it.
   - bsnes's display filters darken it: `video.scanlineAdjust` below 100 dims every other line, and
     `video.enableGammaRamp` (a CRT curve, on by default) crushes the darks (shade 8 of 31 shows as 36
