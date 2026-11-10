@@ -2369,6 +2369,13 @@ static int opt_flod = 0, opt_nobulge = 0;
 #define PINE_FADE 12
 #define PINE_DENSE 40                                     /* every cell a pine within; past it fewer, wider, (40 / r)^2 of them */
 #define PINE_TRUNK 10                                     /* the trunk under a pine's crown, height units (~0.9 cells) */
+/* a forest's edge keeps its trunks further out (John, 2026-11-09: "the trees rise up slightly when getting closer ...
+   the perimeter of trees in a swath having their trunks visible farther out"): pines within PINE_EDGE_W cells of the
+   edge (fdist) keep them to PINE_EDGE_R, the ones a forest shows from outside; inside, the crowns hide them past
+   PINE_TRUNK_R. The change spread over PINE_TRUNK_BAND cells (it was 8) */
+#define PINE_EDGE_W 3
+#define PINE_EDGE_R 80
+#define PINE_TRUNK_BAND 16
 #define FBULGE 0.35                                       /* a low wood's side: how far its middle bulges, cells */                                 /* -flod1/2: far blocks too (they stick up from the coarse rings' skyline: notches, holes) */
 static void fquad(const camera *c, const i64 *qx, const i64 *qz, const int *qh, int m, stats *st) {   /* corners counter-clockwise seen from outside */
     vtx v[4];
@@ -2528,7 +2535,7 @@ static void forest_tree(const camera *c, int x, int z, int f, double r, stats *s
 }
 static void forest_tree_(const camera *c, int x, int z, int f, double r, stats *st) {
     int pine = FPINE(f) && !opt_cellforest, R = pine ? PINE_R : TREE_R;
-    int H = fheight[f], g = CELL(hgtg, x, z), lid = pine ? g : g + ffloor[f], base, tip, k;
+    int H = fheight[f], g = CELL(hgtg, x, z), lid = pine ? g : g + ffloor[f], base, tip, k, foot = g - 1;
     double FD = pine ? PINE_FADE : 6, fade = r < R - FD ? 1.0 : (R - r) / FD, jx, jz, jh, w, ox, oz, thin = 1;
     vtx vb[4], vt;
     jx = ((hash2(x * 17 + 3, z * 29 + 7) & 255) / 255.0 - 0.5) * 0.5;
@@ -2548,11 +2555,16 @@ static void forest_tree_(const camera *c, int x, int z, int f, double r, stats *
     if (pine) {                                           /* the crown raised on its trunk */
         /* the trunk's height: full within 28 cells, none past 36 (the crown down to the ground there:
            a crown on no trunk would float, sky under it on a skyline) */
-        double kt = r < PINE_TRUNK_R - 4 ? 1.0 : r > PINE_TRUNK_R + 4 ? 0.0 : (PINE_TRUNK_R + 4 - r) / 8.0;
+        /* (tried 2026-11-09: no trunks on the inner pines at all: 12% fewer triangles beside a forest, nothing
+           further out, where the inner ones had none anyway; John: not worth it) */
+        double TR = CELL(fdist, x, z) <= PINE_EDGE_W ? PINE_EDGE_R : PINE_TRUNK_R, HB = PINE_TRUNK_BAND / 2.0;
+        double kt = r < TR - HB ? 1.0 : r > TR + HB ? 0.0 : (TR + HB - r) / (2 * HB);
         /* far off the ground is drawn from the coarse rings, up to several units under the fine ground:
-           sunk deeper with the distance (2 units at 36 cells, 10 at 64) so no crown hangs over sky */
+           sunk deeper with the distance (2 units at 36 cells, 10 at 104) so no crown hangs over sky; a trunk
+           kept out there reaches as far down instead, so it stands on that ground, not over a gap */
         double sinkp = 2 + (r > PINE_TRUNK_R + 4 ? (r - PINE_TRUNK_R - 4) / (PINE_R - PINE_TRUNK_R - 4) * 8 : 0);
         base = g + (int)lrint((PINE_TRUNK * (0.8 + 0.4 * jh) * kt - sinkp * (1 - kt)) * fade);
+        foot = g - 1 - (int)lrint((sinkp - 2) * kt);
         tip = g + (int)lrint((tip - g) * fade);
         if (CELL(fdist, x, z) <= 1) tip = base + (tip - base) * 3 / 4;   /* smaller at the edge */
         if (tip <= base + 1) return;
@@ -2564,7 +2576,7 @@ static void forest_tree_(const camera *c, int x, int z, int f, double r, stats *
     }
     w = (H <= 13 ? 0.6 : 0.75) * (0.85 + 0.3 * jh) * (thin > 2.2 ? 2.2 : thin) * (fade < 1 ? 0.4 + 0.6 * fade : 1);
     ox = x + 0.5 + jx; oz = z + 0.5 + jz;
-    if (opt_cull && box_out(c, (int)floor(ox - w * 1.415), (int)ceil(ox + w * 1.415), (int)floor(oz - w * 1.415), (int)ceil(oz + w * 1.415), pine ? g - 1 : base, tip)) return;   /* (turned: its corners out to w root 2) */
+    if (opt_cull && box_out(c, (int)floor(ox - w * 1.415), (int)ceil(ox + w * 1.415), (int)floor(oz - w * 1.415), (int)ceil(oz + w * 1.415), pine ? foot : base, tip)) return;   /* (turned: its corners out to w root 2) */
     if (pine && base > g + 1) {                           /* the trunk: a square post, the dirt's brown (gone by 36 cells, see kt) */
         static const double SX[4] = { -1, 1, 1, -1 }, SZ[4] = { -1, -1, 1, 1 };
         double tw = 0.15;                                 /* half its width, cells: a few pixels at the walk camera */
@@ -2575,8 +2587,8 @@ static void forest_tree_(const camera *c, int x, int z, int f, double r, stats *
             double out[3] = { (SX[k] + SX[k2]) / 2, 0, (SZ[k] + SZ[k2]) / 2 };
             i64 ax = (i64)((ox + SX[k] * tw) * 256), az = (i64)((oz + SZ[k] * tw) * 256);
             i64 bx = (i64)((ox + SX[k2] * tw) * 256), bz = (i64)((oz + SZ[k2] * tw) * 256);
-            ftri(c, ax, az, g - 1, bx, bz, g - 1, bx, bz, base + 1, out, 9, st);
-            ftri(c, ax, az, g - 1, bx, bz, base + 1, ax, az, base + 1, out, 9, st);
+            ftri(c, ax, az, foot, bx, bz, foot, bx, bz, base + 1, out, 9, st);
+            ftri(c, ax, az, foot, bx, bz, base + 1, ax, az, base + 1, out, 9, st);
         }
         cur_kind = K_PINE;
     }

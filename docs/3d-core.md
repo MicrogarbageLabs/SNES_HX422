@@ -1493,6 +1493,18 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   - Measured with the camera still and only the rings moving (`FLY_HERO=16,0.47`, a test option: then
     any change is the LOD's): the changes at the forest's foot fell from 692 to 575 pixels over 15 steps;
     what's left is the pines' trunks easing with distance (`PINE_TRUNK_R`), which is smooth.
+- **A forest's edge keeps its trunks (John, 2026-11-09: "the trees rise up slightly when getting closer ...
+  the perimeter of trees in a swath having their trunks visible farther out"):**
+  - The rise was the trunk level of detail: within 28 cells a pine stands on its trunk; past 36 it has
+    none and is sunk, so it rose about a cell as you came near.
+  - Pines within 3 cells of the forest's edge (`fdist`, `PINE_EDGE_W`) now keep their trunks to 80 cells
+    (`PINE_EDGE_R`): the trees a forest shows from outside. Inside, the crowns hide them past 32 as before.
+    Costs 10% more triangles with a forest's edge 40-60 cells off.
+  - Tried: no trunks on the inner pines at all. 12% fewer triangles beside a forest, none further out
+    (the inner ones had none past 36 anyway), so not kept.
+  - The change is spread over 16 cells (`PINE_TRUNK_BAND`, was 8).
+  - A far trunk's foot reaches as far down as the crown would have sunk, so it stands on the coarse
+    rings' lower ground instead of over a gap.
 
 **The player and the PC viewer (2026-11-09):**
 - `tools/r3d_hxv.c`: a flight whose CGRAM has byte 254's bit 7 is a families clip: header +221 = 1,
