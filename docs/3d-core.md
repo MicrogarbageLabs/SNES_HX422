@@ -1541,6 +1541,27 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   - Hardware: the merges are compares in the triangle's pair and share set-up. No new vertex data.
   - The emulator bakes with `-mbfam`.
 
+**Cliff lines (the mesh, -tin; John, 2026-11-11: "Let's talk about being able to add cliffs", "Straight down is
+fine, do the cliff lines first", "I think overhangs would be useful, but both should be optional"):**
+- A cliff is a polyline (cells) the heights don't blend across. The cells stay the ground's truth; a point within
+  2 cells of the line takes its height from its own side's cells (a cell on the line is its left side's).
+- The mesh puts pairs of points 0.1 cells either side of the line, 0.5 apart along it, at every level (the same
+  places: the slide's end of one is its own height, no crack); where it crosses a tile's edge, a pair on the
+  edge (the edge's own). No other point within 0.75. The thin strip between is the face: its triangles gray
+  rock (`-cliffmat M`), lit by their slope; back-facing from the top side. (Pairs 0.02 apart failed: the
+  Delaunay bridged the strip, a low point's circle through two bottom ones holding the top one, grass teeth up
+  the face.)
+- Measured with a test cliff (-cliff "0 165 22 185 26 205 24 225 30" -cliffraise 40 12): no holes still, near or
+  far; walking in from 160 cells through every level, the same 2 one-pixel holes the walk has without it.
+- The edits file: `c <overhang> x z x z ...` (the overhang 0, straight down; kept for the overhangs, to come as a
+  lip strip from the top edge: the height map can't hold two surfaces at one place).
+- The editor: Tab to CLIFF mode; click points on the ground (where the mouse is in its triangle), Enter ends it,
+  Backspace a point back, Esc drops it, Del removes the cliff by the mouse. The left side (from the first point)
+  is the top: a sculpt stroke begun by a cliff keeps to its own side, so raising it makes the step. The lines
+  drawn over the view (cyan; the one being drawn yellow).
+- Not yet: the grid's rings (the emulator) blend across cliffs, so only the mesh shows them; the hero's walking
+  doesn't stop at them; the overhangs.
+
 **The clouds as one scaled stamp (`-cloudstamp`, a prototype, off by default; John, 2026-11-11: "make the clouds
 stamps. If we have savings, we can make them start out farther away as well", then "Could we just scale the
 clouds with one stamp?"):**

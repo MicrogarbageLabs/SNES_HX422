@@ -798,9 +798,43 @@ static void height_set(int x, int z, int h) {
     CELL(hpr, x, z) = (uint8_t)lrint(h_pre(h));
     CELL(hpg, x, z) = (uint8_t)lrint(h_pre(CELL(hgt, x, z)));
 }
+/* ---- cliff lines (John, 2026-11-11: "Let's talk about being able to add cliffs", "Straight down is fine, do
+ * the cliff lines first"; overhangs later, each optional) ----
+ * A cliff is a line (cells, a polyline) the heights don't blend across: the cells stay the ground's truth, but a
+ * point within CL_NEAR of the line takes its height from the cells on its own side only. The mesh puts pairs of
+ * points CL_EPS either side of the line along it (CL_SP apart, coarser at the far levels), and where it crosses
+ * a tile's edge, a pair on the edge (the edge's own: both tiles have it, no crack); no other point within
+ * CL_EXCL of it. The thin strip between the pairs is the cliff's face: near-vertical, its triangles the cliff's
+ * material (CL_MAT, gray rock) and lit by their slope as any. Seen from the top side it's back-facing (gone).
+ * A cliff's edits line: c <overhang> x z x z ... (the overhang 0: straight down; kept for later).
+ * Only the mesh (-tin) draws cliffs: the grid's rings blend across them */
+#define CLIFF_MAX 256
+#define CLIFF_MAXP 128
+typedef struct { int n; float x[CLIFF_MAXP], z[CLIFF_MAXP]; float over; } cliff_t;
+static cliff_t cliffs[CLIFF_MAX];
+static int ncliff;
+static int CL_MAT = 14;                                  /* -cliffmat M */
+#define CL_EPS 0.1                                       /* the pair's half spacing across the line, cells (0.02: the Delaunay bridged it, a low point's circle through two bottom ones holding the top one) */
+#define CL_NEAR 2.0                                      /* within it, a point's height is its own side's */
+#define CL_EXCL 0.75                                     /* no other point of the mesh within it */
+static void cliff_parse(const char *ln) {               /* "<overhang> x z x z ..." */
+    cliff_t *C;
+    int k, used;
+    double v[2];
+    if (ncliff >= CLIFF_MAX) return;
+    C = &cliffs[ncliff];
+    C->n = 0;
+    if (sscanf(ln, "%f%n", &C->over, &used) != 1) return;
+    ln += used;
+    while (C->n < CLIFF_MAXP && sscanf(ln, "%lf %lf%n", &v[0], &v[1], &used) == 2) { C->x[C->n] = (float)v[0]; C->z[C->n] = (float)v[1]; C->n++; ln += used; }
+    (void)k;
+    if (C->n >= 2) ncliff++;
+}
+static const char *opt_cliffadd;                         /* -cliff "0 x z x z ...": a cliff (testing) */
+static double opt_cliffraise, opt_cliffw;                /* -cliffraise D W: its left side's cells raised (testing) */
 static void matedit_load(void) {
     FILE *f;
-    char ln[256];
+    char ln[4096];
     int x, z, m, pass;
     matedit_n = 0;
     if (!opt_matedit || !(f = fopen(opt_matedit, "r"))) return;
@@ -808,6 +842,7 @@ static void matedit_load(void) {
         rewind(f);
         while (fgets(ln, sizeof ln, f)) {
             if (ln[0] == '#') continue;
+            if (ln[0] == 'c') { if (pass == 0) cliff_parse(ln + 1); continue; }   /* a cliff line */
             if (ln[0] == 'h') {
                 if (pass == 2 || sscanf(ln + 1, "%d %d %d", &x, &z, &m) != 3) continue;
                 if (pass == 0) { height_set(x, z, m); matedit_n++; }
@@ -6569,6 +6604,7 @@ static void init(void) {
     bake();
     despeckle();
     matedit_load();
+    if (opt_cliffadd) { cliff_parse(opt_cliffadd); cliff_tiles(); if (opt_cliffraise > 0) cliff_raise(&cliffs[ncliff - 1], opt_cliffraise, opt_cliffw); }
     lod_maps();
     cull_maps();
     nudge_classes();
@@ -6834,6 +6870,9 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-stamprot") && a + 1 < argc) { opt_stamprot = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-stampelev") && a + 1 < argc) { opt_stampelev = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-trunkcol")) { opt_trunkcol = 1; a++; continue; }
+        if (!strcmp(argv[a], "-cliff") && a + 1 < argc) { opt_cliffadd = argv[a + 1]; a += 2; continue; }   /* (a cliff: "0 x z x z ...", the edits line's) */
+        if (!strcmp(argv[a], "-cliffraise") && a + 2 < argc) { opt_cliffraise = atof(argv[a + 1]); opt_cliffw = atof(argv[a + 2]); a += 3; continue; }   /* (testing: its left side's cells up D, over W cells) */
+        if (!strcmp(argv[a], "-cliffmat") && a + 1 < argc) { CL_MAT = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-cloudstamp")) { opt_cloudstamp = 1; a++; continue; }   /* (the far puffs as one scaled stamp) */
         if (!strcmp(argv[a], "-cstampe") && a + 1 < argc) { opt_cstampe = atoi(argv[a + 1]) >= 3 ? 3 : 1; a += 2; continue; }   /* (its views down: 1 or 3) */
         if (!strcmp(argv[a], "-clusters")) { opt_clusters = 1; a++; continue; }   /* (the pines read from clusters) */   /* (the pines' trunks as columns) */
