@@ -52,7 +52,7 @@ static int TIN_R[TIN_L - 1] = { 64, 144, 244 };      /* (full detail to 40 cells
 static int TIN_W[TIN_L - 1] = { 16, 32, 40 };
 static int opt_tinmorph = 1, opt_tinskirt = 1;
 #define TIN_SRC 0x100                                   /* (tsrc's r for a mesh triangle: this | its level; its corners in 16ths) */
-typedef struct { float x, z, h, hm, g, gm, sd, sdm, fo, fom, cnx, cnz; int8_t cside; int16_t cid; } tinv;   /* cid: its cliff + 1 (a point of its rows), 0 none */   /* cside: a cliff's pair point, its side (cnx, cnz its line's left normal), 0 none */   /* sd, fo (sdm, fom): its sand's and forest floor's shares (below), and the next level's */    /* hm: the next level's surface under it (the slide's end); g, gm: the grass's
+typedef struct { float x, z, h, hm, g, gm, sd, sdm, fo, fom, cnx, cnz, ht, htm; int8_t cside; int16_t cid; } tinv;   /* ht (htm): -lavadither's hot share there (the next level's) */   /* cid: its cliff + 1 (a point of its rows), 0 none */   /* cside: a cliff's pair point, its side (cnx, cnz its line's left normal), 0 none */   /* sd, fo (sdm, fom): its sand's and forest floor's shares (below), and the next level's */    /* hm: the next level's surface under it (the slide's end); g, gm: the grass's
                                                             shade there (its share of 5, 16ths) and the next level's, slid the same way */
 /* mc: the material the next level shows at each corner (just inside the triangle): in the slide the triangle
    dithers to it by the corner's slide, as the blend's plane, so the borders go over to the next level's as the
@@ -434,14 +434,35 @@ static void cliff_lips(const camera *c, stats *st) {
     }
 }
 static double tin_h(double x, double z) { int on; return cliff_h(x, z, &on); }
-static int tin_cls(int x, int z) { return CELL(ncl[0], x, z); }
+/* -lavadither (John, 2026-11-11: "measure the dither option on the volcano"): the lava's two (the crust 13, the hot
+   glow 11) one class to the mesh, so their borders (the core's edge, every crack) make no edges; a vertex's hot
+   share (the hot cells' part of the lava within a cell, smoothed) drawn as a dither of the two across the
+   triangle, as the grass's and the sand's blend. Its cost: the hot core's edge and the cracks blurred to the
+   vertices' spacing */
+static int opt_lavadither = 0;
+static float *tin_hotf;
+static void tin_hblur(int x0, int z0, int x1, int z1) {
+    int x, z, i, j;
+    if (!tin_hotf) tin_hotf = malloc(sizeof *tin_hotf * GN * GN);
+    for (z = z0; z <= z1; z++)
+        for (x = x0; x <= x1; x++) {
+            int nh = 0, nl = 0;
+            for (j = -1; j <= 1; j++)
+                for (i = -1; i <= 1; i++) { int k = CELL(ncl[0], x + i, z + j); nh += k == 11; nl += k == 11 || k == 13; }
+            CELL(tin_hotf, x, z) = nl ? (float)nh / nl : 0.0f;
+        }
+}
+static int tin_lmerge(void) { return opt_lavadither && opt_volcano; }
+static int tin_cls(int x, int z) { int k = CELL(ncl[0], x, z); return tin_lmerge() && k == 11 ? 13 : k; }
+static int tin_vote(int x, int z, int A) { return nu_vote(0, x, z, A) + (tin_lmerge() && A == 13 ? nu_vote(0, x, z, 11) : 0); }
+static double tin_v(double px, double pz, int A) { return nu_v(0, px, pz, A) + (tin_lmerge() && A == 13 ? nu_v(0, px, pz, 11) : 0); }
 
 /* a border's crossing on the grid line from (x0, z0) to (x1, z1) (one level step): its t, or -1 */
 static double tin_cross(int x0, int z0, int x1, int z1) {
     int A = tin_cls(x0, z0), B = tin_cls(x1, z1), ga, gb;
     if (A == B) return -1;
-    ga = nu_vote(0, x0, z0, A) - nu_vote(0, x0, z0, B);
-    gb = nu_vote(0, x1, z1, A) - nu_vote(0, x1, z1, B);
+    ga = tin_vote(x0, z0, A) - tin_vote(x0, z0, B);
+    gb = tin_vote(x1, z1, A) - tin_vote(x1, z1, B);
     if (ga > 0 && gb < 0) return (double)ga / (ga - gb);
     return 0.5;
 }
@@ -545,6 +566,7 @@ static int tp_add(double x, double z, int dedupe) {
     tp[ntp].g = tp[ntp].gm = (float)tin_gsh(x, z);
     tp[ntp].sd = tp[ntp].sdm = (float)tin_bil(tin_sdf, x, z);
     tp[ntp].fo = tp[ntp].fom = (float)tin_bil(tin_fof, x, z);
+    tp[ntp].ht = tp[ntp].htm = tin_lmerge() ? (float)tin_bil(tin_hotf, x, z) : 0.0f;
     return ntp++;
 }
 static int tp_put(double x, double z) {                  /* added (once) and inserted where it lies */
@@ -613,7 +635,7 @@ static int tin_label(const tinv *a, const tinv *b, const tinv *c, int *cls) {
         double v;
         for (j = 0; j < k; j++) if (cand[j] == cand[k]) break;
         if (j < k) continue;
-        v = nu_v(0, px, pz, cand[k]);
+        v = tin_v(px, pz, cand[k]);
         if (v > bv) { bv = v; best = cand[k]; }
     }
     *cls = best;
@@ -785,7 +807,7 @@ static void tin_tile(int L, int tx, int tz) {
     tin_nv[L] += ntp; tin_ntri[L] += ndt;
 }
 /* the next level's surface at (x, z) in a tile (its triangles, all its blocks), or -1 */
-static double tin_gat, tin_sat, tin_fat;                          /* (tin_surf's: the grass shade and the sand share there too) */
+static double tin_gat, tin_sat, tin_fat, tin_hat;                          /* (tin_surf's: the grass shade and the sand share there too) */
 static double tin_surf(const tintile *T, double x, double z) {
     int bi, k;
     for (bi = 0; bi < TIN_NB * TIN_NB; bi++) {
@@ -802,6 +824,7 @@ static double tin_surf(const tintile *T, double x, double z) {
             tin_gat = w0 * a->g + w1 * b->g + w2 * c->g;
             tin_sat = w0 * a->sd + w1 * b->sd + w2 * c->sd;
             tin_fat = w0 * a->fo + w1 * b->fo + w2 * c->fo;
+            tin_hat = w0 * a->ht + w1 * b->ht + w2 * c->ht;
             return w0 * a->h + w1 * b->h + w2 * c->h;
         }
     }
@@ -835,11 +858,12 @@ static void tin_target_tile(int L, int i) {
         tinblk *B = &T->b[bi];
         for (k = 0; k < B->nv; k++) {
             double h = tin_surf(U, B->v[k].x, B->v[k].z);   /* (a cliff's pair point: the next level has it too, at the same place: its own height) */
-            if (h < 0) { tin_miss++; h = B->v[k].h; tin_gat = B->v[k].g; tin_sat = B->v[k].sd; tin_fat = B->v[k].fo; }
+            if (h < 0) { tin_miss++; h = B->v[k].h; tin_gat = B->v[k].g; tin_sat = B->v[k].sd; tin_fat = B->v[k].fo; tin_hat = B->v[k].ht; }
             B->v[k].hm = (float)h;
             B->v[k].gm = (float)tin_gat;
             B->v[k].sdm = (float)tin_sat;
             B->v[k].fom = (float)tin_fat;
+            B->v[k].htm = (float)tin_hat;
             if (h < B->hmin) B->hmin = (uint8_t)floor(h);   /* (the box holds both ends of the slide) */
             if (h > B->hmax) B->hmax = (uint8_t)ceil(h);
         }
@@ -894,6 +918,7 @@ static void tin_rebuild(int x0, int z0, int x1, int z1) {
     if (tz1 - tz0 >= TIN_NT) { tz0 = 0; tz1 = TIN_NT - 1; }
     tin_gblur(tx0 * TIN_T - 1, tz0 * TIN_T - 1, (tx1 + 1) * TIN_T + 1, (tz1 + 1) * TIN_T + 1);
     tin_sblur(tx0 * TIN_T - 1, tz0 * TIN_T - 1, (tx1 + 1) * TIN_T + 1, (tz1 + 1) * TIN_T + 1);
+    if (tin_lmerge()) tin_hblur(tx0 * TIN_T - 1, tz0 * TIN_T - 1, (tx1 + 1) * TIN_T + 1, (tz1 + 1) * TIN_T + 1);
     for (L = 0; L < TIN_L; L++)
         for (tz = tz0; tz <= tz1; tz++)
             for (tx = tx0; tx <= tx1; tx++) {
@@ -913,6 +938,7 @@ static void tin_build(void) {
     cliff_tiles();
     tin_gblur(0, 0, GN - 1, GN - 1);
     tin_sblur(0, 0, GN - 1, GN - 1);
+    if (tin_lmerge()) tin_hblur(0, 0, GN - 1, GN - 1);
     for (L = 0; L < TIN_L; L++) {
         tin_nv[L] = tin_ntri[L] = tin_nvb[L] = 0;
         for (tz = 0; tz < TIN_NT; tz++)
@@ -992,6 +1018,13 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                             b.mw = (int)lrint((vb->g + (vb->gm - vb->g) * kv[t->b]) * 256);
                             q.mw = (int)lrint((vc->g + (vc->gm - vc->g) * kv[t->c]) * 256);
                             m = 4 | 5 << 4 | 8 << 8;
+                        }
+                        if (tin_lmerge() && A == 13) {             /* -lavadither: the crust and the glow by the hot shares */
+                            const tinv *va = &B->v[t->a], *vb = &B->v[t->b], *vc = &B->v[t->c];
+                            a.mw = (int)lrint((va->ht + (va->htm - va->ht) * kv[t->a]) * 16 * 256);
+                            b.mw = (int)lrint((vb->ht + (vb->htm - vb->ht) * kv[t->b]) * 16 * 256);
+                            q.mw = (int)lrint((vc->ht + (vc->htm - vc->ht) * kv[t->c]) * 16 * 256);
+                            m = 13 | 11 << 4 | 8 << 8;
                         }
                         if (TIN_SR > 0 && tin_low(A) >= 0 && !t->sea) {   /* the low ground's three: a band, dithered */
                             static const int LOWM[3] = { 3, 4, 7 };   /* (the forest floor's band: its main shade) */

@@ -1588,6 +1588,28 @@ fine, do the cliff lines first", "I think overhangs would be useful, but both sh
 - Not yet: the grid's rings (the emulator) blend across cliffs, so only the mesh shows them; the hero's walking
   doesn't stop at them; under a lip, the ground's shadow; a lift down (a pit).
 
+**What the mesh's triangles are for: the polygon reduction a packer could do (John, 2026-11-11: "will the final
+level packer allow for poly reduction? Things like that volcano could probably take strain off the geometry
+engine", then "measure the dither option on the volcano first"):**
+- The mesh is already reduced (a point only where the surface misses by more than the level's error). The
+  volcano's 25 tiles: 1.7 x the world's mean tile at levels 0 and 1, 1.6 and 1.4 at 2 and 3.
+- What makes them, measured by taking each part away (triangles, the volcano's 25 tiles / the whole world):
+
+  | Taken away | Volcano L0 | Volcano L1 | World L0 | World L1 |
+  |---|---|---|---|---|
+  | The lava's two one class, dithered (`-lavadither`) | -6% | -8% | 0 | 0 |
+  | The lava and the rock one class | -12% | -16% | 0 | 0 |
+  | Every material border (the shape alone) | -33% | -46% | -25% | -37% |
+  | The grass, sand and forest floor one class | | | -13% | -23% (L2 -28%, L3 -24%) |
+
+- So the volcano's own strain is mostly its shape (alone 1.1 x a mean tile), and the lava dither isn't worth it:
+  6-8% on the volcano, its hot core and crust a mottle (`-lavadither`, kept, off). The borders are a quarter to
+  a third of the world's near triangles; the low ground's (already blended by dither bands on the screen) are
+  half of those: merged for the mesh, frames 13.72 -> 13.41 ms walking, 15.17 -> 14.62 at the coast, the walk
+  the same to the eye, but the beach's solid sand band narrower, more of it dither (tone error 2.37 there).
+- For the packer: the low ground's merge with the beach kept (sand against the sea, its solid band), per-area
+  error budgets (bare rock looser), an offline edge-collapse simplifier, a triangle budget a tile.
+
 **Lava and volcanoes in the editor (John, 2026-11-11: "How is lava drawn. Is there a special trenching tool or can
 we apply a lava mat? I'd like to be able to carve my own volcanos"):**
 - Lava is two materials, 13 (the crust) and 11 (the hot glow, the sun's colour), drawn with no light (the same
