@@ -215,7 +215,7 @@ static void recompute(void) {
     nudge_classes();
     mix_maps();
     nudge_bake();
-    if (ed_hdirty) { cull_maps(); ed_hdirty = 0; }      /* (the heights moved: the blocks' boxes; all of them, ~20 ms) */
+    if (ed_hdirty) { cull_maps(); clusters_rebox(bb_x0, bb_z0, bb_x1, bb_z1); ed_hdirty = 0; }   /* (the heights moved: the blocks' boxes, all of them, ~20 ms; the pines' clusters' round it) */
     if (opt_nudge) nudge_bounds();
     rg_x0 = 0; rg_z0 = 0; rg_x1 = GN; rg_z1 = GN;
     tin_rebuild(bb_x0 - 2, bb_z0 - 2, bb_x1 + 2, bb_z1 + 2);   /* (the mesh, if it's been made: the tiles round the edit again) */
@@ -818,7 +818,8 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
     char *argv[] = { "r3d", "-clouds", "-volcano", "-worldc", "2048", "-curvc", "-flatmap", "60",
                      "-sunk", "0.25", "-skyk", "0.03125",
                      "-fam", "-fixedlight", "-skydith", "-skyhorizon", "-skycurve", "-splitmtn", "-nodusk",
-                     "-graymtn", "-tall", "-grassbake", "-mbsoft", "4", "-mbfam", "-flatground", "-despeckle", "8", "emu", NULL };
+                     "-graymtn", "-tall", "-grassbake", "-mbsoft", "4", "-mbfam", "-flatground", "-despeckle", "8",
+                     "-treestamp", "32", "-trunkcol", "-clusters", "-cloudstamp", "-cloudr", "280", "-cloudfade", "100", "emu", NULL };   /* (the far pines and puffs as stamps, the trunks as columns, the pines from clusters: 2026-11-11) */
     WNDCLASSA wc;
     RECT wr = { 0, 0, WW, VH };
     MSG msg;
@@ -831,7 +832,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
         if ((s = strrchr(p, '\\'))) { *s = 0; if ((s = strrchr(p, '\\'))) { strcpy(s, "\\tools\\r3d_edits.txt"); ed_path = p; } }
     }
     if (getenv("R3D_EDIT_DESPECKLE")) argv[27] = getenv("R3D_EDIT_DESPECKLE");   /* (R3D_EDIT_DESPECKLE=0: the generator's spots as they were) */
-    r3d_ref_main(29, argv);
+    r3d_ref_main(38, argv);
     opt_bands = 0; opt_adaptive = 0; opt_sprites = 0;
     ed_kfly = opt_curv; ed_kwalk = ed_kfly / 4;
     ed_soft = opt_mbsoft;

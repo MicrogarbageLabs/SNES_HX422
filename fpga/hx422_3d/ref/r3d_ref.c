@@ -3851,7 +3851,37 @@ static void clusters_bake(void) {
     fprintf(stderr, "clusters: %ld pines in %ld clusters, %ld bytes (4 a header, 2 a pine); far, %ld pines, %ld bytes (3 a pine)\n",
             fclus_pines, fclus_n, fclus_bytes, fsup_pines, fsup_bytes);
 }
-/* a pass: the visible clusters' pines drawn, and what's read counted */
+/* the editor's: the heights of cells x0..x1, z0..z1 moved: the boxes of the clusters over them made again (their
+   pines are the forests', which a height edit doesn't change) */
+static void clusters_rebox(int x0, int z0, int x1, int z1) {
+    int nb = GN / 8, ns = GN / 32, bx, bz, sx, sz;
+    if (!fclus) return;
+    for (bz = (z0 >> 3) - 1; bz <= (z1 >> 3) + 1; bz++)
+        for (bx = (x0 >> 3) - 1; bx <= (x1 >> 3) + 1; bx++) {
+            fclus_t *C = &fclus[(bz & (nb - 1)) * nb + (bx & (nb - 1))];
+            int i, lo = 255, hi = 0;
+            for (i = 0; i < C->n; i++) {
+                int x = bx * 8 + (C->idx[i] & 7), z = bz * 8 + (C->idx[i] >> 3), g = CELL(hgtg, x, z), f = CELL(fid, x, z);
+                int t = g + (int)ceil(fheight[f] * 1.5) + 2;
+                if (g - 12 < lo) lo = g - 12 < 0 ? 0 : g - 12;
+                if (t > hi) hi = t > 255 ? 255 : t;
+            }
+            if (C->n) { C->lo = (uint8_t)lo; C->hi = (uint8_t)hi; }
+        }
+    for (sz = (z0 >> 5) - 1; sz <= (z1 >> 5) + 1; sz++)
+        for (sx = (x0 >> 5) - 1; sx <= (x1 >> 5) + 1; sx++) {
+            fsup_t *S = &fsup[(sz & (ns - 1)) * ns + (sx & (ns - 1))];
+            int a, b, lo = 255, hi = 0;
+            for (b = 0; b < 4; b++)
+                for (a = 0; a < 4; a++) {
+                    const fclus_t *C = &fclus[((sz * 4 + b) & (nb - 1)) * nb + ((sx * 4 + a) & (nb - 1))];
+                    if (!C->n) continue;
+                    if (C->lo < lo) lo = C->lo;
+                    if (C->hi > hi) hi = C->hi;
+                }
+            if (S->n) { S->lo = (uint8_t)lo; S->hi = (uint8_t)hi; }
+        }
+}
 static double box_dist(int cx, int cz, int x0, int z0, int n) {   /* the nearest cell of an n x n box at (x0, z0) */
     double dx = cx < x0 ? x0 - cx : cx > x0 + n - 1 ? cx - (x0 + n - 1) : 0, dz = cz < z0 ? z0 - cz : cz > z0 + n - 1 ? cz - (z0 + n - 1) : 0;
     return sqrt(dx * dx + dz * dz);
