@@ -1683,6 +1683,22 @@ water?"):**
     right. The lava should just flow without splatter"): those are a waterfall's only; the lava-under-lava glow,
     the crust rim and the steam above are off (their code stays for the water's case).
   - No holes in 60 frames of six test views; the culling test passes. Clip: look.mp4.
+- The cliff tool's usability pass (the editor, 2026-11-11; John: "yes, do 1, 2, 3 and 4 first" of the analysis):
+  - A cliff in one gesture: the next cliff's height ( , . in 4s, -80 to 120 units); Enter makes the line and raises
+    its top side by it, fading to none over the ramp's width behind ( ; ' , 16 cells); under 0 its foot's side
+    goes down. With a cliff by the mouse , . move that cliff's top side.
+  - Edited after: drag a point (the step goes with the line: a cell the line passed over takes the height of the
+    nearest cell that kept its side, cliff_reside), I a point in at the mouse, X the point out, P the cliff
+    flipped (its top the other side; F is the camera's).
+  - Undo: the cliffs' list as it was before every change (drawn, deleted, a point moved, added or removed, flipped,
+    its overhang, slope, material, height; a ravine's two walls with its trench), a record in the undo's stream
+    with the heights the change moved; Ctrl+Z, or U in cliff mode.
+  - The top side shown: ticks on the line's left every 2 cells, on the line being drawn too, and a pale line from
+    the last point to the mouse; the points of the cliff by the mouse marked (to drag).
+  - A cliff's change makes the flows there again (a cliff parts a stream's bodies).
+  Driven in the editor by the test harness: made raised 20, a point dragged, one added, one removed, raised 8,
+  flipped, then undone step by step back to the bare ground ("nothing to undo"). Not driven: Ctrl+Z itself (the
+  harness can't hold Ctrl; U is the same call), the foot's side down, a ravine's undo.
 - A fall with volume (-fallvol, a prototype; John, 2026-11-11: "give the lava and water some volume down the flow
   ... a trenched (but not beach showing) water so when it falls it falls with volume"). cliff_fallvol (tin.c): a
   sheet standing off the face over the painted fall: a cap from the top's edge over the lip, 3 rows down. Water is
