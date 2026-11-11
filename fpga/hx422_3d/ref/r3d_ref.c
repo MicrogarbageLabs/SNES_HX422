@@ -843,6 +843,8 @@ static void cliff_parse(const char *ln) {               /* "<overhang> x z x z .
 }
 static const char *opt_cliffadd;                         /* -cliff "0 x z x z ...": a cliff (testing) */
 static double opt_cliffraise, opt_cliffw;                /* -cliffraise D W: its left side's cells raised (testing) */
+static uint8_t *iwat;                                    /* inland water (see sandify) */
+static int iw_at(int x, int z) { return iwat && CELL(iwat, x, z); }
 static void matedit_load(void) {
     FILE *f;
     char ln[4096];
@@ -863,6 +865,8 @@ static void matedit_load(void) {
                 if (pass == 2 && sscanf(ln + 1, "%d %d %d %d", &x, &z, &k, &m) == 4 && k >= 0 && k < 4 && m >= 0 && m < 16) {
                     CELL(tov, x, z) = (uint16_t)((CELL(tov, x, z) & ~(15 << (4 * k))) | m << (4 * k)); matedit_n++;
                 }
+            } else if (ln[0] == 'w') {                  /* inland water */
+                if (pass == 2 && sscanf(ln + 1, "%d %d", &x, &z) == 2) { if (!iwat) iwat = calloc((size_t)GN * GN, 1); CELL(iwat, x, z) = 1; }
             } else if (ln[0] == 'd') {
                 if (pass == 2 && sscanf(ln + 1, "%d %d %d", &x, &z, &m) == 3) CELL(tdg, x, z) = (uint8_t)(m ? 2 : 1);
             } else if (pass == 2 && sscanf(ln, "%d %d %d", &x, &z, &m) == 3 && m >= 0 && m < 16) { CELL(mat, x, z) = (uint8_t)m; matedit_n++; }
@@ -1636,7 +1640,13 @@ static int remap(int m, int land) {
     if (!f || m1 == m2) return m1;
     return m1 | m2 << 4 | f << 8;
 }
-static int sandify(int m) { return opt_water ? remap(m, 1) : m; }
+/* inland water (John, 2026-11-11: "I would like to be able to draw water for things like rivers and lakes without
+   beach around it"): the sea's rule draws water above the sea's level as sand (the generator's water is only the
+   sea); a cell marked inland water (the edits file's "w x z", the editor's painted water) keeps its water at any
+   height, drawn on the ground there (a lake on flattened ground is flat, a river follows its bed), lit as the
+   sea, with no sand round it but what's painted */
+static int cur_iw;                                       /* (the triangle being drawn has an inland water corner) */
+static int sandify(int m) { return opt_water && !cur_iw ? remap(m, 1) : m; }
 static int waterify(int m) { return remap(m, 0); }
 
 /* a triangle's light: its corners' mean at level r, as ground (0), sand (1) or sea (2) */
@@ -1688,7 +1698,7 @@ static int nu_cls0(int r, int x, int z) {
     if (m == 5 || m == 6) m = 4;
     if (m == 8 && CELL(fmask, x, z)) m = 7;              /* (the forest's floor: its two shades one (8 is dark rock too, outside a forest); not grass, as -grassbake's
                                                             blend has it near: John, 2026-11-10, "the forest floor does not nudge") */
-    if (opt_water) { if (CELL(hraw, x, z) >= SEA) { if (m <= 2) m = 3; } else if (m > 2) m = 2; }
+    if (opt_water) { if (CELL(hraw, x, z) >= SEA) { if (m <= 2 && !iw_at(x, z)) m = 3; } else if (m > 2) m = 2; }
     return m;
 }
 static int nu_vote(int r, int x, int z, int A) {
@@ -1841,7 +1851,9 @@ static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, i
 static void grid_tri(const camera *c, int ax, int az, int bx, int bz, int qx, int qz, int s, stats *st) {
     cur_src.r = s == 1 ? 0 : s == 2 ? 1 : s == 4 ? 2 : 3;   /* (the editor's pick) */
     cur_src.x[0] = ax; cur_src.z[0] = az; cur_src.x[1] = bx; cur_src.z[1] = bz; cur_src.x[2] = qx; cur_src.z[2] = qz;
+    cur_iw = iwat && (iw_at(ax, az) || iw_at(bx, bz) || iw_at(qx, qz));
     cur_land = 1; grid_tri0(c, ax, az, bx, bz, qx, qz, s, st); cur_land = 0;
+    cur_iw = 0;
     cur_src.r = -1;
 }
 static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, int qz, int s, stats *st) {
@@ -1909,7 +1921,7 @@ static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, i
                 m = A == B ? A : A | B << 4 | 8 << 8;
             }
             if (nub) { m = nub_m; mbon = 0; }
-            kind = (m & 15) <= 2 ? 1 : 0;
+            kind = (m & 15) <= 2 ? (cur_iw ? 2 : 1) : 0;
             morph_v(hraw, r, ax, az, ka, kind, &ha, &la);
             morph_v(hraw, r, bx, bz, kb, kind, &hb, &lb);
             morph_v(hraw, r, qx, qz, kq, kind, &hq, &lq);
@@ -1953,7 +1965,7 @@ static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, i
             return;
         }
         if (opt_water && below == 3) m = waterify(m), l = tri_l(r, ax, az, bx, bz, qx, qz, 2), lkind = 2, below3 = 1;
-        else if (opt_water) { lkind = (m & 15) <= 2 ? 1 : 0; l = tri_l(r, ax, az, bx, bz, qx, qz, lkind); m = sandify(m); }
+        else if (opt_water) { lkind = (m & 15) <= 2 ? (cur_iw ? 2 : 1) : 0; l = tri_l(r, ax, az, bx, bz, qx, qz, lkind); m = sandify(m); }
     }
     if (opt_qlight && opt_mix && r) l = CELL(qshd[r], x0, z0);
     va = transform(c, ax, az, CELL(hgt, ax, az));
@@ -2031,12 +2043,13 @@ static void mix_maps(void) {
                    one below it as sea, where land is shallow water (waterify; its ground under the sea, sand): its
                    mix counted so, the coast's corners carry two materials, not water, sand and grass (a triangle
                    takes two, and each dropped a different one: John, 2026-11-10, a sawtooth of beach and grass) */
-                int side = opt_mbfam && opt_water ? (CELL(hraw, x, z) >= SEA ? 1 : 2) : 0;
+                int side = opt_mbfam && opt_water ? (CELL(hraw, x, z) >= SEA && !iw_at(x, z) ? 1 : 2) : 0;
                 if (side) m1 = side == 1 ? (m1 <= 2 ? 3 : m1) : (m1 > 2 ? 2 : m1);
                 for (j = -W / 2; j < W - W / 2; j++)      /* (the level's block; -mbsoft: at least W x W, centred) */
                     for (i = -W / 2; i < W - W / 2; i++) {
                         int cm = CELL(mat, x + i, z + j), sh = CELL(gshare, x + i, z + j);
                         if (fgr && CELL(fmask, x + i, z + j) && (cm == 7 || cm == 8)) { cm = 4; sh = 12; }
+                        if (side == 1 && cm <= 2 && iw_at(x + i, z + j)) continue;   /* (inland water: not sand to the land by it) */
                         if (side) cm = side == 1 ? (cm <= 2 ? 3 : cm) : (cm > 2 ? 2 : cm);   /* -mbfam: the vertex's side of the sea */
                         if (opt_grassbake && cm == 4) { sum += sh; ng++; continue; }   /* -grassbake: the grass apart (below) */
                         cnt[cm]++;
@@ -2129,7 +2142,7 @@ static void mb_pair(int r, const int *cx, const int *cz, int *A, int *B) {
             if (MB_S(m1[k]) || (w2[k] && MB_S(m2[k]))) sw = 1;
             if (!MB_S(m1[k]) || (w2[k] && !MB_S(m2[k]))) so = 1;
         }
-        if (sw && so) {
+        if (sw && so && !(iw_at(cx[0], cz[0]) || iw_at(cx[1], cz[1]) || iw_at(cx[2], cz[2]))) {   /* (not inland water's: no beach round it) */
             for (k = 0; k < 3; k++) { if (MB_S(m1[k])) m1[k] = 3; if (MB_S(m2[k])) m2[k] = 3; }
             mb_gm |= 2;
         }
@@ -4275,6 +4288,7 @@ static void near_tri(const camera *c, int X, int Z, int hx0, int hz0, int hx1, i
     if (cr > 0) { k = hxs[1]; hxs[1] = hxs[2]; hxs[2] = k; k = hzs[1]; hzs[1] = hzs[2]; hzs[2] = k; }   /* face up, as grid_tri */
     near_cell_tri(X, Z, hxs[0] + hxs[1] + hxs[2], hzs[0] + hzs[1] + hzs[2], cx, cz);
     tri_ml(0, cx[0], cz[0], cx[1], cz[1], cx[2], cz[2], cx[0], cz[0], &m, &l);
+    cur_iw = iwat && (iw_at(cx[0], cz[0]) || iw_at(cx[1], cz[1]) || iw_at(cx[2], cz[2]));
     lkind = (m & 15) <= 2 ? 2 : 0;
     for (k = 0; k < 3; k++) { v[k] = near_vert(c, hxs[k], hzs[k], lkind); kt += v[k].k / 3; lf += v[k].light / 3; below += v[k].raw8 < sea8; above += v[k].raw8 >= sea8; }
     {   /* the light: ring 0's for the triangle this one lies in, by grid_tri's rules (the open sea and
@@ -4284,7 +4298,7 @@ static void near_tri(const camera *c, int X, int Z, int hx0, int hz0, int hx1, i
            coarse dither step can't flip whole triangles as the camera moves */
         int m0 = m & 15;
         lsea = tri_l(0, cx[0], cz[0], cx[1], cz[1], cx[2], cz[2], 2);
-        lgnd = opt_water ? tri_l(0, cx[0], cz[0], cx[1], cz[1], cx[2], cz[2], m0 <= 2 ? 1 : 0) : l;
+        lgnd = opt_water ? tri_l(0, cx[0], cz[0], cx[1], cz[1], cx[2], cz[2], m0 <= 2 ? (cur_iw ? 2 : 1) : 0) : l;
         if (lkind == 0 && !(below && !above)) {
             nvert f[3];
             near_flat = 1;
@@ -4329,7 +4343,7 @@ static void near_tri(const camera *c, int X, int Z, int hx0, int hz0, int hx1, i
     if (opt_water && below == 3) m = waterify(m), l = lsea, cur_sea = 1;
     else if (opt_water) m = sandify(m);
     triangle(&t[0], &t[1], &t[2], m, l, st);
-    cur_sea = 0;
+    cur_sea = 0; cur_iw = 0;
 }
 
 static void near_ring(const camera *c, stats *st) {

@@ -191,6 +191,9 @@ static void cell_set(int x, int z, int m, int rec) {
     if (ed_handpaint) {
         if (!ed_painted) ed_painted = calloc((size_t)GN * GN, 1);
         ed_painted[i] = (uint8_t)(ed_handpaint > 0);
+        /* (water painted by hand above the sea: inland water, kept as water there; anything else, or Del, clears it) */
+        if (!iwat) iwat = calloc((size_t)GN * GN, 1);
+        iwat[i] = (uint8_t)(ed_handpaint > 0 && (m == 1 || m == 2) && hraw[i] >= SEA);
     }
     if (m == LAVA_M) {
         double f = hypot(x - lava_cx, z - lava_cz) / (lava_rr > 0.5 ? lava_rr : 0.5);
@@ -203,7 +206,7 @@ static void cell_set(int x, int z, int m, int rec) {
     if (rec) undo_push(i, mat[i]);
     mat[i] = (uint8_t)m;
     ed_nchg++;
-    if (opt_water && (hraw[i] >= SEA ? m == 1 || m == 2 : m > 2)) ed_nhid++;   /* water above the sea draws as sand, land below it as water */
+    if (opt_water && (hraw[i] >= SEA ? (m == 1 || m == 2) && !(iwat && iwat[i]) : m > 2)) ed_nhid++;   /* water above the sea draws as sand (but inland water), land below it as water */
     bb_add(x, z);
     ed_dirty_save = 1;
 }
@@ -530,7 +533,7 @@ static void save(void) {
     int i, n = 0;
     if (!f) { snprintf(ed_msg, sizeof ed_msg, "can't write %s", ed_path); return; }
     fprintf(f, "# r3d_edit: the ground over the generator's: heights (h x z height, the true ground) and vertex materials\n"
-               "# (x z material), cliffs (c overhang x z x z ...); r3d_ref -matedit, the emulator\n");
+               "# (x z material), inland water (w x z), cliffs (c overhang m s x z x z ...); r3d_ref -matedit, the emulator\n");
     for (i = 0; i < GN * GN; i++)
         if (hraw[i] != ed_orig_h[i]) { fprintf(f, "h %d %d %d\n", i % GN, i / GN, hraw[i]); n++; }
     for (i = 0; i < GN * GN; i++)
@@ -540,6 +543,8 @@ static void save(void) {
         for (k = 0; k < 4; k++) if ((tov[i] >> (4 * k)) & 15) { fprintf(f, "t %d %d %d %d\n", i % GN, i / GN, k, (tov[i] >> (4 * k)) & 15); n++; }
         if (tdg[i]) fprintf(f, "d %d %d %d\n", i % GN, i / GN, tdg[i] == 2);
     }
+    for (i = 0; i < GN * GN; i++)                       /* inland water: w x z */
+        if (iwat && iwat[i] && mat[i] <= 2 && mat[i]) { fprintf(f, "w %d %d\n", i % GN, i / GN); n++; }
     for (i = 0; i < ncliff; i++) {                     /* the cliffs: c overhang x z x z ... */
         int k;
         fprintf(f, "c %.2f m%d s%.2f", cliffs[i].over, cliffs[i].mat, cliffs[i].slope);

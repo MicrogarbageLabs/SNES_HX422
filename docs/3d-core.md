@@ -1618,6 +1618,17 @@ engine", then "measure the dither option on the volcano first"):**
   merge without the beach kept: 2.37 at the coast). No holes; the shore's still-camera walk 3 -> 9 changed pixels
   in 64 frames; the culling check passes. Off by default.
 
+**Inland water: rivers and lakes with no beach (John, 2026-11-11: "I would like to be able to draw water for things
+like rivers and lakes without beach around it"):**
+- The sea's rule drew water above the sea's level as sand (the classes: nu_cls0; the grid's sandify; the family
+  blend's "water and sand with land: one material, sand", which put a ring of sand round any water). A cell
+  marked inland water keeps its water at any height: the edits file's `w x z`, the editor's water painted by hand
+  above the sea. Drawn on the ground there, lit as the sea (flat): a lake on flattened ground is flat, a river
+  follows its bed. No sand round it but what's painted: the grid's blend leaves inland water out of a land
+  vertex's mix and doesn't merge it with sand (its edge dithered into the grass), the mesh's edge a line.
+- Both terrains (the emulator's grid too). Del clears it; painting anything else over it does.
+- With a cliff of a water material (m2): a waterfall.
+
 **Lava and volcanoes in the editor (John, 2026-11-11: "How is lava drawn. Is there a special trenching tool or can
 we apply a lava mat? I'd like to be able to carve my own volcanos"):**
 - Lava is two materials, 13 (the crust) and 11 (the hot glow, the sun's colour), drawn with no light (the same
