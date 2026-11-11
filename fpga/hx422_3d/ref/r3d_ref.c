@@ -3596,6 +3596,137 @@ static void fobj_cell(const camera *c, int x, int z, double lift, stats *st) {
         }
     }
 }
+/* ---- the pines in clusters (-clusters; John, 2026-11-10/11: trees "decoupled from a specific FPGA state ... treat
+ * them as 3d objects, we will also cluster them into single 3d objects (slicing on a large enough per region
+ * setup)") ----
+ * Step 1, the scan: each 8 x 8 block's pines baked into a cluster, a header (its box: the ground's low and the
+ * tips' high, the count, 4 B) and 2 B a pine (its cell in the block, 6 bits; its ground, 8; its edge, 2), sorted
+ * by the pine's thinning rank. A pass reads a visible cluster's header, then the pines that can be drawn at its
+ * nearest distance: all of them within PINE_DENSE, past it the first (40 / r)^2 of them (the list's head: a
+ * pine stays while its rank is under the density), and past the reach none. Before, the core read every
+ * cell of a visible forest block, 4 B a cell, whatever was in it. The low woods' blocks keep that read (their
+ * rounded objects are built from the cells). The pines drawn are the same: the picture doesn't change.
+ * The pine's other numbers (its jitter, height, turn, light offset, rank) stay its cell's hashes, the core's
+ * hash unit's.
+ * Far, a second level: 32 x 32-cell clusters (4 x 4 of the first) holding only the pines that can show past
+ * SUPER_R (rank under (40 / SUPER_R)^2: 39% of them), 3 B a pine (its cell in the 32 x 32, 10 bits; its ground;
+ * its edge), sorted by rank: past SUPER_R a pass reads one header for 16 blocks, then the head of its list */
+#define SUPER_R 64
+static int opt_clusters = 0;
+typedef struct { uint8_t lo, hi; uint16_t n; uint8_t *idx; uint16_t *rank; uint8_t wood; } fclus_t;
+static fclus_t *fclus;
+typedef struct { uint8_t lo, hi; uint16_t n; uint16_t *idx; uint16_t *rank; } fsup_t;
+static fsup_t *fsup;
+static long fsup_pines, fsup_bytes;
+static long fclus_pines, fclus_n, fclus_bytes;
+static uint16_t pine_rank(int x, int z) { return (uint16_t)(hash2(x * 59 + 7, z * 83 + 29) & 1023); }
+static void clusters_bake(void) {
+    int nb = GN / 8, bx, bz;
+    fclus = calloc((size_t)nb * nb, sizeof *fclus);
+    for (bz = 0; bz < nb; bz++)
+        for (bx = 0; bx < nb; bx++) {
+            fclus_t *C = &fclus[bz * nb + bx];
+            int x, z, n = 0, lo = 255, hi = 0, i, j;
+            uint8_t ix[64]; uint16_t rk[64];
+            for (z = bz * 8; z < bz * 8 + 8; z++)
+                for (x = bx * 8; x < bx * 8 + 8; x++) {
+                    int f = CELL(fid, x, z), fn = f ? f : fnear(x, z), g = CELL(hgtg, x, z);
+                    if (fn && !FPINE(fn)) C->wood = 1;
+                    if (!f || !FPINE(f)) continue;
+                    {   /* (the box: the ground under it, sunk a little, to the tallest tip) */
+                        int t = g + (int)ceil(fheight[f] * 1.5) + 2;
+                        if (g - 12 < lo) lo = g - 12 < 0 ? 0 : g - 12;
+                        if (t > hi) hi = t > 255 ? 255 : t;
+                    }
+                    ix[n] = (uint8_t)((z - bz * 8) * 8 + (x - bx * 8)); rk[n] = pine_rank(x, z); n++;
+                }
+            if (!n) continue;
+            for (i = 1; i < n; i++)                       /* by rank */
+                for (j = i; j > 0 && rk[j] < rk[j - 1]; j--) { uint16_t t = rk[j]; uint8_t u = ix[j]; rk[j] = rk[j - 1]; ix[j] = ix[j - 1]; rk[j - 1] = t; ix[j - 1] = u; }
+            C->n = (uint16_t)n; C->lo = (uint8_t)lo; C->hi = (uint8_t)hi;
+            C->idx = malloc(n); C->rank = malloc(n * sizeof *C->rank);
+            memcpy(C->idx, ix, n); memcpy(C->rank, rk, n * sizeof *rk);
+            fclus_pines += n; fclus_n++; fclus_bytes += 4 + 2L * n;
+        }
+    {   /* the far level */
+        int ns = GN / 32, sx, sz, lim = (int)ceil((PINE_DENSE / (double)SUPER_R) * (PINE_DENSE / (double)SUPER_R) * 1024);
+        fsup = calloc((size_t)ns * ns, sizeof *fsup);
+        for (sz = 0; sz < ns; sz++)
+            for (sx = 0; sx < ns; sx++) {
+                fsup_t *S = &fsup[sz * ns + sx];
+                int n = 0, lo = 255, hi = 0, i, j, a, b;
+                static uint16_t ix[1024], rk[1024];
+                for (b = 0; b < 4; b++)
+                    for (a = 0; a < 4; a++) {
+                        const fclus_t *C = &fclus[(sz * 4 + b) * nb + sx * 4 + a];
+                        if (!C->n) continue;
+                        if (C->lo < lo) lo = C->lo;
+                        if (C->hi > hi) hi = C->hi;
+                        for (i = 0; i < C->n && C->rank[i] < lim; i++) {
+                            int cxx = a * 8 + (C->idx[i] & 7), czz = b * 8 + (C->idx[i] >> 3);
+                            ix[n] = (uint16_t)(czz * 32 + cxx); rk[n] = C->rank[i]; n++;
+                        }
+                    }
+                if (!n) continue;
+                for (i = 1; i < n; i++)
+                    for (j = i; j > 0 && rk[j] < rk[j - 1]; j--) { uint16_t t = rk[j], u = ix[j]; rk[j] = rk[j - 1]; ix[j] = ix[j - 1]; rk[j - 1] = t; ix[j - 1] = u; }
+                S->n = (uint16_t)n; S->lo = (uint8_t)lo; S->hi = (uint8_t)hi;
+                S->idx = malloc(n * sizeof *S->idx); S->rank = malloc(n * sizeof *S->rank);
+                memcpy(S->idx, ix, n * sizeof *ix); memcpy(S->rank, rk, n * sizeof *rk);
+                fsup_pines += n; fsup_bytes += 4 + 3L * n;
+            }
+    }
+    fprintf(stderr, "clusters: %ld pines in %ld clusters, %ld bytes (4 a header, 2 a pine); far, %ld pines, %ld bytes (3 a pine)\n",
+            fclus_pines, fclus_n, fclus_bytes, fsup_pines, fsup_bytes);
+}
+/* a pass: the visible clusters' pines drawn, and what's read counted */
+static double box_dist(int cx, int cz, int x0, int z0, int n) {   /* the nearest cell of an n x n box at (x0, z0) */
+    double dx = cx < x0 ? x0 - cx : cx > x0 + n - 1 ? cx - (x0 + n - 1) : 0, dz = cz < z0 ? z0 - cz : cz > z0 + n - 1 ? cz - (z0 + n - 1) : 0;
+    return sqrt(dx * dx + dz * dz);
+}
+static void clus_pines(const camera *c, int cx, int cz, int x0, int z0, int sh, const uint16_t *rk, int n, const void *ix, int wide, double rmin, stats *st) {
+    double dens = rmin > PINE_DENSE ? (PINE_DENSE / rmin) * (PINE_DENSE / rmin) : 1.01;
+    int lim = (int)ceil(dens * 1024), k, i;
+    for (k = 0; k < n && rk[k] < lim; k++) ;           /* the head of the list */
+    st->sram += (wide ? 3 : 2) * k;
+    for (i = 0; i < k; i++) {
+        int id = wide ? ((const uint16_t *)ix)[i] : ((const uint8_t *)ix)[i];
+        int x = x0 + (id & ((1 << sh) - 1)), z = z0 + (id >> sh), f = CELL(fid, x, z);
+        double r = sqrt((double)(x - cx) * (x - cx) + (double)(z - cz) * (z - cz));
+        if (r <= FOREST_LOOP && r < PINE_R && opt_trees) forest_tree(c, x, z, f, r, st);
+    }
+}
+/* a pass: the visible clusters' pines drawn, and what's read counted */
+static void clusters_draw(const camera *c, int cx, int cz, stats *st) {
+    int nb = GN / 8, ns = GN / 32, sx, sz, R = FOREST_LOOP;
+    if (!fclus) clusters_bake();
+    for (sz = (cz - R) >> 5; sz <= (cz + R) >> 5; sz++)
+        for (sx = (cx - R) >> 5; sx <= (cx + R) >> 5; sx++) {
+            const fsup_t *S = &fsup[(sz & (ns - 1)) * ns + (sx & (ns - 1))];
+            double rs = box_dist(cx, cz, sx * 32, sz * 32, 32);
+            int a, b;
+            if (rs >= PINE_R) continue;
+            if (rs >= SUPER_R) {                          /* far: its own list */
+                if (!S->n) continue;
+                st->blocks++; st->sram += 4;
+                if (opt_cull && box_out(c, sx * 32, sx * 32 + 32, sz * 32, sz * 32 + 32, S->lo, S->hi)) continue;
+                clus_pines(c, cx, cz, sx * 32, sz * 32, 5, S->rank, S->n, S->idx, 1, rs, st);
+                continue;
+            }
+            for (b = 0; b < 4; b++)
+                for (a = 0; a < 4; a++) {
+                    int bx = sx * 4 + a, bz = sz * 4 + b;
+                    const fclus_t *C = &fclus[(bz & (nb - 1)) * nb + (bx & (nb - 1))];
+                    double rmin;
+                    if (!C->n) continue;
+                    rmin = box_dist(cx, cz, bx * 8, bz * 8, 8);
+                    if (rmin >= PINE_R) continue;
+                    st->blocks++; st->sram += 4;          /* its header */
+                    if (opt_cull && box_out(c, bx * 8, bx * 8 + 8, bz * 8, bz * 8 + 8, C->lo, C->hi)) continue;
+                    clus_pines(c, cx, cz, bx * 8, bz * 8, 3, C->rank, C->n, C->idx, 0, rmin, st);
+                }
+        }
+}
 /* What the core reads of the forest each pass (counted, not drawn from): the 8 x 8 blocks in the
    loop's reach with any forest (a presence bit each, in block RAM), each tested as a box (its ground's
    bounds and the tallest canopy, 2 B), and a visible block's 64 cells read (id 2 B, ground, cover:
@@ -3625,6 +3756,7 @@ static void forest_scan_cost(const camera *c, int cx, int cz, stats *st) {
             int k = (bz & (nb - 1)) * nb + (bx & (nb - 1));
             double ddx = bx * 8 + 4 - cx, ddz = bz * 8 + 4 - cz;
             if (!fbo_any[k] || sqrt(ddx * ddx + ddz * ddz) > R + 6) continue;
+            if (opt_clusters) { if (!fclus) clusters_bake(); if (!fclus[k].wood) continue; }   /* (-clusters: a pines-only block is its cluster's) */
             st->blocks++; st->sram += 2;
             if (opt_cull && box_out(c, bx * 8, bx * 8 + 8, bz * 8, bz * 8 + 8, fbo_lo[k] - 8, fbo_hi[k] + 8)) continue;
             st->sram += 64 * 4;
@@ -3636,6 +3768,7 @@ static void forest_mesh(const camera *c, stats *st) {
     if (opt_treestamp > 0) stamps_begin();
     if (opt_trunkcol) tcols_begin();
     forest_scan_cost(c, cx, cz, st);
+    if (opt_clusters) clusters_draw(c, cx, cz, st);
     cur_terr = 1;                                        /* scenery: terrain to the fog and the holes checks */
     for (dz = -FOREST_LOOP; dz <= FOREST_LOOP; dz++)      /* near: every quad */
         for (dx = -FOREST_LOOP; dx <= FOREST_LOOP; dx++) {
@@ -3646,7 +3779,7 @@ static void forest_mesh(const camera *c, stats *st) {
             if (!opt_cellforest) {                       /* the rounded object's piece in this cell (a low wood's) */
                 int fn = f ? f : fnear(x, z);
                 if (fn && FPINE(fn)) {                    /* a pine forest: its pines, no body */
-                    if (f && opt_trees && r < PINE_R) forest_tree(c, x, z, f, r, st);
+                    if (f && opt_trees && r < PINE_R && !opt_clusters) forest_tree(c, x, z, f, r, st);   /* (-clusters: drawn from them, below) */
                     continue;
                 }
                 if (opt_cull && CELL(fv, x, z) < 0.5 && CELL(fv, x + 1, z) < 0.5 && CELL(fv, x, z + 1) < 0.5 && CELL(fv, x + 1, z + 1) < 0.5) continue;
@@ -6471,7 +6604,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-stampband") && a + 1 < argc) { opt_stampband = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-stamprot") && a + 1 < argc) { opt_stamprot = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-stampelev") && a + 1 < argc) { opt_stampelev = atoi(argv[a + 1]); a += 2; continue; }
-        if (!strcmp(argv[a], "-trunkcol")) { opt_trunkcol = 1; a++; continue; }   /* (the pines' trunks as columns) */
+        if (!strcmp(argv[a], "-trunkcol")) { opt_trunkcol = 1; a++; continue; }
+        if (!strcmp(argv[a], "-clusters")) { opt_clusters = 1; a++; continue; }   /* (the pines read from clusters) */   /* (the pines' trunks as columns) */
         if (!strcmp(argv[a], "-piner") && a + 1 < argc) { opt_piner = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-hdark") && a + 1 < argc) { opt_hdark = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-noskygrad")) { opt_skygrad = 0; a++; continue; }

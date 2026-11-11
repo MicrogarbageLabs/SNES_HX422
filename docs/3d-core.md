@@ -1541,6 +1541,28 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   - Hardware: the merges are compares in the triangle's pair and share set-up. No new vertex data.
   - The emulator bakes with `-mbfam`.
 
+**The pines in clusters (`-clusters`, step 1: the scan; John, 2026-11-11: "start on tree clusters"):**
+- Measured first (-tin -treestamp 32 -trunkcol), what each part costs a frame (walking / flying low / high):
+  the forests' scan 2.1 / 2.9 / 3.2 ms (every cell of a visible forest block read, 4 B, on each of the 6 band
+  passes), the trees drawn 2.0 / 4.4 / 3.3, the clouds 3.1 / 1.8 / 3.3. The near crowns are now 475-1,421
+  triangles drawn; the scan was the forests' biggest part.
+- Each 8 x 8 block's pines baked into a cluster: a header (the box from the ground to the tallest tip, the
+  count: 4 B) and 2 B a pine (its cell, its ground, its edge), sorted by the pine's thinning rank. A pass reads a
+  visible cluster's header, then only the head of its list: all of it within 40 cells, past that the first
+  (40 / r)^2 (a pine stays while its rank is under the density). The low woods' blocks keep the cells' read.
+  Far (past 64 cells), 32 x 32-cell clusters with just the pines that can show there (39%), 3 B a pine: one
+  header for 16 blocks.
+- The data: 599,769 pines in 14,305 clusters, 1.26 MB; the far level 234,597 pines, 0.71 MB.
+- Measured: walking 17.28 -> 16.15 ms (64 frames), one frame walking 16.87 -> 15.59, flying low 19.14 -> 17.55,
+  high 22.60 -> 20.65; the forest flight 12.69 -> 12.28. Against all 3D, no clusters (the start of the day):
+  walking 18.98 -> 16.15 (15%), low 22.62 -> 17.55 (22%), high 25.62 -> 20.65 (19%).
+- The same pines drawn (one off the screen now culled with its cluster); 4 pixels differ where two pines meet
+  at the same depth (the order they're drawn in). Culling check passes.
+- -piner 160 with them: +0.85 to 1.1 ms (was +1.1 to 1.3): the far pines read and then dropped by a band pass,
+  6 passes a frame. Further pines want fewer, bigger far objects (clumps) or the band passes sharing one read.
+- Next (step 2): the pines as plain objects, each its numbers baked (no forest hashing in the core), and near
+  clumps as one object.
+
 **Pines' trunks as columns (`-trunkcol`, a prototype, off by default; John, 2026-11-11: "Would it make sense to also
 stamp for the near trunks. The stamps could have two color columns"):**
 - The trunk was a square post, 8 triangles (about 4 drawn): 13% of the triangles drawn walking, 38% flying low,
