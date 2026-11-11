@@ -1011,7 +1011,8 @@ static void shadow_sweep(i64 cam_x) {
  * ground, offset along the sun from the puffs' height. The wind moves the
  * map (wind_x, wind_z: Q8 cells). Baked, as the terrain is. */
 static uint8_t cov[GN * GN];
-static int opt_clouds = 0, opt_wind = 40, opt_mist = 1;   /* wind: Q8 cells a frame along x (and half along z) */
+static int opt_clouds = 0, opt_wind = 40, opt_mist = 1, opt_mists = 16, opt_mistmin = 640;   /* opt_mistmin: a mist triangle kept with a corner's opacity over it (John's walking views: none of the sheet's triangles under 640 drew a pixel; 2026-11-11) */   /* opt_mists: the mist sheet's triangles, cells (-mists N, a power of 2) */
+/* (opt_wind: Q8 cells a frame along x, and half along z) */
 static int opt_fpitch = 56;                               /* fly: the camera's pitch (1024ths, down +) */
 static i64 wind_x, wind_z;
 /* the clouds' heights and reach (John, 2026-11-10: "could the clouds be moved higher? Also could they appear
@@ -1019,7 +1020,7 @@ static i64 wind_x, wind_z;
    -tall's peaks (~40 cells; they were at ~31, among them), the mist at 52 (was ~40); drawn to opt_cloudr cells
    (186: the world's fall now starts at 192; it was 106, clear of the old fall at 112), thinning from 66 cells
    before that (was 26). -cloudy C (the puffs' height, cells; the mist 8 over), -cloudr R */
-static double opt_cloudy = 44, opt_cloudr = 186;
+static double opt_cloudy = 44, opt_cloudr = 186, opt_cloudfade = 66;
 #define CLOUD_Y   ((int)lrint(opt_cloudy * 256 / HS))  /* the puffs' centres, height units */
 #define MIST_Y    ((int)lrint((opt_cloudy + 8) * 256 / HS))   /* the mist sheet */
 #define CSHADE_MAX 13                   /* a cloud's shadow takes up to 13/16 of the sun */
@@ -1248,9 +1249,10 @@ static int FALL_R0 = 192;   /* -fallr R */
    any world we'd make. -curvc takes k from -worldc. */
 #define CURV_K(C)   ((int)lrint(65536.0 * M_PI / (C)))
 static int opt_curvc = 0;
+static int sky_nofall = 0;                                /* (the clouds as stamps: the curve alone, no fall; they have no edge to hide) */
 static i64 curve_drop(i64 d2) {
     i64 t = d2 - (i64)FALL_R0 * FALL_R0 * 65536, drop = (d2 * opt_curv) >> 24;
-    if (t > 0) drop += (t * opt_fall) >> 24;
+    if (t > 0 && !sky_nofall) drop += (t * opt_fall) >> 24;
     return drop;
 }
 
@@ -2297,6 +2299,171 @@ static void sun_q14(i64 cam_x, double *sv) {
 #define PUFF_NEAR0 4.0                                  /* a puff's vertex this near the camera (cells): clear */
 #define PUFF_NEAR1 16.0                                 /* this far: as it was */
 #define PUFF_SKIN  6.0                                  /* the camera this near the puff's skin: thinning; at it or inside: gone */
+/* ---- a cloud's puff as one scaled stamp (-cloudstamp; John, 2026-11-11: "make the clouds stamps. If we have
+ * savings, we can make them start out farther away as well", then "Could we just scale the clouds with one
+ * stamp?") ----
+ * A puff was a lumpy ball, 48 see-through triangles. Now, past PUFF_NEAR1 + its size, one stamp scaled to it:
+ * a rectangle on the screen at its middle, each pixel the stamp's texel under it (stepped, nearest). The stamp
+ * (CS_W x its height, a byte a texel) is the puff's shape seen from the side (opt_cstampe 3: also from under
+ * and above), made once by casting rays through the ball's shape (flattened to 0.6, flat a quarter under its
+ * middle, lumpy round its outline, as the ball's vertices were). A texel holds the surface's direction across
+ * the view (2 x 4 bits; 0 clear), not a light: at the draw its third part (toward the camera) is a table's,
+ * the light is the sun on it (3 multiplies, the sun turned into the puff's view once a puff) and its
+ * thinness the edge-on part, drawn where that beats the pattern as before. One depth (its middle's). A puff
+ * the camera is near stays 3D, so flying into one still thins it away. Each puff flipped or not (its hash).
+ * The core: the stamp in BRAM, a texel a pixel */
+static int opt_cloudstamp = 0, opt_cstampe = 1;
+#define CS_W 64
+#define CS_SPAN 1.25                                     /* the stamp's half width, puff sizes (the lumps to 1.2) */
+typedef struct { int h; double vtop, vbot; uint8_t *t; } cstamp_t;   /* h texel rows from vtop down to vbot (puff sizes) */
+static cstamp_t cstamps[3];
+static long cstamp_bytes;
+static const double CS_E[3] = { -35, 0, 35 };            /* the views down (opt_cstampe 3; 1: the side's) */
+typedef struct {
+    double sx, sy, ppc, R;                       /* its middle on the screen (pixels), pixels a cell, its size (cells) */
+    double sR, sU, sW;                           /* the sun in its view: along the screen's right, up, toward the camera */
+    int x0, x1, y0, y1, iz, a0, pat, haze, flip, e, yclip;   /* yclip: past the land's edge, its rows under it hidden (the horizon in front) */
+    double gain;
+} cpuff_t;
+static cpuff_t *cpuf; static int ncpuf, ccpuf;
+static int *cpbin[RTX * RTY], ncpbin[RTX * RTY], ccpbin[RTX * RTY];
+/* the stamp seen from e degrees down: rays through a puff of size 1, its lumps a fixed set */
+static void cstamp_make(cstamp_t *S, double e) {
+    double pe = e * M_PI / 180, D[3] = { 0, -sin(pe), cos(pe) }, Rv[3] = { 1, 0, 0 }, U[3], k[8], ppc = CS_W / (2 * CS_SPAN);
+    int i, X, Y;
+    U[0] = Rv[1] * D[2] - Rv[2] * D[1]; U[1] = Rv[2] * D[0] - Rv[0] * D[2]; U[2] = Rv[0] * D[1] - Rv[1] * D[0];
+    if (U[1] < 0) for (i = 0; i < 3; i++) U[i] = -U[i];
+    for (i = 0; i < 8; i++) k[i] = 0.8 + 0.4 * ((hash2(7 * 31 + 9 + i, 7) & 255) / 255.0);
+    S->vtop = 1.2 * sqrt(0.36 * U[1] * U[1] + (1 - U[1] * U[1])) + 0.05;
+    S->vbot = -S->vtop;
+    S->h = (int)ceil((S->vtop - S->vbot) * ppc);
+    S->t = calloc((size_t)CS_W * S->h, 1);
+    cstamp_bytes += (long)CS_W * S->h;
+    for (Y = 0; Y < S->h; Y++)
+        for (X = 0; X < CS_W; X++) {
+            double ox = (X + 0.5) / ppc - CS_SPAN, oy = S->vtop - (Y + 0.5) / ppc, q[3], th, fi, R, a, b, cc, disc, t, H[3], n[3], nl, nu, nv;
+            int i0, iu, iv;
+            for (i = 0; i < 3; i++) q[i] = ox * Rv[i] + oy * U[i];
+            th = atan2(oy, ox); if (th < 0) th += 2 * M_PI;
+            fi = th / (2 * M_PI) * 8; i0 = (int)fi; fi -= i0;
+            R = k[i0 & 7] * (1 - fi) + k[(i0 + 1) & 7] * fi;
+            a = D[0] * D[0] + D[1] * D[1] / 0.36 + D[2] * D[2];
+            b = 2 * (q[0] * D[0] + q[1] * D[1] / 0.36 + q[2] * D[2]);
+            cc = q[0] * q[0] + q[1] * q[1] / 0.36 + q[2] * q[2] - R * R;
+            disc = b * b - 4 * a * cc;
+            if (disc < 0) continue;
+            t = (-b - sqrt(disc)) / (2 * a);
+            for (i = 0; i < 3; i++) H[i] = q[i] + t * D[i];
+            if (H[1] < -0.25) {                          /* under its flat bottom */
+                double tp, Px, Pz;
+                if (D[1] <= 1e-6) continue;
+                tp = (-0.25 - q[1]) / D[1];
+                Px = q[0] + tp * D[0]; Pz = q[2] + tp * D[2];
+                if (Px * Px + 0.0625 / 0.36 + Pz * Pz > R * R) continue;
+                n[0] = 0; n[1] = -1; n[2] = 0;
+            } else { n[0] = H[0]; n[1] = H[1] / 0.36; n[2] = H[2]; }
+            nl = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) + 1e-9;
+            nu = (n[0] * Rv[0] + n[1] * Rv[1] + n[2] * Rv[2]) / nl;   /* across the view: right, up */
+            nv = (n[0] * U[0] + n[1] * U[1] + n[2] * U[2]) / nl;
+            iu = (int)lrint((nu + 1) * 7.5); iv = (int)lrint((nv + 1) * 7.5);
+            iu = iu < 0 ? 0 : iu > 15 ? 15 : iu; iv = iv < 0 ? 0 : iv > 15 ? 15 : iv;
+            {   /* (0 clear: a texel is its direction + 1, the last one folded onto its neighbour) */
+                int w = iu << 4 | iv;
+                S->t[Y * CS_W + X] = (uint8_t)((w == 255 ? 254 : w) + 1);
+            }
+        }
+}
+static void cpuffs_begin(void) {
+    int i;
+    if (!cstamps[0].t) {
+        for (i = 0; i < opt_cstampe; i++) cstamp_make(&cstamps[i], opt_cstampe == 1 ? 0 : CS_E[i]);
+        fprintf(stderr, "cloud stamps: %d, %ld bytes (%d texels wide, a byte a texel)\n", opt_cstampe, cstamp_bytes, CS_W);
+    }
+    ncpuf = 0;
+    for (i = 0; i < RTX * RTY; i++) ncpbin[i] = 0;
+}
+/* the puff (px, pz Q8 cells, py height units, R cells): 1 drawn as a stamp, 0 can't (near: 3D) */
+static int cpuff_add(const camera *c, double px, double pz, double py, double R, int seed, int a0, int pat, const double *sun, stats *st) {
+    double dx = px / 256.0 - c->x / 256.0, dz = pz / 256.0 - c->z / 256.0, dy = py * HS / 256.0 - c->y / 256.0, dl, ul, D[3], Rv[3], U[3], e;
+    vtx v = transform_q(c, (i64)px, (i64)pz, (i64)(py * 256));
+    cpuff_t *P;
+    const cstamp_t *S;
+    int i, tx, ty;
+    if (sqrt(dx * dx + dy * dy + dz * dz) < PUFF_NEAR1 + 2.5 * R || v.cz < ZNEAR) return 0;
+    project(&v);
+    if (ncpuf == ccpuf) { ccpuf = ccpuf ? ccpuf * 2 : 1024; cpuf = realloc(cpuf, sizeof *cpuf * ccpuf); }
+    P = &cpuf[ncpuf];
+    P->sx = v.x / 16.0; P->sy = v.y / 16.0;
+    P->ppc = 256.0 * opt_focal / v.cz;
+    P->R = R;
+    dl = sqrt(dx * dx + dy * dy + dz * dz);
+    D[0] = dx / dl; D[1] = dy / dl; D[2] = dz / dl;
+    Rv[0] = sinq(c->yaw + 256, cam_yf) / 16384.0; Rv[1] = 0; Rv[2] = -sinq(c->yaw, cam_yf) / 16384.0;
+    U[0] = Rv[1] * D[2] - Rv[2] * D[1]; U[1] = Rv[2] * D[0] - Rv[0] * D[2]; U[2] = Rv[0] * D[1] - Rv[1] * D[0];
+    ul = sqrt(U[0] * U[0] + U[1] * U[1] + U[2] * U[2]);
+    if (U[1] < 0) ul = -ul;
+    for (i = 0; i < 3; i++) U[i] /= ul;
+    P->sR = sun[0] * Rv[0] + sun[1] * Rv[1] + sun[2] * Rv[2];
+    P->sU = sun[0] * U[0] + sun[1] * U[1] + sun[2] * U[2];
+    P->sW = -(sun[0] * D[0] + sun[1] * D[1] + sun[2] * D[2]);
+    e = asin(-D[1]) * 180 / M_PI;                       /* how far down it's seen (under it: less than 0) */
+    P->e = opt_cstampe == 1 ? 0 : e < -17.5 ? 0 : e < 17.5 ? 1 : 2;
+    S = &cstamps[P->e];
+    P->flip = (int)((hash2(seed, 77) >> 3) & 1);
+    P->x0 = (int)floor(P->sx - CS_SPAN * R * P->ppc); P->x1 = (int)ceil(P->sx + CS_SPAN * R * P->ppc);
+    P->y0 = (int)floor(P->sy - S->vtop * R * P->ppc); P->y1 = (int)ceil(P->sy - S->vbot * R * P->ppc);
+    if (P->x1 < 0 || P->x0 > SW - 1 || P->y1 < 0 || P->y0 > SH - 1) return 1;
+    P->iz = v.iz;
+    P->yclip = SH;
+    if (dl > FALL_R0) {                                  /* past the land's edge: behind the horizon, where the land would hide it */
+        double hd = sqrt(dx * dx + dz * dz) + 1e-9;
+        vtx hv;
+        sky_nofall = 0;
+        hv = transform_q(c, c->x + (i64)(dx / hd * FALL_R0 * 256), c->z + (i64)(dz / hd * FALL_R0 * 256), (i64)(SEA + 2) * 256);
+        sky_nofall = 1;
+        if (hv.cz >= ZNEAR) { project(&hv); P->yclip = (int)floor(hv.y / 16.0); }
+        if (P->yclip <= P->y0) return 1;                  /* (all of it under the horizon) */
+    }
+    P->a0 = a0; P->pat = pat;
+    P->haze = (int)(((((i64)(3 * v.cz)) >> 8) * haze_k) >> 8);
+    P->gain = sun_gain / 256.0;
+    st->stamps++;
+    for (ty = (P->y0 < 0 ? 0 : P->y0) / RT; ty <= (P->y1 > SH - 1 ? SH - 1 : P->y1) / RT; ty++)
+        for (tx = (P->x0 < 0 ? 0 : P->x0) / RT; tx <= (P->x1 > SW - 1 ? SW - 1 : P->x1) / RT; tx++) {
+            int b = ty * RTX + tx;
+            if (band_rows && !((band_rows >> ty) & 1)) continue;
+            if (ncpbin[b] == ccpbin[b]) { ccpbin[b] = ccpbin[b] ? ccpbin[b] * 2 : 256; cpbin[b] = realloc(cpbin[b], sizeof(int) * ccpbin[b]); }
+            cpbin[b][ncpbin[b]++] = ncpuf;
+            st->sbins++;
+        }
+    ncpuf++;
+    return 1;
+}
+/* a pixel of a puff: its texel (scaled, nearest); 1 drawn, its light in *l; 0 clear */
+static int cpuff_pixel(const cpuff_t *P, int x, int y, int *l) {
+    const cstamp_t *S = &cstamps[P->e];
+    double ppc = CS_W / (2 * CS_SPAN), u = (x + 0.5 - P->sx) / (P->R * P->ppc), v = (P->sy - (y + 0.5)) / (P->R * P->ppc);
+    int X = (int)floor((u + CS_SPAN) * ppc), Y = (int)floor((S->vtop - v) * ppc), t, iu, iv;
+    double nu, nv, nw, al, bb;
+    if (y >= P->yclip) return 0;
+    if (P->flip) X = CS_W - 1 - X;
+    if (X < 0 || X >= CS_W || Y < 0 || Y >= S->h || !(t = S->t[Y * CS_W + X])) return 0;
+    t -= 1;
+    iu = t >> 4; iv = t & 15;
+    nu = iu / 7.5 - 1; nv = iv / 7.5 - 1;
+    if (P->flip) nu = -nu;
+    nw = 1 - nu * nu - nv * nv; nw = nw > 0 ? sqrt(nw) : 0;   /* (the core: a table) */
+    al = P->a0 * 256 * (0.15 + 0.85 * nw);
+    if (al > 4095) al = 4095;
+    if (al <= (opt_solid ? 7 : DTH(x + (P->pat >> 2), y + 3 * P->pat + 1)) * 256 + 128) return 0;
+    bb = nu * P->sR + nv * P->sU + nw * P->sW;
+    if (bb < 0) bb = 0;
+    *l = (int)(14 + 30 * bb * P->gain);
+    if (*l > 48) *l = 48;
+    *l += P->haze;
+    if (*l > 48) *l = 48;
+    return 1;
+}
 static void puff(const camera *c, double px, double pz, double py, double R, int seed, int a0, int pat, const double *sun, stats *st) {
     /* px, pz Q8 cells; py height units; R cells */
     double vx[26], vy[26], vz[26];
@@ -2311,6 +2478,7 @@ static void puff(const camera *c, double px, double pz, double py, double R, int
         near_k = skin <= 0 ? 0 : skin >= PUFF_SKIN ? 1 : skin / PUFF_SKIN;
         if (near_k <= 0) return;
     }
+    if (opt_cloudstamp && cpuff_add(c, px, pz, py, R, seed, a0, pat, sun, st)) return;   /* -cloudstamp: far, a computed stamp */
     vx[n] = 0; vy[n] = -1; vz[n] = 0; n++;
     for (j = 0; j < 3; j++)
         for (i = 0; i < 8; i++) {
@@ -2383,6 +2551,8 @@ static void sky_objects(const camera *c, stats *st) {
     int reach = (int)opt_cloudr + 16, gx0 = (int)((mx >> 8) - reach) >> 4, gz0 = (int)((mz >> 8) - reach) >> 4, gx, gz, gn = 2 * reach / 16 + 1;
     sun_q14(c->x, sun);
     cur_terr = 0;
+    if (opt_cloudstamp) cpuffs_begin();
+    sky_nofall = opt_cloudstamp;                         /* (the puffs past the fall: only stamps get there) */
     for (gz = gz0; gz <= gz0 + gn; gz++)
         for (gx = gx0; gx <= gx0 + gn; gx++) {
             uint32_t h = hash2(gx * 7 + 1000, gz * 13 + 2000);
@@ -2395,8 +2565,8 @@ static void sky_objects(const camera *c, stats *st) {
             if (cv <= 110) continue;
             R = 4.0 + (cv - 110) / 20.0;
             dist = sqrt((double)ddx * ddx + (double)ddz * ddz) / 256.0;
-            if (dist > opt_cloudr - 2 * R) continue;         /* the whole cloud clear of the fall (at 192) */
-            fade = dist < opt_cloudr - 66 - 2 * R ? 1.0 : (opt_cloudr - 2 * R - dist) / 66.0;   /* and thinning toward it, over 66 cells */
+            if (dist > opt_cloudr - 2 * R) continue;         /* the whole cloud clear of the fall (at 192; -cloudstamp: the reach) */
+            fade = dist < opt_cloudr - opt_cloudfade - 2 * R ? 1.0 : (opt_cloudr - 2 * R - dist) / opt_cloudfade;   /* and thinning toward it, over opt_cloudfade cells */
             np = 1 + (cv - 110) / 30;
             if (np > 4) np = 4;
             if (opt_cull && box_out(c, (int)(wx >> 8) - (int)(2 * R) - 1, (int)(wx >> 8) + (int)(2 * R) + 2,
@@ -2410,8 +2580,10 @@ static void sky_objects(const camera *c, stats *st) {
                 puff(c, (double)wx + ox * 256, (double)wz + oz * 256, CLOUD_Y + (k ? rr * 3 : 0), rr, (int)(h ^ q), a0, (int)((h >> 8) & 15), sun, st);
             }
         }
-    if (opt_mist) {   /* the mist sheet */
-        int S = 16, x0 = (int)(c->x >> 8) & ~(S - 1), z0 = (int)(c->z >> 8) & ~(S - 1), i, j, mr = (int)ceil(opt_cloudr / S);
+    sky_nofall = 0;
+    if (opt_mist) {   /* the mist sheet (its reach the clouds' up to 186: past it the fall) */
+        double mist_r = opt_cloudr < 186 ? opt_cloudr : 186;
+        int S = opt_mists, x0 = (int)(c->x >> 8) & ~(S - 1), z0 = (int)(c->z >> 8) & ~(S - 1), i, j, mr = (int)ceil(mist_r / S);
         double hd = fabs((double)MIST_Y * HS - (double)c->y) / 256.0 + 1;   /* cells between the eye and the sheet */
 
         for (j = -mr; j < mr; j++)
@@ -2427,12 +2599,12 @@ static void sky_objects(const camera *c, stats *st) {
                         int cv = cover_at((i64)px3[k] * 256, (i64)pz3[k] * 256);
                         double m = (cv < 40 ? 0 : cv > 160 ? 120 : cv - 40) / 120.0;
                         double ddx = px3[k] - c->x / 256.0, ddz = pz3[k] - c->z / 256.0;
-                        double d = sqrt(ddx * ddx + ddz * ddz), edge = d > opt_cloudr - 1 ? 0 : d > opt_cloudr - 66 ? (opt_cloudr - 1 - d) / 65 : 1;   /* gone before the fall, thinning toward it */
+                        double d = sqrt(ddx * ddx + ddz * ddz), edge = d > mist_r - 1 ? 0 : d > mist_r - 66 ? (mist_r - 1 - d) / 65 : 1;   /* gone before the fall, thinning toward it */
                         double a = m * 5.0 * (0.4 + d / hd / 4.0) * edge;   /* up to 5/16 overhead */
                         if (a > 7) a = 7;
                         v[k] = transform_q(c, (i64)px3[k] * 256, (i64)pz3[k] * 256, (i64)MIST_Y * 256);
                         v[k].al = (int)(a * 256);
-                        any |= v[k].al > 128;
+                        any |= v[k].al > opt_mistmin;   /* (-mistmin A: a triangle kept with a corner over it; 128 the dither's first step) */
                     }
                     if (!any) continue;
                     triangle(&v[0], &v[2], &v[1], 15, 34, st);   /* both sides: the back one is dropped by setup */
@@ -5535,6 +5707,32 @@ static void raster(stats *st) {
                             st->written++;
                         }
                 }
+            if (opt_cloudstamp && opt_clouds)                   /* -cloudstamp: the far puffs, one stamp scaled */
+                for (k = 0; k < ncpbin[b]; k++) {
+                    const cpuff_t *P = &cpuf[cpbin[b][k]];
+                    int xa = P->x0 > x0 ? P->x0 : x0, xb = P->x1 < x0 + RT - 1 ? P->x1 : x0 + RT - 1;
+                    int ya = P->y0 > y0 ? P->y0 : y0, yb = P->y1 < y0 + RT - 1 ? P->y1 : y0 + RT - 1, x, y, l;
+                    if (xb > SW - 1) xb = SW - 1;
+                    if (yb > SH - 1) yb = SH - 1;
+                    for (y = ya; y <= yb; y++)
+                        for (x = xa; x <= xb; x++) {
+                            uint16_t *z = &zb[(y - y0) * RT + (x - x0)];
+                            st->tested++; st->sptest++; tile_tested[b]++;
+                            if (!cpuff_pixel(P, x, y, &l)) continue;
+                            st->inside++;
+                            if (P->iz <= *z) continue;
+                            *z = (uint16_t)P->iz;
+                            fb_tid[y][x] = -1;
+                            fb_far[y][x] = (uint8_t)(opt_solid || ((opt_split || (opt_fam && (opt_skybd || opt_skyld))) && opt_farclean && P->iz * opt_farclean < 65536));
+                            fb_iz[y][x] = (uint16_t)P->iz;
+                            fb_m[y][x] = 12;
+                            fb_o[y][x] = 0;
+                            fs[y - y0][x - x0] = (uint8_t)l;
+                            fb_tw[y][x] = 0;
+                            fb_fine[y][x] = 0;
+                            st->written++;
+                        }
+                }
             /* the models' shadows, a second pass over the tile: a shadow triangle (a
              * model's face laid along the sun onto the ground) marks the pixels whose
              * surface is at it or behind it, but not far behind (a bias each way in
@@ -6516,6 +6714,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-nudge")) { opt_nudge = 1; a++; continue; }
         if (!strcmp(argv[a], "-tin")) { opt_tin = 1; a++; continue; }
         if (!strcmp(argv[a], "-cloudy") && a + 1 < argc) { opt_cloudy = atof(argv[a + 1]); a += 2; continue; }
+        if (!strcmp(argv[a], "-cloudfade") && a + 1 < argc) { opt_cloudfade = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-cloudr") && a + 1 < argc) { opt_cloudr = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-tinnomorph")) { opt_tinmorph = 0; a++; continue; }   /* (-tin: the level switches at once, the old way) */
         if (!strcmp(argv[a], "-tinnoskirt")) { opt_tinskirt = 0; a++; continue; }   /* (-tin: no skirts) */
@@ -6605,6 +6804,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-stamprot") && a + 1 < argc) { opt_stamprot = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-stampelev") && a + 1 < argc) { opt_stampelev = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-trunkcol")) { opt_trunkcol = 1; a++; continue; }
+        if (!strcmp(argv[a], "-cloudstamp")) { opt_cloudstamp = 1; a++; continue; }   /* (the far puffs as one scaled stamp) */
+        if (!strcmp(argv[a], "-cstampe") && a + 1 < argc) { opt_cstampe = atoi(argv[a + 1]) >= 3 ? 3 : 1; a += 2; continue; }   /* (its views down: 1 or 3) */
         if (!strcmp(argv[a], "-clusters")) { opt_clusters = 1; a++; continue; }   /* (the pines read from clusters) */   /* (the pines' trunks as columns) */
         if (!strcmp(argv[a], "-piner") && a + 1 < argc) { opt_piner = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-hdark") && a + 1 < argc) { opt_hdark = atoi(argv[a + 1]); a += 2; continue; }
@@ -6616,6 +6817,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-skyshow") && a + 1 < argc) { opt_skyshow = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-clouds")) { opt_clouds = 1; a++; continue; }
         if (!strcmp(argv[a], "-nomist")) { opt_mist = 0; a++; continue; }
+        if (!strcmp(argv[a], "-mistmin") && a + 1 < argc) { opt_mistmin = atoi(argv[a + 1]); a += 2; continue; }
+        if (!strcmp(argv[a], "-mists") && a + 1 < argc) { opt_mists = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-sprites")) { opt_sprites = 1; a++; continue; }
         if (!strcmp(argv[a], "-nosshadow")) { opt_sshadow = 0; a++; continue; }
         if (!strcmp(argv[a], "-sshadowbreak")) { opt_sshadowbreak = 1; a++; continue; }

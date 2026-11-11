@@ -1541,6 +1541,29 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   - Hardware: the merges are compares in the triangle's pair and share set-up. No new vertex data.
   - The emulator bakes with `-mbfam`.
 
+**The clouds as one scaled stamp (`-cloudstamp`, a prototype, off by default; John, 2026-11-11: "make the clouds
+stamps. If we have savings, we can make them start out farther away as well", then "Could we just scale the
+clouds with one stamp?"):**
+- The clouds cost 3.1 / 1.8 / 3.3 ms (walking / low / high), the mist sheet 1.2 / 1.1 / 1.75 of it.
+- A puff (a lumpy ball, 48 see-through triangles) past PUFF_NEAR1 + its size is one stamp scaled to it: one
+  point, a rectangle, each pixel the texel under it (nearest). One stamp, 64 x 40 texels, 2,560 bytes (-cstampe 3:
+  also from under and above, 8,832; better only from high up: tone error 2.78 -> 2.05). Made once by casting
+  rays through the ball's shape (flattened 0.6, flat a quarter under its middle, lumpy round its outline). A
+  texel is the surface's direction across the view (2 x 4 bits, 0 clear): at the draw the light is the sun on it
+  (3 multiplies), its thinness the edge-on part (a table), drawn where that beats the pattern as before; haze at
+  its middle's depth; flipped by its hash. Near puffs stay 3D (flying into one still thins it away).
+- The mist sheet's triangles: one kept only with a corner's opacity over 640 (`-mistmin`; was 128): in the
+  walking and low views none of them drew a pixel (1,092 triangles, 1.1 ms); the high view's mist unchanged.
+- Farther out: the puffs as stamps take the world's curve but not its fall (they have no edge to hide), and one
+  past the land's edge (192) is cut at the edge's line on the screen, sinking behind the horizon instead of
+  showing in the gap the fall leaves. `-cloudr 280 -cloudfade 100`: +0.1 to 0.15 ms; 380 / 130: +0.2 to 0.25.
+  The mist stays within 186.
+- Measured: walking 15.59 -> 14.02 (stamps) -> 13.72 (and the mist) ms, low 17.55 -> 16.96 -> 16.63, high 20.65
+  -> 19.31 -> 18.91. Everything on (-treestamp 32 -trunkcol -clusters -cloudstamp -cloudr 280 -cloudfade 100):
+  walking 18.98 -> 14.06 ms over 64 frames (26%), low 22.62 -> 16.77 (26%), high 25.62 -> 19.08 (26%). Tone
+  error against the 3D puffs: walking 0.62, low 0.34, high 2.78 (the stamps a touch lower and flatter).
+  Culling check passes.
+
 **The pines in clusters (`-clusters`, step 1: the scan; John, 2026-11-11: "start on tree clusters"):**
 - Measured first (-tin -treestamp 32 -trunkcol), what each part costs a frame (walking / flying low / high):
   the forests' scan 2.1 / 2.9 / 3.2 ms (every cell of a visible forest block read, 4 B, on each of the 6 band
