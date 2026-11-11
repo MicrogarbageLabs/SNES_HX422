@@ -5989,6 +5989,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-tin")) { opt_tin = 1; a++; continue; }
         if (!strcmp(argv[a], "-tinnomorph")) { opt_tinmorph = 0; a++; continue; }   /* (-tin: the level switches at once, the old way) */
         if (!strcmp(argv[a], "-tinnoskirt")) { opt_tinskirt = 0; a++; continue; }   /* (-tin: no skirts) */
+        if (!strcmp(argv[a], "-tindither")) { opt_tindither = 1; a++; continue; }   /* (-tin: the corners' dither to the next level's materials in the slide; tin.c) */
         if (!strcmp(argv[a], "-despeckle") && a + 1 < argc) { opt_despeckle = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-morphw") && a + 1 < argc) {   /* -morphw A,B,C: the slides' widths, rings 0-2 (cells; a ring's slide must start past the ring inside it) */
             sscanf(argv[a + 1], "%d,%d,%d", &MORPH_W[0], &MORPH_W[1], &MORPH_W[2]); a += 2; continue;

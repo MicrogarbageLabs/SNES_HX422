@@ -1582,8 +1582,20 @@ square cells and go with something that starts out using triangles ... That woul
 - The ground alone, walking view: drawn 3,692 / 4,191 / 3,570 / 2,355 (the grid's 8,643 / 10,625 / 7,924 /
   10,270), generated about 13-16 K (the grid's ~30 K); bytes read 78-98 KB (the grid's 67-72: the slide needs
   the finer levels farther out). The bus at 5 clocks a byte: ~2.5 ms of the 50.
-- Next: the materials' change at a switch (a dither from one level's borders to the next's), editing on the mesh
-  (re-triangulating round a stroke), the trees as clustered objects (later, John).
+- The materials at a switch (John, 2026-11-10, "do the material dither"), the ground alone, 64-frame walks:
+  - Tried: each triangle dithering, in the slide, to the next level's material at its corners (`-tindither`,
+    3 nibbles a triangle). No better: the worst frame 158 -> 182 (the volcano), 303 -> 308 (the start), 41 -> 55
+    (the shore), the changes more. Off.
+  - What the start's pops were: the forest floor's two shades, a triangle's own by the cell at its centroid:
+    blotches, reshuffled at each switch. Now one material with its dark shade a quarter's dither, the same at
+    every level: the worst frame 303 -> 39.
+  - The grass's shade: was a triangle's own (the cell at its centroid); now per vertex (the cells' baked share,
+    as the blend's plane) and slid with the heights to the next level's (g, gm): the grass looks as the grid's
+    (gradients, not a shade a triangle), and the volcano's worst frame 129 -> 91.
+  - Now: the worst frame 91 (the volcano: a far snow cap changing with the level), 60 (the start), 41 (the shore),
+    24 (inland); the grid's, the ground alone, 363, 1,165, 324 (inland not measured). `cull 100` with -tin:
+    identical.
+- Next: editing on the mesh (re-triangulating round a stroke), the trees as clustered objects (later, John).
 
 **Vertices onto the borders: `-nudge`, every level (John, 2026-11-10: "nudge the vertices of the mesh triangles
 so we could create clean contours around things"):**
