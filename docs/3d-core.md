@@ -1559,8 +1559,34 @@ fine, do the cliff lines first", "I think overhangs would be useful, but both sh
   Backspace a point back, Esc drops it, Del removes the cliff by the mouse. The left side (from the first point)
   is the top: a sculpt stroke begun by a cliff keeps to its own side, so raising it makes the step. The lines
   drawn over the view (cyan; the one being drawn yellow).
+- Overhangs (John, 2026-11-11: "do the overhangs"): a cliff of overhang d (cells, the `c` line's first number)
+  has a lip along its top edge, its own strip (the height map holds one surface at a place): its top the top's
+  ground carried out d past the line at the top's height (its inner edge the top's edge row: no seam; the top's
+  material), its front a half-cell drop (rock), its underside back up into the face (rock, dark), its inner edge
+  behind the face (at the foot's side a hairline opened, seen edge on). Tapering over 1.5 d at the ends (2 at
+  least; smooth). Its triangles both ways round. A 65-cell cliff with 4: no new holes walking in, culling check
+  passes. The editor: [ ] in cliff mode, the cliff by the mouse's overhang (0 to 6, half cells), and the next
+  one's.
+- Each cliff its own material and a slope (John, 2026-11-11: "Could I get the cliff to be made using different
+  materials? And also, a gentle and rolling slope up it if I wanted?"): `c <overhang> m<material> s<slope> x z
+  ...` (both optional: the day's first lines still load). Slope W cells: across W centred on the line the height
+  goes from the foot's to the top's as an S (smootherstep: eased at the foot, rolled over at the top; the top's
+  and foot's heights from their own sides' cells at the slope's edges), all of it the cliff's material; the
+  mesh's rows across it 0.5 x 2^L cells apart, along it too (0.5 at every level, as a straight one's pair, made
+  a far slope's many tiny triangles, dropped by the set-up: one-pixel holes in 12 frames of a walk with 6 cells'
+  slope; now 2, on the volcano's skyline, not at the cliff). An overhang only on a straight one. The editor, in
+  cliff mode: 1-9, 0 the material, - = the slope (half cells, 0 to 12), [ ] the overhang, the cliff by the
+  mouse's (and the next one's).
+- The lift (the editor's sculpt tool 5; John, 2026-11-11: "a slope ... going up to the top of the cliff from the
+  grass side ... like in a city build game where lifting also isometrically ramps the non cliff side up"): a
+  stroke raises what the brush covers to one level (the ground where it began + 16 height units x the strength),
+  and round all it has lifted the ground ramps down at 45 degrees (a cell up a cell across) to meet the ground,
+  only ever up. Never across a cliff: each cliff's side for the stroke is its first point's by it (a stroke along
+  a line has points either side of it: per point, both sides were lifted), so there the step is a face, and past
+  a cliff's end the ramp goes round it, a way up from the low side. (The cliff's own slope, s above, is a
+  different thing: a rolled bank across the line.)
 - Not yet: the grid's rings (the emulator) blend across cliffs, so only the mesh shows them; the hero's walking
-  doesn't stop at them; the overhangs.
+  doesn't stop at them; under a lip, the ground's shadow; a lift down (a pit).
 
 **The clouds as one scaled stamp (`-cloudstamp`, a prototype, off by default; John, 2026-11-11: "make the clouds
 stamps. If we have savings, we can make them start out farther away as well", then "Could we just scale the

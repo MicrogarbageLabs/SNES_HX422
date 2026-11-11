@@ -806,11 +806,12 @@ static void height_set(int x, int z, int h) {
  * a tile's edge, a pair on the edge (the edge's own: both tiles have it, no crack); no other point within
  * CL_EXCL of it. The thin strip between the pairs is the cliff's face: near-vertical, its triangles the cliff's
  * material (CL_MAT, gray rock) and lit by their slope as any. Seen from the top side it's back-facing (gone).
- * A cliff's edits line: c <overhang> x z x z ... (the overhang 0: straight down; kept for later).
+ * A cliff's edits line: c <overhang> [m<material>] [s<slope width>] x z x z ... (the overhang 0: none; the slope 0:
+ * straight down).
  * Only the mesh (-tin) draws cliffs: the grid's rings blend across them */
 #define CLIFF_MAX 256
 #define CLIFF_MAXP 128
-typedef struct { int n; float x[CLIFF_MAXP], z[CLIFF_MAXP]; float over; } cliff_t;
+typedef struct { int n; float x[CLIFF_MAXP], z[CLIFF_MAXP]; float over, slope; int mat; } cliff_t;   /* over: its overhang; slope: its width (0 straight down); mat: its face's material */
 static cliff_t cliffs[CLIFF_MAX];
 static int ncliff;
 static int CL_MAT = 14;                                  /* -cliffmat M */
@@ -826,6 +827,16 @@ static void cliff_parse(const char *ln) {               /* "<overhang> x z x z .
     C->n = 0;
     if (sscanf(ln, "%f%n", &C->over, &used) != 1) return;
     ln += used;
+    C->mat = CL_MAT; C->slope = 0;
+    for (;;) {                                           /* (optional: m<material> s<slope>) */
+        while (*ln == ' ' || *ln == '\t') ln++;
+        if (*ln == 'm' && sscanf(ln + 1, "%d%n", &C->mat, &used) == 1) { ln += 1 + used; continue; }
+        if (*ln == 's' && sscanf(ln + 1, "%f%n", &C->slope, &used) == 1) { ln += 1 + used; continue; }
+        break;
+    }
+    if (C->mat < 1 || C->mat > 15) C->mat = CL_MAT;
+    if (C->slope < 0) C->slope = 0;
+    if (C->slope > 12) C->slope = 12;
     while (C->n < CLIFF_MAXP && sscanf(ln, "%lf %lf%n", &v[0], &v[1], &used) == 2) { C->x[C->n] = (float)v[0]; C->z[C->n] = (float)v[1]; C->n++; ln += used; }
     (void)k;
     if (C->n >= 2) ncliff++;

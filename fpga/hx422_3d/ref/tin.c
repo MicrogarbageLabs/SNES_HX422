@@ -52,7 +52,7 @@ static int TIN_R[TIN_L - 1] = { 64, 144, 244 };      /* (full detail to 40 cells
 static int TIN_W[TIN_L - 1] = { 16, 32, 40 };
 static int opt_tinmorph = 1, opt_tinskirt = 1;
 #define TIN_SRC 0x100                                   /* (tsrc's r for a mesh triangle: this | its level; its corners in 16ths) */
-typedef struct { float x, z, h, hm, g, gm, sd, sdm, fo, fom, cnx, cnz; int8_t cside; } tinv;   /* cside: a cliff's pair point, its side (cnx, cnz its line's left normal), 0 none */   /* sd, fo (sdm, fom): its sand's and forest floor's shares (below), and the next level's */    /* hm: the next level's surface under it (the slide's end); g, gm: the grass's
+typedef struct { float x, z, h, hm, g, gm, sd, sdm, fo, fom, cnx, cnz; int8_t cside; int16_t cid; } tinv;   /* cid: its cliff + 1 (a point of its rows), 0 none */   /* cside: a cliff's pair point, its side (cnx, cnz its line's left normal), 0 none */   /* sd, fo (sdm, fom): its sand's and forest floor's shares (below), and the next level's */    /* hm: the next level's surface under it (the slide's end); g, gm: the grass's
                                                             shade there (its share of 5, 16ths) and the next level's, slid the same way */
 /* mc: the material the next level shows at each corner (just inside the triangle): in the slide the triangle
    dithers to it by the corner's slide, as the blend's plane, so the borders go over to the next level's as the
@@ -138,35 +138,56 @@ static double tin_gsh(double x, double z) {              /* the field at a point
 }
 
 /* ---- the surface and its classes ---- */
-/* ---- the cliffs, for the mesh (see cliff_t) ---- */
+/* ---- the cliffs, for the mesh (see cliff_t) ----
+ * A cliff's own material (mat: its face's, and its overhang's), and its slope (John, 2026-11-11: "Could I get the
+ * cliff to be made using different materials? And also, a gentle and rolling slope up it if I wanted?"): slope
+ * W > 0 cells: across W centred on the line the height goes from the foot's to the top's as an S (smootherstep:
+ * eased at the foot, rolled over at the top), the mesh's rows across it every half cell, all of it the cliff's
+ * material. 0: straight down (a pair 2 CL_EPS apart). An overhang is drawn only on a straight one */
 #define CL_TMAX 16                                       /* a tile's cliffs at most */
+#define CL_ROWMAX 24
 static uint8_t cl_tn[TIN_NT * TIN_NT];
 static uint8_t cl_tl[TIN_NT * TIN_NT][CL_TMAX];
-static void cliff_tiles(void) {                          /* each tile's cliffs (the ones within CL_NEAR + 1 of it) */
+static int cl_last;                                      /* (the cliff cliff_near found) */
+/* its rows' offsets across the line (+ its left, the top) at level L. A straight one: a pair, the same at every
+   level (the slide's end of one is its own). A sloped one: rows 0.5 x 2^L apart (the far levels' many tiny
+   triangles, under a pixel, dropped by the set-up: one-pixel holes, 12 frames of a walk with 6 cells' slope) */
+static double cl_sp(const cliff_t *C, int L) { return C->slope > 0 ? 0.5 * (1 << L) : 0.5; }   /* (along the line too) */
+static int cl_rows(const cliff_t *C, int L, double *off) {
+    int R, k;
+    if (C->slope <= 0) { off[0] = -CL_EPS; off[1] = CL_EPS; return 2; }
+    R = 2 * (int)ceil(C->slope / 2 / cl_sp(C, L));
+    if (R < 2) R = 2;
+    if (R > CL_ROWMAX) R = CL_ROWMAX;
+    for (k = 0; k < R; k++) off[k] = -C->slope / 2 + C->slope * k / (R - 1);
+    return R;
+}
+static void cliff_tiles(void) {                          /* each tile's cliffs (the ones within CL_NEAR + 1 + half its slope of it) */
     int i, k, tx, tz;
     memset(cl_tn, 0, sizeof cl_tn);
     for (i = 0; i < ncliff; i++) {
-        double x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
+        double x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9, m = CL_NEAR + 1 + cliffs[i].slope / 2;
         for (k = 0; k < cliffs[i].n; k++) {
             if (cliffs[i].x[k] < x0) x0 = cliffs[i].x[k];
             if (cliffs[i].x[k] > x1) x1 = cliffs[i].x[k];
             if (cliffs[i].z[k] < z0) z0 = cliffs[i].z[k];
             if (cliffs[i].z[k] > z1) z1 = cliffs[i].z[k];
         }
-        for (tz = (int)floor((z0 - CL_NEAR - 1) / TIN_T); tz <= (int)floor((z1 + CL_NEAR + 1) / TIN_T); tz++)
-            for (tx = (int)floor((x0 - CL_NEAR - 1) / TIN_T); tx <= (int)floor((x1 + CL_NEAR + 1) / TIN_T); tx++) {
+        for (tz = (int)floor((z0 - m) / TIN_T); tz <= (int)floor((z1 + m) / TIN_T); tz++)
+            for (tx = (int)floor((x0 - m) / TIN_T); tx <= (int)floor((x1 + m) / TIN_T); tx++) {
                 int t = (tz & (TIN_NT - 1)) * TIN_NT + (tx & (TIN_NT - 1));
                 if (cl_tn[t] < CL_TMAX) cl_tl[t][cl_tn[t]++] = (uint8_t)i;
             }
     }
 }
-/* the cliff nearest (x, z) within lim: its distance, the side (+1 its left, -1 its right), its line's left normal;
-   0 none (or past its ends) */
+/* the cliff nearest (x, z) within lim (+ half its slope): its distance, the side (+1 its left, -1 its right), its
+   line's left normal; 0 none (or past its ends). cl_last: which */
 static int cliff_near(double x, double z, double lim, double *dist, int *side, double *nx, double *nz) {
     int t = ((int)floor(z / TIN_T) & (TIN_NT - 1)) * TIN_NT + ((int)floor(x / TIN_T) & (TIN_NT - 1)), q, k, found = 0;
-    double best = lim;
+    double best = 1e9;
     for (q = 0; q < cl_tn[t]; q++) {
         const cliff_t *C = &cliffs[cl_tl[t][q]];
+        double L = lim + C->slope / 2;
         for (k = 0; k + 1 < C->n; k++) {
             double ax = C->x[k], az = C->z[k], dx = C->x[k + 1] - ax, dz = C->z[k + 1] - az, l2 = dx * dx + dz * dz, u, px, pz, d;
             if (l2 < 1e-12) continue;
@@ -175,9 +196,9 @@ static int cliff_near(double x, double z, double lim, double *dist, int *side, d
             u = u < 0 ? 0 : u > 1 ? 1 : u;
             px = ax + u * dx; pz = az + u * dz;
             d = sqrt((x - px) * (x - px) + (z - pz) * (z - pz));
-            if (d < best) {
+            if (d < L && d < best) {
                 double l = sqrt(l2), lx = -dz / l, lz = dx / l;
-                best = d; found = 1;
+                best = d; found = 1; cl_last = cl_tl[t][q];
                 *side = (x - ax) * lx + (z - az) * lz >= 0 ? 1 : -1;
                 *nx = lx; *nz = lz;
             }
@@ -186,20 +207,17 @@ static int cliff_near(double x, double z, double lim, double *dist, int *side, d
     if (found) *dist = best;
     return found;
 }
-/* the height at (x, z): near a cliff, from its own side's cells only */
-static double cliff_h(double x, double z, int *on) {
-    double d, nx, nz, w = 0, h = 0;
-    int side, s2, X = (int)floor(x), Z = (int)floor(z), i, j;
-    *on = 0;
-    if (!ncliff || !cliff_near(x, z, CL_NEAR, &d, &side, &nx, &nz)) return nu_h(hgt, x, z);
-    *on = side;
+/* the height at (x, z) from one side's cells only */
+static double cliff_side_h(double x, double z, int side) {
+    double w = 0, h = 0;
+    int s2, X = (int)floor(x), Z = (int)floor(z), i, j, keep = cl_last;
     for (j = 0; j <= 1; j++)
         for (i = 0; i <= 1; i++) {
             double dd, wx = i ? x - X : 1 - (x - X), wz = j ? z - Z : 1 - (z - Z), a, b;
             if (cliff_near(X + i, Z + j, CL_NEAR + 1.5, &dd, &s2, &a, &b) && s2 != side) continue;   /* (the other side's; one on the line is its left's) */
             w += wx * wz; h += wx * wz * CELL(hgt, X + i, Z + j);
         }
-    if (w > 1e-6) return h / w;
+    if (w > 1e-6) { cl_last = keep; return h / w; }
     {   /* none of its four on its side: the nearest on it */
         double bd = 1e9, bh = nu_h(hgt, x, z);
         for (j = -2; j <= 3; j++)
@@ -208,24 +226,45 @@ static double cliff_h(double x, double z, int *on) {
                 if (cliff_near(X + i, Z + j, CL_NEAR + 3, &dd, &s2, &a, &b) && s2 != side) continue;
                 if (e < bd) { bd = e; bh = CELL(hgt, X + i, Z + j); }
             }
+        cl_last = keep;
         return bh;
     }
 }
-static int cliff_excl(double x, double z) {              /* within CL_EXCL of a cliff: no ordinary point */
+/* the height at (x, z): near a cliff, from its own side's cells; on a sloped one's slope, the S from its foot to its top */
+static double cliff_h(double x, double z, int *on) {
+    double d, nx, nz;
+    int side, ci;
+    const cliff_t *C;
+    *on = 0;
+    if (!ncliff || !cliff_near(x, z, CL_NEAR, &d, &side, &nx, &nz)) return nu_h(hgt, x, z);
+    *on = side;
+    ci = cl_last; C = &cliffs[ci];
+    if (C->slope > 0 && d <= C->slope / 2) {
+        double W = C->slope, s = side * d, t = (s + W / 2) / W, S = t * t * t * (t * (t * 6 - 15) + 10);
+        double ht = cliff_side_h(x + nx * (W / 2 - s + 0.05), z + nz * (W / 2 - s + 0.05), 1);
+        double hb = cliff_side_h(x - nx * (s + W / 2 + 0.05), z - nz * (s + W / 2 + 0.05), -1);
+        cl_last = ci;
+        return hb + (ht - hb) * S;
+    }
+    return cliff_side_h(x, z, side);
+}
+static int cliff_excl(double x, double z) {              /* within CL_EXCL (+ half its slope) of a cliff: no ordinary point */
     double d, nx, nz;
     int side;
     return ncliff && cliff_near(x, z, CL_EXCL, &d, &side, &nx, &nz);
 }
-/* the pairs along the cliffs inside a tile (level L), as tp points */
+/* the rows along the cliffs inside a tile (level L), as tp points */
 static int tp_put(double x, double z);
 static void cliff_pairs(int L, int X0, int Z0) {
     int t = ((Z0 / TIN_T) & (TIN_NT - 1)) * TIN_NT + ((X0 / TIN_T) & (TIN_NT - 1)), q, k;
-    double sp = 0.5, lo = 0.05;                         /* (every level: farther apart, the Delaunay bridged the strip) */
+    double lo = 0.05;
     for (q = 0; q < cl_tn[t]; q++) {
         const cliff_t *C = &cliffs[cl_tl[t][q]];
+        double off[CL_ROWMAX], sp = cl_sp(C, L);
+        int nr = cl_rows(C, L, off);
         for (k = 0; k + 1 < C->n; k++) {
             double ax = C->x[k], az = C->z[k], dx = C->x[k + 1] - ax, dz = C->z[k + 1] - az, l = sqrt(dx * dx + dz * dz), u, nx, nz;
-            int n, i;
+            int n, i, r;
             if (l < 1e-9) continue;
             nx = -dz / l; nz = dx / l;
             n = (int)ceil(l / sp);
@@ -234,31 +273,38 @@ static void cliff_pairs(int L, int X0, int Z0) {
                 if (i == n && k + 2 < C->n) continue;   /* (the next segment's first) */
                 u = (double)i / n;
                 px = ax + u * dx; pz = az + u * dz;
-                if (px <= X0 + lo || px >= X0 + TIN_T - lo || pz <= Z0 + lo || pz >= Z0 + TIN_T - lo) continue;   /* (inside it; the edges have their own) */
-                tp_put(px + nx * CL_EPS, pz + nz * CL_EPS);
-                tp_put(px - nx * CL_EPS, pz - nz * CL_EPS);
+                for (r = 0; r < nr; r++) {
+                    double qx = px + nx * off[r], qz = pz + nz * off[r];
+                    if (qx <= X0 + lo || qx >= X0 + TIN_T - lo || qz <= Z0 + lo || qz >= Z0 + TIN_T - lo) continue;   /* (inside it; the edges have their own) */
+                    tp_put(qx, qz);
+                }
             }
         }
     }
 }
-/* the cliffs crossing an edge (from (x0, z0) along (dx, dz), TIN_T cells): a pair each, along it. The same
+/* the cliffs crossing an edge (from (x0, z0) along (dx, dz), TIN_T cells): a row's point each, along it. The same
    for both tiles that share it (a cliff crossing it is in both their lists: either's will do) */
-static int cliff_edge(int x0, int z0, int dx, int dz, double *pt) {
+static int cliff_edge(int L, int x0, int z0, int dx, int dz, double *pt) {
     double mx = x0 + dx * TIN_T / 2.0 + dz * 0.5, mz = z0 + dz * TIN_T / 2.0 + dx * 0.5;
     int t = ((int)floor(mz / TIN_T) & (TIN_NT - 1)) * TIN_NT + ((int)floor(mx / TIN_T) & (TIN_NT - 1)), q, k, np = 0;
     for (q = 0; q < cl_tn[t]; q++) {
         const cliff_t *C = &cliffs[cl_tl[t][q]];
+        double off[CL_ROWMAX];
+        int nr = cl_rows(C, L, off), r;
         for (k = 0; k + 1 < C->n; k++) {
             double ax = C->x[k], az = C->z[k], sx = C->x[k + 1] - ax, sz = C->z[k + 1] - az;
-            double den = sx * dz - sz * dx, u, v, sn, e;
+            double den = sx * dz - sz * dx, u, v, sn;
             if (fabs(den) < 1e-12) continue;
             /* the edge (x0, z0) + v (dx, dz), v 0..TIN_T; the segment a + u s, u 0..1 */
             u = ((x0 - ax) * dz - (z0 - az) * dx) / den;
             v = ((x0 - ax) * sz - (z0 - az) * sx) / den;
-            if (u < 0 || u > 1 || v <= 0.05 || v >= TIN_T - 0.05) continue;
+            if (u < 0 || u > 1) continue;
             sn = fabs(den) / sqrt(sx * sx + sz * sz);   /* |sin| of the crossing */
-            e = CL_EPS / (sn < 0.2 ? 0.2 : sn);
-            if (np < 16) { pt[np++] = v - e; pt[np++] = v + e; }
+            if (sn < 0.2) sn = 0.2;
+            for (r = 0; r < nr && np < 48; r++) {        /* (the offsets symmetric: either way along the edge) */
+                double w = v + off[r] / sn;
+                if (w > 0.05 && w < TIN_T - 0.05) pt[np++] = w;
+            }
         }
     }
     return np;
@@ -285,6 +331,107 @@ static void cliff_raise(const cliff_t *C, double D, double W) {
     for (z = (int)floor(z0 - W) - 1; z <= (int)ceil(z1 + W) + 1; z++)
         for (x = (int)floor(x0 - W) - 1; x <= (int)ceil(x1 + W) + 1; x++) cell_rebake(x, z, 0);
     fprintf(stderr, "cliff: %d points, %d cells raised\n", C->n, n);
+}
+/* ---- the overhangs: a cliff's lip (John, 2026-11-11: "do the overhangs") ----
+ * The height map holds one surface at a place, so an overhang is its own strip, made from its cliff's line:
+ * a cliff of overhang d (cells) has, along its top edge, a lip: its top the top's ground carried out over the
+ * low side to d past the line (the top's material, at the top's height: the top's edge row is its inner edge,
+ * so no seam), its front a short drop there (LIP_T cells, rock), and its underside back up into the face
+ * (sloping, rock, dark: it faces down). It tapers to nothing over the line's last 1.5 x d cells (2 at least). Every
+ * triangle both ways round (each surface is seen from its side only: the top from above, the underside from
+ * under it). The core: an object's triangles, its vertices from the line (3 B each, as the mesh's) */
+#define LIP_T 0.5                                         /* the lip's front, cells */
+#define LIP_END 2.0                                       /* its taper at the line's ends, cells (at least: 1.5 x the overhang; 2 for a 4-cell lip was a block) */
+#define LIP_STEP 1.0                                      /* its pieces along the line, cells */
+static long lip_tris;
+static int lip_light(double nx, double ny, double nz, int m) {   /* as tin_light: the fixed sun on its normal */
+    double sl = sqrt(0.55 * 0.55 + 0.75 * 0.75 + 0.35 * 0.35), l;
+    if (opt_flatground && !FG_DULL(m)) return opt_flatlevel;
+    l = (-0.55 * nx + 0.75 * ny - 0.35 * nz) / sl / (sqrt(nx * nx + ny * ny + nz * nz) + 1e-12);
+    return (int)lrint((l < 0 ? 0 : l) * 40);
+}
+static void lip_quad(const camera *c, const double *P0, const double *P1, const double *P2, const double *P3, int m, int s, stats *st) {
+    vtx v[4];
+    int k;
+    for (k = 0; k < 4; k++) {
+        const double *p = k == 0 ? P0 : k == 1 ? P1 : k == 2 ? P2 : P3;
+        v[k] = transform_q(c, (i64)llround(p[0] * 256), (i64)llround(p[2] * 256), (i64)llround(p[1] * 256));
+    }
+    cur_land = 1; cur_sea = 0;
+    { vtx a = v[0], b = v[1], q = v[2]; triangle(&a, &b, &q, m, s, st); }   /* both ways round */
+    { vtx a = v[0], b = v[2], q = v[1]; triangle(&a, &b, &q, m, s, st); }
+    { vtx a = v[0], b = v[2], q = v[3]; triangle(&a, &b, &q, m, s, st); }
+    { vtx a = v[0], b = v[3], q = v[2]; triangle(&a, &b, &q, m, s, st); }
+    cur_land = 0;
+    lip_tris += 4;
+}
+static void cliff_lips(const camera *c, stats *st) {
+    int i, k;
+    double camx = c->x / 256.0, camz = c->z / 256.0;
+    for (i = 0; i < ncliff; i++) {
+        const cliff_t *C = &cliffs[i];
+        double len = 0, sacc = 0, x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9, ox, oz, prev[4][3] = { { 0 } };
+        int have = 0, top_m = 4;
+        if (C->over <= 0 || C->n < 2 || C->slope > 0) continue;   /* (an overhang on a straight one only) */
+        for (k = 0; k + 1 < C->n; k++) len += hypot(C->x[k + 1] - C->x[k], C->z[k + 1] - C->z[k]);
+        for (k = 0; k < C->n; k++) { x0 = fmin(x0, C->x[k]); x1 = fmax(x1, C->x[k]); z0 = fmin(z0, C->z[k]); z1 = fmax(z1, C->z[k]); }
+        ox = floor((camx - (x0 + x1) / 2) / GN + 0.5) * GN; oz = floor((camz - (z0 + z1) / 2) / GN + 0.5) * GN;   /* (where it lies in the wrapping world) */
+        st->blocks++; st->sram += 2;
+        if (opt_cull && box_out(c, (int)floor(x0 + ox - C->over - 1), (int)ceil(x1 + ox + C->over + 1), (int)floor(z0 + oz - C->over - 1), (int)ceil(z1 + oz + C->over + 1), 0, 255)) continue;
+        for (k = 0; k + 1 < C->n; k++) {
+            double ax = C->x[k], az = C->z[k], dx = C->x[k + 1] - ax, dz = C->z[k + 1] - az, l = hypot(dx, dz);
+            int n, j;
+            if (l < 1e-9) continue;
+            n = (int)ceil(l / LIP_STEP);
+            for (j = (k ? 1 : 0); j <= n; j++) {
+                double u = (double)j / n, px = ax + u * dx, pz = az + u * dz, s = sacc + u * l, nx, nz, tp, d, ht, hb, hu, cur[4][3];
+                int on;
+                /* its normal toward the top: the segment's left, averaged with the next one's at a joint */
+                nx = -dz / l; nz = dx / l;
+                if (j == n && k + 2 < C->n) {
+                    double ex = C->x[k + 2] - C->x[k + 1], ez = C->z[k + 2] - C->z[k + 1], el = hypot(ex, ez);
+                    if (el > 1e-9) { nx = (nx - ez / el) / 2; nz = (nz + ex / el) / 2; tp = hypot(nx, nz); nx /= tp; nz /= tp; }
+                }
+                {   double te = fmax(LIP_END, 1.5 * C->over); tp = fmin(1.0, fmin(s / te, (len - s) / te)); tp = tp * tp * (3 - 2 * tp); }   /* (smooth) */
+                d = C->over * (tp < 0 ? 0 : tp);
+                ht = cliff_h(px + nx * CL_EPS, pz + nz * CL_EPS, &on);   /* the top's edge row's height */
+                hb = cliff_h(px - nx * CL_EPS, pz - nz * CL_EPS, &on);   /* the foot's */
+                hu = ht - (LIP_T + 0.8 * d) * 256.0 / HS * (tp < 0 ? 0 : tp);   /* where the underside meets the face */
+                if (hu < hb + 1) hu = hb + 1;
+                if (hu > ht) hu = ht;
+                cur[0][0] = px + nx * CL_EPS + ox; cur[0][2] = pz + nz * CL_EPS + oz; cur[0][1] = ht;   /* the top's edge */
+                cur[1][0] = px - nx * d + ox; cur[1][2] = pz - nz * d + oz; cur[1][1] = ht;               /* the lip's edge */
+                cur[2][0] = cur[1][0]; cur[2][2] = cur[1][2]; cur[2][1] = ht - LIP_T * 256.0 / HS * (tp < 0 ? 0 : tp);   /* under its front */
+                if (cur[2][1] < hu) cur[2][1] = hu;
+                cur[3][0] = px + nx * CL_EPS + ox; cur[3][2] = pz + nz * CL_EPS + oz; cur[3][1] = hu;   /* the underside at the face (its top side: into the rock, behind the face; at its foot's side a hairline opened, seen edge on) */
+                if (j == 0 && k == 0) {                     /* (the top's material: its class a cell in) */
+                    int cl = CELL(ncl[0], (int)floor(px + nx * 1.0), (int)floor(pz + nz * 1.0));
+                    top_m = cl <= 2 ? 4 : cl;
+                    if (top_m == 7) top_m = 7 | 8 << 4 | 4 << 8;
+                }
+                if (have) {
+                    double e1[3], e2[3], nn[3];
+                    int q;
+                    /* the top: (prev 0, cur 0, cur 1, prev 1); its normal up */
+                    for (q = 0; q < 3; q++) { e1[q] = cur[0][q] - prev[0][q]; e2[q] = prev[1][q] - prev[0][q]; }
+                    e1[1] *= HS / 256.0; e2[1] *= HS / 256.0;
+                    nn[0] = e1[1] * e2[2] - e1[2] * e2[1]; nn[1] = e1[2] * e2[0] - e1[0] * e2[2]; nn[2] = e1[0] * e2[1] - e1[1] * e2[0];
+                    if (nn[1] < 0) { nn[0] = -nn[0]; nn[1] = -nn[1]; nn[2] = -nn[2]; }
+                    if (d > 1e-3 || prev[1][0] != prev[0][0]) {
+                        lip_quad(c, prev[0], cur[0], cur[1], prev[1], top_m, lip_light(nn[0], nn[1], nn[2], top_m & 15), st);
+                        /* the front: (prev 1, cur 1, cur 2, prev 2), facing out over the low side */
+                        lip_quad(c, prev[1], cur[1], cur[2], prev[2], C->mat, lip_light(-nx, 0.05, -nz, C->mat), st);
+                        /* the underside: (prev 2, cur 2, cur 3, prev 3), facing down */
+                        lip_quad(c, prev[2], cur[2], cur[3], prev[3], C->mat, AMB + 2, st);
+                    }
+                }
+                memcpy(prev, cur, sizeof prev);
+                have = 1;
+                st->sram += 3 * 4;                          /* (its four vertices) */
+            }
+            sacc += l;
+        }
+    }
 }
 static double tin_h(double x, double z) { int on; return cliff_h(x, z, &on); }
 static int tin_cls(int x, int z) { return CELL(ncl[0], x, z); }
@@ -392,8 +539,8 @@ static int tp_add(double x, double z, int dedupe) {
     {   /* (a cliff's pair point: its side and line, for its slide's end) */
         double d, nx = 0, nz = 0;
         int side = 0;
-        tp[ntp].cside = 0;
-        if (ncliff && cliff_near(x, z, 3 * CL_EPS, &d, &side, &nx, &nz)) { tp[ntp].cside = (int8_t)side; tp[ntp].cnx = (float)nx; tp[ntp].cnz = (float)nz; }
+        tp[ntp].cside = 0; tp[ntp].cid = 0;
+        if (ncliff && cliff_near(x, z, 3 * CL_EPS, &d, &side, &nx, &nz)) { tp[ntp].cside = (int8_t)side; tp[ntp].cnx = (float)nx; tp[ntp].cnz = (float)nz; tp[ntp].cid = (int16_t)(cl_last + 1); }
     }
     tp[ntp].g = tp[ntp].gm = (float)tin_gsh(x, z);
     tp[ntp].sd = tp[ntp].sdm = (float)tin_bil(tin_sdf, x, z);
@@ -453,7 +600,7 @@ static int tin_edge(int L, int x0, int z0, int dx, int dz, double *pt) {   /* pt
         double t = tin_cross(x0 + dx * i * s, z0 + dz * i * s, x0 + dx * (i + 1) * s, z0 + dz * (i + 1) * s);
         if (t > 0.02 && t < 0.98 && !cliff_excl(x0 + dx * (i + t) * s, z0 + dz * (i + t) * s)) pt[np++] = (i + t) * s;
     }
-    if (ncliff) np += cliff_edge(x0, z0, dx, dz, pt + np);   /* the cliffs crossing it: a pair each */
+    if (ncliff) np += cliff_edge(L, x0, z0, dx, dz, pt + np);   /* the cliffs crossing it: their rows' points */
     return np;
 }
 
@@ -524,7 +671,7 @@ static void tin_worst(int L, int X0, int Z0, int k) {
 /* ---- a tile's level ---- */
 static void tin_tile(int L, int tx, int tz) {
     int s = 1 << L, X0 = tx * TIN_T, Z0 = tz * TIN_T, i, j, k, e;
-    double pt[2 * TIN_T + 24];
+    double pt[2 * TIN_T + 72];
     tintile *T = &tin[L][tz * TIN_NT + tx];
     ntp = 0; ndt = 0; nhp = 0; eh_clear();
     {   /* the square: two triangles */
@@ -601,7 +748,10 @@ static void tin_tile(int L, int tx, int tz) {
                 a = dt[k].a; bb = dt[k].c; c = dt[k].b;  /* (grid_tri's winding, (b - a) x (c - a) <= 0: ours are the other way) */
                 B->t[nt].a = (uint16_t)map[a]; B->t[nt].b = (uint16_t)map[bb]; B->t[nt].c = (uint16_t)map[c];
                 m = tin_label(&tp[a], &tp[bb], &tp[c], &cls);
-                if (ncliff && tp[a].cside && tp[bb].cside && tp[c].cside && (tp[a].cside != tp[bb].cside || tp[a].cside != tp[c].cside)) { m = CL_MAT; cls = CL_MAT; }   /* a cliff's face */
+                if (ncliff && tp[a].cid && tp[a].cid == tp[bb].cid && tp[a].cid == tp[c].cid) {   /* a cliff's face: its material */
+                    const cliff_t *C = &cliffs[tp[a].cid - 1];
+                    if (C->slope > 0 || tp[a].cside != tp[bb].cside || tp[a].cside != tp[c].cside) { m = C->mat; cls = C->mat; }
+                }
                 B->t[nt].m = (uint16_t)m;
                 B->t[nt].sea = (uint8_t)(cls <= 2);
                 B->t[nt].s = (uint8_t)tin_light(&tp[a], &tp[bb], &tp[c], m);
@@ -914,6 +1064,7 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                 }
             }
         }
+    if (ncliff) cliff_lips(c, st);                       /* the overhangs */
     {   /* (the stats charge each triangle made the grid's vertex fetch, 3 B x 3/4: these have theirs in sram) */
         long n = st->gen - g0;
         st->sram -= 3 * (n / 2 + n / 4);

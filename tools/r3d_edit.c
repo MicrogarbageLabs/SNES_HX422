@@ -30,9 +30,12 @@
  *  Cliff mode (Tab, John 2026-11-11): click points along the ground, Enter ends the cliff (Backspace a point
  *    back, Esc drops it, Del removes the cliff by the mouse). The heights don't blend across its line; its left
  *    side (walking from its first point) is the top: a sculpt stroke begun by a cliff keeps to its own side.
+ *    [ ] set the overhang of the cliff by the mouse (the lip's depth, cells; 0 none), - = its slope (the width it
+ *    rolls up over, cells; 0 straight down; a sloped one has no overhang), 1-9, 0 its material (the face's).
  *    The mesh (the final look) draws the face; saved as "c overhang x z ..." lines.
  *  Sculpt mode (the heights): left-drag; 1 raise, 2 lower, 3 smooth, 4 flatten (to the height where the
- *    stroke began); [ ] the radius, - = the strength; M: the materials follow the generator's rules where
+ *    stroke began), 5 lift (what it covers up to one level, - = how high; the ground round it ramped at 45
+ *    degrees, never across a cliff: a city builder's lift); [ ] the radius, - = the strength; M: the materials follow the generator's rules where
  *    the ground moves (on), or stay as painted. A stroke is one undo.
  *
  *  Public domain (CC0). No warranty.
@@ -70,8 +73,11 @@ static camera ed_cam;
 static int ed_mode = 0;                            /* 0 vertex, 1 triangle, 2 sculpt (the heights), 3 cliff (its lines) */
 /* the cliff being drawn (cliff mode): its points so far, cells */
 static float ed_clx[CLIFF_MAXP], ed_clz[CLIFF_MAXP];
-static int ed_cln, ed_scside;                         /* ed_scside: a stroke begun by a cliff: its side (the other one's left alone), 0 none */
-static int ed_sc = 0;                              /* the sculpt tool: 0 raise, 1 lower, 2 smooth, 3 flatten */
+static int ed_cln, ed_scside;
+static float ed_over = 0, ed_slope = 0;
+static int ed_cmat = 0;                               /* the next cliff's material (0: CL_MAT) */
+static float ed_over_unused;                             /* the overhang the next cliff takes ([ ] in cliff mode set the one by the mouse's, and this) */                         /* ed_scside: a stroke begun by a cliff: its side (the other one's left alone), 0 none */
+static int ed_sc = 0;                              /* the sculpt tool: 0 raise, 1 lower, 2 smooth, 3 flatten, 4 lift */
 static int ed_rad = 5;                             /* the sculpt brush's radius, cells */
 static double ed_str = 0.5;                        /* its strength: height units a tick at its centre */
 static int ed_scx, ed_scz;                         /* the stroke's centre: where the mouse put it (not the ground rising under a still mouse) */
@@ -80,7 +86,7 @@ static int ed_sculpting, ed_ftarget, ed_hdirty;    /* a stroke on; flatten's hei
 static float *ed_hf;                               /* the heights as the brushes move them (fractions kept) */
 static uint8_t *ed_orig_h;                         /* the generator's heights (hraw) */
 static uint32_t *ed_stamp; static uint32_t ed_stroke;   /* a cell's height kept for undo once a stroke */
-static const char *SCNAME[4] = { "raise", "lower", "smooth", "flatten" };
+static const char *SCNAME[5] = { "raise", "lower", "smooth", "flatten", "lift" };
 static int ed_mat = 2;                             /* index into MATS */
 static int ed_brush = 0;                           /* cells round a painted vertex */
 static int ed_view = 0;                            /* 0 the game's blend, 1 exact corners (-mbsoft 0), 2 the quad mix, 3 plain */
@@ -233,9 +239,70 @@ static void relight(int x0, int z0, int x1, int z1) {
     int x, z;
     for (z = z0 - 1; z <= z1 + 1; z++) for (x = x0 - 1; x <= x1 + 1; x++) cell_rebake(x, z, 0);
 }
+/* ---- the lift (John, 2026-11-11: "a slope ... going up to the top of the cliff from the grass side ... like in a city
+   build game where lifting also isometrically ramps the non cliff side up"): a stroke raises what's under the
+   brush to one level (the ground where it began, + LIFT_UNITS x the strength), and round all it has lifted the
+   ground ramps down at 45 degrees (a cell up a cell across) to meet the ground there. Never across a cliff from
+   the stroke's nearest point: there the step stays a face, and round a cliff's end the ramp goes on, a way up. It
+   only raises ---- */
+#define LIFT_UNITS 16.0                                   /* the lift at strength 1, height units */
+#define LIFT_GRADE (256.0 / HS)                           /* the ramp: height units a cell (45 degrees) */
+#define LIFT_MAXC 4096
+static int lift_cx[LIFT_MAXC], lift_cz[LIFT_MAXC], lift_cs[LIFT_MAXC], lift_cc[LIFT_MAXC], nlift;   /* the stroke's points, each its side of a cliff by it and which (-1 none) */
+static double lift_P;
+static int8_t lift_sidec[CLIFF_MAX];                  /* a cliff's side for this stroke: its first point by it decides (0 not yet) */
+static void lift_tick(int cx, int cz) {
+    int R = ed_rad, RW, i, j, k, changed = 0;
+    RW = (int)ceil(LIFT_UNITS * ed_str / LIFT_GRADE) + 8;   /* (as far as a ramp can reach) */
+    if (RW > 40) RW = 40;
+    if (!nlift) {                                         /* the stroke's start: its level */
+        lift_P = CELL(hraw, cx, cz) + LIFT_UNITS * ed_str;
+        if (lift_P > 250) lift_P = 250;
+        memset(lift_sidec, 0, sizeof lift_sidec);
+    }
+    if ((!nlift || lift_cx[nlift - 1] != cx || lift_cz[nlift - 1] != cz) && nlift < LIFT_MAXC) {
+        double dd, nx, nz;
+        int sd = 0;
+        lift_cx[nlift] = cx; lift_cz[nlift] = cz;
+        lift_cc[nlift] = ncliff && cliff_near(cx, cz, R + RW + CL_NEAR, &dd, &sd, &nx, &nz) ? cl_last : -1;
+        lift_cs[nlift] = sd;
+        if (lift_cc[nlift] >= 0 && !lift_sidec[lift_cc[nlift]]) lift_sidec[lift_cc[nlift]] = (int8_t)sd;   /* (a stroke along a cliff's line: its points either side; the first decides) */
+        nlift++;
+    }
+    for (j = -R - RW; j <= R + RW; j++)
+        for (i = -R - RW; i <= R + RW; i++) {
+            int x = cx + i, z = cz + j, id = ((z & (GN - 1)) * GN) + (x & (GN - 1)), h;
+            double d = 1e9, t, v = ed_hf[id];
+            int kb = 0;
+            for (k = 0; k < nlift; k++) { double e = hypot(x - lift_cx[k], z - lift_cz[k]) - (R + 0.5); if (e < d) { d = e; kb = k; } }
+            t = d <= 0 ? lift_P : lift_P - LIFT_GRADE * d;
+            if (t <= v + 0.01) continue;                  /* (only up) */
+            if (ncliff) {                                  /* (not across a cliff from the stroke's nearest point: there a face) */
+                double dd, nx, nz;
+                int sd;
+                if (cliff_near(x, z, R + RW + CL_NEAR, &dd, &sd, &nx, &nz)) {
+                    int want = lift_sidec[cl_last] ? lift_sidec[cl_last] : (cl_last == lift_cc[kb] ? lift_cs[kb] : 0);
+                    if (want && sd != want) continue;
+                }
+            }
+            ed_hf[id] = (float)t;
+            h = (int)lrint(t);
+            if (h != hraw[id]) {
+                if (ed_stamp[id] != ed_stroke) { ed_stamp[id] = ed_stroke; undo_push2(id, hraw[id], 1); }
+                height_set(x, z, h);
+                changed = 1;
+                bb_add(x, z);
+            }
+        }
+    if (!changed) return;
+    ed_dirty_save = 1; ed_hdirty = 1;
+    relight(cx - R - RW, cz - R - RW, cx + R + RW, cz + R + RW);
+    recompute();
+}
 /* ---- the sculpt brush: one tick at (cx, cz), cells ---- */
 static void sculpt_tick(int cx, int cz) {
     int R = ed_rad, i, j, changed = 0;
+    if (ed_sc == 4) { lift_tick(cx, cz); return; }
     for (j = -R; j <= R; j++)
         for (i = -R; i <= R; i++) {
             int x = cx + i, z = cz + j, id = ((z & (GN - 1)) * GN) + (x & (GN - 1)), h;
@@ -310,7 +377,7 @@ static void save(void) {
     }
     for (i = 0; i < ncliff; i++) {                     /* the cliffs: c overhang x z x z ... */
         int k;
-        fprintf(f, "c %.2f", cliffs[i].over);
+        fprintf(f, "c %.2f m%d s%.2f", cliffs[i].over, cliffs[i].mat, cliffs[i].slope);
         for (k = 0; k < cliffs[i].n; k++) fprintf(f, " %.2f %.2f", cliffs[i].x[k], cliffs[i].z[k]);
         fprintf(f, "\n");
         n++;
@@ -577,12 +644,54 @@ static void cliff_finish(void) {
     if (ed_cln < 2) { snprintf(ed_msg, sizeof ed_msg, "a cliff needs two points at least"); return; }
     if (ncliff >= CLIFF_MAX) { snprintf(ed_msg, sizeof ed_msg, "too many cliffs (%d)", CLIFF_MAX); return; }
     C = &cliffs[ncliff++];
-    C->n = ed_cln; C->over = 0;
+    C->n = ed_cln; C->over = ed_over; C->slope = ed_slope; C->mat = ed_cmat ? ed_cmat : CL_MAT;
     memcpy(C->x, ed_clx, sizeof(float) * ed_cln); memcpy(C->z, ed_clz, sizeof(float) * ed_cln);
     cliff_box(C->x, C->z, C->n, b);
     cliffs_changed(b[0], b[2], b[1], b[3]);
     snprintf(ed_msg, sizeof ed_msg, "cliff %d: %d points (its left side the top: raise it with the sculpt brush, started on it)", ncliff, ed_cln);
     ed_cln = 0;
+}
+static int cliff_nearest(double *gxo, double *gzo) {   /* the cliff within 3 cells of the mouse, or -1 */
+    double gx, gz, best = 3;
+    int i, k, bi = -1;
+    if (!mouse_ground(&gx, &gz)) return -1;
+    for (i = 0; i < ncliff; i++)
+        for (k = 0; k + 1 < cliffs[i].n; k++) {
+            double ax = cliffs[i].x[k], az = cliffs[i].z[k], dx = cliffs[i].x[k + 1] - ax, dz = cliffs[i].z[k + 1] - az, l2 = dx * dx + dz * dz, u, d;
+            if (l2 < 1e-12) continue;
+            u = ((gx - ax) * dx + (gz - az) * dz) / l2; u = u < 0 ? 0 : u > 1 ? 1 : u;
+            d = hypot(gx - ax - u * dx, gz - az - u * dz);
+            if (d < best) { best = d; bi = i; }
+        }
+    if (gxo) *gxo = gx;
+    if (gzo) *gzo = gz;
+    return bi;
+}
+static void cliff_overhang(double step) {              /* [ ]: the overhang of the cliff by the mouse (and the next one's) */
+    int bi = cliff_nearest(NULL, NULL);
+    double b[4];
+    if (bi < 0) { ed_over = (float)fmax(0, fmin(6, ed_over + step)); snprintf(ed_msg, sizeof ed_msg, "the next cliff's overhang: %.1f cells (none by the mouse)", ed_over); return; }
+    cliffs[bi].over = (float)fmax(0, fmin(6, cliffs[bi].over + step));
+    ed_over = cliffs[bi].over;
+    cliff_box(cliffs[bi].x, cliffs[bi].z, cliffs[bi].n, b);
+    cliffs_changed(b[0], b[2], b[1], b[3]);
+    snprintf(ed_msg, sizeof ed_msg, "cliff %d: overhang %.1f cells%s", bi + 1, cliffs[bi].over, cliffs[bi].over ? "" : " (straight down)");
+}
+static void cliff_set(int what, double v) {           /* the cliff by the mouse's (and the next one's): 0 material, 1 slope (by v) */
+    int bi = cliff_nearest(NULL, NULL);
+    double b[4];
+    if (what == 0) ed_cmat = (int)v; else ed_slope = (float)fmax(0, fmin(12, ed_slope + v));
+    if (bi < 0) {
+        if (what) snprintf(ed_msg, sizeof ed_msg, "the next cliff's slope: %.1f cells (none by the mouse)", ed_slope);
+        else snprintf(ed_msg, sizeof ed_msg, "the next cliff's material: %s (none by the mouse)", MNAME[ed_cmat & 15]);
+        return;
+    }
+    if (what == 0) cliffs[bi].mat = (int)v;
+    else { cliffs[bi].slope = (float)fmax(0, fmin(12, cliffs[bi].slope + v)); ed_slope = cliffs[bi].slope; }
+    cliff_box(cliffs[bi].x, cliffs[bi].z, cliffs[bi].n, b);
+    cliffs_changed(b[0] - cliffs[bi].slope, b[2] - cliffs[bi].slope, b[1] + cliffs[bi].slope, b[3] + cliffs[bi].slope);
+    if (what == 0) snprintf(ed_msg, sizeof ed_msg, "cliff %d: %s", bi + 1, MNAME[cliffs[bi].mat & 15]);
+    else snprintf(ed_msg, sizeof ed_msg, "cliff %d: slope %.1f cells%s", bi + 1, cliffs[bi].slope, cliffs[bi].slope ? " (its overhang off while sloped)" : " (straight down)");
 }
 static void cliff_delete_near(void) {
     double gx, gz, d, nx, nz, best = 3, b[4];
@@ -683,8 +792,14 @@ static void panel(HDC dc) {
     LINE("camera %.1f, %.1f  height %.1f  yaw %d pitch %d", ed_cam.x / 256.0, ed_cam.z / 256.0,
          (ed_cam.y - (double)ground8(ed_cam.x, ed_cam.z) * HS / 256) / 256.0, ed_cam.yaw, ed_cam.pitch > 512 ? ed_cam.pitch - 1024 : ed_cam.pitch);
     LINE("render %.0f ms  speed %.2f  k %d (%s, O)", ed_ms, ed_speed, opt_curv, ed_globe ? "the globe's" : "the game's blend");
-    if (ed_mode == 3) LINE("mode: CLIFF (Tab)   %d cliffs   drawing: %d points", ncliff, ed_cln);
-    else if (ed_mode == 2) LINE("mode: SCULPT (Tab)   %s (1-4)  radius %d%s ( [ ] )  strength %.2f ( - = )", SCNAME[ed_sc], ed_rad, ed_rad ? "" : " (one vertex)", ed_str);
+    if (ed_mode == 3) {
+        int bi = cliff_nearest(NULL, NULL);
+        LINE("mode: CLIFF (Tab)   %d cliffs   drawing: %d points", ncliff, ed_cln);
+        if (bi >= 0) LINE("by the mouse: cliff %d: %s, slope %.1f ( - = ), overhang %.1f ( [ ] )", bi + 1, MNAME[cliffs[bi].mat & 15], cliffs[bi].slope, cliffs[bi].over);
+        else LINE("the next cliff: %s, slope %.1f ( - = ), overhang %.1f ( [ ] )", MNAME[(ed_cmat ? ed_cmat : CL_MAT) & 15], ed_slope, ed_over);
+    }
+    else if (ed_mode == 2 && ed_sc == 4) LINE("mode: SCULPT (Tab)   lift (1-5)  radius %d ( [ ] )  lift %.0f height units = %.1f cells ( - = )", ed_rad, LIFT_UNITS * ed_str, LIFT_UNITS * ed_str * HS / 256.0);
+    else if (ed_mode == 2) LINE("mode: SCULPT (Tab)   %s (1-5)  radius %d%s ( [ ] )  strength %.2f ( - = )", SCNAME[ed_sc], ed_rad, ed_rad ? "" : " (one vertex)", ed_str);
     else LINE("mode: %s (Tab)   brush %d (  [ ]  )", ed_mode ? "TRIANGLE" : ed_cells ? "SQUARE" : "VERTEX", ed_brush);
     LINE("sculpting: materials %s (M)", ed_automat ? "follow the generator's rules" : "stay as they are");
     LINE("view: %s (C)   edges %s (G)", ed_cells ? "SQUARES (to edit: the cells)" : "FINAL (the triangle mesh)", ed_edges ? "on" : "off");
@@ -692,7 +807,7 @@ static void panel(HDC dc) {
     y += 6;
     for (i = 0; i < 10 && ed_mode == 2; i++) {        /* sculpting: the tools where the materials were */
         snprintf(b, sizeof b, "%s", i < 4 ? "" : " ");
-        if (i < 4) { snprintf(b, sizeof b, "%d  %s%s", i + 1, SCNAME[i], i == ed_sc ? "   <" : ""); TextOutA(dc, VW + 38, y, b, (int)strlen(b)); }
+        if (i < 5) { snprintf(b, sizeof b, "%d  %s%s", i + 1, SCNAME[i], i == ed_sc ? "   <" : ""); TextOutA(dc, VW + 38, y, b, (int)strlen(b)); }
         y += 17;
     }
     for (i = 0; i < 10 && ed_mode != 2; i++) {
@@ -710,6 +825,7 @@ static void panel(HDC dc) {
     if (ed_mode == 3) {
         LINE("click: a point on the ground   Enter: the cliff ends");
         LINE("Backspace: a point back   Esc: drop it   Del: the cliff by the mouse");
+        LINE("[ ]: the overhang   - =: the slope (0 straight down)   1-9, 0: its material");
         LINE("its left side (walking along it) is the top: then sculpt it up,");
         LINE("the stroke begun on that side (it keeps to its side)");
     }
@@ -851,6 +967,7 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 ed_scx = tsrc[hov_tid].x[hov_corner]; ed_scz = tsrc[hov_tid].z[hov_corner];
                 if (is_tin(tsrc[hov_tid].r)) { ed_scx = (int)lrint(ed_scx / 16.0); ed_scz = (int)lrint(ed_scz / 16.0); }
                 ed_ftarget = CELL(hraw, ed_scx, ed_scz);
+                nlift = 0;                                /* (the lift: a new stroke's level) */
                 {   /* (begun by a cliff: that side's only) */
                     double dd, nx, nz;
                     int sd = 0;
@@ -891,8 +1008,8 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (((lp >> 30) & 1) && wp != VK_OEM_4 && wp != VK_OEM_6 && wp != VK_OEM_MINUS && wp != VK_OEM_PLUS) return 0;
         if (ctrl && wp == 'Z') do_undo();
         else if (ctrl && wp == 'S') save();
-        else if (wp >= '1' && wp <= '4' && ed_mode == 2) ed_sc = (int)wp - '1';
-        else if (wp >= '0' && wp <= '9') ed_mat = wp == '0' ? 9 : (int)wp - '1';
+        else if (wp >= '1' && wp <= '5' && ed_mode == 2) ed_sc = (int)wp - '1';
+        else if (wp >= '0' && wp <= '9') { ed_mat = wp == '0' ? 9 : (int)wp - '1'; if (ed_mode == 3) cliff_set(0, MATS[ed_mat].m); }   /* (cliff mode: the cliff by the mouse's material) */
         else if (wp == VK_TAB) {                 /* (a mode's selection not left tinted in the next; the squares: no triangle mode) */
             ed_mode = (ed_mode + 1) % 4;
             if (ed_mode == 1 && ed_cells) ed_mode = 2;
@@ -900,13 +1017,17 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             ed_sculpting = 0; nsel_v = nsel_t = 0;
         }
         else if (wp == 'M') ed_automat ^= 1;
-        else if (wp == VK_OEM_MINUS) { ed_str /= 1.5; if (ed_str < 0.1) ed_str = 0.1; }
-        else if (wp == VK_OEM_PLUS) { ed_str *= 1.5; if (ed_str > 8) ed_str = 8; }
+        else if (wp == VK_OEM_MINUS && ed_mode != 3) { ed_str /= 1.5; if (ed_str < 0.1) ed_str = 0.1; }
+        else if (wp == VK_OEM_PLUS && ed_mode != 3) { ed_str *= 1.5; if (ed_str > 8) ed_str = 8; }
         else if (wp == VK_RETURN && ed_mode == 2) ;
         else if (wp == VK_RETURN && ed_mode == 3) cliff_finish();
         else if (wp == VK_BACK && ed_mode == 3) { if (ed_cln) ed_cln--; }
         else if (wp == VK_DELETE && ed_mode == 3) cliff_delete_near();
         else if (wp == VK_ESCAPE && ed_mode == 3) { ed_cln = 0; snprintf(ed_msg, sizeof ed_msg, "cliff dropped"); }
+        else if (wp == VK_OEM_4 && ed_mode == 3) cliff_overhang(-0.5);
+        else if (wp == VK_OEM_MINUS && ed_mode == 3) cliff_set(1, -0.5);
+        else if (wp == VK_OEM_PLUS && ed_mode == 3) cliff_set(1, 0.5);
+        else if (wp == VK_OEM_6 && ed_mode == 3) cliff_overhang(0.5);
         else if (wp == VK_RETURN) {
             if (!(ed_mode ? nsel_t : nsel_v)) snprintf(ed_msg, sizeof ed_msg, "nothing selected (click a %s first)", ed_mode ? "triangle" : "vertex");
             else { apply_sel(MATS[ed_mat].m); edit_msg(MATS[ed_mat].name); }
