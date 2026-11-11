@@ -46,9 +46,12 @@ static double TIN_E[TIN_L] = { 1.0, 2.5, 6.0, 14.0 };   /* the height error a le
    on the coarser surface, so the change doesn't move the ground), over TIN_W[L] cells before that. A finer
    tile's edge next to a coarser one is then on the coarser's edge too: no gap. (John, 2026-11-10: "start on
    smooth level switches") */
-static int TIN_R[TIN_L - 1] = { 40, 104, 212 };
-static int TIN_W[TIN_L - 1] = { 12, 24, 40 };
+static int TIN_R[TIN_L - 1] = { 64, 144, 244 };      /* (full detail to 40 cells, sliding 40-56, 112-136, 196-236: farther than 40, 104, 212 (to 20, sliding
+                                                           20-32), John 2026-11-10, "Could we move the LOD change farther back?": the start's walk's
+                                                           creep 469 -> 29 changed pixels, triangles drawn +30% (still half the grid's); -tinr) */
+static int TIN_W[TIN_L - 1] = { 16, 32, 40 };
 static int opt_tinmorph = 1, opt_tinskirt = 1;
+#define TIN_SRC 0x100                                   /* (tsrc's r for a mesh triangle: this | its level; its corners in 16ths) */
 typedef struct { float x, z, h, hm, g, gm; } tinv;    /* hm: the next level's surface under it (the slide's end); g, gm: the grass's
                                                             shade there (its share of 5, 16ths) and the next level's, slid the same way */
 /* mc: the material the next level shows at each corner (just inside the triangle): in the slide the triangle
@@ -70,6 +73,31 @@ typedef struct { tinv a, b; uint16_t m; uint8_t s, sea, side; } tinseg;
 typedef struct { tinblk b[TIN_NB * TIN_NB]; uint8_t hmin, hmax; int nseg; tinseg *seg; } tintile;
 static tintile tin[TIN_L][TIN_NT * TIN_NT];
 static long tin_nv[TIN_L], tin_ntri[TIN_L], tin_nvb[TIN_L];   /* (tin_nvb: the vertices stored by block, the shared ones again) */
+
+/* ---- the grass's shade, smoothed (John, 2026-11-10: "the ground seems to change shape like an amoeba"): the
+   baked share (gshare) is speckled cell to cell (the slope's light, a noise), so a level's vertices and the next
+   level's surface under them differed much, and in the slide the patches' edges crept. Averaged over the grass
+   cells within TIN_GR cells (a box, the grass's only: not pulled to 0 at a border), the levels agree and little
+   slides. -tingblur R (0: the cells' own) */
+static int TIN_GR = 3;
+static float *tin_gs;                                    /* the field, a cell each */
+static void tin_gblur(int x0, int z0, int x1, int z1) { /* (cells x0..x1, z0..z1, wrapping) */
+    int x, z, i, j;
+    if (!tin_gs) tin_gs = malloc(sizeof *tin_gs * GN * GN);
+    for (z = z0; z <= z1; z++)
+        for (x = x0; x <= x1; x++) {
+            double sum = 0; int n = 0;
+            for (j = -TIN_GR; j <= TIN_GR; j++)
+                for (i = -TIN_GR; i <= TIN_GR; i++)
+                    if (CELL(mat, x + i, z + j) == 4) { sum += CELL(gshare, x + i, z + j); n++; }
+            CELL(tin_gs, x, z) = n ? (float)(sum / n) : (float)CELL(gshare, x, z);
+        }
+}
+static double tin_gsh(double x, double z) {              /* the field at a point, bilinear */
+    int X = (int)floor(x), Z = (int)floor(z);
+    double fx = x - X, fz = z - Z;
+    return (CELL(tin_gs, X, Z) * (1 - fx) + CELL(tin_gs, X + 1, Z) * fx) * (1 - fz) + (CELL(tin_gs, X, Z + 1) * (1 - fx) + CELL(tin_gs, X + 1, Z + 1) * fx) * fz;
+}
 
 /* ---- the surface and its classes ---- */
 static double tin_h(double x, double z) { return nu_h(hgt, x, z); }
@@ -175,7 +203,7 @@ static int tp_add(double x, double z, int dedupe) {
     if (dedupe) for (i = 0; i < ntp; i++) if (fabs(tp[i].x - x) < 1e-6 && fabs(tp[i].z - z) < 1e-6) return i;
     if (ntp >= TIN_MAXP) return -1;
     tp[ntp].x = (float)x; tp[ntp].z = (float)z; tp[ntp].h = (float)tin_h(x, z); tp[ntp].hm = tp[ntp].h;
-    tp[ntp].g = tp[ntp].gm = (float)CELL(gshare, (int)lrint(x), (int)lrint(z));
+    tp[ntp].g = tp[ntp].gm = (float)tin_gsh(x, z);
     return ntp++;
 }
 static int tp_put(double x, double z) {                  /* added (once) and inserted where it lies */
@@ -447,46 +475,89 @@ static int tin_mat_at(const tintile *T, double x, double z) {   /* the next leve
     }
     return -1;
 }
-static void tin_targets(void) {
-    int L, i, bi, k;
-    long miss = 0;
-    for (L = 0; L < TIN_L - 1; L++)
-        for (i = 0; i < TIN_NT * TIN_NT; i++) {
-            tintile *T = &tin[L][i];
-            const tintile *U = &tin[L + 1][i];
-            for (bi = 0; bi < TIN_NB * TIN_NB; bi++) {
-                tinblk *B = &T->b[bi];
-                for (k = 0; k < B->nv; k++) {
-                    double h = tin_surf(U, B->v[k].x, B->v[k].z);
-                    if (h < 0) { miss++; h = B->v[k].h; tin_gat = B->v[k].g; }
-                    B->v[k].hm = (float)h;
-                    B->v[k].gm = (float)tin_gat;
-                    if (h < B->hmin) B->hmin = (uint8_t)floor(h);   /* (the box holds both ends of the slide) */
-                    if (h > B->hmax) B->hmax = (uint8_t)ceil(h);
-                }
-                if (B->hmin < T->hmin) T->hmin = B->hmin;
-                if (B->hmax > T->hmax) T->hmax = B->hmax;
-                for (k = 0; k < B->nt; k++) {           /* the next level's material at each corner, a quarter of the way in */
-                    tintri *t = &B->t[k];
-                    const tinv *v[3] = { &B->v[t->a], &B->v[t->b], &B->v[t->c] };
-                    double cx = (v[0]->x + v[1]->x + v[2]->x) / 3, cz = (v[0]->z + v[1]->z + v[2]->z) / 3;
-                    int q;
-                    for (q = 0; q < 3; q++) {
-                        int m = tin_mat_at(U, v[q]->x + (cx - v[q]->x) * 0.25, v[q]->z + (cz - v[q]->z) * 0.25);
-                        t->mc[q] = (uint8_t)(m < 0 ? (t->m & 15) : m);
-                    }
-                }
-            }
-            for (k = 0; k < T->nseg; k++) {
-                double ha = tin_surf(U, T->seg[k].a.x, T->seg[k].a.z), hb = tin_surf(U, T->seg[k].b.x, T->seg[k].b.z);
-                T->seg[k].a.hm = (float)(ha < 0 ? T->seg[k].a.h : ha);
-                T->seg[k].b.hm = (float)(hb < 0 ? T->seg[k].b.h : hb);
+/* a tile's slide ends (level L < the last): the next level's surface, grass shade and materials under it */
+static long tin_miss;
+static void tin_target_tile(int L, int i) {
+    int bi, k;
+    tintile *T = &tin[L][i];
+    const tintile *U = &tin[L + 1][i];
+    for (bi = 0; bi < TIN_NB * TIN_NB; bi++) {
+        tinblk *B = &T->b[bi];
+        for (k = 0; k < B->nv; k++) {
+            double h = tin_surf(U, B->v[k].x, B->v[k].z);
+            if (h < 0) { tin_miss++; h = B->v[k].h; tin_gat = B->v[k].g; }
+            B->v[k].hm = (float)h;
+            B->v[k].gm = (float)tin_gat;
+            if (h < B->hmin) B->hmin = (uint8_t)floor(h);   /* (the box holds both ends of the slide) */
+            if (h > B->hmax) B->hmax = (uint8_t)ceil(h);
+        }
+        if (B->hmin < T->hmin) T->hmin = B->hmin;
+        if (B->hmax > T->hmax) T->hmax = B->hmax;
+        for (k = 0; k < B->nt; k++) {                   /* the next level's material at each corner, a quarter of the way in */
+            tintri *t = &B->t[k];
+            const tinv *v[3] = { &B->v[t->a], &B->v[t->b], &B->v[t->c] };
+            double cx = (v[0]->x + v[1]->x + v[2]->x) / 3, cz = (v[0]->z + v[1]->z + v[2]->z) / 3;
+            int q;
+            for (q = 0; q < 3; q++) {
+                int m = tin_mat_at(U, v[q]->x + (cx - v[q]->x) * 0.25, v[q]->z + (cz - v[q]->z) * 0.25);
+                t->mc[q] = (uint8_t)(m < 0 ? (t->m & 15) : m);
             }
         }
-    if (miss) fprintf(stderr, "tin: %ld vertices without the next level under them\n", miss);
+    }
+    for (k = 0; k < T->nseg; k++) {
+        double ha = tin_surf(U, T->seg[k].a.x, T->seg[k].a.z), hb = tin_surf(U, T->seg[k].b.x, T->seg[k].b.z);
+        T->seg[k].a.hm = (float)(ha < 0 ? T->seg[k].a.h : ha);
+        T->seg[k].b.hm = (float)(hb < 0 ? T->seg[k].b.h : hb);
+    }
+}
+static void tin_last_tile(int i) {                       /* (the last level: no next) */
+    int bi, k, q;
+    for (bi = 0; bi < TIN_NB * TIN_NB; bi++)
+        for (k = 0; k < tin[TIN_L - 1][i].b[bi].nt; k++)
+            for (q = 0; q < 3; q++) tin[TIN_L - 1][i].b[bi].t[k].mc[q] = (uint8_t)(tin[TIN_L - 1][i].b[bi].t[k].m & 15);
+}
+static void tin_targets(void) {
+    int L, i;
+    tin_miss = 0;
+    for (L = 0; L < TIN_L - 1; L++)
+        for (i = 0; i < TIN_NT * TIN_NT; i++) tin_target_tile(L, i);
+    if (tin_miss) fprintf(stderr, "tin: %ld vertices without the next level under them\n", tin_miss);
+}
+/* ---- the terrain editor's: the tiles round an edit made again ----
+   The ground's truth stays the cells (materials, heights, the grass's shade, the edits file); the mesh is
+   made from them. An edit of cells x0..x1, z0..z1 rebuilds the tiles it touches and their neighbours (a
+   shared edge's points are the edge's own: both sides made again), every level, then their slides' ends.
+   The triangles form round what was painted: a painted patch's border is a border like any other */
+static void tin_free(tintile *T) {
+    int bi;
+    for (bi = 0; bi < TIN_NB * TIN_NB; bi++) { free(T->b[bi].v); free(T->b[bi].t); T->b[bi].v = NULL; T->b[bi].t = NULL; T->b[bi].nv = T->b[bi].nt = 0; }
+    free(T->seg); T->seg = NULL; T->nseg = 0;
+}
+static int tin_built;
+static void tin_rebuild(int x0, int z0, int x1, int z1) {
+    int tx0 = (int)floor((double)x0 / TIN_T) - 1, tx1 = (int)floor((double)x1 / TIN_T) + 1;
+    int tz0 = (int)floor((double)z0 / TIN_T) - 1, tz1 = (int)floor((double)z1 / TIN_T) + 1, L, tx, tz;
+    if (!tin_built) return;
+    if (tx1 - tx0 >= TIN_NT) { tx0 = 0; tx1 = TIN_NT - 1; }
+    if (tz1 - tz0 >= TIN_NT) { tz0 = 0; tz1 = TIN_NT - 1; }
+    tin_gblur(tx0 * TIN_T - 1, tz0 * TIN_T - 1, (tx1 + 1) * TIN_T + 1, (tz1 + 1) * TIN_T + 1);
+    for (L = 0; L < TIN_L; L++)
+        for (tz = tz0; tz <= tz1; tz++)
+            for (tx = tx0; tx <= tx1; tx++) {
+                int ux = tx & (TIN_NT - 1), uz = tz & (TIN_NT - 1);
+                tin_free(&tin[L][uz * TIN_NT + ux]);
+                tin_tile(L, ux, uz);
+            }
+    for (tz = tz0; tz <= tz1; tz++)
+        for (tx = tx0; tx <= tx1; tx++) {
+            int i = (tz & (TIN_NT - 1)) * TIN_NT + (tx & (TIN_NT - 1));
+            for (L = 0; L < TIN_L - 1; L++) tin_target_tile(L, i);
+            tin_last_tile(i);
+        }
 }
 static void tin_build(void) {
     int L, tx, tz;
+    tin_gblur(0, 0, GN - 1, GN - 1);
     for (L = 0; L < TIN_L; L++) {
         tin_nv[L] = tin_ntri[L] = tin_nvb[L] = 0;
         for (tz = 0; tz < TIN_NT; tz++)
@@ -495,13 +566,11 @@ static void tin_build(void) {
                 tin_nv[L], tin_nvb[L], tin_ntri[L], L, (long)(GN >> L) * (GN >> L) * 2);
     }
     {   /* (the last level: no next) */
-        int i, bi, k, q;
-        for (i = 0; i < TIN_NT * TIN_NT; i++)
-            for (bi = 0; bi < TIN_NB * TIN_NB; bi++)
-                for (k = 0; k < tin[TIN_L - 1][i].b[bi].nt; k++)
-                    for (q = 0; q < 3; q++) tin[TIN_L - 1][i].b[bi].t[k].mc[q] = (uint8_t)(tin[TIN_L - 1][i].b[bi].t[k].m & 15);
+        int i;
+        for (i = 0; i < TIN_NT * TIN_NT; i++) tin_last_tile(i);
     }
     tin_targets();
+    tin_built = 1;
 }
 
 /* ---- drawn: each tile at its level ---- */
@@ -581,7 +650,14 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                         }
                         cur_land = 1;
                         cur_sea = t->sea;
+                        {   /* (the editor's pick: a mesh triangle, its corners in 16ths of a cell where they lie) */
+                            const tinv *vv[3] = { &B->v[t->a], &B->v[t->b], &B->v[t->c] };
+                            int q2;
+                            cur_src.r = TIN_SRC | L;
+                            for (q2 = 0; q2 < 3; q2++) { cur_src.x[q2] = (int)lrint((vv[q2]->x + ox) * 16); cur_src.z[q2] = (int)lrint((vv[q2]->z + oz) * 16); }
+                        }
                         triangle(&a, &b, &q, t->sea ? waterify(m) : m, t->s, st);
+                        cur_src.r = -1;
                         cur_sea = 0; cur_land = 0;
                     }
                 }

@@ -1541,6 +1541,19 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   - Hardware: the merges are compares in the triangle's pair and share set-up. No new vertex data.
   - The emulator bakes with `-mbfam`.
 
+**Far snow keeps its shading (John, 2026-11-10: "When traveling across the snow caps, I can see in a ring
+distance the shading stop"):** -farclean (2026-11-09, the far caps' brown and green pixels) took far snow's
+dither away for its materials' blend and its light alike, rounding the light to a whole shade: the shading
+stopped at that depth, a ring travelling with the camera. Now only the blend goes (the snow line clean); the
+light keeps its dither. `-farlight`: the old way.
+
+**The clouds higher and farther (John, 2026-11-10: "could the clouds be moved higher? Also could they appear
+farther away so they don't look like they suddenly inflate into existence?"):** the puffs at 44 cells (over
+-tall's peaks, ~40; they were at ~31, among them), the mist at 52 (was ~40); drawn to 186 cells (the world's fall
+starts at 192 now; they stopped at 106, clear of the old fall at 112), thinning over the last 66 cells (was 26).
+`-cloudy C` (cells; the mist 8 over), `-cloudr R`. Triangles drawn, walking 23,017 -> 23,918, flying high 6,841 ->
+8,094 (more puffs in reach).
+
 **A triangle-first terrain: `-tin`, a prototype (`fpga/hx422_3d/ref/tin.c`; John, 2026-11-10: "get rid of the tiny
 square cells and go with something that starts out using triangles ... That would make the fpga work better"):**
 - Tiles of 32 cells, 4 levels, built at the bake (~7 s for the 2,048-cell world). A level is a Delaunay
@@ -1595,7 +1608,26 @@ square cells and go with something that starts out using triangles ... That woul
   - Now: the worst frame 91 (the volcano: a far snow cap changing with the level), 60 (the start), 41 (the shore),
     24 (inland); the grid's, the ground alone, 363, 1,165, 324 (inland not measured). `cull 100` with -tin:
     identical.
-- Next: editing on the mesh (re-triangulating round a stroke), the trees as clustered objects (later, John).
+- The grass shade's creep (John, 2026-11-10, flying: "the ground seems to change shape like an amoeba"): the
+  shade per vertex slides to the next level's, and the baked share is speckled cell to cell (the slope's light,
+  a noise), so the levels differed much and the patches' edges crept through the slide zone (20-32 cells out:
+  in front of the camera with the rings on it). The field is now averaged over the grass cells within 3 cells
+  (`-tingblur R`): the start's walk 1,083 -> 469 changed pixels (586 at 2, 327 at 5); it looks the same.
+- The switches farther out (John, 2026-11-10, "It still happens. Could we move the LOD change farther back?"):
+  TIN_R 64, 144, 244, TIN_W 16, 32, 40 (full detail to 40 cells, sliding 40-56, 112-136, 196-236; was to 20,
+  sliding 20-32, 72-96, 164-204). The ground alone: the start's walk's creep 469 -> 29 changed pixels (the
+  worst frame 38 -> 10); triangles drawn 3,146 / 3,691 / 3,213 -> 4,152 / 5,332 / 3,814 (the grid's 8,643 /
+  10,625 / 7,924); bytes 80-87 -> 99-109 KB (~2.7 ms of the bus's 50). Farther still (88, 176): 19 for more.
+  `-tinr R0,R1,R2,W0,W1,W2` sets them. `cull 60` with -tin: identical; holes 0.
+- Editing on the mesh (John, 2026-11-10: "start on editing the mesh"; the editor's J): the ground's truth stays
+  the cells (materials, heights, the grass's shade, the edits file); the mesh is made from them, and an edit
+  makes the tiles it touches and their neighbours again (`tin_rebuild`: every level, then their slides' ends; a
+  shared edge's points are the edge's own, so both sides are made again). A painted patch's border is a border
+  like any other: the triangles form round what was painted. In the editor on the mesh: a click picks a mesh
+  triangle (tsrc's r is TIN_SRC | its level, its corners in 16ths of a cell); vertex mode paints the cells within
+  the brush of the corner; triangle mode (Enter, Ctrl+drag) the cells inside the triangles; sculpting works on
+  the cells as before. Undo and save are the cells', so the file is the same.
+- Next: the trees as clustered objects (later, John); the mesh in the emulator and the cart's data format.
 
 **Vertices onto the borders: `-nudge`, every level (John, 2026-11-10: "nudge the vertices of the mesh triangles
 so we could create clean contours around things"):**
@@ -1732,6 +1764,11 @@ triangles"):**
   one that doesn't cross a border), so a 45-degree border either way is a straight line; what steps is a
   lone corner (one corner of A, three of B: both splits are B's, so the A goes). X flips the diagonal of the
   quad under the mouse (finest level; kept as a "d" line, `tdg`; its triangles' own materials cleared).
+- O: the globe's curve at every height (John, 2026-11-10: "Earlier in the test rom ... you could see objects
+  coming over the globe's horizon"). The editor, as the emulator, blends the curve by the height (a quarter of it
+  on the ground, all of it at 110 cells up): walking, the world is flatter and far mountains stand over the trees
+  from far off. The test ROM's flights had all of it (-curvc's k, ~100 at 2,048 cells round): the horizon close,
+  things rising over it. O switches the editor between the two.
 - L: the levels off (ring 0 alone, to 64 cells, no slide) or on, to see a level's glitches without moving.
 - The sculpt brush goes down to radius 0: one vertex (the 6 triangles round it move: a height is a vertex's).
 - The edits file has heights too: "h x z height" lines (the true ground), applied first, then their cells'

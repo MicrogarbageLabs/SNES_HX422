@@ -289,6 +289,11 @@ static int opt_split = 0;
    and its shade rounded to a whole one. Everything else keeps its dither. 0: dither everywhere.
    For the core: the raster's own depth against a register, the blend's share against a half */
 static int opt_farclean = 40;
+/* -farlight: and far snow's light rounded to a whole shade too (the way -farclean was): its shading stopped at
+   that distance, a ring travelling with the camera over the snow caps (John, 2026-11-10: "When traveling across the
+   snow caps, I can see in a ring distance the shading stop"). Off: far snow keeps its light's dither, only its
+   materials' blend goes (the brown and green pixels) */
+static int opt_farlight = 0;
 /* -hdark N (-split; John, 2026-11-09, picked over a fade into the sky, whose dots read as noise):
    the terrain darkens toward the horizon, from N cells to 2 whole shades darker by 256 (the far ring's
    edge), in half shades. 0: off. For the core: the pixel's depth through a small table to a subtract */
@@ -1009,8 +1014,14 @@ static uint8_t cov[GN * GN];
 static int opt_clouds = 0, opt_wind = 40, opt_mist = 1;   /* wind: Q8 cells a frame along x (and half along z) */
 static int opt_fpitch = 56;                               /* fly: the camera's pitch (1024ths, down +) */
 static i64 wind_x, wind_z;
-#define CLOUD_Y   (330 * 24 / HS)       /* the puffs' centres, height units (~31 cells, whatever the unit) */
-#define MIST_Y    (430 * 24 / HS)       /* the mist sheet (~40 cells) */
+/* the clouds' heights and reach (John, 2026-11-10: "could the clouds be moved higher? Also could they appear
+   farther away so they don't look like they suddenly inflate into existence?"): the puffs at 44 cells, over
+   -tall's peaks (~40 cells; they were at ~31, among them), the mist at 52 (was ~40); drawn to opt_cloudr cells
+   (186: the world's fall now starts at 192; it was 106, clear of the old fall at 112), thinning from 66 cells
+   before that (was 26). -cloudy C (the puffs' height, cells; the mist 8 over), -cloudr R */
+static double opt_cloudy = 44, opt_cloudr = 186;
+#define CLOUD_Y   ((int)lrint(opt_cloudy * 256 / HS))  /* the puffs' centres, height units */
+#define MIST_Y    ((int)lrint((opt_cloudy + 8) * 256 / HS))   /* the mist sheet */
 #define CSHADE_MAX 13                   /* a cloud's shadow takes up to 13/16 of the sun */
 
 static void cloud_map(void) {
@@ -2362,11 +2373,11 @@ static void puff(const camera *c, double px, double pz, double py, double R, int
 static void sky_objects(const camera *c, stats *st) {
     double sun[3];
     i64 mx = c->x - wind_x, mz = c->z - wind_z;          /* the camera in the map's space, Q8 */
-    int gx0 = (int)((mx >> 8) - 120) >> 4, gz0 = (int)((mz >> 8) - 120) >> 4, gx, gz;
+    int reach = (int)opt_cloudr + 16, gx0 = (int)((mx >> 8) - reach) >> 4, gz0 = (int)((mz >> 8) - reach) >> 4, gx, gz, gn = 2 * reach / 16 + 1;
     sun_q14(c->x, sun);
     cur_terr = 0;
-    for (gz = gz0; gz <= gz0 + 15; gz++)
-        for (gx = gx0; gx <= gx0 + 15; gx++) {
+    for (gz = gz0; gz <= gz0 + gn; gz++)
+        for (gx = gx0; gx <= gx0 + gn; gx++) {
             uint32_t h = hash2(gx * 7 + 1000, gz * 13 + 2000);
             int cxm = gx * 16 + (int)(h & 15), czm = gz * 16 + (int)((h >> 4) & 15);   /* map space, cells */
             int cv = CELL(cov, cxm, czm), np, k;
@@ -2377,8 +2388,8 @@ static void sky_objects(const camera *c, stats *st) {
             if (cv <= 110) continue;
             R = 4.0 + (cv - 110) / 20.0;
             dist = sqrt((double)ddx * ddx + (double)ddz * ddz) / 256.0;
-            if (dist > 106.0 - 2 * R) continue;              /* the whole cloud clear of the fall at 112 */
-            fade = dist < 80.0 - 2 * R ? 1.0 : (106.0 - 2 * R - dist) / 26.0;   /* and thinning toward it */
+            if (dist > opt_cloudr - 2 * R) continue;         /* the whole cloud clear of the fall (at 192) */
+            fade = dist < opt_cloudr - 66 - 2 * R ? 1.0 : (opt_cloudr - 2 * R - dist) / 66.0;   /* and thinning toward it, over 66 cells */
             np = 1 + (cv - 110) / 30;
             if (np > 4) np = 4;
             if (opt_cull && box_out(c, (int)(wx >> 8) - (int)(2 * R) - 1, (int)(wx >> 8) + (int)(2 * R) + 2,
@@ -2393,11 +2404,11 @@ static void sky_objects(const camera *c, stats *st) {
             }
         }
     if (opt_mist) {   /* the mist sheet */
-        int S = 16, x0 = (int)(c->x >> 8) & ~(S - 1), z0 = (int)(c->z >> 8) & ~(S - 1), i, j;
+        int S = 16, x0 = (int)(c->x >> 8) & ~(S - 1), z0 = (int)(c->z >> 8) & ~(S - 1), i, j, mr = (int)ceil(opt_cloudr / S);
         double hd = fabs((double)MIST_Y * HS - (double)c->y) / 256.0 + 1;   /* cells between the eye and the sheet */
 
-        for (j = -8; j < 8; j++)
-            for (i = -8; i < 8; i++) {
+        for (j = -mr; j < mr; j++)
+            for (i = -mr; i < mr; i++) {
                 int qx = x0 + i * S, qz = z0 + j * S, t;
                 for (t = 0; t < 2; t++) {
                     int px3[3], pz3[3], k, any = 0;
@@ -2409,7 +2420,7 @@ static void sky_objects(const camera *c, stats *st) {
                         int cv = cover_at((i64)px3[k] * 256, (i64)pz3[k] * 256);
                         double m = (cv < 40 ? 0 : cv > 160 ? 120 : cv - 40) / 120.0;
                         double ddx = px3[k] - c->x / 256.0, ddz = pz3[k] - c->z / 256.0;
-                        double d = sqrt(ddx * ddx + ddz * ddz), edge = d > 105 ? 0 : d > 80 ? (105 - d) / 25 : 1;   /* gone before the fall at 112 */
+                        double d = sqrt(ddx * ddx + ddz * ddz), edge = d > opt_cloudr - 1 ? 0 : d > opt_cloudr - 66 ? (opt_cloudr - 1 - d) / 65 : 1;   /* gone before the fall, thinning toward it */
                         double a = m * 5.0 * (0.4 + d / hd / 4.0) * edge;   /* up to 5/16 overhead */
                         if (a > 7) a = 7;
                         v[k] = transform_q(c, (i64)px3[k] * 256, (i64)pz3[k] * 256, (i64)MIST_Y * 256);
@@ -4772,7 +4783,7 @@ static void fam_resolve(void) {
                         if (d > opt_hdark && sp > 0) h -= (d - opt_hdark > sp ? sp : d - opt_hdark) * 4 / sp;
                     }
                     h = h < 0 ? 0 : h > 6 ? 6 : h;
-                    v = fb_far[y][x] && m != SKY ? (h + 1) >> 1 : (h >> 1) + ((h & 1) && ((x + y) & 1));   /* (far: whole shades) */
+                    v = fb_far[y][x] && m != SKY && opt_farlight ? (h + 1) >> 1 : (h >> 1) + ((h & 1) && ((x + y) & 1));   /* (far: whole shades, -farlight) */
                     if (m == SKY && opt_skygrad) {               /* -skygrad: the sky in 16ths of a shade, the 4 x 4 pattern */
                         int t = (s - 8) * 48 / 40 - 4;            /* (- 4: the old half shades rounded down; the same mean) */
                         t = t < 0 ? 0 : t > 48 ? 48 : t;
@@ -4846,7 +4857,7 @@ static void fam_resolve(void) {
                 int h = 2 * lo - ((256 - day_k) * 4 + 128) / 256;   /* half steps (a whole sea at once, a few times a dusk) */
                 v = (opt_solid ? (h + 1) >> 1 : (h >> 1) + ((h & 1) && ((x + y) & 1))) - (fb_sm[y][x] ? 1 : 0);   /* and a model's shadow one down */
             }
-            else if (opt_solid || fb_far[y][x]) v = (v4 + 8) >> 4;   /* -solid, and far snow (-farclean, John): the nearest whole shade */
+            else if (opt_solid || (fb_far[y][x] && opt_farlight)) v = (v4 + 8) >> 4;   /* -solid, and far snow (-farclean -farlight): the nearest whole shade */
             else if (fine) v = (v4 + BAYER[y & 3][x & 3]) >> 4;   /* the near ring's fine ground: 4 x 4 */
             else {                                       /* to the nearest half shade, a half a checkerboard (John: the */
                 int h = (v4 + 4) >> 3;                   /*   quarters' sparse dots read as a white shimmer by day) */
@@ -5987,9 +5998,15 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-mbfam")) { opt_mbfam = 1; a++; continue; }
         if (!strcmp(argv[a], "-nudge")) { opt_nudge = 1; a++; continue; }
         if (!strcmp(argv[a], "-tin")) { opt_tin = 1; a++; continue; }
+        if (!strcmp(argv[a], "-cloudy") && a + 1 < argc) { opt_cloudy = atof(argv[a + 1]); a += 2; continue; }
+        if (!strcmp(argv[a], "-cloudr") && a + 1 < argc) { opt_cloudr = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-tinnomorph")) { opt_tinmorph = 0; a++; continue; }   /* (-tin: the level switches at once, the old way) */
         if (!strcmp(argv[a], "-tinnoskirt")) { opt_tinskirt = 0; a++; continue; }   /* (-tin: no skirts) */
-        if (!strcmp(argv[a], "-tindither")) { opt_tindither = 1; a++; continue; }   /* (-tin: the corners' dither to the next level's materials in the slide; tin.c) */
+        if (!strcmp(argv[a], "-tindither")) { opt_tindither = 1; a++; continue; }
+        if (!strcmp(argv[a], "-tingblur") && a + 1 < argc) { TIN_GR = atoi(argv[a + 1]); a += 2; continue; }   /* (-tin: the grass shade's smoothing, cells) */
+        if (!strcmp(argv[a], "-tinr") && a + 1 < argc) {   /* -tinr R0,R1,R2,W0,W1,W2: the levels' switches (a tile's centre) and slides (cells) */
+            sscanf(argv[a + 1], "%d,%d,%d,%d,%d,%d", &TIN_R[0], &TIN_R[1], &TIN_R[2], &TIN_W[0], &TIN_W[1], &TIN_W[2]); a += 2; continue;
+        }   /* (-tin: the corners' dither to the next level's materials in the slide; tin.c) */
         if (!strcmp(argv[a], "-despeckle") && a + 1 < argc) { opt_despeckle = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-morphw") && a + 1 < argc) {   /* -morphw A,B,C: the slides' widths, rings 0-2 (cells; a ring's slide must start past the ring inside it) */
             sscanf(argv[a + 1], "%d,%d,%d", &MORPH_W[0], &MORPH_W[1], &MORPH_W[2]); a += 2; continue;
@@ -6064,6 +6081,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-skyflat")) { opt_skybd = opt_skyflat = 1; a++; continue; }
         if (!strcmp(argv[a], "-split")) { opt_split = opt_fam = opt_fixedlight = 1; a++; continue; }
         if (!strcmp(argv[a], "-farclean") && a + 1 < argc) { opt_farclean = atoi(argv[a + 1]); a += 2; continue; }
+        if (!strcmp(argv[a], "-farlight")) { opt_farlight = 1; a++; continue; }
         if (!strcmp(argv[a], "-hdark") && a + 1 < argc) { opt_hdark = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-noskygrad")) { opt_skygrad = 0; a++; continue; }
         if (!strcmp(argv[a], "-nobg2sky")) { opt_bg2sky = 0; a++; continue; }
