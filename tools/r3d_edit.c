@@ -179,8 +179,19 @@ static int lava_at(int x, int z, double f) {            /* f: how far out in the
     if (f < 0.45 + 0.12 * (v - 0.5)) return 11;
     return w > 0.72 ? 11 : 13;
 }
+/* the cells painted by hand (John, 2026-11-11: "I would like to be able to paint any mat on any surface. I can't
+   paint snow on the side of the volcano"): sculpting's "materials follow the rules" (M), a bare trench, re-made
+   a moved cell's material by the generator's rules, and in the volcano's footprint those are its own (rock,
+   lava): a hand's snow there went back. Now a cell painted (this session, or an edit loaded) is left as painted;
+   Del (back to the generator's) frees it */
+static uint8_t *ed_painted;
+static int ed_handpaint;                                /* (set while a paint stroke, Enter or Del sets cells) */
 static void cell_set(int x, int z, int m, int rec) {
     int32_t i = ((z & (GN - 1)) * GN) + (x & (GN - 1));
+    if (ed_handpaint) {
+        if (!ed_painted) ed_painted = calloc((size_t)GN * GN, 1);
+        ed_painted[i] = (uint8_t)(ed_handpaint > 0);
+    }
     if (m == LAVA_M) {
         double f = hypot(x - lava_cx, z - lava_cz) / (lava_rr > 0.5 ? lava_rr : 0.5);
         if (!lava_st) lava_st = calloc((size_t)GN * GN, sizeof *lava_st);
@@ -370,7 +381,7 @@ static void trench_tick(int cx, int cz) {
                 h = (int)lrint(t);
                 if (h != hraw[id]) {
                     height_set(x, z, h); changed = 1; bb_add(x, z);
-                    if (ed_trfill == 0 && ed_automat) {   /* (bare: the rules' materials where it moved) */
+                    if (ed_trfill == 0 && ed_automat && !(ed_painted && ed_painted[id])) {   /* (bare: the rules' materials where it moved; not a painted cell) */
                         int m0 = mat[id], m1;
                         cell_rebake(x, z, 1);
                         m1 = mat[id];
@@ -492,6 +503,7 @@ static void sculpt_tick(int cx, int cz) {
             for (i = -R; i <= R; i++) {
                 int x = cx + i, z = cz + j, id = ((z & (GN - 1)) * GN) + (x & (GN - 1)), m0 = mat[id];
                 if (ed_stamp[id] != ed_stroke) continue;  /* (the cells this stroke moved) */
+                if (ed_painted && ed_painted[id]) continue;   /* (a painted cell stays as painted) */
                 cell_rebake(x, z, 1);
                 if (mat[id] != m0) { int m1 = mat[id]; mat[id] = (uint8_t)m0; cell_set(x, z, m1, 1); }
             }
@@ -929,6 +941,7 @@ static void apply_sel(int m) {                      /* m < 0: the generator's; t
     int i, k;
     ed_nchg = ed_nhid = 0;
     undo_mark();
+    ed_handpaint = m < 0 ? -1 : 1;                      /* (Del: the cells freed for the rules again) */
     ed_nfar = 0;
     if (ed_mode == 0) for (i = 0; i < nsel_v; i++) vert_paint(sel_v[i].r, sel_v[i].x, sel_v[i].z, m);
     else for (i = 0; i < nsel_t; i++) {                 /* the triangle alone: its own material (the finest level) */
@@ -936,6 +949,7 @@ static void apply_sel(int m) {                      /* m < 0: the generator's; t
         if (sel_t[i].r) { ed_nfar++; continue; }
         tri_own(sel_t[i].x, sel_t[i].z, m < 0 ? 0 : m);
     }
+    ed_handpaint = 0;
     undo_mark();
     recompute();
 }
@@ -944,22 +958,28 @@ static void paint_here(void) {
     int k;
     if (hov_tid < 0) return;
     ed_nchg = ed_nhid = 0;
+    ed_handpaint = 1;
     if (ed_mode == 0) {
         int r = tsrc[hov_tid].r, x = tsrc[hov_tid].x[hov_corner], z = tsrc[hov_tid].z[hov_corner];
+        double gx, gz;
         if (ed_cells == 1) tri_square(&tsrc[hov_tid], &x, &z);
-        if (r == paint_last_r && x == paint_last_x && z == paint_last_z) return;
+        /* on the mesh: where the mouse is (its triangle's corner can be cells off: a big triangle on the volcano's
+           cone painted round the side) */
+        else if (is_tin(r) && mouse_ground(&gx, &gz)) { x = (int)lrint(gx * 16); z = (int)lrint(gz * 16); }
+        if (r == paint_last_r && (is_tin(r) && ed_cells != 1 ? abs(x - paint_last_x) < 8 && abs(z - paint_last_z) < 8 : x == paint_last_x && z == paint_last_z)) { ed_handpaint = 0; return; }   /* (the same place still: on the mesh, half a cell) */
         paint_last_r = r; paint_last_x = x; paint_last_z = z;
         vert_paint(r, x, z, MATS[ed_mat].m);
     } else {                                         /* the triangle alone */
         ed_nfar = 0;
         if (is_tin(tsrc[hov_tid].r)) {
-            if (paint_last_r == hov_tid) return;         /* (the same triangle still: once) */
+            if (paint_last_r == hov_tid) { ed_handpaint = 0; return; }   /* (the same triangle still: once) */
             paint_last_r = hov_tid;
             tin_paint_tri(tsrc[hov_tid].x, tsrc[hov_tid].z, MATS[ed_mat].m);
         }
         else if (tsrc[hov_tid].r) ed_nfar = 1;
         else tri_own(tsrc[hov_tid].x, tsrc[hov_tid].z, MATS[ed_mat].m);
     }
+    ed_handpaint = 0;
     recompute();
     if (ed_nchg || ed_nfar) edit_msg(mat_name(ed_mat));
 }
@@ -1277,7 +1297,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                      "-sunk", "0.25", "-skyk", "0.03125",
                      "-fam", "-fixedlight", "-skydith", "-skyhorizon", "-skycurve", "-splitmtn", "-nodusk",
                      "-graymtn", "-tall", "-grassbake", "-mbsoft", "4", "-mbfam", "-flatground", "-despeckle", "8",
-                     "-treestamp", "32", "-trunkcol", "-clusters", "-cloudstamp", "-cloudr", "280", "-cloudfade", "100", "emu", NULL };   /* (the far pines and puffs as stamps, the trunks as columns, the pines from clusters: 2026-11-11) */
+                     "-treestamp", "32", "-trunkcol", "-clusters", "-cloudstamp", "-cloudr", "280", "-cloudfade", "100", "-tinlowmerge", "emu", NULL };   /* (the far pines and puffs as stamps, the trunks as columns, the pines from clusters; the mesh's low ground borders no edges: 2026-11-11) */
     WNDCLASSA wc;
     RECT wr = { 0, 0, WW, VH };
     MSG msg;
@@ -1290,7 +1310,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
         if ((s = strrchr(p, '\\'))) { *s = 0; if ((s = strrchr(p, '\\'))) { strcpy(s, "\\tools\\r3d_edits.txt"); ed_path = p; } }
     }
     if (getenv("R3D_EDIT_DESPECKLE")) argv[27] = getenv("R3D_EDIT_DESPECKLE");   /* (R3D_EDIT_DESPECKLE=0: the generator's spots as they were) */
-    r3d_ref_main(38, argv);
+    r3d_ref_main(39, argv);
     opt_bands = 0; opt_adaptive = 0; opt_sprites = 0;
     ed_kfly = opt_curv; ed_kwalk = ed_kfly / 4;
     ed_soft = opt_mbsoft;
@@ -1302,6 +1322,11 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
     ed_stamp = calloc(GN * GN, sizeof *ed_stamp);
     opt_matedit = ed_path;
     matedit_load();
+    {   /* (the edits loaded: their painted cells stay as painted) */
+        int i2;
+        ed_painted = calloc((size_t)GN * GN, 1);
+        for (i2 = 0; i2 < GN * GN; i2++) ed_painted[i2] = (uint8_t)(mat[i2] != ed_orig[i2]);
+    }
     ed_hf = malloc(GN * GN * sizeof *ed_hf);
     { int i; for (i = 0; i < GN * GN; i++) ed_hf[i] = hraw[i]; }
     if (matedit_n) { lod_maps(); cull_maps(); nudge_classes(); mix_maps(); nudge_bake(); snprintf(ed_msg, sizeof ed_msg, "%d edited cells loaded", matedit_n); }
