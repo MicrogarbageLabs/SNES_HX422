@@ -34,22 +34,34 @@
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
-#define TIN_T 32                                         /* a tile's side, cells */
+#define TIN_T 16                                         /* a tile's side, cells */
 #define TIN_L 4                                          /* its levels */
 #define TIN_NT (GN / TIN_T)
 #define TIN_MAXP 2048                                    /* a tile's points at most */
 static int opt_tin = 0;
 static double TIN_E[TIN_L] = { 1.0, 2.5, 6.0, 14.0 };   /* the height error a level allows (height units) */
-static int TIN_R[TIN_L - 1] = { 28, 64, 128 };           /* a tile's level by its centre's distance from the rings' centre (cells) */
-typedef struct { float x, z, h; } tinv;
+/* a tile's level by its centre's distance from the hero (cells), and the slide (geomorph): a vertex of level L
+   goes to the height level L + 1's surface has under it (hm) by its own distance, all the way by TIN_R[L] - 16
+   (a tile's corners are 16 cells from its centre: when the tile changes level, every vertex of it is already
+   on the coarser surface, so the change doesn't move the ground), over TIN_W[L] cells before that. A finer
+   tile's edge next to a coarser one is then on the coarser's edge too: no gap. (John, 2026-11-10: "start on
+   smooth level switches") */
+static int TIN_R[TIN_L - 1] = { 40, 104, 212 };
+static int TIN_W[TIN_L - 1] = { 12, 24, 40 };
+static int opt_tinmorph = 1, opt_tinskirt = 1;
+typedef struct { float x, z, h, hm; } tinv;            /* hm: the next level's surface under it (the slide's end) */
 typedef struct { uint16_t a, b, c; uint16_t m; uint8_t s, sea; } tintri;
 /* a tile's triangles filed by block (TIN_B cells a side, by the centroid), each with its own vertices and
    box, so the culling and the reads go by the block, as the grid's (8 x 8 quads) */
 #define TIN_B 8
 #define TIN_NB (TIN_T / TIN_B)
 typedef struct { int nv, nt; tinv *v; tintri *t; float x0, x1, z0, z1; uint8_t hmin, hmax; } tinblk;
-/* a tile's edge segments (side 0 south, 1 north, 2 west, 3 east), for the skirts: hung down from them where the
-   tile next to it is at another level, so the two levels' edges, not the same points, leave no gap between */
+/* a tile's edge segments (side 0 south, 1 north, 2 west, 3 east), for the skirts. With the slide a finer tile's
+   edge lies on the coarser one's (its extra points slid onto the coarser's straight edge) but for the world's
+   curve (a vertex drops by its own distance, so points on a straight edge aren't, drawn) and the rounding: a
+   pixel's gap, either side. The coarser tile hangs a skirt from its edge, its error + 1 deep, both ways: the
+   shore walk's 110 one-pixel holes in 64 frames, 0 (the finer tile's skirts left them). Without the slide both
+   tiles hang one, both levels' errors deep */
 typedef struct { tinv a, b; uint16_t m; uint8_t s, sea, side; } tinseg;
 typedef struct { tinblk b[TIN_NB * TIN_NB]; uint8_t hmin, hmax; int nseg; tinseg *seg; } tintile;
 static tintile tin[TIN_L][TIN_NT * TIN_NT];
@@ -158,7 +170,7 @@ static int tp_add(double x, double z, int dedupe) {
     int i;
     if (dedupe) for (i = 0; i < ntp; i++) if (fabs(tp[i].x - x) < 1e-6 && fabs(tp[i].z - z) < 1e-6) return i;
     if (ntp >= TIN_MAXP) return -1;
-    tp[ntp].x = (float)x; tp[ntp].z = (float)z; tp[ntp].h = (float)tin_h(x, z);
+    tp[ntp].x = (float)x; tp[ntp].z = (float)z; tp[ntp].h = (float)tin_h(x, z); tp[ntp].hm = tp[ntp].h;
     return ntp++;
 }
 static int tp_put(double x, double z) {                  /* added (once) and inserted where it lies */
@@ -395,6 +407,52 @@ static void tin_tile(int L, int tx, int tz) {
     }
     tin_nv[L] += ntp; tin_ntri[L] += ndt;
 }
+/* the next level's surface at (x, z) in a tile (its triangles, all its blocks), or -1 */
+static double tin_surf(const tintile *T, double x, double z) {
+    int bi, k;
+    for (bi = 0; bi < TIN_NB * TIN_NB; bi++) {
+        const tinblk *B = &T->b[bi];
+        if (x < B->x0 - 1e-6 || x > B->x1 + 1e-6 || z < B->z0 - 1e-6 || z > B->z1 + 1e-6) continue;
+        for (k = 0; k < B->nt; k++) {
+            const tinv *a = &B->v[B->t[k].a], *b = &B->v[B->t[k].b], *c = &B->v[B->t[k].c];
+            double D = (b->z - c->z) * (a->x - c->x) + (c->x - b->x) * (a->z - c->z), w0, w1, w2;
+            if (fabs(D) < 1e-12) continue;
+            w0 = ((b->z - c->z) * (x - c->x) + (c->x - b->x) * (z - c->z)) / D;
+            w1 = ((c->z - a->z) * (x - c->x) + (a->x - c->x) * (z - c->z)) / D;
+            w2 = 1 - w0 - w1;
+            if (w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6) continue;
+            return w0 * a->h + w1 * b->h + w2 * c->h;
+        }
+    }
+    return -1;
+}
+static void tin_targets(void) {
+    int L, i, bi, k;
+    long miss = 0;
+    for (L = 0; L < TIN_L - 1; L++)
+        for (i = 0; i < TIN_NT * TIN_NT; i++) {
+            tintile *T = &tin[L][i];
+            const tintile *U = &tin[L + 1][i];
+            for (bi = 0; bi < TIN_NB * TIN_NB; bi++) {
+                tinblk *B = &T->b[bi];
+                for (k = 0; k < B->nv; k++) {
+                    double h = tin_surf(U, B->v[k].x, B->v[k].z);
+                    if (h < 0) { miss++; h = B->v[k].h; }
+                    B->v[k].hm = (float)h;
+                    if (h < B->hmin) B->hmin = (uint8_t)floor(h);   /* (the box holds both ends of the slide) */
+                    if (h > B->hmax) B->hmax = (uint8_t)ceil(h);
+                }
+                if (B->hmin < T->hmin) T->hmin = B->hmin;
+                if (B->hmax > T->hmax) T->hmax = B->hmax;
+            }
+            for (k = 0; k < T->nseg; k++) {
+                double ha = tin_surf(U, T->seg[k].a.x, T->seg[k].a.z), hb = tin_surf(U, T->seg[k].b.x, T->seg[k].b.z);
+                T->seg[k].a.hm = (float)(ha < 0 ? T->seg[k].a.h : ha);
+                T->seg[k].b.hm = (float)(hb < 0 ? T->seg[k].b.h : hb);
+            }
+        }
+    if (miss) fprintf(stderr, "tin: %ld vertices without the next level under them\n", miss);
+}
 static void tin_build(void) {
     int L, tx, tz;
     for (L = 0; L < TIN_L; L++) {
@@ -404,21 +462,34 @@ static void tin_build(void) {
         fprintf(stderr, "tin: level %d (error %.2f): %ld vertices (%ld stored by block), %ld triangles (the grid's level %d: %ld)\n", L, TIN_E[L],
                 tin_nv[L], tin_nvb[L], tin_ntri[L], L, (long)(GN >> L) * (GN >> L) * 2);
     }
+    tin_targets();
 }
 
 /* ---- drawn: each tile at its level ---- */
 static long tin_drawn_tiles[TIN_L], tin_skirts;
+static double tin_ux, tin_uz;                           /* the hero (the rings' centre, unsnapped), cells */
 static int tin_level(int tx, int tz, int cx, int cz) {
-    int X0 = tx * TIN_T, Z0 = tz * TIN_T, d = abs(X0 + TIN_T / 2 - cx), L;
-    if (abs(Z0 + TIN_T / 2 - cz) > d) d = abs(Z0 + TIN_T / 2 - cz);
+    double d = fabs(tx * TIN_T + TIN_T / 2 - tin_ux), dz = fabs(tz * TIN_T + TIN_T / 2 - tin_uz);
+    int L;
+    (void)cx; (void)cz;
+    if (dz > d) d = dz;
     for (L = 0; L < TIN_L - 1 && d >= TIN_R[L]; L++) ;
     return L;
 }
+/* a vertex's height in the slide (x, z where it lies in the world) */
+static double tin_slid(int L, double x, double z, double h, double hm) {
+    double d = fmax(fabs(x - tin_ux), fabs(z - tin_uz)), k;
+    if (!opt_tinmorph || L >= TIN_L - 1) return h;
+    k = (d - (TIN_R[L] - TIN_T / 2 - TIN_W[L])) / TIN_W[L];
+    k = k < 0 ? 0 : k > 1 ? 1 : k;
+    return h + (hm - h) * k;
+}
 static void tin_gather(const camera *c, stats *st, int cx, int cz) {
-    int tx0 = (int)floor((cx - 256.0) / TIN_T), tx1 = (int)floor((cx + 256.0) / TIN_T);
+    int tx0 = (int)floor((cx - 256.0 - TIN_T) / TIN_T), tx1 = (int)floor((cx + 256.0 + TIN_T) / TIN_T);
     int tz0 = (int)floor((cz - 256.0) / TIN_T), tz1 = (int)floor((cz + 256.0) / TIN_T), tx, tz, k;
     static vtx tv[TIN_MAXP + 8];
     long g0 = st->gen;
+    tin_ux = (ring_on ? ring_x : c->x) / 256.0; tin_uz = (ring_on ? ring_z : c->z) / 256.0;
     for (tz = tz0; tz <= tz1; tz++)
         for (tx = tx0; tx <= tx1; tx++) {
             int X0 = tx * TIN_T, Z0 = tz * TIN_T, L, d;
@@ -437,8 +508,10 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                     st->blocks += opt_cull; st->sram += 2 * opt_cull;   /* (its box, 2 B) */
                     if (opt_cull && box_out(c, (int)floor(B->x0 + ox), (int)ceil(B->x1 + ox), (int)floor(B->z0 + oz), (int)ceil(B->z1 + oz), B->hmin, B->hmax)) { st->bculled++; continue; }
                     st->sram += 3 * B->nv + 4 * B->nt;   /* (the hardware's: 3 B a vertex, 4 B a triangle) */
-                    for (k = 0; k < B->nv; k++)
-                        tv[k] = transform_q(c, (i64)llround((B->v[k].x + ox) * 256), (i64)llround((B->v[k].z + oz) * 256), (i64)llround(B->v[k].h * 256));
+                    for (k = 0; k < B->nv; k++) {
+                        double wx = B->v[k].x + ox, wz = B->v[k].z + oz;
+                        tv[k] = transform_q(c, (i64)llround(wx * 256), (i64)llround(wz * 256), (i64)llround(tin_slid(L, wx, wz, B->v[k].h, B->v[k].hm) * 256));
+                    }
                     for (k = 0; k < B->nt; k++) {
                         const tintri *t = &B->t[k];
                         vtx a = tv[t->a], b = tv[t->b], q = tv[t->c];
@@ -451,16 +524,18 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                 }
                 {   /* the skirts: down from a side whose neighbour is at another level, both ways (seen from either) */
                     int nl[4] = { tin_level(tx, tz - 1, cx, cz), tin_level(tx, tz + 1, cx, cz), tin_level(tx - 1, tz, cx, cz), tin_level(tx + 1, tz, cx, cz) };
-                    double drop = TIN_E[L] + TIN_E[L < TIN_L - 1 ? L + 1 : L] + 1;
+                    double drop = (opt_tinmorph ? 0 : TIN_E[L]) + TIN_E[L < TIN_L - 1 ? L + 1 : L] + 1;   /* (slid: the edges meet but for the rounding, a pixel or two deep far off) */
                     for (k = 0; k < T->nseg; k++) {
                         const tinseg *g = &T->seg[k];
                         vtx a, b, a2, b2, p, q, r;
-                        if (nl[g->side] == L) continue;
+                        double ha, hb;
+                        if ((opt_tinmorph ? nl[g->side] >= L : nl[g->side] == L) || !opt_tinskirt) continue;   /* (slid: the coarser tile's only) */
+                        ha = tin_slid(L, g->a.x + ox, g->a.z + oz, g->a.h, g->a.hm); hb = tin_slid(L, g->b.x + ox, g->b.z + oz, g->b.h, g->b.hm);
                         st->sram += 7;                   /* (a segment: two vertices' indices, its material and light) */
-                        a = transform_q(c, (i64)llround((g->a.x + ox) * 256), (i64)llround((g->a.z + oz) * 256), (i64)llround(g->a.h * 256));
-                        b = transform_q(c, (i64)llround((g->b.x + ox) * 256), (i64)llround((g->b.z + oz) * 256), (i64)llround(g->b.h * 256));
-                        a2 = transform_q(c, (i64)llround((g->a.x + ox) * 256), (i64)llround((g->a.z + oz) * 256), (i64)llround((g->a.h - drop) * 256));
-                        b2 = transform_q(c, (i64)llround((g->b.x + ox) * 256), (i64)llround((g->b.z + oz) * 256), (i64)llround((g->b.h - drop) * 256));
+                        a = transform_q(c, (i64)llround((g->a.x + ox) * 256), (i64)llround((g->a.z + oz) * 256), (i64)llround(ha * 256));
+                        b = transform_q(c, (i64)llround((g->b.x + ox) * 256), (i64)llround((g->b.z + oz) * 256), (i64)llround(hb * 256));
+                        a2 = transform_q(c, (i64)llround((g->a.x + ox) * 256), (i64)llround((g->a.z + oz) * 256), (i64)llround((ha - drop) * 256));
+                        b2 = transform_q(c, (i64)llround((g->b.x + ox) * 256), (i64)llround((g->b.z + oz) * 256), (i64)llround((hb - drop) * 256));
                         a.mw = b.mw = a2.mw = b2.mw = (int)(g->m >> 8) * 256;
                         cur_land = 1; cur_sea = g->sea;
                         p = a; q = b; r = b2; triangle(&p, &q, &r, g->sea ? waterify(g->m) : g->m, g->s, st);

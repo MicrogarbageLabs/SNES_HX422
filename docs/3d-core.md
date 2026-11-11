@@ -1565,8 +1565,25 @@ square cells and go with something that starts out using triangles ... That woul
   shore: bigger triangles' boxes), but the raster is ~9% busy (r3d_pipe); the engine is the frame.
 - The rings moving 30 cells (64 frames, camera still): the grid's slide changes 6,320 pixels (8 frames over 200),
   the tiles' switches 835 (1 frame over 200, the worst 429: a tile changing level).
-- The editor shows it with J (no picking or editing on it yet). Next: geomorph or blended level switches,
-  editing on the mesh (re-triangulating round a stroke), the trees as clustered objects (later, John).
+- The editor shows it with J (no picking or editing on it yet).
+- Smooth level switches (John, 2026-11-10, "start on smooth level switches"): each vertex of level L keeps the
+  height level L + 1's surface has under it (`hm`, found at the bake by locating it in the next level's tile),
+  and slides there by its own distance from the hero (unsnapped), all the way by TIN_R[L] - T/2 (a tile's
+  corners are T/2 from its centre, so when the tile changes level every vertex of it is already on the coarser
+  surface), over TIN_W[L] cells before that. Tiles of 16 cells now (8 from centre to corner), TIN_R 40, 104, 212
+  (full detail to 20 cells, sliding 20-32, 72-96, 164-204). A finer tile's edge then lies on the coarser one's
+  but for the world's curve (a vertex drops by its own distance) and the rounding: the coarser tile hangs a
+  skirt from its edge, its error + 1 deep (the finer tile's skirts left 110 one-pixel holes in a 64-frame shore
+  walk; the coarser's, 0). `-tinnomorph`: switches at once; `-tinnoskirt`.
+- Measured, the rings moving 30 cells (camera still), changed pixels / the worst frame, grid -> tin: the start
+  6,320 / 1,052 -> 505 / 31; the east shore 2,241 / 324 -> 52 / 41; the big lake 184 / 19 -> 94 / 28; the volcano
+  lake 2,814 / 410 -> 1,355 / 190 (there the materials' borders change with the level). Holes 0 everywhere;
+  `cull 100` with -tin: every picture identical.
+- The ground alone, walking view: drawn 3,692 / 4,191 / 3,570 / 2,355 (the grid's 8,643 / 10,625 / 7,924 /
+  10,270), generated about 13-16 K (the grid's ~30 K); bytes read 78-98 KB (the grid's 67-72: the slide needs
+  the finer levels farther out). The bus at 5 clocks a byte: ~2.5 ms of the 50.
+- Next: the materials' change at a switch (a dither from one level's borders to the next's), editing on the mesh
+  (re-triangulating round a stroke), the trees as clustered objects (later, John).
 
 **Vertices onto the borders: `-nudge`, every level (John, 2026-11-10: "nudge the vertices of the mesh triangles
 so we could create clean contours around things"):**
