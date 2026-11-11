@@ -1609,6 +1609,14 @@ engine", then "measure the dither option on the volcano first"):**
   the same to the eye, but the beach's solid sand band narrower, more of it dither (tone error 2.37 there).
 - For the packer: the low ground's merge with the beach kept (sand against the sea, its solid band), per-area
   error budgets (bare rock looser), an offline edge-collapse simplifier, a triangle budget a tile.
+- `-tinlowmerge` (John, 2026-11-11: "add the low ground merge option"): the borders between the grass (its shades),
+  the sand and the forest floor make no edges, but sand within 2 cells of the water stays its own (the sea's
+  edge and the beach's solid band keep their lines); only the edges: a triangle's material is its true classes'
+  vote, so the forest keeps its own dither and the grass its baked shade, the blend's bands softening where they
+  meet. The world's triangles 8% fewer at level 0, 12% at 1, 19% at 2 and 3; frames walking 13.72 -> 13.30 ms,
+  the coast 15.17 -> 14.76, flying low 16.63 -> 16.03; the tone error against it off 0.17 / 0.58 / 0.31 (the
+  merge without the beach kept: 2.37 at the coast). No holes; the shore's still-camera walk 3 -> 9 changed pixels
+  in 64 frames; the culling check passes. Off by default.
 
 **Lava and volcanoes in the editor (John, 2026-11-11: "How is lava drawn. Is there a special trenching tool or can
 we apply a lava mat? I'd like to be able to carve my own volcanos"):**

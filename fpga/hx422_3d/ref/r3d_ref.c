@@ -6881,7 +6881,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-stamprot") && a + 1 < argc) { opt_stamprot = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-stampelev") && a + 1 < argc) { opt_stampelev = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-trunkcol")) { opt_trunkcol = 1; a++; continue; }
-        if (!strcmp(argv[a], "-lavadither")) { opt_lavadither = 1; a++; continue; }   /* (-tin: the lava's crust and glow one class, dithered by the vertices) */
+        if (!strcmp(argv[a], "-lavadither")) { opt_lavadither = 1; a++; continue; }
+        if (!strcmp(argv[a], "-tinlowmerge")) { opt_lowmerge = 1; a++; continue; }   /* (-tin: the low ground's borders no edges, the beach's kept) */   /* (-tin: the lava's crust and glow one class, dithered by the vertices) */
         if (!strcmp(argv[a], "-cliff") && a + 1 < argc) { opt_cliffadd = argv[a + 1]; a += 2; continue; }   /* (a cliff: "0 x z x z ...", the edits line's) */
         if (!strcmp(argv[a], "-cliffraise") && a + 2 < argc) { opt_cliffraise = atof(argv[a + 1]); opt_cliffw = atof(argv[a + 2]); a += 3; continue; }   /* (testing: its left side's cells up D, over W cells) */
         if (!strcmp(argv[a], "-cliffmat") && a + 1 < argc) { CL_MAT = atoi(argv[a + 1]); a += 2; continue; }

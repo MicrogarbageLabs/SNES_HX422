@@ -456,13 +456,46 @@ static int tin_lmerge(void) { return opt_lavadither && opt_volcano; }
 static int tin_cls(int x, int z) { int k = CELL(ncl[0], x, z); return tin_lmerge() && k == 11 ? 13 : k; }
 static int tin_vote(int x, int z, int A) { return nu_vote(0, x, z, A) + (tin_lmerge() && A == 13 ? nu_vote(0, x, z, 11) : 0); }
 static double tin_v(double px, double pz, int A) { return nu_v(0, px, pz, A) + (tin_lmerge() && A == 13 ? nu_v(0, px, pz, 11) : 0); }
+/* -tinlowmerge (John, 2026-11-11: "add the low ground merge option"): the borders between the grass (its shades),
+   the sand and the forest floor make no edges (their blend's bands soften them on the screen already: a quarter
+   to a half of the world's border triangles), but for the beach: sand within TIN_SHORE cells of the water stays
+   its own, so the sea's edge and the beach's solid band keep their lines. Only the edges: a triangle's material
+   is still its own (the votes of the true classes) */
+static int opt_lowmerge = 0;
+#define TIN_SHORE 2
+static uint8_t *tin_shore;
+static void tin_shorefill(int x0, int z0, int x1, int z1) {
+    int x, z, i, j;
+    if (!tin_shore) tin_shore = calloc((size_t)GN * GN, 1);
+    for (z = z0; z <= z1; z++)
+        for (x = x0; x <= x1; x++) {
+            int sh = 0;
+            if (CELL(ncl[0], x, z) == 3)
+                for (j = -TIN_SHORE; j <= TIN_SHORE && !sh; j++)
+                    for (i = -TIN_SHORE; i <= TIN_SHORE && !sh; i++) { int k = CELL(ncl[0], x + i, z + j); sh = k == 1 || k == 2; }
+            CELL(tin_shore, x, z) = (uint8_t)sh;
+        }
+}
+static int tin_low_shore(int x, int z) { return tin_shore && CELL(tin_shore, x, z); }
+static int tin_bcls(int x, int z) {                      /* the class the edges follow */
+    int k = tin_cls(x, z);
+    if (opt_lowmerge && k >= 3 && k <= 8) return k == 3 && tin_low_shore(x, z) ? 3 : 4;
+    return k;
+}
+static int tin_bvote(int x, int z, int A) {              /* (its votes: the merged low ground's, its classes' together) */
+    int k, v = 0;
+    if (!opt_lowmerge || A < 3 || A > 8) return tin_vote(x, z, A);
+    if (A == 3) return tin_vote(x, z, 3);
+    for (k = 4; k <= 8; k++) v += tin_vote(x, z, k);
+    return v + (tin_low_shore(x, z) ? 0 : tin_vote(x, z, 3));
+}
 
 /* a border's crossing on the grid line from (x0, z0) to (x1, z1) (one level step): its t, or -1 */
 static double tin_cross(int x0, int z0, int x1, int z1) {
-    int A = tin_cls(x0, z0), B = tin_cls(x1, z1), ga, gb;
+    int A = tin_bcls(x0, z0), B = tin_bcls(x1, z1), ga, gb;
     if (A == B) return -1;
-    ga = tin_vote(x0, z0, A) - tin_vote(x0, z0, B);
-    gb = tin_vote(x1, z1, A) - tin_vote(x1, z1, B);
+    ga = tin_bvote(x0, z0, A) - tin_bvote(x0, z0, B);
+    gb = tin_bvote(x1, z1, A) - tin_bvote(x1, z1, B);
     if (ga > 0 && gb < 0) return (double)ga / (ga - gb);
     return 0.5;
 }
@@ -684,7 +717,11 @@ static void tin_worst(int L, int X0, int Z0, int k) {
             err = fabs(CELL(hgt, gx, gz) - hh);
             if (L <= 1) {
                 if (t->lab < 0) tin_label(a, b, c, &t->lab);
-                if (tin_cls(gx, gz) != t->lab && err < TIN_E[L] + 0.5) err = TIN_E[L] + 0.5;
+                {   /* (a point of another class than its triangle's: its edges' classes, -tinlowmerge's) */
+                    int lb = t->lab;
+                    if (opt_lowmerge && lb >= 3 && lb <= 8) lb = tin_bcls((int)floor((a->x + b->x + c->x) / 3), (int)floor((a->z + b->z + c->z) / 3)) == 3 && lb == 3 ? 3 : 4;
+                    if (tin_bcls(gx, gz) != lb && err < TIN_E[L] + 0.5) err = TIN_E[L] + 0.5;
+                }
             }
             if (err > t->be) { t->be = err; t->bx = gx; t->bz = gz; }
         }
@@ -919,6 +956,7 @@ static void tin_rebuild(int x0, int z0, int x1, int z1) {
     tin_gblur(tx0 * TIN_T - 1, tz0 * TIN_T - 1, (tx1 + 1) * TIN_T + 1, (tz1 + 1) * TIN_T + 1);
     tin_sblur(tx0 * TIN_T - 1, tz0 * TIN_T - 1, (tx1 + 1) * TIN_T + 1, (tz1 + 1) * TIN_T + 1);
     if (tin_lmerge()) tin_hblur(tx0 * TIN_T - 1, tz0 * TIN_T - 1, (tx1 + 1) * TIN_T + 1, (tz1 + 1) * TIN_T + 1);
+    if (opt_lowmerge) tin_shorefill(tx0 * TIN_T - 3, tz0 * TIN_T - 3, (tx1 + 1) * TIN_T + 3, (tz1 + 1) * TIN_T + 3);
     for (L = 0; L < TIN_L; L++)
         for (tz = tz0; tz <= tz1; tz++)
             for (tx = tx0; tx <= tx1; tx++) {
@@ -939,6 +977,7 @@ static void tin_build(void) {
     tin_gblur(0, 0, GN - 1, GN - 1);
     tin_sblur(0, 0, GN - 1, GN - 1);
     if (tin_lmerge()) tin_hblur(0, 0, GN - 1, GN - 1);
+    if (opt_lowmerge) tin_shorefill(0, 0, GN - 1, GN - 1);
     for (L = 0; L < TIN_L; L++) {
         tin_nv[L] = tin_ntri[L] = tin_nvb[L] = 0;
         for (tz = 0; tz < TIN_NT; tz++)
