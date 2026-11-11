@@ -27,6 +27,8 @@
  *    [ ] the brush (cells).  G the triangles' edges, V the edited ground marked, T trees, H the rings on a hero
  *    ahead (as the game) or on the camera, O the globe's curve at every height.  Ctrl+Z undo, Ctrl+S save,
  *    Esc clears the selection.
+ *  The materials: 1-9, 0; Shift + 1-6 a second set: the lava brush (core and crust by where a cell lies in it,
+ *    cracks glowing), lava glow, lava crust, grass 2, dark grass, dark forest (John, 2026-11-11).
  *  Cliff mode (Tab, John 2026-11-11): click points along the ground, Enter ends the cliff (Backspace a point
  *    back, Esc drops it, Del removes the cliff by the mouse). The heights don't blend across its line; its left
  *    side (walking from its first point) is the top: a sculpt stroke begun by a cliff keeps to its own side.
@@ -34,7 +36,9 @@
  *    rolls up over, cells; 0 straight down; a sloped one has no overhang), 1-9, 0 its material (the face's).
  *    The mesh (the final look) draws the face; saved as "c overhang x z ..." lines.
  *  Sculpt mode (the heights): left-drag; 1 raise, 2 lower, 3 smooth, 4 flatten (to the height where the
- *    stroke began), 5 lift (what it covers up to one level, - = how high; the ground round it ramped at 45
+ *    stroke began), 6 trench (a channel along the stroke: [ ] its half width, - = its depth, P its shape: round,
+ *    a V gorge, a box canyon, a cliff-walled ravine; L its bed: bare, lava, rock, dirt), 7 crater (the generator's volcano: press at its middle, let go toward its spill; [ ] its size,
+ *    - = its height), 5 lift (what it covers up to one level, - = how high; the ground round it ramped at 45
  *    degrees, never across a cliff: a city builder's lift); [ ] the radius, - = the strength; M: the materials follow the generator's rules where
  *    the ground moves (on), or stay as painted. A stroke is one undo.
  *
@@ -61,23 +65,35 @@
 #define HERO_BACK 18                               /* the game's: the rings on the hero, 18 cells ahead */
 
 /* ---- the materials offered (keys 1-9, 0) ---- */
-static const struct { int m; const char *name; } MATS[10] = {
+#define LAVA_M 100                                 /* (the lava brush: a cell's lava by where it lies in the brush) */
+static const struct { int m; const char *name; } MATS[16] = {
     { 1, "deep water" }, { 2, "shallow water" }, { 3, "sand" }, { 4, "grass" }, { 7, "forest floor" },
     { 9, "dirt" }, { 10, "rock" }, { 14, "gray rock" }, { 12, "snow" }, { 13, "dry grass" },
+    /* Shift + 1-6 (John, 2026-11-11: "Is there a special trenching tool or can we apply a lava mat?") */
+    { LAVA_M, "lava: core and crust" }, { 11, "lava glow" }, { 13, "lava crust" }, { 5, "grass 2" }, { 6, "dark grass" }, { 8, "dark forest" },
 };
+#define NMATS 16
+static const char *mat_name(int i) {                 /* (with the volcano, 13 is lava's crust, 11 its glow) */
+    if (opt_volcano && MATS[i].m == 13) return "lava crust";
+    if (opt_volcano && MATS[i].m == 11) return "lava glow";
+    return MATS[i].name;
+}
 static const char *MNAME[16] = { "none", "deep water", "shallow", "sand", "grass", "grass 2", "dark grass", "forest",
-                                 "dark forest", "dirt", "rock", "dark rock", "snow", "dry grass", "gray rock", "sky" };
+                                 "dark forest", "dirt", "rock", "dark rock / lava glow", "snow", "dry grass / lava crust", "gray rock", "sky" };
 
 /* ---- the state ---- */
 static camera ed_cam;
 static int ed_mode = 0;                            /* 0 vertex, 1 triangle, 2 sculpt (the heights), 3 cliff (its lines) */
 /* the cliff being drawn (cliff mode): its points so far, cells */
 static float ed_clx[CLIFF_MAXP], ed_clz[CLIFF_MAXP];
-static int ed_cln, ed_scside;
+static int ed_cln, ed_scside, ed_crx, ed_crz;
 static float ed_over = 0, ed_slope = 0;
 static int ed_cmat = 0;                               /* the next cliff's material (0: CL_MAT) */
 static float ed_over_unused;                             /* the overhang the next cliff takes ([ ] in cliff mode set the one by the mouse's, and this) */                         /* ed_scside: a stroke begun by a cliff: its side (the other one's left alone), 0 none */
-static int ed_sc = 0;                              /* the sculpt tool: 0 raise, 1 lower, 2 smooth, 3 flatten, 4 lift */
+static int ed_sc = 0;                              /* the sculpt tool: 0 raise, 1 lower, 2 smooth, 3 flatten, 4 lift, 5 trench, 6 crater */
+static int ed_trfill = 0, ed_trshape = 0;          /* the trench: its bed (L: bare, lava, rock, dirt) and its shape (P: round, V, box, cliffs) */
+static const char *TRFILL[4] = { "bare (the rules' materials: rock on its walls)", "lava", "a rock bed", "a dirt bed" };
+static const char *TRSHAPE[4] = { "round", "a V gorge", "a box canyon", "a ravine, cliff-walled" };
 static int ed_rad = 5;                             /* the sculpt brush's radius, cells */
 static double ed_str = 0.5;                        /* its strength: height units a tick at its centre */
 static int ed_scx, ed_scz;                         /* the stroke's centre: where the mouse put it (not the ground rising under a still mouse) */
@@ -86,7 +102,7 @@ static int ed_sculpting, ed_ftarget, ed_hdirty;    /* a stroke on; flatten's hei
 static float *ed_hf;                               /* the heights as the brushes move them (fractions kept) */
 static uint8_t *ed_orig_h;                         /* the generator's heights (hraw) */
 static uint32_t *ed_stamp; static uint32_t ed_stroke;   /* a cell's height kept for undo once a stroke */
-static const char *SCNAME[5] = { "raise", "lower", "smooth", "flatten", "lift" };
+static const char *SCNAME[7] = { "raise", "lower", "smooth", "flatten", "lift", "trench", "crater" };
 static int ed_mat = 2;                             /* index into MATS */
 static int ed_brush = 0;                           /* cells round a painted vertex */
 static int ed_view = 0;                            /* 0 the game's blend, 1 exact corners (-mbsoft 0), 2 the quad mix, 3 plain */
@@ -152,8 +168,26 @@ static void bb_add(int x, int z) {
     if (z < bb_z0) bb_z0 = z;
     if (z > bb_z1) bb_z1 = z;
 }
+/* the lava brush (John, 2026-11-11: "can we apply a lava mat? I'd like to be able to carve my own volcanos"):
+   a cell's lava by where it lies in the dab, as the generator's flow: the hot core (11) in its middle (a 4-cell
+   noise wavering its edge), the crust (13) round it, a crack glowing here and there (another noise). A cell this
+   stroke made hot isn't made crust by the next dab's rim, so a drag leaves an unbroken core */
+static double lava_cx, lava_cz, lava_rr = 1;
+static uint16_t *lava_st, lava_stroke = 1;
+static int lava_at(int x, int z, double f) {            /* f: how far out in the dab (0 middle, 1 rim) */
+    double v = vnoise(x / 4.0 + 11.3, z / 4.0 + 2.9, GN / 4), w = vnoise(x / 4.0 + 5.1, z / 4.0 + 8.7, GN / 4);
+    if (f < 0.45 + 0.12 * (v - 0.5)) return 11;
+    return w > 0.72 ? 11 : 13;
+}
 static void cell_set(int x, int z, int m, int rec) {
     int32_t i = ((z & (GN - 1)) * GN) + (x & (GN - 1));
+    if (m == LAVA_M) {
+        double f = hypot(x - lava_cx, z - lava_cz) / (lava_rr > 0.5 ? lava_rr : 0.5);
+        if (!lava_st) lava_st = calloc((size_t)GN * GN, sizeof *lava_st);
+        m = lava_at(x, z, f);
+        if (m == 13 && mat[i] == 11 && lava_st[i] == lava_stroke) return;   /* (this stroke's core stays) */
+        if (m == 11) lava_st[i] = lava_stroke;
+    }
     if (mat[i] == m) return;
     if (rec) undo_push(i, mat[i]);
     mat[i] = (uint8_t)m;
@@ -168,6 +202,7 @@ static int is_tin(int r) { return r >= 0 && (r & TIN_SRC); }
 static void tin_paint_at(int x, int z, int m) {
     double cx = x / 16.0, cz = z / 16.0, rr = ed_brush + 0.75;
     int i, j;
+    lava_cx = cx; lava_cz = cz; lava_rr = rr;
     for (j = (int)floor(cz - rr); j <= (int)ceil(cz + rr); j++)
         for (i = (int)floor(cx - rr); i <= (int)ceil(cx + rr); i++)
             if ((i - cx) * (i - cx) + (j - cz) * (j - cz) <= rr * rr)
@@ -179,6 +214,8 @@ static void tin_paint_tri(const int *x, const int *z, int m) {
     double ax = x[0] / 16.0, az = z[0] / 16.0, bx = x[1] / 16.0, bz = z[1] / 16.0, qx = x[2] / 16.0, qz = z[2] / 16.0;
     double D = (bz - qz) * (ax - qx) + (qx - bx) * (az - qz);
     int i, j, n = 0;
+    lava_cx = (ax + bx + qx) / 3; lava_cz = (az + bz + qz) / 3;
+    lava_rr = fmax(hypot(ax - lava_cx, az - lava_cz), fmax(hypot(bx - lava_cx, bz - lava_cz), hypot(qx - lava_cx, qz - lava_cz)));
     if (fabs(D) > 1e-9)
         for (j = (int)floor(fmin(az, fmin(bz, qz))); j <= (int)ceil(fmax(az, fmax(bz, qz))); j++)
             for (i = (int)floor(fmin(ax, fmin(bx, qx))); i <= (int)ceil(fmax(ax, fmax(bx, qx))); i++) {
@@ -196,6 +233,7 @@ static void tin_paint_tri(const int *x, const int *z, int m) {
 static void vert_paint(int r, int x, int z, int m) {
     if (is_tin(r)) { tin_paint_at(x, z, m); return; }
     int s = 1 << r, i, j, b = ed_brush, o = ed_cells == 1 ? 0 : s / 2;   /* (the squares view: the square's own cells, from its low corner) */
+    lava_cx = x - o + s / 2.0 - 0.5; lava_cz = z - o + s / 2.0 - 0.5; lava_rr = s / 2.0 + b + 0.5;
     for (j = -o - b; j < s - o + b; j++)
         for (i = -o - b; i < s - o + b; i++) {
             if (b && ed_cells != 1 && i * i + j * j > (s / 2 + b) * (s / 2 + b) + 1) continue;
@@ -299,10 +337,125 @@ static void lift_tick(int cx, int cz) {
     relight(cx - R - RW, cz - R - RW, cx + R + RW, cz + R + RW);
     recompute();
 }
+/* ---- the trench: a stroke carves a channel (the radius its half width, TRENCH_UNITS x the strength its depth),
+   each cell lowered once from where it was when the stroke began. Its shape (P; John, 2026-11-11: "Could we also
+   trench more than just lava (to make gorges and ravines?)"): round (a rounded bottom), a V gorge (straight sides
+   to a point), a box canyon (a flat floor, steep walls), a ravine (a flat floor, and on letting go a cliff line
+   along each edge, its top outside: straight-down faces). Its bed (L): bare (the generator's rules' materials,
+   rock where its walls are steep), lava (the lava brush's, the core down its middle), rock, dirt. Water shows
+   only at the sea's level: a ravine cut below it floods, an inlet ---- */
+#define TRENCH_UNITS 8.0
+static int tr_cx[LIFT_MAXC], tr_cz[LIFT_MAXC], ntr;
+static float *tr_orig;
+static void trench_tick(int cx, int cz) {
+    int R = ed_rad < 1 ? 1 : ed_rad, i, j, k, changed = 0;
+    double D = TRENCH_UNITS * ed_str;
+    if (!tr_orig) tr_orig = malloc(sizeof *tr_orig * GN * GN);
+    if ((!ntr || tr_cx[ntr - 1] != cx || tr_cz[ntr - 1] != cz) && ntr < LIFT_MAXC) { tr_cx[ntr] = cx; tr_cz[ntr] = cz; ntr++; }
+    for (j = -R - 1; j <= R + 1; j++)
+        for (i = -R - 1; i <= R + 1; i++) {
+            int x = cx + i, z = cz + j, id = ((z & (GN - 1)) * GN) + (x & (GN - 1)), h;
+            double d = 1e9, t, f;
+            for (k = 0; k < ntr; k++) { double e = hypot(x - tr_cx[k], z - tr_cz[k]); if (e < d) d = e; }
+            f = d / (R + 0.5);
+            if (f >= 1) continue;
+            if (ed_stamp[id] != ed_stroke) { ed_stamp[id] = ed_stroke; undo_push2(id, hraw[id], 1); tr_orig[id] = ed_hf[id]; }
+            {   /* its profile across: 0 at its edge, 1 at its floor */
+                double pr = ed_trshape == 0 ? 1 - f * f : ed_trshape == 1 ? 1 - f : ed_trshape == 2 ? (f < 0.8 ? 1 : (1 - f) / 0.2) : 1;
+                t = tr_orig[id] - D * pr;
+            }
+            if (t < 0) t = 0;
+            if (t < ed_hf[id] - 0.01) {
+                ed_hf[id] = (float)t;
+                h = (int)lrint(t);
+                if (h != hraw[id]) {
+                    height_set(x, z, h); changed = 1; bb_add(x, z);
+                    if (ed_trfill == 0 && ed_automat) {   /* (bare: the rules' materials where it moved) */
+                        int m0 = mat[id], m1;
+                        cell_rebake(x, z, 1);
+                        m1 = mat[id];
+                        if (m1 != m0) { mat[id] = (uint8_t)m0; cell_set(x, z, m1, 1); }
+                    }
+                }
+            }
+            if (ed_trfill >= 2 && f < (ed_trshape >= 2 ? 0.8 : 0.6)) {   /* (a bed: its floor) */
+                int m = ed_trfill == 2 ? 10 : 9;
+                if (mat[id] != m) { cell_set(x, z, m, 1); changed = 1; }
+            }
+            if (ed_trfill == 1 && opt_volcano && f < 0.9) {    /* (lava in it: the core down its middle) */
+                int m = lava_at(x, z, f / 0.9);
+                if (!lava_st) lava_st = calloc((size_t)GN * GN, sizeof *lava_st);
+                if (!(m == 13 && mat[id] == 11 && lava_st[id] == lava_stroke)) {
+                    if (m == 11) lava_st[id] = lava_stroke;
+                    if (mat[id] != m) { cell_set(x, z, m, 1); changed = 1; }
+                }
+            }
+        }
+    if (!changed) return;
+    ed_dirty_save = 1; ed_hdirty = 1;
+    relight(cx - R - 1, cz - R - 1, cx + R + 1, cz + R + 1);
+    recompute();
+}
+/* ---- the crater: the generator's volcano (-volcano), made where the stroke began and spilling toward where it was
+   let go: a cone (its foot 3 x the radius out, 8 at least; its rim CRATER_K x the strength x the foot's radius in
+   height units over the ground there), a rim with a notch toward the spill, a lava lake in the crater, and a flow
+   from the notch down the flank, winding and widening, carved into it, lava in it (the generator's: its hot
+   middle cooling as it goes, crust, cracks), the cone bare rock ---- */
+#define CRATER_K 3.3
+static void crater_apply(int cx, int cz, double ang) {
+    double Rf = fmax(8, fmin(60, 3.0 * ed_rad)), sc = Rf / 30.0, Hr = CRATER_K * Rf * ed_str, base = CELL(hraw, cx, cz);
+    double rc = 7.0 * sc, rim0 = base + Hr, lake = rim0 - 0.18 * Hr, notch = 0.22 * Hr, flow = Rf + 10.0 * sc;
+    int x, z, n = 0, ext = (int)ceil(flow) + 2;
+    if (rim0 > 250) { rim0 = 250; lake = rim0 - 0.18 * Hr; }
+    if (!lava_st) lava_st = calloc((size_t)GN * GN, sizeof *lava_st);
+    undo_mark();
+    for (z = cz - ext; z <= cz + ext; z++)
+        for (x = cx - ext; x <= cx + ext; x++) {
+            int id = ((z & (GN - 1)) * GN) + (x & (GN - 1)), m = -1;
+            double r = hypot(x - cx, z - cz), a = atan2(z - cz, x - cx) - ang, h = ed_hf[id], rim, lat, hw, f = 9, along = 0, v, w;
+            while (a > M_PI) a -= 2 * M_PI;
+            while (a < -M_PI) a += 2 * M_PI;
+            if (r >= Rf && r > flow) continue;
+            rim = rim0 - notch * pow(fmax(0, cos(a)), 12);   /* the notch */
+            if (r < rc - 2 * sc) h = lake;                  /* the lake */
+            else if (r < rc) h = lake + (rim - lake) * (r - (rc - 2 * sc)) / (2 * sc);   /* the crater's inner wall */
+            else if (r < Rf) h = h + (rim - h) * pow(1 - (r - rc) / (Rf - rc), 1.6);   /* the cone, to the ground at its foot */
+            if (r >= rc - sc && r <= flow && cos(a) > 0) {   /* the flow: how far across (f), along */
+                along = (r - rc) / (flow - rc);
+                lat = r * sin(a) - 3.0 * sc * sin(r * 0.33 / sc) * along;
+                hw = (2.6 + 0.1 * (r - rc) / sc) * sc;
+                f = fabs(lat) / hw;
+                if (f < 1) h -= 3.0 * sc * (1 - f * f);     /* the channel it cuts */
+            }
+            v = vnoise(x / 4.0 + 11.3, z / 4.0 + 2.9, GN / 4); w = vnoise(x / 4.0 + 5.1, z / 4.0 + 8.7, GN / 4);
+            if (r < rc - 2 * sc) m = r > rc - 3.2 * sc || v > 0.62 ? 11 : 13;   /* the lake: crust, glowing cracks; hot at its shore */
+            else if (f < 1 && h >= SEA) m = f < 0.55 - 0.3 * along + 0.12 * (v - 0.5) ? 11 : w > 0.72 ? 11 : 13;
+            else if (r < Rf) m = 10;                        /* the cone: bare rock */
+            if (h < 0) h = 0;
+            if (h > 250) h = 250;
+            if ((int)lrint(h) != hraw[id]) {
+                undo_push2(id, hraw[id], 1);
+                ed_hf[id] = (float)h;
+                height_set(x, z, (int)lrint(h));
+                bb_add(x, z);
+                n++;
+            }
+            if (m >= 0 && opt_volcano) cell_set(x, z, m, 1);
+            else if (m == 10) cell_set(x, z, m, 1);
+        }
+    undo_mark();
+    ed_dirty_save = 1; ed_hdirty = 1;
+    relight(cx - ext, cz - ext, cx + ext, cz + ext);
+    recompute();
+    snprintf(ed_msg, sizeof ed_msg, "crater: its foot %.0f cells out, its rim %.0f height units up, spilling toward %.0f degrees (Ctrl+Z undoes it)%s",
+             Rf, Hr, ang * 180 / M_PI, opt_volcano ? "" : " (no lava: the world isn't -volcano)");
+}
 /* ---- the sculpt brush: one tick at (cx, cz), cells ---- */
 static void sculpt_tick(int cx, int cz) {
     int R = ed_rad, i, j, changed = 0;
     if (ed_sc == 4) { lift_tick(cx, cz); return; }
+    if (ed_sc == 5) { trench_tick(cx, cz); return; }
+    if (ed_sc == 6) return;                               /* (the crater: on letting go) */
     for (j = -R; j <= R; j++)
         for (i = -R; i <= R; i++) {
             int x = cx + i, z = cz + j, id = ((z & (GN - 1)) * GN) + (x & (GN - 1)), h;
@@ -693,6 +846,39 @@ static void cliff_set(int what, double v) {           /* the cliff by the mouse'
     if (what == 0) snprintf(ed_msg, sizeof ed_msg, "cliff %d: %s", bi + 1, MNAME[cliffs[bi].mat & 15]);
     else snprintf(ed_msg, sizeof ed_msg, "cliff %d: slope %.1f cells%s", bi + 1, cliffs[bi].slope, cliffs[bi].slope ? " (its overhang off while sloped)" : " (straight down)");
 }
+/* a ravine's walls: a cliff line along each edge of the stroke's path (its points 2 cells apart at least, its
+   top outside: the left edge along the path, the right one back along it) */
+static void trench_cliffs(void) {
+    static float px[LIFT_MAXC], pz[LIFT_MAXC];
+    int n = 0, k, side, R = ed_rad < 1 ? 1 : ed_rad;
+    double off = R + 0.3;
+    for (k = 0; k < ntr; k++)                            /* the path, thinned */
+        if (!n || hypot(tr_cx[k] - px[n - 1], tr_cz[k] - pz[n - 1]) >= 2.0 || k == ntr - 1) { px[n] = (float)tr_cx[k]; pz[n] = (float)tr_cz[k]; n++; }
+    if (n < 2) return;
+    if (n > CLIFF_MAXP) {                                /* (too many: every m-th) */
+        int m = (n + CLIFF_MAXP - 1) / CLIFF_MAXP, q = 0;
+        for (k = 0; k < n; k += m) { px[q] = px[k]; pz[q] = pz[k]; q++; }
+        if (px[q - 1] != px[n - 1] || pz[q - 1] != pz[n - 1]) { if (q < CLIFF_MAXP) q++; px[q - 1] = px[n - 1]; pz[q - 1] = pz[n - 1]; }
+        n = q;
+    }
+    for (side = 0; side < 2 && ncliff < CLIFF_MAX; side++) {
+        cliff_t *C = &cliffs[ncliff];
+        double b[4];
+        C->n = n; C->over = 0; C->slope = 0; C->mat = ed_cmat ? ed_cmat : CL_MAT;
+        for (k = 0; k < n; k++) {
+            int a = k ? k - 1 : 0, c = k + 1 < n ? k + 1 : n - 1, q = side ? n - 1 - k : k;
+            double dx = px[c] - px[a], dz = pz[c] - pz[a], l = hypot(dx, dz) + 1e-9, nx = -dz / l, nz = dx / l;
+            /* the left edge: off along the path's left normal (its top, the outside, on its left along the path);
+               the right edge: off along its right, the line back along the path (so its left is the outside too) */
+            double ox = side ? -nx : nx, oz = side ? -nz : nz;
+            C->x[q] = (float)(px[k] + ox * off); C->z[q] = (float)(pz[k] + oz * off);
+        }
+        ncliff++;
+        cliff_box(C->x, C->z, C->n, b);
+        cliffs_changed(b[0], b[2], b[1], b[3]);
+    }
+    snprintf(ed_msg, sizeof ed_msg, "ravine: its walls two cliffs (%d now; Del in cliff mode removes one)", ncliff);
+}
 static void cliff_delete_near(void) {
     double gx, gz, d, nx, nz, best = 3, b[4];
     int i, k, bi = -1, sd;
@@ -775,7 +961,7 @@ static void paint_here(void) {
         else tri_own(tsrc[hov_tid].x, tsrc[hov_tid].z, MATS[ed_mat].m);
     }
     recompute();
-    if (ed_nchg || ed_nfar) edit_msg(MATS[ed_mat].name);
+    if (ed_nchg || ed_nfar) edit_msg(mat_name(ed_mat));
 }
 
 /* ---- the panel ---- */
@@ -798,8 +984,10 @@ static void panel(HDC dc) {
         if (bi >= 0) LINE("by the mouse: cliff %d: %s, slope %.1f ( - = ), overhang %.1f ( [ ] )", bi + 1, MNAME[cliffs[bi].mat & 15], cliffs[bi].slope, cliffs[bi].over);
         else LINE("the next cliff: %s, slope %.1f ( - = ), overhang %.1f ( [ ] )", MNAME[(ed_cmat ? ed_cmat : CL_MAT) & 15], ed_slope, ed_over);
     }
-    else if (ed_mode == 2 && ed_sc == 4) LINE("mode: SCULPT (Tab)   lift (1-5)  radius %d ( [ ] )  lift %.0f height units = %.1f cells ( - = )", ed_rad, LIFT_UNITS * ed_str, LIFT_UNITS * ed_str * HS / 256.0);
-    else if (ed_mode == 2) LINE("mode: SCULPT (Tab)   %s (1-5)  radius %d%s ( [ ] )  strength %.2f ( - = )", SCNAME[ed_sc], ed_rad, ed_rad ? "" : " (one vertex)", ed_str);
+    else if (ed_mode == 2 && ed_sc == 5) LINE("mode: SCULPT (Tab)   trench (1-7)  half width %d ( [ ] )  depth %.0f units ( - = )  %s (P), %s (L)", ed_rad < 1 ? 1 : ed_rad, TRENCH_UNITS * ed_str, TRSHAPE[ed_trshape], TRFILL[ed_trfill]);
+    else if (ed_mode == 2 && ed_sc == 6) LINE("mode: SCULPT (Tab)   crater (1-7)  foot %.0f cells ( [ ] )  rim %.0f units ( - = )  press: its middle, let go: its spill", fmax(8, fmin(60, 3.0 * ed_rad)), CRATER_K * fmax(8, fmin(60, 3.0 * ed_rad)) * ed_str);
+    else if (ed_mode == 2 && ed_sc == 4) LINE("mode: SCULPT (Tab)   lift (1-7)  radius %d ( [ ] )  lift %.0f height units = %.1f cells ( - = )", ed_rad, LIFT_UNITS * ed_str, LIFT_UNITS * ed_str * HS / 256.0);
+    else if (ed_mode == 2) LINE("mode: SCULPT (Tab)   %s (1-7)  radius %d%s ( [ ] )  strength %.2f ( - = )", SCNAME[ed_sc], ed_rad, ed_rad ? "" : " (one vertex)", ed_str);
     else LINE("mode: %s (Tab)   brush %d (  [ ]  )", ed_mode ? "TRIANGLE" : ed_cells ? "SQUARE" : "VERTEX", ed_brush);
     LINE("sculpting: materials %s (M)", ed_automat ? "follow the generator's rules" : "stay as they are");
     LINE("view: %s (C)   edges %s (G)", ed_cells ? "SQUARES (to edit: the cells)" : "FINAL (the triangle mesh)", ed_edges ? "on" : "off");
@@ -807,17 +995,18 @@ static void panel(HDC dc) {
     y += 6;
     for (i = 0; i < 10 && ed_mode == 2; i++) {        /* sculpting: the tools where the materials were */
         snprintf(b, sizeof b, "%s", i < 4 ? "" : " ");
-        if (i < 5) { snprintf(b, sizeof b, "%d  %s%s", i + 1, SCNAME[i], i == ed_sc ? "   <" : ""); TextOutA(dc, VW + 38, y, b, (int)strlen(b)); }
+        if (i < 7) { snprintf(b, sizeof b, "%d  %s%s", i + 1, SCNAME[i], i == ed_sc ? "   <" : ""); TextOutA(dc, VW + 38, y, b, (int)strlen(b)); }
         y += 17;
     }
-    for (i = 0; i < 10 && ed_mode != 2; i++) {
-        const uint8_t *c = MATS[i].m == 14 ? GRAYSTONE : PAL1_DAY[MATS[i].m];
+    for (i = 0; i < NMATS && ed_mode != 2; i++) {
+        const uint8_t *c = MATS[i].m == 14 ? GRAYSTONE : MATS[i].m == LAVA_M ? PAL1_DAY[11] : PAL1_DAY[MATS[i].m];
         RECT sw = { VW + 10, y, VW + 30, y + 15 };
         HBRUSH br = CreateSolidBrush(RGB(c[0] * 8, c[1] * 8, c[2] * 8));
         FillRect(dc, &sw, br);
         DeleteObject(br);
         if (i == ed_mat) { HBRUSH w = CreateSolidBrush(RGB(255, 255, 255)); FrameRect(dc, &sw, w); DeleteObject(w); }
-        snprintf(b, sizeof b, "%d  %s%s", (i + 1) % 10, MATS[i].name, i == ed_mat ? "   <" : "");
+        if (i < 10) snprintf(b, sizeof b, "%d  %s%s", (i + 1) % 10, mat_name(i), i == ed_mat ? "   <" : "");
+        else snprintf(b, sizeof b, "Shift+%d  %s%s", i - 9, mat_name(i), i == ed_mat ? "   <" : "");
         TextOutA(dc, VW + 38, y, b, (int)strlen(b));
         y += 17;
     }
@@ -967,7 +1156,8 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 ed_scx = tsrc[hov_tid].x[hov_corner]; ed_scz = tsrc[hov_tid].z[hov_corner];
                 if (is_tin(tsrc[hov_tid].r)) { ed_scx = (int)lrint(ed_scx / 16.0); ed_scz = (int)lrint(ed_scz / 16.0); }
                 ed_ftarget = CELL(hraw, ed_scx, ed_scz);
-                nlift = 0;                                /* (the lift: a new stroke's level) */
+                nlift = 0; ntr = 0; lava_stroke++;        /* (the lift: a new stroke's level; the trench's path; the lava's stroke) */
+                ed_crx = ed_scx; ed_crz = ed_scz;         /* (the crater: its centre) */
                 {   /* (begun by a cliff: that side's only) */
                     double dd, nx, nz;
                     int sd = 0;
@@ -985,11 +1175,18 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 snprintf(ed_msg, sizeof ed_msg, "cliff: %d points (Enter ends it, Backspace takes one back, Esc drops it)", ed_cln);
             }
         }
-        else if (wp & MK_CONTROL) { undo_mark(); paint_last_r = -1; paint_here(); }
+        else if (wp & MK_CONTROL) { undo_mark(); paint_last_r = -1; lava_stroke++; paint_here(); }
         else select_click((wp & MK_SHIFT) != 0);
         ed_need = 1;
         return 0;
     case WM_LBUTTONUP:
+        if (ed_sculpting && ed_sc == 6) {                  /* the crater: where it began, spilling toward here */
+            double dx = ed_scx - ed_crx, dz = ed_scz - ed_crz;
+            crater_apply(ed_crx, ed_crz, hypot(dx, dz) < 1.5 ? 0 : atan2(dz, dx));
+            ed_sculpting = 0; ReleaseCapture(); ed_need = 1;
+            return 0;
+        }
+        if (ed_sculpting && ed_sc == 5 && ed_trshape == 3) trench_cliffs();   /* (a ravine: its walls) */
         if (ed_sculpting) { ed_sculpting = 0; undo_mark(); ReleaseCapture(); snprintf(ed_msg, sizeof ed_msg, "%s: done (Ctrl+Z undoes the stroke)", SCNAME[ed_sc]); ed_need = 1; }
         else if (wp & MK_CONTROL) undo_mark();
         return 0;
@@ -1008,8 +1205,11 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (((lp >> 30) & 1) && wp != VK_OEM_4 && wp != VK_OEM_6 && wp != VK_OEM_MINUS && wp != VK_OEM_PLUS) return 0;
         if (ctrl && wp == 'Z') do_undo();
         else if (ctrl && wp == 'S') save();
-        else if (wp >= '1' && wp <= '5' && ed_mode == 2) ed_sc = (int)wp - '1';
-        else if (wp >= '0' && wp <= '9') { ed_mat = wp == '0' ? 9 : (int)wp - '1'; if (ed_mode == 3) cliff_set(0, MATS[ed_mat].m); }   /* (cliff mode: the cliff by the mouse's material) */
+        else if (wp >= '1' && wp <= '7' && ed_mode == 2) ed_sc = (int)wp - '1';
+        else if (wp == 'L' && ed_mode == 2) { ed_trfill = (ed_trfill + 1) % 4; snprintf(ed_msg, sizeof ed_msg, "the trench's bed: %s", TRFILL[ed_trfill]); }
+        else if (wp == 'P' && ed_mode == 2) { ed_trshape = (ed_trshape + 1) % 4; snprintf(ed_msg, sizeof ed_msg, "the trench's shape: %s", TRSHAPE[ed_trshape]); }
+        else if (wp >= '1' && wp <= '6' && key(VK_SHIFT) && ed_mode != 2) { ed_mat = 10 + (int)wp - '1'; if (ed_mode == 3) cliff_set(0, MATS[ed_mat].m == LAVA_M ? 13 : MATS[ed_mat].m); }   /* (Shift: the second set) */
+        else if (wp >= '0' && wp <= '9' && !key(VK_SHIFT)) { ed_mat = wp == '0' ? 9 : (int)wp - '1'; if (ed_mode == 3) cliff_set(0, MATS[ed_mat].m); }   /* (cliff mode: the cliff by the mouse's material) */
         else if (wp == VK_TAB) {                 /* (a mode's selection not left tinted in the next; the squares: no triangle mode) */
             ed_mode = (ed_mode + 1) % 4;
             if (ed_mode == 1 && ed_cells) ed_mode = 2;
@@ -1030,7 +1230,7 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         else if (wp == VK_OEM_6 && ed_mode == 3) cliff_overhang(0.5);
         else if (wp == VK_RETURN) {
             if (!(ed_mode ? nsel_t : nsel_v)) snprintf(ed_msg, sizeof ed_msg, "nothing selected (click a %s first)", ed_mode ? "triangle" : "vertex");
-            else { apply_sel(MATS[ed_mat].m); edit_msg(MATS[ed_mat].name); }
+            else { lava_stroke++; apply_sel(MATS[ed_mat].m); edit_msg(mat_name(ed_mat)); }
         }
         else if (wp == VK_DELETE) { apply_sel(-1); edit_msg("back to the generator's"); }
         else if (wp == 'V') ed_marks ^= 1;

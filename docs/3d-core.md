@@ -1588,6 +1588,27 @@ fine, do the cliff lines first", "I think overhangs would be useful, but both sh
 - Not yet: the grid's rings (the emulator) blend across cliffs, so only the mesh shows them; the hero's walking
   doesn't stop at them; under a lip, the ground's shadow; a lift down (a pit).
 
+**Lava and volcanoes in the editor (John, 2026-11-11: "How is lava drawn. Is there a special trenching tool or can
+we apply a lava mat? I'd like to be able to carve my own volcanos"):**
+- Lava is two materials, 13 (the crust) and 11 (the hot glow, the sun's colour), drawn with no light (the same
+  day and night); only with -volcano (otherwise 13 is dry grass, 11 dark rock). The generator's one volcano is a
+  formula at the bake (vo_height, vo_mat).
+- The palette: Shift + 1-6 a second set: the lava brush, lava glow, lava crust, grass 2, dark grass, dark
+  forest; 13 named lava crust with the volcano.
+- The lava brush: a cell's lava by where it lies in the dab, as the generator's flow (the hot core in the middle,
+  its edge wavering by a 4-cell noise; crust round it; a crack glowing by another noise); a cell a stroke made hot
+  isn't made crust by its next dab's rim, so a drag leaves an unbroken core.
+- Sculpt 6, the trench: a channel along the stroke ([ ] its half width, 8 height units x the strength its depth),
+  each cell lowered once from where it was. Its shape (P; John: "Could we also trench more than just lava (to make
+  gorges and ravines?)"): round, a V gorge, a box canyon (a flat floor, steep walls), a ravine (a flat floor, and
+  on letting go a cliff line along each edge, its top outside: straight-down faces). Its bed (L): bare (the
+  generator's rules' materials: rock on its steep walls), lava (the brush's, the core down the middle), rock,
+  dirt. Water shows only at the sea's level: one cut below it floods, an inlet.
+- Sculpt 7, the crater: the generator's volcano scaled, made where the press was and spilling toward where it was
+  let go: its foot 3 x the radius out (8 to 60), its rim 3.3 x the strength x that in height units over the ground,
+  a notched rim, the lava lake, the flow down the flank winding and widening, carved, lava in it, the cone rock.
+  One undo.
+
 **The clouds as one scaled stamp (`-cloudstamp`, a prototype, off by default; John, 2026-11-11: "make the clouds
 stamps. If we have savings, we can make them start out farther away as well", then "Could we just scale the
 clouds with one stamp?"):**
