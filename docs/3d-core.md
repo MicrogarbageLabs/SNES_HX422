@@ -1729,6 +1729,15 @@ water?"):**
   No holes in five of six views of a 3-cell overhang, 12 frames; the sixth has one pixel a frame on the far
   skyline at the cliff's tapered end: there before this change (the committed build, with and without -fallvol),
   not there with no overhang: the lip's taper, to look at. The culling test passes. Clip: overhang.mp4.
+- A contoured top, tested (2026-11-11; John: "are the terrains at the top of cliffs and overhangs capable of
+  having concave or convex tops? ... can water flow around a contoured top"): an 8-cornered looped mesa, a
+  2.5-cell overhang all round, its top 26 units up with a 10-unit dome; a river in a 2-to-4-unit channel from a
+  spring behind the dome, round its west side, out to the rim; a pool under it. The flow along the channel's
+  middle, spring to rim: 180, 202, 225, 247, 270, 292, 315, 337 degrees in order (one way round the dome); the
+  spring's own pond flows (it is the channel's head, not a pool: it is as narrow); the pool under the fall is
+  still. The fall leaves the lip in the channel's notch. The lip is whole round the loop's 45-degree corners. No
+  holes in 60 frames of four views; the culling test passes. Not made by the tools yet: this scene is a script's
+  edits (mk_mesa.py in the test folder), not drawn in the editor. Clip: mesa.mp4.
 - A fall with volume (-fallvol, a prototype; John, 2026-11-11: "give the lava and water some volume down the flow
   ... a trenched (but not beach showing) water so when it falls it falls with volume"). cliff_fallvol (tin.c): a
   sheet standing off the face over the painted fall: a cap from the top's edge over the lip, 3 rows down. Water is
