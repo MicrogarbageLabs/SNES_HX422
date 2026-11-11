@@ -1678,6 +1678,44 @@ static int flow_surface(const camera *c, const double *x, const double *z, const
     cur_flow = 1;
     return 1;
 }
+/* ---- where the water and the lava run: a flow a cell, made with the world (John, 2026-11-11: "I would not want
+ * dynamic water in standing pools, but rivers and winding water sources should follow a path. Same with lava") ----
+ * A triangle's own slope gave each its own way (8 of them): a pool a patchwork of streaks, a river choppy. Now a
+ * liquid cell (inland water, or lava) has a flow from the liquid of its kind within FLW_R cells of it:
+ *   - steep (its plane's slope over FLW_STEEP): straight downhill, a cascade, whatever its shape;
+ *   - a channel (the liquid's spread long one way, FLW_LONG x the other at least, and not filling the window): along
+ *     its course toward its body's mouth (flow_bake, tin.c: a river runs one way, whatever the ground under it does);
+ *   - else a pool (round, or wide): still, however uneven its bed.
+ * A byte a cell: the way (16ths of a turn) and the speed (0 still). A triangle takes its middle's cell's */
+#define FLW_R 5
+#define FLW_STEEP 0.35                                   /* cells a cell: a cascade */
+#define FLW_LONG 1.7
+static uint8_t *flowmap;
+static int liq_kind(int x, int z) {                      /* 1 inland water, 2 lava, 0 not a liquid */
+    int m = CELL(mat, x, z);
+    if (iw_at(x, z) && m >= 1 && m <= 2) return 1;
+    if (opt_volcano && (m == 11 || m == 13)) return 2;
+    return 0;
+}
+/* a triangle's flow from its middle's cell: its way turned onto the screen (one of 8), its speed. 0: still */
+static int flow_cell(const camera *c, double cx, double cz, double ch) {
+    int k = flowmap ? CELL(flowmap, (int)floor(cx), (int)floor(cz)) : 0;
+    double ux, uz, sx, sy;
+    vtx a, b;
+    if (!(k >> 4)) return 0;
+    ux = cos((k & 15) * M_PI / 8); uz = sin((k & 15) * M_PI / 8);
+    a = transform_q(c, (i64)llround(cx * 256), (i64)llround(cz * 256), (i64)llround(ch * 256));
+    b = transform_q(c, (i64)llround((cx + ux) * 256), (i64)llround((cz + uz) * 256), (i64)llround(ch * 256));
+    if (a.cz < ZNEAR || b.cz < ZNEAR) return 0;
+    project(&a); project(&b);
+    sx = (double)(b.x - a.x); sy = (double)(b.y - a.y);
+    if (fabs(sx) < 1e-6 && fabs(sy) < 1e-6) return 0;
+    cur_fdx = fabs(sx) > 2 * fabs(sy) ? (sx > 0 ? 1 : -1) : fabs(sy) > 2 * fabs(sx) ? 0 : (sx > 0 ? 1 : -1);
+    cur_fdy = fabs(sy) > 2 * fabs(sx) ? (sy > 0 ? 1 : -1) : fabs(sx) > 2 * fabs(sy) ? 0 : (sy > 0 ? 1 : -1);
+    cur_fsp = k >> 4;
+    cur_flow = 1;
+    return 1;
+}
 /* lava runs slower than water (John, 2026-11-11: "The lava should flow slower than water"): a third of the speed */
 #define LAVA_SLOW(sp) (((sp) + 2) / 3)
 static int is_lava(int m1) { return opt_volcano && (m1 == 11 || m1 == 13); }
@@ -2016,7 +2054,10 @@ static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, i
     cur_sea = opt_water && below3;                       /* the open sea */
     if (!below3 && ((cur_iw && (m & 15) <= 2 && (m & 15)) || (opt_volcano && ((m & 15) == 11 || (m & 15) == 13)))) {   /* a river, a lava flow: it runs downhill */
         double fx[3] = { ax, bx, qx }, fz[3] = { az, bz, qz }, fh[3] = { CELL(hgt, ax, az), CELL(hgt, bx, bz), CELL(hgt, qx, qz) };
-        if (flow_surface(c, fx, fz, fh)) { if (is_lava(m & 15)) cur_fsp = LAVA_SLOW(cur_fsp); m = flow_mat(m & 15); va.mw = vb.mw = vq.mw = (m >> 8) * 256; }
+        if (flow_cell(c, (fx[0] + fx[1] + fx[2]) / 3, (fz[0] + fz[1] + fz[2]) / 3, (fh[0] + fh[1] + fh[2]) / 3)) {   /* (its cell's flow: a pool's still) */
+            if (is_lava(m & 15)) cur_fsp = LAVA_SLOW(cur_fsp);
+            m = flow_mat(m & 15); va.mw = vb.mw = vq.mw = (m >> 8) * 256;
+        }
     }
     triangle(&va, &vb, &vq, m, l, st);
     cur_sea = 0; cur_flow = 0;
@@ -5726,12 +5767,14 @@ static int inside(const tri *t, i64 px, i64 py) {
    pixel's shade a half or a whole step either way: the water through the blues next to its own, the lava through
    the darker oranges and reds, the falls' white through the grays (fb_fsh, at the colours) */
 static unsigned flow_h(int a) { return ((unsigned)a * 2654435761u) >> 24; }   /* (0-255) */
-static int flow_th(const tri *t, int x, int y) {         /* a flowing pixel's threshold: 0 a streak's (its second material), 15 not */
+static int flow_th(const tri *t, int x, int y) {         /* a flowing pixel's threshold (0-15): its place in its column's run */
     int al = x * t->fdx + y * t->fdy, ac = y * t->fdx - x * t->fdy;
     unsigned h = flow_h(ac);
     int sh = (anim_t * t->fsp * (12 + (int)(h >> 6) * 3)) >> 6;   /* (its speed: 3/4 to 1 5/16 of the triangle's) */
-    int b = (al - sh + (int)(h & 15)) & 15, len = (t->f * (6 + (int)((h >> 4) & 7))) >> 3;   /* (its run: 3/4 to 1 5/8 of f, out of 16: as dense as before, on average) */
-    return b < len ? 0 : 15;
+    int b = (al - sh + (int)(h & 15)) & 15, v = (b * (6 + (int)((h >> 4) & 7))) >> 3;   /* (a ramp along the run, its scale 3/4 to 1 5/8: the run a share f long is f / scale) */
+    /* graded (John, 2026-11-11: "Could I get something done about the edge of a water or lavafall changing its texture
+       so harshly?"): a share across a triangle (a fall's edge fading into the rock) then thins its streaks smoothly */
+    return v > 15 ? 15 : v;
 }
 static int flow_shade(const tri *t, int x, int y) {      /* a flowing pixel's shade moved: half steps, -2 to +2 */
     int al = x * t->fdx + y * t->fdy, ac = y * t->fdx - x * t->fdy, sh = (anim_t * t->fsp) >> 3;
@@ -6698,6 +6741,7 @@ static void init(void) {
     despeckle();
     matedit_load();
     if (opt_cliffadd) { cliff_parse(opt_cliffadd); cliff_tiles(); if (opt_cliffraise > 0) cliff_raise(&cliffs[ncliff - 1], opt_cliffraise, opt_cliffw); }
+    flow_bake_all();                                     /* where the water and the lava run */
     lod_maps();
     cull_maps();
     nudge_classes();

@@ -57,7 +57,7 @@ typedef struct { float x, z, h, hm, g, gm, sd, sdm, fo, fom, cnx, cnz, ht, htm; 
 /* mc: the material the next level shows at each corner (just inside the triangle): in the slide the triangle
    dithers to it by the corner's slide, as the blend's plane, so the borders go over to the next level's as the
    heights do (John, 2026-11-10: "do the material dither"). Hardware: 3 nibbles a triangle */
-typedef struct { uint16_t a, b, c; uint16_t m; uint8_t s, sea, mc[3], fl; } tintri;   /* fl: 1 a fall (down the screen), 3 its foam, 0 none (a surface's own flow is found at the draw) */
+typedef struct { uint16_t a, b, c; uint16_t m; uint8_t s, sea, mc[3], fl, fv[3]; } tintri;   /* fl 4: a fall's edge, fv its corners' stream share (16ths) */   /* fl: 1 a fall (down the screen), 3 its foam, 0 none (a surface's own flow is found at the draw) */
 /* a tile's triangles filed by block (TIN_B cells a side, by the centroid), each with its own vertices and
    box, so the culling and the reads go by the block, as the grid's (8 x 8 quads) */
 #define TIN_B 8
@@ -264,6 +264,17 @@ static int tin_fall_at(double x, double z, double nx, double nz, double d) {
     if (iw_at(X, Z) && m >= 1 && m <= 2) return 2 | 12 << 4 | 5 << 8;
     if (opt_volcano && (m == 11 || m == 13)) return 11 | 13 << 4 | 6 << 8;
     return 0;
+}
+/* a face point's fall cover: of 5 places along the line (a cell either way), the part with the stream above; its
+   kind (*fk: the fall's material) */
+static double tin_fall_cov(double x, double z, double nx, double nz, int *fk) {
+    double dx = nz, dz = -nx, o;
+    int n = 0;
+    *fk = 0;
+    if (!tin_fall_at(x, z, nx, nz, 0)) return 0;          /* (no stream above it: rock; the edge's fray inside the stream, not past it: John,
+                                                            2026-11-11, "The blending is wider than the river or waterfall source") */
+    for (o = -1.0; o <= 1.001; o += 0.5) { int f = tin_fall_at(x + dx * o, z + dz * o, nx, nz, 0); if (f) { n++; *fk = f; } }
+    return n / 5.0;
 }
 /* the rows along the cliffs inside a tile (level L), as tp points */
 static int tp_put(double x, double z);
@@ -840,9 +851,22 @@ static void tin_tile(int L, int tx, int tz) {
                 if (ncliff && tp[a].cid && tp[a].cid == tp[bb].cid && tp[a].cid == tp[c].cid) {   /* a cliff's face: its material */
                     const cliff_t *C = &cliffs[tp[a].cid - 1];
                     if (C->slope > 0 || tp[a].cside != tp[bb].cside || tp[a].cside != tp[c].cside) {
-                        int fm = C->over > 0 ? 0 : tin_fall_at((tp[a].x + tp[bb].x + tp[c].x) / 3, (tp[a].z + tp[bb].z + tp[c].z) / 3, tp[a].cnx, tp[a].cnz, 0);
+                        int fm = 0, fk[3], q4;
+                        double cv[3] = { 0, 0, 0 }, cmin = 1, cmax = 0;
                         m = C->mat; cls = C->mat;
-                        if (fm) { m = fm; cls = 14; B->t[nt].fl = 1; }   /* a fall: its stream's (white water, or the lava), down the face */
+                        if (C->over <= 0) {                     /* a fall: its corners' cover (a cell either way along the line) */
+                            const tinv *vv4[3] = { &tp[a], &tp[bb], &tp[c] };
+                            for (q4 = 0; q4 < 3; q4++) {
+                                cv[q4] = tin_fall_cov(vv4[q4]->x, vv4[q4]->z, vv4[q4]->cnx, vv4[q4]->cnz, &fk[q4]);
+                                if (fk[q4]) fm = fk[q4];
+                                cmin = fmin(cmin, cv[q4]); cmax = fmax(cmax, cv[q4]);
+                            }
+                        }
+                        if (fm && cmin >= 0.999) { m = fm; cls = 14; B->t[nt].fl = 1; }   /* a fall: its stream's (white water, or the lava), down the face */
+                        else if (fm && cmax > 0) {              /* its edge: the stream and the rock, by the cover, streaked: frayed, not a line */
+                            m = C->mat | (fm & 15) << 4 | 8 << 8; cls = 14; B->t[nt].fl = 4;   /* (the rock first: its light; the stream's unlit) */
+                            for (q4 = 0; q4 < 3; q4++) B->t[nt].fv[q4] = (uint8_t)lrint(cv[q4] * 16);
+                        }
                     }
                 } else if (ncliff && (cls <= 2 || cls == 11 || cls == 13)) {   /* a pool at a fall's foot: its foam (the lava's: its spatter) */
                     double px = (tp[a].x + tp[bb].x + tp[c].x) / 3, pz = (tp[a].z + tp[bb].z + tp[c].z) / 3, dd, nx, nz;
@@ -1138,17 +1162,21 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                                 m = A | Bm << 4 | 8 << 8;
                             }
                         }
-                        if (t->fl == 1 || t->fl == 3) {           /* a fall (down the screen), its foam (slower) */
-                            cur_flow = 1; cur_fdx = 0; cur_fdy = 1; cur_fsp = t->fl == 1 ? 10 : 3;
-                            if (is_lava(t->m & 15)) cur_fsp = LAVA_SLOW(cur_fsp);   /* (a lavafall, its spatter: slower) */
+                        if (t->fl == 1 || t->fl == 3 || t->fl == 4) {   /* a fall (down the screen), its edge, its foam (slower) */
+                            cur_flow = 1; cur_fdx = 0; cur_fdy = 1; cur_fsp = t->fl == 3 ? 3 : 10;
+                            if (is_lava(t->m & 15) || is_lava((t->m >> 4) & 15)) cur_fsp = LAVA_SLOW(cur_fsp);   /* (a lavafall, its edge, its spatter: slower) */
                             m = t->m; a.mw = b.mw = q.mw = (int)(t->m >> 8) * 256;
+                            if (t->fl == 4) { a.mw = t->fv[0] * 256; b.mw = t->fv[1] * 256; q.mw = t->fv[2] * 256; }   /* (a fall's edge: the stream's share a corner) */
                         } else if ((A <= 2 && A && iw_at((int)floor((B->v[t->a].x + B->v[t->b].x + B->v[t->c].x) / 3 + ox), (int)floor((B->v[t->a].z + B->v[t->b].z + B->v[t->c].z) / 3 + oz)))
                                    || (opt_volcano && (A == 11 || A == 13))) {   /* a river, a lava flow: it runs downhill */
                             const tinv *vv3[3] = { &B->v[t->a], &B->v[t->b], &B->v[t->c] };
                             double fx[3], fz[3], fh[3];
                             int q3;
                             for (q3 = 0; q3 < 3; q3++) { fx[q3] = vv3[q3]->x + ox; fz[q3] = vv3[q3]->z + oz; fh[q3] = vv3[q3]->h; }
-                            if (flow_surface(c, fx, fz, fh)) { if (is_lava(A)) cur_fsp = LAVA_SLOW(cur_fsp); m = flow_mat(A); a.mw = b.mw = q.mw = (int)(m >> 8) * 256; }
+                            if (flow_cell(c, (fx[0] + fx[1] + fx[2]) / 3, (fz[0] + fz[1] + fz[2]) / 3, (fh[0] + fh[1] + fh[2]) / 3)) {   /* (its cell's flow: a pool's still) */
+                                if (is_lava(A)) cur_fsp = LAVA_SLOW(cur_fsp);
+                                m = flow_mat(A); a.mw = b.mw = q.mw = (int)(m >> 8) * 256;
+                            }
                         }
                         cur_land = 1;
                         cur_sea = t->sea;
@@ -1196,3 +1224,105 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
         st->sram -= 3 * (n / 2 + n / 4);
     }
 }
+
+/* ---- the flow's bake (see flowmap, r3d_ref.c): each body of liquid toward its mouth ----
+ * A river painted over rolling ground ran down each rise's own slope: its way turning about along its course. A
+ * river runs one way. So, a connected body of one liquid (8 ways) at a time: its mouth is where it comes to a
+ * cliff's top edge (a fall), else its lowest cells; every cell's distance to the mouth through the liquid (a
+ * flood); a channel's cell flows toward the less distance (the distances' slope over 2 cells round it), so along
+ * its course whatever the ground does. A pool's cell (round or wide) is still; a steep one runs straight
+ * downhill (a cascade). An edit makes the bodies it touches again */
+static uint32_t *fl_seen, fl_stamp;
+static int32_t *fl_dist, *fl_q;
+#define FL_ID(x, z) ((((z) & (GN - 1)) * GN) + ((x) & (GN - 1)))
+static void flow_body(int sx, int sz, int k) {
+    int n = 0, head, i, j, q, nm = 0, hmin = 256;
+    uint32_t me = ++fl_stamp;
+    fl_q[n++] = FL_ID(sx, sz); fl_seen[FL_ID(sx, sz)] = me;
+    for (head = 0; head < n; head++) {                   /* the body */
+        int x = fl_q[head] % GN, z = fl_q[head] / GN;
+        for (j = -1; j <= 1; j++)
+            for (i = -1; i <= 1; i++) {
+                int id = FL_ID(x + i, z + j);
+                if (fl_seen[id] != me && liq_kind(x + i, z + j) == k) {
+                    if (ncliff) {                             /* (not across a cliff: the stream above a fall and the water under it are two bodies) */
+                        double d0, d1, nx, nz;
+                        int s0 = 0, s1 = 0, c0, c1;
+                        c0 = cliff_near(x, z, 1.5, &d0, &s0, &nx, &nz) ? cl_last : -1;
+                        c1 = cliff_near(x + i, z + j, 1.5, &d1, &s1, &nx, &nz) ? cl_last : -1;
+                        if (c0 >= 0 && c0 == c1 && s0 != s1) continue;
+                    }
+                    fl_seen[id] = me; fl_q[n++] = id;
+                }
+            }
+    }
+    for (q = 0; q < n; q++) { fl_dist[fl_q[q]] = -1; if (hgt[fl_q[q]] < hmin) hmin = hgt[fl_q[q]]; }
+    {   /* its mouth: at a cliff's top edge (a fall); else its lowest */
+        static int32_t *bq; static int cbq;
+        int nb = 0, hb;
+        if (cbq < n) { cbq = n + 1024; bq = realloc(bq, sizeof *bq * cbq); }
+        for (q = 0; q < n && ncliff; q++) {
+            double d, nx, nz;
+            int sd, x = fl_q[q] % GN, z = fl_q[q] / GN;
+            if (cliff_near(x, z, 1.5, &d, &sd, &nx, &nz) && sd > 0 && cliffs[cl_last].slope <= 0) { fl_dist[fl_q[q]] = 0; bq[nb++] = fl_q[q]; nm++; }
+        }
+        if (!nm) for (q = 0; q < n; q++) if (hgt[fl_q[q]] <= hmin) { fl_dist[fl_q[q]] = 0; bq[nb++] = fl_q[q]; nm++; }
+        for (hb = 0; hb < nb; hb++) {                    /* each cell's distance to it, through the liquid */
+            int x = bq[hb] % GN, z = bq[hb] / GN;
+            for (j = -1; j <= 1; j++)
+                for (i = -1; i <= 1; i++) {
+                    int id = FL_ID(x + i, z + j);
+                    if (fl_seen[id] == me && fl_dist[id] < 0) { fl_dist[id] = fl_dist[bq[hb]] + 1; bq[nb++] = id; }
+                }
+        }
+    }
+    for (q = 0; q < n; q++) {                            /* each cell: a cascade, a channel toward the mouth, or a pool */
+        int x = fl_q[q] % GN, z = fl_q[q] / GN, c = 0, out = 0;
+        double sxx = 0, szz = 0, sxz = 0, sx2 = 0, sz2 = 0, sh = 0, sxh = 0, szh = 0;
+        double mx, mz, mh, cxx, czz, cxz, chx, chz, det, gx = 0, gz = 0, d, l1, l2, g, ux = 0, uz = 0;
+        for (j = -FLW_R; j <= FLW_R; j++)
+            for (i = -FLW_R; i <= FLW_R; i++)
+                if (fl_seen[FL_ID(x + i, z + j)] == me) {
+                    double hh = hgt[FL_ID(x + i, z + j)];
+                    c++; sx2 += i; sz2 += j; sh += hh; sxx += i * i; szz += j * j; sxz += i * j; sxh += i * hh; szh += j * hh;
+                }
+        if (c >= 3) {
+            mx = sx2 / c; mz = sz2 / c; mh = sh / c;
+            cxx = sxx / c - mx * mx; czz = szz / c - mz * mz; cxz = sxz / c - mx * mz;
+            chx = sxh / c - mx * mh; chz = szh / c - mz * mh;
+            det = cxx * czz - cxz * cxz;
+            if (det > 1e-6) { gx = (chx * czz - chz * cxz) / det; gz = (chz * cxx - chx * cxz) / det; }
+            g = hypot(gx, gz) * HS / 256.0;
+            d = sqrt((cxx - czz) * (cxx - czz) / 4 + cxz * cxz);
+            l1 = (cxx + czz) / 2 + d; l2 = (cxx + czz) / 2 - d;
+            if (g > FLW_STEEP) { ux = -gx; uz = -gz; out = 4 + (int)fmin(11, g * 8); }   /* a cascade: straight down */
+            else if (sqrt(l1 / (l2 < 0.08 ? 0.08 : l2)) >= FLW_LONG && c < 0.6 * (2 * FLW_R + 1) * (2 * FLW_R + 1)) {   /* a channel */
+                double along;
+                for (j = -2; j <= 2; j++)                /* toward the less distance to the mouth */
+                    for (i = -2; i <= 2; i++) {
+                        int id = FL_ID(x + i, z + j);
+                        if (fl_seen[id] == me && fl_dist[id] >= 0) { ux -= i * (double)(fl_dist[id] - fl_dist[fl_q[q]]); uz -= j * (double)(fl_dist[id] - fl_dist[fl_q[q]]); }
+                    }
+                along = hypot(ux, uz) > 1e-9 ? -(gx * ux + gz * uz) / hypot(ux, uz) * HS / 256.0 : 0;   /* (how steeply down its way) */
+                out = 3 + (int)fmin(9, fmax(0, along) * 14);
+            }
+        }
+        if (out && hypot(ux, uz) > 1e-9) flowmap[fl_q[q]] = (uint8_t)(((int)lrint(atan2(uz, ux) / (M_PI / 8)) & 15) | out << 4);
+        else flowmap[fl_q[q]] = 0;
+    }
+}
+static void flow_bake(int x0, int z0, int x1, int z1) {
+    int x, z;
+    uint32_t first;
+    if (!flowmap) flowmap = calloc((size_t)GN * GN, 1);
+    if (!fl_seen) { fl_seen = calloc((size_t)GN * GN, sizeof *fl_seen); fl_dist = malloc(sizeof *fl_dist * GN * GN); fl_q = malloc(sizeof *fl_q * GN * GN); }
+    first = fl_stamp + 1;
+    for (z = z0; z <= z1; z++)
+        for (x = x0; x <= x1; x++) {
+            int k = liq_kind(x, z), id = FL_ID(x, z);
+            if (!k) { flowmap[id] = 0; continue; }
+            if (fl_seen[id] >= first) continue;           /* (a body made this time already) */
+            flow_body(x, z, k);
+        }
+}
+static void flow_bake_all(void) { flow_bake(0, 0, GN - 1, GN - 1); }

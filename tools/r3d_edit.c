@@ -284,6 +284,7 @@ static void recompute(void) {
     if (ed_hdirty) { cull_maps(); clusters_rebox(bb_x0, bb_z0, bb_x1, bb_z1); ed_hdirty = 0; }   /* (the heights moved: the blocks' boxes, all of them, ~20 ms; the pines' clusters' round it) */
     if (opt_nudge) nudge_bounds();
     rg_x0 = 0; rg_z0 = 0; rg_x1 = GN; rg_z1 = GN;
+    flow_bake(bb_x0 - 12, bb_z0 - 12, bb_x1 + 12, bb_z1 + 12);   /* (where the water and the lava run, round the edit) */
     tin_rebuild(bb_x0 - 2, bb_z0 - 2, bb_x1 + 2, bb_z1 + 2);   /* (the mesh, if it's been made: the tiles round the edit again) */
     bb_on = 0;
 }
@@ -1330,6 +1331,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
     ed_stamp = calloc(GN * GN, sizeof *ed_stamp);
     opt_matedit = ed_path;
     matedit_load();
+    flow_bake_all();                                     /* (the edits' water and lava: where they run) */
     {   /* (the edits loaded: their painted cells stay as painted) */
         int i2;
         ed_painted = calloc((size_t)GN * GN, 1);

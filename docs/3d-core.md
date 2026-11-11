@@ -1644,6 +1644,30 @@ water?"):**
   shade -1 to +1 (half steps dithered): the water through the blues next to its own, the lava through darker
   oranges and reds, the falls' white through the grays (fb_fsh, at the colours). The core: a 16-entry hash, a few
   adders a pixel. Clip: falls3.mp4.
+- A fall's sides frayed, not a line (John: "Could I get something done about the edge of a water or lavafall
+  changing its texture so harshly?"): a face point's cover (of 5 places a cell either way along the line, the part
+  with the stream above: tin_fall_cov); a face triangle wholly covered the fall, one partly covered its edge (fl 4):
+  the rock and the stream blended by the corners' cover, by the flow's streaks (the threshold now graded: a run's
+  place along its column, so a share across a triangle thins them smoothly), the rock first (its light; the stream
+  unlit). The fray inside the stream's width, not past it (John: "The blending is wider than the river or waterfall
+  source"): a face point with no stream right above it is rock, its cover 0. Clip: falls4.mp4.
+- Still pools, and rivers that follow their course (John, 2026-11-11: "I would not want dynamic water in standing
+  pools, but rivers and winding water sources should follow a path. Same with lava"): a triangle's own slope gave
+  each its own way: a pool a patchwork of streaks, a river turning about on rolling ground (its way 135, 225, 45
+  degrees along one course). Now a flow a liquid cell (flowmap, a byte: the way in 16ths of a turn, the speed, 0
+  still), made a connected body at a time (flow_bake; a cliff's line parts two bodies: the stream above a fall, the
+  water under it): the body's mouth is where it comes to a cliff's top edge, else its lowest cells; every cell's
+  distance to the mouth through the liquid; then a cell is a cascade (its plane steeper than 0.35: straight
+  downhill), a channel (the liquid within 5 cells long one way, 1.7 x the other, not filling the window: toward
+  the less distance, so along its course to its mouth), or a pool (still, however uneven its bed). A triangle takes
+  its middle's cell's, turned onto the screen. Both terrains. Measured on a test river with a descending bed: one
+  way all along it (248 to 315 degrees with its bends), the stream above the fall to the edge, both pools 0. The
+  editor makes the bodies an edit touches again. Clip: rivers.mp4. (A one-pixel hole in that clip is the test's
+  own 10-unit step in the ground at the pool's rim: slivers under a pixel, dropped; there without any flow.)
+- To do, the look (2026-11-11, at the game's pixels): the falls' streaks still lean (the column hash too regular);
+  the shade's variation reads as confetti, not ribbons (hold it along a column); a fall is flat (no crest at its
+  lip, no whitening downward, no mist); its foam is two spikes (whole long triangles); lava reads as tiger stripes
+  (wants slow crust plates with glowing cracks); lava into water wants a dark rim and steam.
 - Lava runs at a third of water's speed (John: "The lava should flow slower than water"): its flows, falls,
   curtains, its spatter (LAVA_SLOW); a lava stream on a lip, and its curtain, drawn as lava (unlit), not water.
 - Found on the way: a cliff by the world's seam (its points' cells negative) was a world off to the mesh (its
