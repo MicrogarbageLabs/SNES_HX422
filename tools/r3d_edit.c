@@ -14,17 +14,19 @@
  *  Build:  tools\r3d-edit.bat   (gcc, -mwindows; GN 2048 as the emulator)
  *  Run:    build\r3d_edit.exe [edits file]
  *
+ *  Two views (C): the squares, to edit (the cells, flat, as the ground's truth is held), and the final look,
+ *  the triangle mesh (-tin) made from them; an edit makes the tiles round it again (John, 2026-11-11: "I like
+ *  using the squares to edit and the new approach for final model output"). The grid's other looks (the blend
+ *  views, the nudge, the flat triangles, the levels' layouts) left the editor: the model keeps their options.
+ *
  *  Keys (also in the window):
- *    W A S D move, R F up / down, Q E turn, right-drag look, wheel speed,
- *    Shift fast.  Left click select (Shift adds / removes), Ctrl+left drag
- *    paints the current material.  Tab vertex / triangle / sculpt mode.  1-9, 0 the
- *    material; Enter applies it to the selection; Del puts the selection
- *    back to the generator's.  [ ] the brush (cells).  B blend view, N the nudge (vertices onto borders), G the
- *    triangles' edges, O the globe's curve at every height (or the game's blend), C the squares view (flat, no dither: paint square by square; the finest level alone),
- *    C again the flat triangles view (each triangle one colour; X flips the quad's diagonal under the mouse),
- *    V the edited ground marked, T trees, L the levels (off: the finest level alone, to
- *    64 cells), H the rings on a hero ahead (as the game) or
- *    on the camera.  Ctrl+Z undo, Ctrl+S save.  Esc clears the selection.
+ *    W A S D move, R F up / down, Q E turn, right-drag look, wheel speed, Shift fast.
+ *    C: the squares (to edit) or the final look (the mesh).  Tab: vertex (square, in the squares) /
+ *    triangle (the mesh's: the cells inside it) / sculpt.  Left click select (Shift adds / removes), Ctrl+left
+ *    drag paints; 1-9, 0 the material, Enter applies it to the selection, Del puts it back to the generator's;
+ *    [ ] the brush (cells).  G the triangles' edges, V the edited ground marked, T trees, H the rings on a hero
+ *    ahead (as the game) or on the camera, O the globe's curve at every height.  Ctrl+Z undo, Ctrl+S save,
+ *    Esc clears the selection.
  *  Sculpt mode (the heights): left-drag; 1 raise, 2 lower, 3 smooth, 4 flatten (to the height where the
  *    stroke began); [ ] the radius, - = the strength; M: the materials follow the generator's rules where
  *    the ground moves (on), or stay as painted. A stroke is one undo.
@@ -569,13 +571,10 @@ static void panel(HDC dc) {
          (ed_cam.y - (double)ground8(ed_cam.x, ed_cam.z) * HS / 256) / 256.0, ed_cam.yaw, ed_cam.pitch > 512 ? ed_cam.pitch - 1024 : ed_cam.pitch);
     LINE("render %.0f ms  speed %.2f  k %d (%s, O)", ed_ms, ed_speed, opt_curv, ed_globe ? "the globe's" : "the game's blend");
     if (ed_mode == 2) LINE("mode: SCULPT (Tab)   %s (1-4)  radius %d%s ( [ ] )  strength %.2f ( - = )", SCNAME[ed_sc], ed_rad, ed_rad ? "" : " (one vertex)", ed_str);
-    else LINE("mode: %s (Tab)   brush %d (  [ ]  )", ed_mode ? "TRIANGLE" : "VERTEX", ed_brush);
+    else LINE("mode: %s (Tab)   brush %d (  [ ]  )", ed_mode ? "TRIANGLE" : ed_cells ? "SQUARE" : "VERTEX", ed_brush);
     LINE("sculpting: materials %s (M)", ed_automat ? "follow the generator's rules" : "stay as they are");
-    if (ed_cells) LINE("view: %s, no dither (C)  edges %s (G)  X flips a quad", ed_cells == 1 ? "SQUARES" : "FLAT TRIANGLES", ed_edges ? "on" : "off");
-    else LINE("view: %s (B)  edges %s (G)  C: squares, then flat triangles", ed_view == 0 ? "game blend" : ed_view == 1 ? "exact corners" : ed_view == 2 ? "quad mix" : "plain", ed_edges ? "on" : "off");
-    LINE("levels' layout: %s (K)   terrain: %s (J)", LODP[ed_lodp].name, opt_tin ? "TRIANGLES (prototype)" : "grid");
-    LINE("trees %s (T)  rings on %s (H)  levels %s (L)", opt_trees ? "on" : "off", ed_hero ? "hero ahead" : "camera", ed_lod ? "on" : ed_lodr == 64 ? "OFF: finest to 64" : ed_lodr == 128 ? "OFF: finest to 128" : "OFF: finest to 256");
-    LINE("nudge %s (N): vertices onto the borders, every level", opt_nudge ? "ON" : "off");
+    LINE("view: %s (C)   edges %s (G)", ed_cells ? "SQUARES (to edit: the cells)" : "FINAL (the triangle mesh)", ed_edges ? "on" : "off");
+    LINE("trees %s (T)  rings on %s (H)", opt_trees ? "on" : "off", ed_hero ? "hero ahead" : "camera");
     y += 6;
     for (i = 0; i < 10 && ed_mode == 2; i++) {        /* sculpting: the tools where the materials were */
         snprintf(b, sizeof b, "%s", i < 4 ? "" : " ");
@@ -637,7 +636,7 @@ static void panel(HDC dc) {
     LINE("WASD move, R/F up/down, Q/E turn");
     LINE("right-drag look, wheel speed, Shift fast");
     LINE("click select, Shift+click add/remove (Tab: sculpt)");
-    LINE("Ctrl+drag paint, Enter apply (a triangle: just it)");
+    LINE("Ctrl+drag paint, Enter apply to the selection");
     LINE("Del: selection back to the generator's");
     LINE("Esc clear, Ctrl+Z undo, Ctrl+S save");
     SetTextColor(dc, ed_dirty_save ? RGB(255, 200, 120) : RGB(160, 160, 170));
@@ -762,7 +761,11 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         else if (ctrl && wp == 'S') save();
         else if (wp >= '1' && wp <= '4' && ed_mode == 2) ed_sc = (int)wp - '1';
         else if (wp >= '0' && wp <= '9') ed_mat = wp == '0' ? 9 : (int)wp - '1';
-        else if (wp == VK_TAB) { ed_mode = (ed_mode + 1) % 3; ed_sculpting = 0; nsel_v = nsel_t = 0; }   /* (a mode's selection not left tinted in the next) */
+        else if (wp == VK_TAB) {                 /* (a mode's selection not left tinted in the next; the squares: no triangle mode) */
+            ed_mode = (ed_mode + 1) % 3;
+            if (ed_mode == 1 && ed_cells) ed_mode = 2;
+            ed_sculpting = 0; nsel_v = nsel_t = 0;
+        }
         else if (wp == 'M') ed_automat ^= 1;
         else if (wp == VK_OEM_MINUS) { ed_str /= 1.5; if (ed_str < 0.1) ed_str = 0.1; }
         else if (wp == VK_OEM_PLUS) { ed_str *= 1.5; if (ed_str > 8) ed_str = 8; }
@@ -778,61 +781,20 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         else if (wp == VK_OEM_6 && ed_mode == 2) { if (ed_rad < 40) ed_rad++; }
         else if (wp == VK_OEM_4) { if (ed_brush) ed_brush--; }
         else if (wp == VK_OEM_6) { if (ed_brush < 12) ed_brush++; }
-        else if (wp == 'B') ed_view = (ed_view + 1) % 4;
         else if (wp == 'G') ed_edges ^= 1;
         else if (wp == 'T') opt_trees ^= 1;
         else if (wp == 'H') ed_hero ^= 1;
-        else if (wp == 'C') {                    /* the squares, then the flat triangles; the finest level alone with them */
-            int was = ed_cells;
-            ed_cells = (ed_cells + 1) % 3;
+        else if (wp == 'C') {                    /* the squares (to edit: the cells, flat, the finest level to 64 cells) or the final look (the mesh) */
+            ed_cells = !ed_cells;
             nsel_v = nsel_t = 0;
-            if (ed_cells && !was) { ed_cells_lod = ed_lod; if (ed_lod) { ed_lod = 0; ed_nrings0 = nrings; ed_ring0 = RING_OUT[0]; nrings = 1; RING_OUT[0] = LOD_OFF_R; } }
-            else if (!ed_cells && ed_cells_lod && !ed_lod) { ed_lod = 1; nrings = ed_nrings0; RING_OUT[0] = ed_ring0; }
-            snprintf(ed_msg, sizeof ed_msg, ed_cells == 1 ? "squares: flat, no dither; paint square by square" : ed_cells == 2 ? "flat triangles: each one colour, its quad's diagonal (X flips it)" : "the blended look");
-        }
-        else if (wp == 'X') {                    /* the quad under the mouse: its diagonal the other way (the finest level) */
-            int X, Z, k, id;
-            if (hov_tid < 0 || tsrc[hov_tid].r || (k = tri_lone(tsrc[hov_tid].x[0], tsrc[hov_tid].z[0], tsrc[hov_tid].x[1], tsrc[hov_tid].z[1], tsrc[hov_tid].x[2], tsrc[hov_tid].z[2], &X, &Z)) < 0)
-                snprintf(ed_msg, sizeof ed_msg, "flip: point at a near (finest-level) quad");
-            else {
-                uint8_t nd = (k == 1 || k == 2) ? 1 : 2;   /* (it's a-d now: b-c; and the other way) */
-                id = ((Z & (GN - 1)) * GN) + (X & (GN - 1));
-                undo_mark();
-                if (tov[id]) { undo_push2(id, (int16_t)tov[id], 2); tov[id] = 0; }   /* (its triangles' own materials: gone with them) */
-                undo_push2(id, tdg[id], 3); tdg[id] = nd;
-                undo_mark();
-                ed_dirty_save = 1;
-                snprintf(ed_msg, sizeof ed_msg, "quad (%d, %d): its diagonal %s", X & (GN - 1), Z & (GN - 1), nd == 2 ? "a-d" : "b-c");
-            }
-        }
-        else if (wp == 'J') {                    /* -tin: the triangle-first terrain (a prototype; built the first time, ~7 s) */
-            static int built;
-            if (!built) { tin_build(); built = 1; }
-            opt_tin ^= 1;
-            snprintf(ed_msg, sizeof ed_msg, opt_tin ? "the triangle-first terrain (prototype): tiles of %d cells, %d levels; no editing on it yet" : "the grid terrain", TIN_T, TIN_L);
+            if (ed_mode == 1 && ed_cells) ed_mode = 0;
+            if (ed_cells) { opt_tin = 0; ed_lod = 0; ed_nrings0 = nrings; ed_ring0 = RING_OUT[0]; nrings = 1; RING_OUT[0] = LOD_OFF_R; }
+            else { opt_tin = 1; ed_lod = 1; nrings = ed_nrings0; RING_OUT[0] = ed_ring0; }
+            snprintf(ed_msg, sizeof ed_msg, ed_cells ? "squares: the cells, flat; paint square by square (C: the final look)" : "the final look: the triangle mesh, made from the cells");
         }
         else if (wp == 'O') {
             ed_globe ^= 1;
             snprintf(ed_msg, sizeof ed_msg, ed_globe ? "the globe's curve at every height: things rise over its horizon" : "the game's curve: a quarter on the ground, all of it flying");
-        }
-        else if (wp == 'K') {                    /* the levels' layout (with the levels on) */
-            if (!ed_lod) snprintf(ed_msg, sizeof ed_msg, "the layouts: with the levels on (L)");
-            else { ed_lodp = (ed_lodp + 1) % 3; lodp_apply(); snprintf(ed_msg, sizeof ed_msg, "levels: %s", LODP[ed_lodp].name); }
-        }
-        else if (wp == 'L') {                    /* the levels on/off: off, ring 0 alone, wider, no slide */
-            if (ed_lod) { ed_lod = 0; ed_lodr = 64; ed_nrings0 = nrings; ed_ring0 = RING_OUT[0]; nrings = 1; }   /* on, off 64, off 128, off 256, on */
-            else if (ed_lodr < 256) ed_lodr *= 2;
-            else { ed_lod = 1; nrings = ed_nrings0; RING_OUT[0] = ed_ring0; lodp_apply(); }
-            if (!ed_lod) RING_OUT[0] = ed_lodr;
-            snprintf(ed_msg, sizeof ed_msg, ed_lod ? "levels on: as the game" : "levels off: the finest level to %d cells (L: further)", ed_lodr);
-        }
-        else if (wp == 'N') {                    /* -nudge: the vertices onto the borders (the finest level) */
-            opt_nudge ^= 1;
-            nudge_classes();
-            mix_maps();
-            nudge_bake();
-            if (opt_nudge) nudge_bounds();
-            snprintf(ed_msg, sizeof ed_msg, opt_nudge ? "nudge on: %ld vertices on borders" : "nudge off", nudge_moved);
         }
         else return 0;
         ed_need = 1;
@@ -885,6 +847,8 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
     { int i; for (i = 0; i < GN * GN; i++) ed_hf[i] = hraw[i]; }
     if (matedit_n) { lod_maps(); cull_maps(); nudge_classes(); mix_maps(); nudge_bake(); snprintf(ed_msg, sizeof ed_msg, "%d edited cells loaded", matedit_n); }
     else snprintf(ed_msg, sizeof ed_msg, "no edits yet; %ld cells despeckled", despeckle_n);
+    tin_build();                                         /* the final look: the triangle mesh, made from the cells (~10 s) */
+    opt_tin = 1;
     if (getenv("R3D_EDIT_CAM")) {   /* R3D_EDIT_CAM=x,z,height,yaw,pitch: the panel's first line (to look again at a view) */
         double x = 0, z = 0, h = 14; int yaw = 0, pitch = 59;
         sscanf(getenv("R3D_EDIT_CAM"), "%lf,%lf,%lf,%d,%d", &x, &z, &h, &yaw, &pitch);

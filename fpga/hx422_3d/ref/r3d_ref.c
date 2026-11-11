@@ -6003,6 +6003,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-tinnomorph")) { opt_tinmorph = 0; a++; continue; }   /* (-tin: the level switches at once, the old way) */
         if (!strcmp(argv[a], "-tinnoskirt")) { opt_tinskirt = 0; a++; continue; }   /* (-tin: no skirts) */
         if (!strcmp(argv[a], "-tindither")) { opt_tindither = 1; a++; continue; }
+        if (!strcmp(argv[a], "-tinsandblend") && a + 1 < argc) { TIN_SR = atoi(argv[a + 1]); a += 2; continue; }   /* (-tin: the grass and sand's band, cells; 0 off) */
         if (!strcmp(argv[a], "-tingblur") && a + 1 < argc) { TIN_GR = atoi(argv[a + 1]); a += 2; continue; }   /* (-tin: the grass shade's smoothing, cells) */
         if (!strcmp(argv[a], "-tinr") && a + 1 < argc) {   /* -tinr R0,R1,R2,W0,W1,W2: the levels' switches (a tile's centre) and slides (cells) */
             sscanf(argv[a + 1], "%d,%d,%d,%d,%d,%d", &TIN_R[0], &TIN_R[1], &TIN_R[2], &TIN_W[0], &TIN_W[1], &TIN_W[2]); a += 2; continue;

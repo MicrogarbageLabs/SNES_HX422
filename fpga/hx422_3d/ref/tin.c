@@ -52,7 +52,7 @@ static int TIN_R[TIN_L - 1] = { 64, 144, 244 };      /* (full detail to 40 cells
 static int TIN_W[TIN_L - 1] = { 16, 32, 40 };
 static int opt_tinmorph = 1, opt_tinskirt = 1;
 #define TIN_SRC 0x100                                   /* (tsrc's r for a mesh triangle: this | its level; its corners in 16ths) */
-typedef struct { float x, z, h, hm, g, gm; } tinv;    /* hm: the next level's surface under it (the slide's end); g, gm: the grass's
+typedef struct { float x, z, h, hm, g, gm, sd, sdm, fo, fom; } tinv;   /* sd, fo (sdm, fom): its sand's and forest floor's shares (below), and the next level's */    /* hm: the next level's surface under it (the slide's end); g, gm: the grass's
                                                             shade there (its share of 5, 16ths) and the next level's, slid the same way */
 /* mc: the material the next level shows at each corner (just inside the triangle): in the slide the triangle
    dithers to it by the corner's slide, as the blend's plane, so the borders go over to the next level's as the
@@ -92,6 +92,44 @@ static void tin_gblur(int x0, int z0, int x1, int z1) { /* (cells x0..x1, z0..z1
                     if (CELL(mat, x + i, z + j) == 4) { sum += CELL(gshare, x + i, z + j); n++; }
             CELL(tin_gs, x, z) = n ? (float)(sum / n) : (float)CELL(gshare, x, z);
         }
+}
+/* the low ground's materials blended: the grass, the coast's sand and the forest floor, each pair (John, 2026-11-11:
+   "Lets add blending between the grass and coastal sand back", then "forest floor to grass, forest floor to sand.
+   The goal is to reuse colors even for wrong materials to make things use more negative space"). Per cell, the
+   three's shares among their cells within TIN_SR (the water and the rest not counted: the waterline and the
+   other borders stay lines). The sand's cells all sand (a narrow beach stays solid to the water), the others'
+   sand share x 1.6 (the band on their side); the grass and the forest floor split the rest by their counts (a
+   band on both sides of their border). A vertex takes the field there; a triangle of the three with a corner
+   short of all its own is drawn as its material and the other of the three most at its corners, dithered by
+   their shares as the blend's plane (the grass's shade and the forest floor's own dither give way to it there),
+   slid with the heights. -tinsandblend R (0 off) */
+static int TIN_SR = 3;
+static float *tin_sdf, *tin_fof;
+static int tin_low(int c) { return c == 3 ? 0 : c == 4 || c == 5 || c == 6 ? 1 : c == 7 || c == 8 ? 2 : -1; }   /* sand, grass, forest floor */
+static void tin_sblur(int x0, int z0, int x1, int z1) {
+    int x, z, i, j;
+    if (!tin_sdf) { tin_sdf = malloc(sizeof *tin_sdf * GN * GN); tin_fof = malloc(sizeof *tin_fof * GN * GN); }
+    for (z = z0; z <= z1; z++)
+        for (x = x0; x <= x1; x++) {
+            int n[3] = { 0, 0, 0 }, own = tin_low(CELL(ncl[0], x, z)), k;
+            double S, F;
+            for (j = -TIN_SR; j <= TIN_SR; j++)
+                for (i = -TIN_SR; i <= TIN_SR; i++)
+                    if ((k = tin_low(CELL(ncl[0], x + i, z + j))) >= 0) n[k]++;
+            if (own == 0) { S = 1; F = 0; }                     /* (the sand all sand: the beach solid to the water) */
+            else if (n[0] + n[1] + n[2] == 0) { S = 0; F = own == 2; }
+            else {
+                S = 1.6 * n[0] / (n[0] + n[1] + n[2]); if (S > 1) S = 1;
+                F = n[1] + n[2] ? (1 - S) * n[2] / (n[1] + n[2]) : 0;
+            }
+            CELL(tin_sdf, x, z) = (float)S;
+            CELL(tin_fof, x, z) = (float)F;
+        }
+}
+static double tin_bil(const float *f, double x, double z) {
+    int X = (int)floor(x), Z = (int)floor(z);
+    double fx = x - X, fz = z - Z;
+    return (CELL(f, X, Z) * (1 - fx) + CELL(f, X + 1, Z) * fx) * (1 - fz) + (CELL(f, X, Z + 1) * (1 - fx) + CELL(f, X + 1, Z + 1) * fx) * fz;
 }
 static double tin_gsh(double x, double z) {              /* the field at a point, bilinear */
     int X = (int)floor(x), Z = (int)floor(z);
@@ -204,6 +242,8 @@ static int tp_add(double x, double z, int dedupe) {
     if (ntp >= TIN_MAXP) return -1;
     tp[ntp].x = (float)x; tp[ntp].z = (float)z; tp[ntp].h = (float)tin_h(x, z); tp[ntp].hm = tp[ntp].h;
     tp[ntp].g = tp[ntp].gm = (float)tin_gsh(x, z);
+    tp[ntp].sd = tp[ntp].sdm = (float)tin_bil(tin_sdf, x, z);
+    tp[ntp].fo = tp[ntp].fom = (float)tin_bil(tin_fof, x, z);
     return ntp++;
 }
 static int tp_put(double x, double z) {                  /* added (once) and inserted where it lies */
@@ -437,7 +477,7 @@ static void tin_tile(int L, int tx, int tz) {
     tin_nv[L] += ntp; tin_ntri[L] += ndt;
 }
 /* the next level's surface at (x, z) in a tile (its triangles, all its blocks), or -1 */
-static double tin_gat;                                   /* (tin_surf's: the grass shade there too) */
+static double tin_gat, tin_sat, tin_fat;                          /* (tin_surf's: the grass shade and the sand share there too) */
 static double tin_surf(const tintile *T, double x, double z) {
     int bi, k;
     for (bi = 0; bi < TIN_NB * TIN_NB; bi++) {
@@ -452,6 +492,8 @@ static double tin_surf(const tintile *T, double x, double z) {
             w2 = 1 - w0 - w1;
             if (w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6) continue;
             tin_gat = w0 * a->g + w1 * b->g + w2 * c->g;
+            tin_sat = w0 * a->sd + w1 * b->sd + w2 * c->sd;
+            tin_fat = w0 * a->fo + w1 * b->fo + w2 * c->fo;
             return w0 * a->h + w1 * b->h + w2 * c->h;
         }
     }
@@ -485,9 +527,11 @@ static void tin_target_tile(int L, int i) {
         tinblk *B = &T->b[bi];
         for (k = 0; k < B->nv; k++) {
             double h = tin_surf(U, B->v[k].x, B->v[k].z);
-            if (h < 0) { tin_miss++; h = B->v[k].h; tin_gat = B->v[k].g; }
+            if (h < 0) { tin_miss++; h = B->v[k].h; tin_gat = B->v[k].g; tin_sat = B->v[k].sd; tin_fat = B->v[k].fo; }
             B->v[k].hm = (float)h;
             B->v[k].gm = (float)tin_gat;
+            B->v[k].sdm = (float)tin_sat;
+            B->v[k].fom = (float)tin_fat;
             if (h < B->hmin) B->hmin = (uint8_t)floor(h);   /* (the box holds both ends of the slide) */
             if (h > B->hmax) B->hmax = (uint8_t)ceil(h);
         }
@@ -541,6 +585,7 @@ static void tin_rebuild(int x0, int z0, int x1, int z1) {
     if (tx1 - tx0 >= TIN_NT) { tx0 = 0; tx1 = TIN_NT - 1; }
     if (tz1 - tz0 >= TIN_NT) { tz0 = 0; tz1 = TIN_NT - 1; }
     tin_gblur(tx0 * TIN_T - 1, tz0 * TIN_T - 1, (tx1 + 1) * TIN_T + 1, (tz1 + 1) * TIN_T + 1);
+    tin_sblur(tx0 * TIN_T - 1, tz0 * TIN_T - 1, (tx1 + 1) * TIN_T + 1, (tz1 + 1) * TIN_T + 1);
     for (L = 0; L < TIN_L; L++)
         for (tz = tz0; tz <= tz1; tz++)
             for (tx = tx0; tx <= tx1; tx++) {
@@ -558,6 +603,7 @@ static void tin_rebuild(int x0, int z0, int x1, int z1) {
 static void tin_build(void) {
     int L, tx, tz;
     tin_gblur(0, 0, GN - 1, GN - 1);
+    tin_sblur(0, 0, GN - 1, GN - 1);
     for (L = 0; L < TIN_L; L++) {
         tin_nv[L] = tin_ntri[L] = tin_nvb[L] = 0;
         for (tz = 0; tz < TIN_NT; tz++)
@@ -637,6 +683,28 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                             b.mw = (int)lrint((vb->g + (vb->gm - vb->g) * kv[t->b]) * 256);
                             q.mw = (int)lrint((vc->g + (vc->gm - vc->g) * kv[t->c]) * 256);
                             m = 4 | 5 << 4 | 8 << 8;
+                        }
+                        if (TIN_SR > 0 && tin_low(A) >= 0 && !t->sea) {   /* the low ground's three: a band, dithered */
+                            static const int LOWM[3] = { 3, 4, 7 };   /* (the forest floor's band: its main shade) */
+                            int ci[3] = { t->a, t->b, t->c }, own = tin_low(A), o, best = -1;
+                            double sh[3][3], bmax = 0.03;
+                            for (i2 = 0; i2 < 3; i2++) {
+                                const tinv *v = &B->v[ci[i2]];
+                                double kk = kv[ci[i2]], S = v->sd + (v->sdm - v->sd) * kk, F = v->fo + (v->fom - v->fo) * kk;
+                                sh[i2][0] = S; sh[i2][2] = F; sh[i2][1] = 1 - S - F < 0 ? 0 : 1 - S - F;
+                            }
+                            for (o = 0; o < 3; o++)
+                                if (o != own)
+                                    for (i2 = 0; i2 < 3; i2++) if (sh[i2][o] > bmax) { bmax = sh[i2][o]; best = o; }
+                            if (best >= 0) {
+                                int w[3];
+                                for (i2 = 0; i2 < 3; i2++) {
+                                    double so = sh[i2][own], sb = sh[i2][best], f = so + sb > 1e-6 ? sb / (so + sb) : 0;
+                                    w[i2] = (int)lrint(f * 16 * 256);
+                                }
+                                a.mw = w[0]; b.mw = w[1]; q.mw = w[2];
+                                m = LOWM[own] | LOWM[best] << 4 | 8 << 8;
+                            }
                         }
                         if (opt_tindither && (kv[t->a] > 0 || kv[t->b] > 0 || kv[t->c] > 0)) {
                             /* in the slide: the next level's material where a corner's differs, by the corner's slide */

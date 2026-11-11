@@ -1541,6 +1541,23 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   - Hardware: the merges are compares in the triangle's pair and share set-up. No new vertex data.
   - The emulator bakes with `-mbfam`.
 
+**The grass and the coast's sand blended again, on the mesh (John, 2026-11-11: "Lets add blending between the
+grass and coastal sand back ... our new approach handles that"):** a vertex's sand share from the sand and grass
+cells within 3 (tin_sblur; the water and the rest not counted, so the waterline and the other borders stay
+lines). The sand's cells are all sand (a narrow beach stays solid to the water); the grass thins toward it over
+~3 cells. A grass or sand triangle with a share between at a corner is drawn as the two, dithered by the shares,
+slid between levels with the heights. `-tinsandblend R` (0 off).
+Then the forest floor too (2026-11-11: "forest floor to grass, forest floor to sand. The goal is to reuse colors
+even for wrong materials to make things use more negative space"): the three's shares per cell (the sand's
+cells all sand, the others' sand x 1.6; the grass and the forest floor split the rest by their counts, a band
+on both sides of their border); a triangle blends its material with the other of the three most at its corners.
+The forest floor's band uses its main shade (7). Small islets of one inside another dissolve into the band.
+
+**The editor: two views (2026-11-11, "I like using the squares to edit and the new approach for final model
+output. We don't need the other approaches"):** it starts on the mesh (the final look); C the squares (the
+cells, flat, to edit) and back. The grid's blend views, the nudge, the flat triangles, the levels' layouts and
+toggle, and the quad flip left the editor (the model keeps the options).
+
 **Far snow keeps its shading (John, 2026-11-10: "When traveling across the snow caps, I can see in a ring
 distance the shading stop"):** -farclean (2026-11-09, the far caps' brown and green pixels) took far snow's
 dither away for its materials' blend and its light alike, rounding the light to a whole shade: the shading
