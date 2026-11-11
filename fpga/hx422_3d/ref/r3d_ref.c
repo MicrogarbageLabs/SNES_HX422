@@ -1304,7 +1304,7 @@ static vtx cut(const vtx *a, const vtx *b) {
 }
 
 /* ---- stats for one frame ---- */
-typedef struct { long gen, near, clipped, back, off, drawn, bins, tested, inside, written, holes, blocks, bculled, kept, sram, verts, stamps, sbins, bake, sptest, smade, sbytes; } stats;   /* stamps: far trees drawn as stamps (-treestamp), their bin entries, the stamps' bake (pixels tested) */   /* verts: the kept triangles' distinct vertices (the vertex store) */
+typedef struct { long gen, near, clipped, back, off, drawn, bins, tested, inside, written, holes, blocks, bculled, kept, sram, verts, stamps, sbins, bake, sptest, smade, sbytes, tcols, tcbins; } stats;   /* stamps: far trees drawn as stamps (-treestamp), their bin entries, the stamps' bake (pixels tested) */   /* verts: the kept triangles' distinct vertices (the vertex store) */
 /* the pass's distinct vertices: a vertex shared by several triangles is transformed to the same
    camera-space point, so a set of those counts what a vertex store would hold */
 #define VSET 32768
@@ -3318,6 +3318,81 @@ static void stamps_finish(const camera *c, stats *st) {
     if (stamps_bytes > st->sbytes) st->sbytes = stamps_bytes;
     if (stamps_made > st->smade) st->smade = stamps_made;
 }
+/* ---- a pine's trunk as a column (-trunkcol; John, 2026-11-11: "Would it make sense to also stamp for the near
+ * trunks. The stamps could have two color columns") ----
+ * The trunk was a square post, 8 triangles (4 drawn, ~2 faces seen): 13% of the triangles drawn walking, 38%
+ * flying low, for a few pixels each; the cost a triangle's set-up and transform, not its pixels. As a column it
+ * is two points (its top and its foot), a width from the depth, and a split: the post seen from where the camera
+ * is shows one face or two, each a part of the width (|ux| and |uz| of the way to the camera), each its own
+ * face's light (the sun's, as the post's faces had, and the haze). Drawn into the tile at one depth, as a stamp.
+ * Nothing stored: no BRAM. The lean of a near trunk seen from high up (vertical lines meet in perspective) is
+ * left out: a few pixels wide */
+static int opt_trunkcol = 0;
+typedef struct { int x0, x1, xs, y0, y1, iz; uint8_t ll, lr; } tcol_t;   /* columns x0..xs-1 the left face's, xs..x1 the right's */
+static tcol_t *tcol; static int ntcol, ctcol;
+static int *tcbin[RTX * RTY], ntcbin[RTX * RTY], ctcbin[RTX * RTY];
+static void tcols_begin(void) {
+    int i;
+    ntcol = 0;
+    for (i = 0; i < RTX * RTY; i++) ntcbin[i] = 0;
+}
+static int tface_light(double ox, double oz, int haze) {   /* a post's face, out (ox, 0, oz): its light as ftri gives it */
+    double b = ox * fsun[0] + oz * fsun[2];
+    int l;
+    if (b < 0) b = 0;
+    l = AMB + (int)(b * 40 * (opt_sun ? sun_gain / 256.0 : 1.0));
+    if (l > 48) l = 48;
+    l += haze;
+    return l > 48 ? 48 : l;
+}
+/* the trunk at (ox, oz) from foot to top (height units), half its width tw cells: 0 can't (near the camera) */
+static int tcol_add(const camera *c, double ox, double oz, int foot, int top, double tw, stats *st) {
+    vtx vf = transform_q(c, (i64)(ox * 256), (i64)(oz * 256), (i64)foot * 256);
+    vtx vt = transform_q(c, (i64)(ox * 256), (i64)(oz * 256), (i64)top * 256);
+    double ux, uz, ul, czm, hw, xc, Rx, Rz, wx, wz, px_, pz_, left_w, tot;
+    int haze, l1, l2, fx, fz, x0, x1, xs, y0, y1, tx, ty;
+    tcol_t *T;
+    if (vf.cz < ZNEAR || vt.cz < ZNEAR) return 0;
+    project(&vf); project(&vt);
+    ux = c->x / 256.0 - ox; uz = c->z / 256.0 - oz; ul = sqrt(ux * ux + uz * uz);
+    if (ul < 1e-6) return 0;
+    ux /= ul; uz /= ul;
+    czm = (vf.cz + vt.cz) / 2.0;
+    hw = tw * (fabs(ux) + fabs(uz)) * 256.0 * opt_focal / czm;   /* half the post's width on the screen, pixels */
+    xc = (vf.x + vt.x) / 32.0;                                   /* its centre, pixels */
+    /* the faces seen: the x one (out sign(ux), width |ux|), the z one (out sign(uz), width |uz|); which is left:
+       the one whose middle lies further along the screen's left (the camera's right is (cos yaw, -sin yaw)) */
+    fx = ux >= 0 ? 1 : -1; fz = uz >= 0 ? 1 : -1;
+    Rx = sinq(c->yaw + 256, cam_yf) / 16384.0; Rz = -sinq(c->yaw, cam_yf) / 16384.0;
+    px_ = fx * Rx; pz_ = fz * Rz;                                 /* the faces' middles along the right */
+    wx = fabs(ux); wz = fabs(uz); tot = wx + wz;              /* (a face toward the camera: all of it) */
+    haze = (int)(((((i64)(3 * czm)) >> 8) * haze_k) >> 8);
+    if (px_ < pz_) { left_w = wx / tot; l1 = tface_light(fx, 0, haze); l2 = tface_light(0, fz, haze); }
+    else { left_w = wz / tot; l1 = tface_light(0, fz, haze); l2 = tface_light(fx, 0, haze); }
+    x0 = (int)ceil(xc - hw - 0.5); x1 = (int)floor(xc + hw - 0.5);   /* the pixels whose centres are inside */
+    y0 = (int)ceil(vt.y / 16.0 - 0.5); y1 = (int)floor(vf.y / 16.0 - 0.5);
+    if (x1 < x0 || y1 < y0) return 1;                             /* (no pixel centre inside: nothing) */
+    xs = (int)lrint(xc - hw - 0.5 + 2 * hw * left_w) + 1;
+    if (xs < x0) xs = x0;
+    if (xs > x1 + 1) xs = x1 + 1;
+    if (x1 < 0 || x0 > SW - 1 || y1 < 0 || y0 > SH - 1) return 1;
+    if (ntcol == ctcol) { ctcol = ctcol ? ctcol * 2 : 4096; tcol = realloc(tcol, sizeof *tcol * ctcol); }
+    T = &tcol[ntcol];
+    T->x0 = x0; T->x1 = x1; T->xs = xs; T->y0 = y0; T->y1 = y1;
+    T->iz = (vf.iz + vt.iz) / 2;
+    T->ll = (uint8_t)l1; T->lr = (uint8_t)l2;
+    st->tcols++;
+    for (ty = (y0 < 0 ? 0 : y0) / RT; ty <= (y1 > SH - 1 ? SH - 1 : y1) / RT; ty++)
+        for (tx = (x0 < 0 ? 0 : x0) / RT; tx <= (x1 > SW - 1 ? SW - 1 : x1) / RT; tx++) {
+            int b = ty * RTX + tx;
+            if (band_rows && !((band_rows >> ty) & 1)) continue;
+            if (ntcbin[b] == ctcbin[b]) { ctcbin[b] = ctcbin[b] ? ctcbin[b] * 2 : 256; tcbin[b] = realloc(tcbin[b], sizeof(int) * ctcbin[b]); }
+            tcbin[b][ntcbin[b]++] = ntcol;
+            st->tcbins++;
+        }
+    ntcol++;
+    return 1;
+}
 static void forest_tree(const camera *c, int x, int z, int f, double r, stats *st) {   /* (its kind, for measuring) */
     int was = cur_kind;
     cur_kind = FPINE(f) && !opt_cellforest ? K_PINE : K_BROAD;
@@ -3372,7 +3447,8 @@ static void forest_tree_(const camera *c, int x, int z, int f, double r, stats *
     ox = x + 0.5 + jx; oz = z + 0.5 + jz;
     if (stamp_cap) { fc_w = w; fc_ox = ox; fc_oz = oz; fc_tip = tip; fc_base = pine ? base : lid; fc_foot = pine ? foot : base; fc_trunk = pine && base > g + 1; }
     if (opt_cull && box_out(c, (int)floor(ox - w * 1.415), (int)ceil(ox + w * 1.415), (int)floor(oz - w * 1.415), (int)ceil(oz + w * 1.415), pine ? foot : base, tip)) return;   /* (turned: its corners out to w root 2) */
-    if (pine && base > g + 1) {                           /* the trunk: a square post, the dirt's brown (gone by 36 cells, see kt) */
+    if (pine && base > g + 1 && opt_trunkcol && !stamp_cap && tcol_add(c, ox, oz, foot, base + 1, 0.15, st)) ;   /* -trunkcol: a column */
+    else if (pine && base > g + 1) {                      /* the trunk: a square post, the dirt's brown (gone by 36 cells, see kt) */
         static const double SX[4] = { -1, 1, 1, -1 }, SZ[4] = { -1, -1, 1, 1 };
         double tw = 0.15;                                 /* half its width, cells: a few pixels at the walk camera */
         cur_terr = 2;
@@ -3558,6 +3634,7 @@ static void forest_mesh(const camera *c, stats *st) {
     int cx = (int)((ring_on ? ring_x : c->x) >> 8), cz = (int)((ring_on ? ring_z : c->z) >> 8), dx, dz, lv;   /* (on the rings' centre) */
     sun_q14(c->x, fsun);
     if (opt_treestamp > 0) stamps_begin();
+    if (opt_trunkcol) tcols_begin();
     forest_scan_cost(c, cx, cz, st);
     cur_terr = 1;                                        /* scenery: terrain to the fog and the holes checks */
     for (dz = -FOREST_LOOP; dz <= FOREST_LOOP; dz++)      /* near: every quad */
@@ -5299,6 +5376,32 @@ static void raster(stats *st) {
                             st->written++;
                         }
                 }
+            if (opt_trunkcol)                                    /* -trunkcol: the trunks' columns, one depth each, two lights */
+                for (k = 0; k < ntcbin[b]; k++) {
+                    const tcol_t *T = &tcol[tcbin[b][k]];
+                    int xa = T->x0 > x0 ? T->x0 : x0, xb = T->x1 < x0 + RT - 1 ? T->x1 : x0 + RT - 1;
+                    int ya = T->y0 > y0 ? T->y0 : y0, yb = T->y1 < y0 + RT - 1 ? T->y1 : y0 + RT - 1, x, y;
+                    if (xb > SW - 1) xb = SW - 1;
+                    if (yb > SH - 1) yb = SH - 1;
+                    for (y = ya; y <= yb; y++)
+                        for (x = xa; x <= xb; x++) {
+                            uint16_t *z = &zb[(y - y0) * RT + (x - x0)];
+                            st->tested++; tile_tested[b]++;
+                            st->inside++;
+                            if (T->iz <= *z) continue;
+                            *z = (uint16_t)T->iz;
+                            fb_tid[y][x] = -1;
+                            fb_far[y][x] = 0;
+                            fb_iz[y][x] = (uint16_t)T->iz;
+                            fb_m[y][x] = 9;
+                            fb_o[y][x] = 0;
+                            fs[y - y0][x - x0] = x < T->xs ? T->ll : T->lr;
+                            fb_cov[y][x] |= 2;
+                            fb_tw[y][x] = 2;
+                            fb_fine[y][x] = 0;
+                            st->written++;
+                        }
+                }
             /* the models' shadows, a second pass over the tile: a shadow triangle (a
              * model's face laid along the sun onto the ground) marks the pixels whose
              * surface is at it or behind it, but not far behind (a bias each way in
@@ -5594,7 +5697,7 @@ static void stats_add(stats *a, const stats *b) {
     a->gen += b->gen; a->near += b->near; a->clipped += b->clipped; a->back += b->back; a->off += b->off;
     a->drawn += b->drawn; a->bins += b->bins; a->tested += b->tested; a->inside += b->inside; a->written += b->written;
     a->blocks += b->blocks; a->bculled += b->bculled; a->kept += b->kept; a->sram += b->sram; a->verts += b->verts;
-    a->stamps += b->stamps; a->sbins += b->sbins; a->bake += b->bake; a->sptest += b->sptest;
+    a->stamps += b->stamps; a->sbins += b->sbins; a->bake += b->bake; a->sptest += b->sptest; a->tcols += b->tcols; a->tcbins += b->tcbins;
     if (b->smade > a->smade) a->smade = b->smade;
     if (b->sbytes > a->sbytes) a->sbytes = b->sbytes;
 }
@@ -5902,7 +6005,7 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
 /* the FPGA's clocks for a frame, by the doc's estimate: setup 16 a
  * triangle, a pixel tested a clock, 3 bytes a vertex fetched at 5 clocks,
  * the record written at 5 clocks a byte */
-static long clocks(const stats *s) { return 16 * s->drawn + s->tested + 5 * 3 * (s->gen / 2 + s->gen / 4) + 5L * REC_BYTES + 12 * s->blocks + 5 * s->sram + 31 * s->stamps + 16 * s->sbins + s->bake; }   /* (a stamp: one vertex, a set-up; its bin entries; its pixels in tested) */
+static long clocks(const stats *s) { return 16 * s->drawn + s->tested + 5 * 3 * (s->gen / 2 + s->gen / 4) + 5L * REC_BYTES + 12 * s->blocks + 5 * s->sram + 31 * s->stamps + 16 * s->sbins + s->bake + 46 * s->tcols + 16 * s->tcbins; }   /* (a trunk column: two vertices, a set-up) */   /* (a stamp: one vertex, a set-up; its bin entries; its pixels in tested) */
 /* the second bus a frame: the renderer's reads (3 B a vertex, about 3/4 of a vertex a triangle generated,
    and the extra) and its writes (the frame record) */
 static long sram_read(const stats *s) { return 3L * (s->gen / 2 + s->gen / 4) + s->sram; }
@@ -6073,6 +6176,7 @@ static void report(const char *what, const stats *s) {
            "%ld pixels tested, %ld inside, %ld written (%.2fx overdraw), %ld holes; ~%ld clocks, %.2f ms at 96 MHz\n",
            what, s->gen, s->drawn, s->clipped, s->near, s->back, s->off, s->bins, s->tested, s->inside, s->written,
            (double)s->written / (SW * SH), s->holes, c, c / 96000.0);
+    if (opt_trunkcol) printf("  trunk columns: %ld, %ld bin entries\n", s->tcols, s->tcbins);
     if (opt_treestamp > 0 && getenv("R3D_STAMPHIST")) {   /* (measuring: the pines a stamp each key, so far) */
         FILE *hf = fopen(getenv("R3D_STAMPHIST"), "w");
         int h, ai, ti, ei;
@@ -6367,6 +6471,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-stampband") && a + 1 < argc) { opt_stampband = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-stamprot") && a + 1 < argc) { opt_stamprot = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-stampelev") && a + 1 < argc) { opt_stampelev = atoi(argv[a + 1]); a += 2; continue; }
+        if (!strcmp(argv[a], "-trunkcol")) { opt_trunkcol = 1; a++; continue; }   /* (the pines' trunks as columns) */
         if (!strcmp(argv[a], "-piner") && a + 1 < argc) { opt_piner = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-hdark") && a + 1 < argc) { opt_hdark = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-noskygrad")) { opt_skygrad = 0; a++; continue; }

@@ -1541,6 +1541,19 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   - Hardware: the merges are compares in the triangle's pair and share set-up. No new vertex data.
   - The emulator bakes with `-mbfam`.
 
+**Pines' trunks as columns (`-trunkcol`, a prototype, off by default; John, 2026-11-11: "Would it make sense to also
+stamp for the near trunks. The stamps could have two color columns"):**
+- The trunk was a square post, 8 triangles (about 4 drawn): 13% of the triangles drawn walking, 38% flying low,
+  23% high, for a few pixels each (a triangle's set-up and transform, not its pixels).
+- As a column: two points (its top and its foot), a width from the depth, and the split between the one or two
+  faces seen (each |ux|, |uz| of the width, the camera's bearing from the post), each its own face's light (the
+  sun's as the post's faces had, the haze). Drawn into the tile at one depth. Nothing stored (no BRAM). A near
+  trunk's lean seen from high up is left out.
+- Measured (-tin -treestamp 32, without -> with): walking 18.20 -> 17.28 ms (64 frames), flying low 20.40 ->
+  19.14, high 23.46 -> 22.60. With the stamps, against all 3D: walking 18.98 -> 17.28 (9%), low 22.62 -> 19.14
+  (15%), high 25.62 -> 22.60 (12%). Tone error against the 3D trunks: walking 0.16, low 0.40, high 0.04; the
+  switch's changed pixels unchanged (4,609 -> 4,594). Culling check passes.
+
 **Far pines as stamps (`-treestamp D`, a prototype, off by default; John, 2026-11-11: "In the distance rather than
 a 3d model, could we use some small cached scaled stamps ... store a series of already scaled stamps in a small
 amount bram memory. 2d would be fine for the distance"):**
