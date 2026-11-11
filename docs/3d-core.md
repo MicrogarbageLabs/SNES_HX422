@@ -1541,6 +1541,31 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   - Hardware: the merges are compares in the triangle's pair and share set-up. No new vertex data.
   - The emulator bakes with `-mbfam`.
 
+**Far pines as stamps (`-treestamp D`, a prototype, off by default; John, 2026-11-11: "In the distance rather than
+a 3d model, could we use some small cached scaled stamps ... store a series of already scaled stamps in a small
+amount bram memory. 2d would be fine for the distance"):**
+- Past D cells (each pine at its own distance within 8 of it, by its hash) a pine is a stamp: a rectangle from a
+  fixed set made once (the core's in BRAM), drawn into the tile at the tree's one depth, tested at each pixel (the
+  ground in front still hides it). One vertex a pine, a set-up, a bin entry a tile, instead of 5+ vertices and 4-12
+  triangles.
+- A stamp's pixel is which face it shows (clear, one of the crown's 4, 4 bits), not a light: the light is the
+  pine's own faces' (the sun's, its offset, the haze at its depth), put on at the draw, so one set serves every
+  sun and every camera turn. The trunk isn't in it: a column under the crown, drawn where the crown's clear.
+- The set: crowns 1-16 pixels tall, 4 widths (the wide ones only up to 12 and 9 pixels: far, thinned pines),
+  1 view round the tree (faces relabelled by the quarter turn), 2 views down: 106 stamps, 3,564 bytes (about 4
+  M9K at 4 bits). 2 views round: 8,058 bytes, a little closer looking down. Far pines measured 1-20 pixels tall
+  (16-32 cells: up to 20, so a pine taller than 16 stays 3D).
+- Measured (-tin): frame times, 3D / D 32 / D 40: walking 18.98 / 18.20 / 18.58 ms (mean of 64), flying low
+  22.62 / 20.40 / 21.35, flying high 25.62 / 23.46 / 24.26. The switch (still camera, hero walking): changed
+  pixels 3,578 / 4,609 / 4,091. Tone error against 3D (4x4 averages): walking 0.34, low 0.46, high 1.88 (from
+  above the stamps a little lighter and flatter; trunk specks between crowns).
+- Tried and dropped: making each frame's stamps from the 3D trees (exact, but the bake cost 1.6-2.2 ms a frame,
+  more than the stamps save); keying them by their exact size (hundreds a frame, up to 276 KB for a full set).
+- `-piner R`: the pines further (160: +3 ms, nearly all the forests' cell scan, not the stamps): a far tree list
+  (the clustered objects) would be needed first.
+- Options: -stamprot N, -stampelev N, -stampband W. Not in the emulator or the editor yet; the .vtx dump doesn't
+  carry stamps.
+
 **The grass and the coast's sand blended again, on the mesh (John, 2026-11-11: "Lets add blending between the
 grass and coastal sand back ... our new approach handles that"):** a vertex's sand share from the sand and grass
 cells within 3 (tin_sblur; the water and the rest not counted, so the waterline and the other borders stay
