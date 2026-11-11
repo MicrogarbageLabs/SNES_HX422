@@ -1277,6 +1277,7 @@ typedef struct {
     uint8_t a, pat, terr, shadow;       /* opacity (16 solid, else a/16 of the pixels), its pattern's offset; terrain? a model's shadow? */
     uint8_t fine;                       /* its light keeps the 4 x 4 dither under -dither2 (the near ring's ground) */
     uint8_t sea;                        /* a sea triangle (the coast's flat sea, the open sea): -seabias favours it */
+    uint8_t flow, fsp; int8_t fdx, fdy; /* flowing (water, lava): its blend's pattern the streaks, along (fdx, fdy) on the screen, fsp the speed */
 } tri;
 
 typedef struct { i64 x, y, z; int yaw, pitch; } camera;
@@ -1409,6 +1410,13 @@ static int ntri;
 static int cur_fine = 0, cur_sea = 0;
 static int opt_seabias = 0;   /* -seabias N: a sea triangle's depth counts iz >> N nearer (it wins near-ties with the ground under it) */
 static int cur_a = 16, cur_pat = 0, cur_terr = 1, cur_shadow = 0;   /* the next triangles' opacity, pattern offset, terrain flag, shadow */
+/* the flow (John, 2026-11-11: "would we be able to get some sort of dynamic flow for the lava and water?"): a flowing
+   triangle's two materials dithered not by the screen's fixed pattern but by streaks (FLOWPAT, 8 x 8: each column a
+   short run, its phase its own) laid along its flow on the screen (one of 8 ways) and stepped along it each frame
+   (anim_t, by its speed: fsp quarter pixels a frame), so the water and the lava run: a fall's down the screen, a
+   river's and a lava flow's down their slope (faster the steeper), a lake's and the sea's not at all. The core: a
+   flag, the way and the speed a triangle, the pattern's lookup turned and offset (adders), the frame's count */
+static int cur_flow = 0, cur_fsp = 0, cur_fdx = 0, cur_fdy = 0, anim_t = 0;
 /* what the next triangles are, for measuring only (the .vtx's byte 7, r3d_cost): the core ignores it */
 enum { K_GROUND, K_PINE, K_TRUNK, K_BROAD, K_WOOD, K_CLOUD, K_SPRITE, K_OTHER };
 static int cur_kind = K_GROUND;
@@ -1488,6 +1496,7 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
     t->s = (uint8_t)(s > 48 ? 48 : s);
     t->m = (uint8_t)(m & 15);           /* m packs m | m2 << 4 | f << 8 */
     t->a = (uint8_t)cur_a; t->pat = (uint8_t)cur_pat; t->terr = (uint8_t)cur_terr; t->shadow = (uint8_t)cur_shadow; t->sea = (uint8_t)cur_sea;
+    t->flow = (uint8_t)cur_flow; t->fsp = (uint8_t)cur_fsp; t->fdx = (int8_t)cur_fdx; t->fdy = (int8_t)cur_fdy;
     /* -flatground: the land keeps the 4 x 4 dither. Its light is one level plus the haze, and -dither2's
        half-level steps turned the haze's one step (32 + haze crossing 36: solid to checkerboard) into a
        hard line at a fixed distance that travelled with the camera (John, 2026-11-08); the 4 x 4 steps a
@@ -1647,6 +1656,35 @@ static int remap(int m, int land) {
    sea, with no sand round it but what's painted */
 static int cur_iw;                                       /* (the triangle being drawn has an inland water corner) */
 static int sandify(int m) { return opt_water && !cur_iw ? remap(m, 1) : m; }
+/* a sloped surface's flow (x, z cells, h height units, its three corners): its downhill turned onto the screen, one of
+   8 ways; its speed by the slope. 0: too flat to run (a lake, the sea) */
+static int flow_surface(const camera *c, const double *x, const double *z, const double *h) {
+    double ex = x[1] - x[0], ez = z[1] - z[0], fx = x[2] - x[0], fz = z[2] - z[0], eh = (h[1] - h[0]) * HS / 256.0, fh = (h[2] - h[0]) * HS / 256.0;
+    double D = ex * fz - ez * fx, gx, gz, gl, cx = (x[0] + x[1] + x[2]) / 3, cz = (z[0] + z[1] + z[2]) / 3, ch = (h[0] + h[1] + h[2]) / 3, sx, sy;
+    vtx a, b;
+    if (fabs(D) < 1e-9) return 0;
+    gx = (eh * fz - fh * ez) / D; gz = (fh * ex - eh * fx) / D;   /* the height's slope (cells a cell) */
+    gl = hypot(gx, gz);
+    if (gl < 0.04) return 0;
+    a = transform_q(c, (i64)llround(cx * 256), (i64)llround(cz * 256), (i64)llround(ch * 256));
+    b = transform_q(c, (i64)llround((cx - gx / gl) * 256), (i64)llround((cz - gz / gl) * 256), (i64)llround((ch - gl * 256.0 / HS) * 256));
+    if (a.cz < ZNEAR || b.cz < ZNEAR) return 0;
+    project(&a); project(&b);
+    sx = (double)(b.x - a.x); sy = (double)(b.y - a.y);
+    if (fabs(sx) < 1e-6 && fabs(sy) < 1e-6) return 0;
+    cur_fdx = fabs(sx) > 2 * fabs(sy) ? (sx > 0 ? 1 : -1) : fabs(sy) > 2 * fabs(sx) ? 0 : (sx > 0 ? 1 : -1);
+    cur_fdy = fabs(sy) > 2 * fabs(sx) ? (sy > 0 ? 1 : -1) : fabs(sx) > 2 * fabs(sy) ? 0 : (sy > 0 ? 1 : -1);
+    cur_fsp = 2 + (int)fmin(10, gl * 12);
+    cur_flow = 1;
+    return 1;
+}
+/* lava runs slower than water (John, 2026-11-11: "The lava should flow slower than water"): a third of the speed */
+#define LAVA_SLOW(sp) (((sp) + 2) / 3)
+static int is_lava(int m1) { return opt_volcano && (m1 == 11 || m1 == 13); }
+/* a flowing material: its own and the other of its two, streaked (water: shallow and deep; lava: the glow and the crust) */
+static int flow_mat(int m1) {
+    return m1 == 1 ? 1 | 2 << 4 | 5 << 8 : m1 == 2 ? 2 | 1 << 4 | 5 << 8 : m1 == 11 ? 11 | 13 << 4 | 4 << 8 : m1 == 13 ? 13 | 11 << 4 | 4 << 8 : m1;
+}
 static int waterify(int m) { return remap(m, 0); }
 
 /* a triangle's light: its corners' mean at level r, as ground (0), sand (1) or sea (2) */
@@ -1976,8 +2014,12 @@ static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, i
     MBSET();
     if (!(opt_qlight && opt_mix && r)) LTK(lkind);
     cur_sea = opt_water && below3;                       /* the open sea */
+    if (!below3 && ((cur_iw && (m & 15) <= 2 && (m & 15)) || (opt_volcano && ((m & 15) == 11 || (m & 15) == 13)))) {   /* a river, a lava flow: it runs downhill */
+        double fx[3] = { ax, bx, qx }, fz[3] = { az, bz, qz }, fh[3] = { CELL(hgt, ax, az), CELL(hgt, bx, bz), CELL(hgt, qx, qz) };
+        if (flow_surface(c, fx, fz, fh)) { if (is_lava(m & 15)) cur_fsp = LAVA_SLOW(cur_fsp); m = flow_mat(m & 15); va.mw = vb.mw = vq.mw = (m >> 8) * 256; }
+    }
     triangle(&va, &vb, &vq, m, l, st);
-    cur_sea = 0;
+    cur_sea = 0; cur_flow = 0;
 #undef MBSET
 #undef LTSET
 #undef LTK
@@ -5672,6 +5714,12 @@ static int inside(const tri *t, i64 px, i64 py) {
     return 1;
 }
 
+static const uint8_t FLOW_PH[8] = { 0, 5, 1, 6, 3, 7, 2, 4 };   /* (irregular: a steady step made the streaks a slant) */
+static int flow_th(const tri *t, int x, int y) {         /* a flowing pixel's threshold (0-15): its streak's place */
+    int al = x * t->fdx + y * t->fdy, ac = y * t->fdx - x * t->fdy, sh = (anim_t * t->fsp) >> 2, b = (al - sh) & 7, a = ac & 7;
+    return ((b + FLOW_PH[a]) & 7) * 2 + (a & 1);
+}
+#define FTH(t, x, y) ((t)->flow ? flow_th(t, x, y) : DTH(x, y))
 static void raster(stats *st) {
     static uint8_t fs[RT][RT], smask[RT][RT];          /* the tile's light (16ths, before the dither) and shadow marks */
     static uint16_t zb[RT * RT];
@@ -5725,9 +5773,9 @@ static void raster(stats *st) {
                         fb_iz[y][x] = (uint16_t)iz;
                         if (t->mwplane) {                        /* -matblend: B where its share beats the pattern */
                             i64 w = t->mw0 + ((t->ma16 * (px - t->x[0]) + t->mb16 * (py - t->y[0])) >> 16);
-                            fb_m[y][x] = (fb_far[y][x] ? w >= 2048 : w > DTH(x, y) * 256 + 128) ? t->m2 : t->m;
+                            fb_m[y][x] = (fb_far[y][x] ? w >= 2048 : w > FTH(t, x, y) * 256 + 128) ? t->m2 : t->m;
                         } else
-                            fb_m[y][x] = (fb_far[y][x] ? t->f >= 8 : t->f > DTH(x, y)) ? t->m2 : t->m;   /* transposed: not in step with the light's */
+                            fb_m[y][x] = (fb_far[y][x] ? t->f >= 8 : t->f > FTH(t, x, y)) ? t->m2 : t->m;   /* transposed: not in step with the light's */
                         if (fb_m[y][x] >= 16) { fb_o[y][x] = fb_m[y][x]; fb_m[y][x] = 0; }   /* a sprite-layer pixel: BG1 clear under it */
                         else fb_o[y][x] = 0;
                         if (t->gplane) {                         /* -gouraud: the light's plane at the pixel */
@@ -7933,6 +7981,7 @@ int main(int argc, char **argv) {
                 moon_elapsed = (double)f * 1024 * days / n;
             }
             wind_x = (i64)f * opt_wind; wind_z = (i64)f * opt_wind / 2;   /* the clouds drift */
+            anim_t = f;                                  /* (the flows run) */
             if (opt_sprites) {                             /* the core steps the sprites; the game places the ship */
                 if (!f) fly_sprites_init(); else moam_step();
                 fly_ship(&c, f);

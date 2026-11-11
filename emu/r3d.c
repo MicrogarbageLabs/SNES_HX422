@@ -263,6 +263,7 @@ static void snapshot(camera *c) {
         }
     }
     wind_x = (i64)(E.passes / 2344) * opt_wind; wind_z = wind_x / 2;
+    anim_t = (int)(E.passes / 2344);                    /* (the rivers and the lava run) */
 }
 
 /* ---- the live clip's records (arm.c): 1 when record n is in out ---- */

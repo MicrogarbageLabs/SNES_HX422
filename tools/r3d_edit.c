@@ -130,6 +130,7 @@ static int ed_edges = 1, ed_hero = 1, ed_marks = 0;   /* ed_marks: the edited gr
 static int ed_nchg, ed_nhid;                       /* the last edit: cells changed; of them, ones the sea's rule hides */
 static double ed_speed = 0.5;                      /* cells a tick */
 static int ed_kfly, ed_kwalk;
+static int ed_anim = 0;                            /* Y: the flows run (the picture made again every tick) */
 static int ed_globe = 0;                           /* O: the curvature the globe's at every height, as the test ROM's flights (things rise over
                                                       its horizon), not the game's blend (k/4 on the ground to k at 110 cells; John, 2026-11-10) */
 static const char *ed_path = "tools/r3d_edits.txt";
@@ -1016,7 +1017,7 @@ static void panel(HDC dc) {
     else LINE("mode: %s (Tab)   brush %d (  [ ]  )", ed_mode ? "TRIANGLE" : ed_cells ? "SQUARE" : "VERTEX", ed_brush);
     LINE("sculpting: materials %s (M)", ed_automat ? "follow the generator's rules" : "stay as they are");
     LINE("view: %s (C)   edges %s (G)", ed_cells ? "SQUARES (to edit: the cells)" : "FINAL (the triangle mesh)", ed_edges ? "on" : "off");
-    LINE("trees %s (T)  rings on %s (H)", opt_trees ? "on" : "off", ed_hero ? "hero ahead" : "camera");
+    LINE("trees %s (T)  rings on %s (H)  flows %s (Y)", opt_trees ? "on" : "off", ed_hero ? "hero ahead" : "camera", ed_anim ? "running" : "still");
     y += 6;
     for (i = 0; i < 10 && ed_mode == 2; i++) {        /* sculpting: the tools where the materials were */
         snprintf(b, sizeof b, "%s", i < 4 ? "" : " ");
@@ -1124,6 +1125,7 @@ static int key(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 static void tick(void) {
     double sp = ed_speed * (key(VK_SHIFT) ? 4 : 1), fx = SIN[ed_cam.yaw & 1023] / 16384.0, fz = SIN[(ed_cam.yaw + 256) & 1023] / 16384.0;
     int moved = 0;
+    if (ed_anim) { anim_t++; ed_need = 1; }              /* (the water and the lava run) */
     if (GetForegroundWindow() != ed_wnd) goto out;     /* (the keys only when it's in front) */
     if (key('W')) { ed_cam.x += (i64)(fx * sp * 256); ed_cam.z += (i64)(fz * sp * 256); moved = 1; }
     if (key('S')) { ed_cam.x -= (i64)(fx * sp * 256); ed_cam.z -= (i64)(fz * sp * 256); moved = 1; }
@@ -1275,6 +1277,7 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             else { opt_tin = 1; ed_lod = 1; nrings = ed_nrings0; RING_OUT[0] = ed_ring0; }
             snprintf(ed_msg, sizeof ed_msg, ed_cells ? "squares: the cells, flat; paint square by square (C: the final look)" : "the final look: the triangle mesh, made from the cells");
         }
+        else if (wp == 'Y') { ed_anim ^= 1; snprintf(ed_msg, sizeof ed_msg, ed_anim ? "the flows run (the falls, the rivers, the lava)" : "the flows still"); }
         else if (wp == 'O') {
             ed_globe ^= 1;
             snprintf(ed_msg, sizeof ed_msg, ed_globe ? "the globe's curve at every height: things rise over its horizon" : "the game's curve: a quarter on the ground, all of it flying");

@@ -1618,6 +1618,31 @@ engine", then "measure the dither option on the volcano first"):**
   merge without the beach kept: 2.37 at the coast). No holes; the shore's still-camera walk 3 -> 9 changed pixels
   in 64 frames; the culling check passes. Off by default.
 
+**Falls, foam, curtains and the flow (John, 2026-11-11: "I would like to explore lavafalls and waterfalls over cliffs,
+overhangs, and steep slopes", "do all four. Also, would we be able to get some sort of dynamic flow for the lava and
+water?"):**
+- The flow: a flowing triangle's two materials dithered by streaks (FLOWPAT: 8 x 8, a short run a column, its
+  phase its own, irregular: a steady step made a slant) laid along its flow on the screen (one of 8 ways) and
+  stepped along it every frame (anim_t; fsp quarter pixels a frame). A fall's and a curtain's down the screen
+  (fast), its foam's (slow); a river's (inland water) and a lava flow's down their slope on the screen, faster the
+  steeper (flow_surface); a lake's and the sea's not at all (too flat). Both terrains (the grid's rivers and lava
+  too). The core: a flag, the way and the speed a triangle; the pattern's lookup turned (adders) and offset by the
+  frame's count: no more pixels, no more triangles.
+- The falls: a straight cliff's face triangles under a stream (inland water, or lava, the top side's cell just
+  past the edge: tin_fall_at) take the fall's material (white water: shallow water, white streaks; lava: the
+  glow, crust streaks), as wide as the stream; the rest of the face its own. Foam: the pool's triangles at a
+  fall's foot (2 cells, the foot's side) sparse white, slow (lava: its spatter).
+- The curtains: an overhang's stream leaves its lip's edge: the lip's top carries it (streaked toward the edge),
+  and a see-through sheet (11/16, as the clouds') hangs from the lip's edge to the ground under it, streaked down.
+- Measured, three falls (white water, lava, a curtain) over a 60-cell test cliff: no holes in 60 frames each;
+  the culling check passes. Clip: falls.mp4 (model renders).
+- The editor: Y, the flows run (the picture made again every tick).
+- Lava runs at a third of water's speed (John: "The lava should flow slower than water"): its flows, falls,
+  curtains, its spatter (LAVA_SLOW); a lava stream on a lip, and its curtain, drawn as lava (unlit), not water.
+- Found on the way: a cliff by the world's seam (its points' cells negative) was a world off to the mesh (its
+  tiles made where they wrap to): no cliff at all. Now each cliff calculation takes the line's copy nearest it
+  (wnear).
+
 **Inland water: rivers and lakes with no beach (John, 2026-11-11: "I would like to be able to draw water for things
 like rivers and lakes without beach around it"):**
 - The sea's rule drew water above the sea's level as sand (the classes: nu_cls0; the grid's sandify; the family

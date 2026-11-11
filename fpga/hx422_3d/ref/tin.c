@@ -57,7 +57,7 @@ typedef struct { float x, z, h, hm, g, gm, sd, sdm, fo, fom, cnx, cnz, ht, htm; 
 /* mc: the material the next level shows at each corner (just inside the triangle): in the slide the triangle
    dithers to it by the corner's slide, as the blend's plane, so the borders go over to the next level's as the
    heights do (John, 2026-11-10: "do the material dither"). Hardware: 3 nibbles a triangle */
-typedef struct { uint16_t a, b, c; uint16_t m; uint8_t s, sea, mc[3]; } tintri;
+typedef struct { uint16_t a, b, c; uint16_t m; uint8_t s, sea, mc[3], fl; } tintri;   /* fl: 1 a fall (down the screen), 3 its foam, 0 none (a surface's own flow is found at the draw) */
 /* a tile's triangles filed by block (TIN_B cells a side, by the centroid), each with its own vertices and
    box, so the culling and the reads go by the block, as the grid's (8 x 8 quads) */
 #define TIN_B 8
@@ -149,6 +149,10 @@ static double tin_gsh(double x, double z) {              /* the field at a point
 static uint8_t cl_tn[TIN_NT * TIN_NT];
 static uint8_t cl_tl[TIN_NT * TIN_NT][CL_TMAX];
 static int cl_last;                                      /* (the cliff cliff_near found) */
+/* the world wraps: a cliff's line taken where it lies nearest ref (a cliff by the seam, or one drawn past it, its
+   points' cells negative: the mesh's tiles are made where they wrap to, and a cliff measured from there was a whole
+   world off: no cliff at all) */
+static double wnear(double v, double ref) { return v + GN * floor((ref - v) / GN + 0.5); }
 /* its rows' offsets across the line (+ its left, the top) at level L. A straight one: a pair, the same at every
    level (the slide's end of one is its own). A sloped one: rows 0.5 x 2^L apart (the far levels' many tiny
    triangles, under a pixel, dropped by the set-up: one-pixel holes, 12 frames of a walk with 6 cells' slope) */
@@ -189,7 +193,7 @@ static int cliff_near(double x, double z, double lim, double *dist, int *side, d
         const cliff_t *C = &cliffs[cl_tl[t][q]];
         double L = lim + C->slope / 2;
         for (k = 0; k + 1 < C->n; k++) {
-            double ax = C->x[k], az = C->z[k], dx = C->x[k + 1] - ax, dz = C->z[k + 1] - az, l2 = dx * dx + dz * dz, u, px, pz, d;
+            double ax = wnear(C->x[k], x), az = wnear(C->z[k], z), dx = C->x[k + 1] - C->x[k], dz = C->z[k + 1] - C->z[k], l2 = dx * dx + dz * dz, u, px, pz, d;
             if (l2 < 1e-12) continue;
             u = ((x - ax) * dx + (z - az) * dz) / l2;
             if ((k == 0 && u < 0) || (k + 2 == C->n && u > 1)) continue;   /* (past its ends: no cliff there) */
@@ -253,6 +257,14 @@ static int cliff_excl(double x, double z) {              /* within CL_EXCL (+ ha
     int side;
     return ncliff && cliff_near(x, z, CL_EXCL, &d, &side, &nx, &nz);
 }
+/* a fall: at (x, z) on a cliff's face (or d cells off it, on its foot's side), the top side's stream just past the
+   edge: inland water (a fall of white water: shallow, white streaks) or lava (the glow, crust streaks); 0 none */
+static int tin_fall_at(double x, double z, double nx, double nz, double d) {
+    int X = (int)floor(x + nx * (d + 0.7)), Z = (int)floor(z + nz * (d + 0.7)), m = CELL(mat, X, Z);
+    if (iw_at(X, Z) && m >= 1 && m <= 2) return 2 | 12 << 4 | 5 << 8;
+    if (opt_volcano && (m == 11 || m == 13)) return 11 | 13 << 4 | 6 << 8;
+    return 0;
+}
 /* the rows along the cliffs inside a tile (level L), as tp points */
 static int tp_put(double x, double z);
 static void cliff_pairs(int L, int X0, int Z0) {
@@ -263,7 +275,7 @@ static void cliff_pairs(int L, int X0, int Z0) {
         double off[CL_ROWMAX], sp = cl_sp(C, L);
         int nr = cl_rows(C, L, off);
         for (k = 0; k + 1 < C->n; k++) {
-            double ax = C->x[k], az = C->z[k], dx = C->x[k + 1] - ax, dz = C->z[k + 1] - az, l = sqrt(dx * dx + dz * dz), u, nx, nz;
+            double ax = wnear(C->x[k], X0 + TIN_T / 2), az = wnear(C->z[k], Z0 + TIN_T / 2), dx = C->x[k + 1] - C->x[k], dz = C->z[k + 1] - C->z[k], l = sqrt(dx * dx + dz * dz), u, nx, nz;
             int n, i, r;
             if (l < 1e-9) continue;
             nx = -dz / l; nz = dx / l;
@@ -292,7 +304,7 @@ static int cliff_edge(int L, int x0, int z0, int dx, int dz, double *pt) {
         double off[CL_ROWMAX];
         int nr = cl_rows(C, L, off), r;
         for (k = 0; k + 1 < C->n; k++) {
-            double ax = C->x[k], az = C->z[k], sx = C->x[k + 1] - ax, sz = C->z[k + 1] - az;
+            double ax = wnear(C->x[k], x0 + dx * TIN_T / 2.0), az = wnear(C->z[k], z0 + dz * TIN_T / 2.0), sx = C->x[k + 1] - C->x[k], sz = C->z[k + 1] - C->z[k];
             double den = sx * dz - sz * dx, u, v, sn;
             if (fabs(den) < 1e-12) continue;
             /* the edge (x0, z0) + v (dx, dz), v 0..TIN_T; the segment a + u s, u 0..1 */
@@ -356,6 +368,7 @@ static void lip_quad(const camera *c, const double *P0, const double *P1, const 
     for (k = 0; k < 4; k++) {
         const double *p = k == 0 ? P0 : k == 1 ? P1 : k == 2 ? P2 : P3;
         v[k] = transform_q(c, (i64)llround(p[0] * 256), (i64)llround(p[2] * 256), (i64)llround(p[1] * 256));
+        v[k].mw = (m >> 8) * 256;                        /* (a blend's share: the curtain's streaks, a stream's) */
     }
     cur_land = 1; cur_sea = 0;
     { vtx a = v[0], b = v[1], q = v[2]; triangle(&a, &b, &q, m, s, st); }   /* both ways round */
@@ -371,7 +384,7 @@ static void cliff_lips(const camera *c, stats *st) {
     for (i = 0; i < ncliff; i++) {
         const cliff_t *C = &cliffs[i];
         double len = 0, sacc = 0, x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9, ox, oz, prev[4][3] = { { 0 } };
-        int have = 0, top_m = 4;
+        int have = 0, top_m = 4, pfall = 0, cfall = 0;
         if (C->over <= 0 || C->n < 2 || C->slope > 0) continue;   /* (an overhang on a straight one only) */
         for (k = 0; k + 1 < C->n; k++) len += hypot(C->x[k + 1] - C->x[k], C->z[k + 1] - C->z[k]);
         for (k = 0; k < C->n; k++) { x0 = fmin(x0, C->x[k]); x1 = fmax(x1, C->x[k]); z0 = fmin(z0, C->z[k]); z1 = fmax(z1, C->z[k]); }
@@ -409,6 +422,8 @@ static void cliff_lips(const camera *c, stats *st) {
                     top_m = cl <= 2 ? 4 : cl;
                     if (top_m == 7) top_m = 7 | 8 << 4 | 4 << 8;
                 }
+                cfall = tin_fall_at(px, pz, nx, nz, 0);       /* (the top's stream at this sample: a fall off the lip) */
+                if ((cfall & 15) == 11) cfall = 11 | 13 << 4 | 6 << 8;
                 if (have) {
                     double e1[3], e2[3], nn[3];
                     int q;
@@ -418,14 +433,28 @@ static void cliff_lips(const camera *c, stats *st) {
                     nn[0] = e1[1] * e2[2] - e1[2] * e2[1]; nn[1] = e1[2] * e2[0] - e1[0] * e2[2]; nn[2] = e1[0] * e2[1] - e1[1] * e2[0];
                     if (nn[1] < 0) { nn[0] = -nn[0]; nn[1] = -nn[1]; nn[2] = -nn[2]; }
                     if (d > 1e-3 || prev[1][0] != prev[0][0]) {
-                        lip_quad(c, prev[0], cur[0], cur[1], prev[1], top_m, lip_light(nn[0], nn[1], nn[2], top_m & 15), st);
+                        if (pfall && cfall) { cur_flow = 1; cur_fdx = 0; cur_fdy = 1; cur_fsp = is_lava(cfall & 15) ? LAVA_SLOW(4) : 4; }   /* (the stream on its top, toward the edge) */
+                        lip_quad(c, prev[0], cur[0], cur[1], prev[1], pfall && cfall ? (is_lava(cfall & 15) ? flow_mat(11) : 2 | 1 << 4 | 5 << 8) : top_m,
+                                 pfall && cfall ? (is_lava(cfall & 15) ? 0 : 22) : lip_light(nn[0], nn[1], nn[2], top_m & 15), st);
+                        cur_flow = 0;
                         /* the front: (prev 1, cur 1, cur 2, prev 2), facing out over the low side */
                         lip_quad(c, prev[1], cur[1], cur[2], prev[2], C->mat, lip_light(-nx, 0.05, -nz, C->mat), st);
                         /* the underside: (prev 2, cur 2, cur 3, prev 3), facing down */
                         lip_quad(c, prev[2], cur[2], cur[3], prev[3], C->mat, AMB + 2, st);
+                        if (pfall && cfall) {                       /* the curtain: the stream off the lip's edge, see-through, to the ground under it */
+                            double g0[3], g1[3];
+                            int on2;
+                            g0[0] = prev[1][0]; g0[2] = prev[1][2]; g0[1] = cliff_h(prev[1][0] - ox, prev[1][2] - oz, &on2);
+                            g1[0] = cur[1][0]; g1[2] = cur[1][2]; g1[1] = cliff_h(cur[1][0] - ox, cur[1][2] - oz, &on2);
+                            cur_a = 11; cur_pat = 6;
+                            cur_flow = 1; cur_fdx = 0; cur_fdy = 1; cur_fsp = is_lava(cfall & 15) ? LAVA_SLOW(10) : 10;
+                            lip_quad(c, prev[1], cur[1], g1, g0, cfall, is_lava(cfall & 15) ? 0 : 22, st);
+                            cur_flow = 0; cur_a = 16; cur_pat = 0;
+                        }
                     }
                 }
                 memcpy(prev, cur, sizeof prev);
+                pfall = cfall;
                 have = 1;
                 st->sram += 3 * 4;                          /* (its four vertices) */
             }
@@ -807,9 +836,21 @@ static void tin_tile(int L, int tx, int tz) {
                 a = dt[k].a; bb = dt[k].c; c = dt[k].b;  /* (grid_tri's winding, (b - a) x (c - a) <= 0: ours are the other way) */
                 B->t[nt].a = (uint16_t)map[a]; B->t[nt].b = (uint16_t)map[bb]; B->t[nt].c = (uint16_t)map[c];
                 m = tin_label(&tp[a], &tp[bb], &tp[c], &cls);
+                B->t[nt].fl = 0;
                 if (ncliff && tp[a].cid && tp[a].cid == tp[bb].cid && tp[a].cid == tp[c].cid) {   /* a cliff's face: its material */
                     const cliff_t *C = &cliffs[tp[a].cid - 1];
-                    if (C->slope > 0 || tp[a].cside != tp[bb].cside || tp[a].cside != tp[c].cside) { m = C->mat; cls = C->mat; }
+                    if (C->slope > 0 || tp[a].cside != tp[bb].cside || tp[a].cside != tp[c].cside) {
+                        int fm = C->over > 0 ? 0 : tin_fall_at((tp[a].x + tp[bb].x + tp[c].x) / 3, (tp[a].z + tp[bb].z + tp[c].z) / 3, tp[a].cnx, tp[a].cnz, 0);
+                        m = C->mat; cls = C->mat;
+                        if (fm) { m = fm; cls = 14; B->t[nt].fl = 1; }   /* a fall: its stream's (white water, or the lava), down the face */
+                    }
+                } else if (ncliff && (cls <= 2 || cls == 11 || cls == 13)) {   /* a pool at a fall's foot: its foam (the lava's: its spatter) */
+                    double px = (tp[a].x + tp[bb].x + tp[c].x) / 3, pz = (tp[a].z + tp[bb].z + tp[c].z) / 3, dd, nx, nz;
+                    int sd;
+                    if (cliff_near(px, pz, 2.0, &dd, &sd, &nx, &nz) && sd < 0 && cliffs[cl_last].over <= 0) {
+                        int fm = tin_fall_at(px, pz, nx, nz, dd);
+                        if (fm) { m = (fm & 15) == 2 ? 2 | 12 << 4 | 3 << 8 : 13 | 11 << 4 | 5 << 8; B->t[nt].fl = 3; }
+                    }
                 }
                 B->t[nt].m = (uint16_t)m;
                 B->t[nt].sea = (uint8_t)(cls <= 2);
@@ -1097,6 +1138,18 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                                 m = A | Bm << 4 | 8 << 8;
                             }
                         }
+                        if (t->fl == 1 || t->fl == 3) {           /* a fall (down the screen), its foam (slower) */
+                            cur_flow = 1; cur_fdx = 0; cur_fdy = 1; cur_fsp = t->fl == 1 ? 10 : 3;
+                            if (is_lava(t->m & 15)) cur_fsp = LAVA_SLOW(cur_fsp);   /* (a lavafall, its spatter: slower) */
+                            m = t->m; a.mw = b.mw = q.mw = (int)(t->m >> 8) * 256;
+                        } else if ((A <= 2 && A && iw_at((int)floor((B->v[t->a].x + B->v[t->b].x + B->v[t->c].x) / 3 + ox), (int)floor((B->v[t->a].z + B->v[t->b].z + B->v[t->c].z) / 3 + oz)))
+                                   || (opt_volcano && (A == 11 || A == 13))) {   /* a river, a lava flow: it runs downhill */
+                            const tinv *vv3[3] = { &B->v[t->a], &B->v[t->b], &B->v[t->c] };
+                            double fx[3], fz[3], fh[3];
+                            int q3;
+                            for (q3 = 0; q3 < 3; q3++) { fx[q3] = vv3[q3]->x + ox; fz[q3] = vv3[q3]->z + oz; fh[q3] = vv3[q3]->h; }
+                            if (flow_surface(c, fx, fz, fh)) { if (is_lava(A)) cur_fsp = LAVA_SLOW(cur_fsp); m = flow_mat(A); a.mw = b.mw = q.mw = (int)(m >> 8) * 256; }
+                        }
                         cur_land = 1;
                         cur_sea = t->sea;
                         {   /* (the editor's pick: a mesh triangle, its corners in 16ths of a cell where they lie) */
@@ -1105,8 +1158,9 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                             cur_src.r = TIN_SRC | L;
                             for (q2 = 0; q2 < 3; q2++) { cur_src.x[q2] = (int)lrint((vv[q2]->x + ox) * 16); cur_src.z[q2] = (int)lrint((vv[q2]->z + oz) * 16); }
                         }
-                        triangle(&a, &b, &q, t->sea ? waterify(m) : m, t->s, st);
+                        triangle(&a, &b, &q, t->sea && !t->fl ? waterify(m) : m, t->s, st);
                         cur_src.r = -1;
+                        cur_flow = 0;
                         cur_sea = 0; cur_land = 0;
                     }
                 }
