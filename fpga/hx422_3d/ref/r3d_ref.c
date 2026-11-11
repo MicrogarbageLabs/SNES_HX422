@@ -1687,6 +1687,9 @@ static int flow_surface(const camera *c, const double *x, const double *z, const
  *     its course toward its body's mouth (flow_bake, tin.c: a river runs one way, whatever the ground under it does);
  *   - else a pool (round, or wide): still, however uneven its bed.
  * A byte a cell: the way (16ths of a turn) and the speed (0 still). A triangle takes its middle's cell's */
+#define FALL_TOP 3                                       /* a waterfall's white, 16ths: at its lip, at its foot */
+#define FALL_FOOT 10
+#define FALL_CREST (FALL_TOP * 256 + (FALL_FOOT - FALL_TOP) * 256 * 6 / 100)   /* (the plane's first 6%: white, the lip's crest) */
 #define FLW_R 5
 #define FLW_STEEP 0.35                                   /* cells a cell: a cascade */
 #define FLW_LONG 1.7
@@ -1721,7 +1724,8 @@ static int flow_cell(const camera *c, double cx, double cz, double ch) {
 static int is_lava(int m1) { return opt_volcano && (m1 == 11 || m1 == 13); }
 /* a flowing material: its own and the other of its two, streaked (water: shallow and deep; lava: the glow and the crust) */
 static int flow_mat(int m1) {
-    return m1 == 1 ? 1 | 2 << 4 | 5 << 8 : m1 == 2 ? 2 | 1 << 4 | 5 << 8 : m1 == 11 ? 11 | 13 << 4 | 4 << 8 : m1 == 13 ? 13 | 11 << 4 | 4 << 8 : m1;
+    /* (lava: the crust first, the glow its share: the core 12/16, the crust 4/16, by the plates) */
+    return m1 == 1 ? 1 | 2 << 4 | 5 << 8 : m1 == 2 ? 2 | 1 << 4 | 5 << 8 : m1 == 11 ? 13 | 11 << 4 | 12 << 8 : m1 == 13 ? 13 | 11 << 4 | 4 << 8 : m1;
 }
 static int waterify(int m) { return remap(m, 0); }
 
@@ -2055,7 +2059,7 @@ static void grid_tri0(const camera *c, int ax, int az, int bx, int bz, int qx, i
     if (!below3 && ((cur_iw && (m & 15) <= 2 && (m & 15)) || (opt_volcano && ((m & 15) == 11 || (m & 15) == 13)))) {   /* a river, a lava flow: it runs downhill */
         double fx[3] = { ax, bx, qx }, fz[3] = { az, bz, qz }, fh[3] = { CELL(hgt, ax, az), CELL(hgt, bx, bz), CELL(hgt, qx, qz) };
         if (flow_cell(c, (fx[0] + fx[1] + fx[2]) / 3, (fz[0] + fz[1] + fz[2]) / 3, (fh[0] + fh[1] + fh[2]) / 3)) {   /* (its cell's flow: a pool's still) */
-            if (is_lava(m & 15)) cur_fsp = LAVA_SLOW(cur_fsp);
+            if (is_lava(m & 15)) { cur_fsp = LAVA_SLOW(cur_fsp); cur_flow = 3; }
             m = flow_mat(m & 15); va.mw = vb.mw = vq.mw = (m >> 8) * 256;
         }
     }
@@ -5766,20 +5770,51 @@ static int inside(const tri *t, i64 px, i64 py) {
    step. And a second, coarser and slower field (a hash of 2-pixel columns and 4-pixel steps) moves a flowing
    pixel's shade a half or a whole step either way: the water through the blues next to its own, the lava through
    the darker oranges and reds, the falls' white through the grays (fb_fsh, at the colours) */
-static unsigned flow_h(int a) { return ((unsigned)a * 2654435761u) >> 24; }   /* (0-255) */
-static int flow_th(const tri *t, int x, int y) {         /* a flowing pixel's threshold (0-15): its place in its column's run */
-    int al = x * t->fdx + y * t->fdy, ac = y * t->fdx - x * t->fdy;
-    unsigned h = flow_h(ac);
-    int sh = (anim_t * t->fsp * (12 + (int)(h >> 6) * 3)) >> 6;   /* (its speed: 3/4 to 1 5/16 of the triangle's) */
-    int b = (al - sh + (int)(h & 15)) & 15, v = (b * (6 + (int)((h >> 4) & 7))) >> 3;   /* (a ramp along the run, its scale 3/4 to 1 5/8: the run a share f long is f / scale) */
-    /* graded (John, 2026-11-11: "Could I get something done about the edge of a water or lavafall changing its texture
-       so harshly?"): a share across a triangle (a fall's edge fading into the rock) then thins its streaks smoothly */
-    return v > 15 ? 15 : v;
+/* (2026-11-11, the look at the game's pixels, John: "sure" to the list.) The flow's kinds (a triangle's flow field):
+   1 water (streaks), 2 a waterfall (streaks; its blend's share a plane down the face: bluer at its lip, whiter
+   toward its foot; a crest of white at the lip), 3 lava (plates: slow dark crust, glowing cracks between).
+   - The hash a proper mix (a table in the core): the multiply alone stepped evenly from column to column, and the
+     streaks leaned.
+   - The shade's move held along a column (2 pixels wide, 32 long): ribbons down a fall, lines along a river; it was
+     2 x 4 blocks, confetti.
+   - Lava: plates 4 pixels across, 8 along, each column pair's offset its own; a plate's edge always the glow (the
+     cracks); a plate the glow where the blend's share beats its hash, else the crust. So a flow's crust is dark
+     plates with glowing cracks, its core mostly glow with a few plates, drifting */
+static unsigned flow_h(int a) {
+    unsigned h = (unsigned)a;
+    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+    return h & 255;
 }
-static int flow_shade(const tri *t, int x, int y) {      /* a flowing pixel's shade moved: half steps, -2 to +2 */
-    int al = x * t->fdx + y * t->fdy, ac = y * t->fdx - x * t->fdy, sh = (anim_t * t->fsp) >> 3;
-    unsigned h = flow_h(((ac >> 1) * 977) ^ ((al - sh) >> 2) * 131);
-    return (int)(h % 5) - 2;
+/* a lava pixel's plate (its id; *crack: on a crack between plates). A plate about 4 across, its sides wobbling a
+   pixel as it goes, 6 to 13 long by its column: slabs, not bricks */
+static int lava_plate(const tri *t, int x, int y, int *crack) {
+    int al = x * t->fdx + y * t->fdy, ac = y * t->fdx - x * t->fdy, b0 = al - ((anim_t * t->fsp) >> 2) + (1 << 20);
+    int aw = ac + (int)(flow_h((b0 >> 2) * 31 + (ac >> 3)) & 1), a2 = aw >> 2, len = 6 + (int)(flow_h(a2 * 57 + 11) & 7);
+    int bb = b0 + (int)(flow_h(a2) & 15);
+    *crack = !(aw & 3) || !(bb % len);
+    return a2 * 131 + (bb / len) * 977;
+}
+static int flow_th(const tri *t, int x, int y) {         /* a flowing pixel's threshold (0-15) */
+    int al = x * t->fdx + y * t->fdy, ac = y * t->fdx - x * t->fdy;
+    if (t->flow == 3) {                                  /* lava: its plates */
+        int crack, id = lava_plate(t, x, y, &crack);
+        if (crack) return 0;                             /* a crack: the glow */
+        return 3 + (int)(flow_h(id) % 13);
+    }
+    {
+        unsigned h = flow_h(ac);
+        int sh = (anim_t * t->fsp * (12 + (int)(h >> 6) * 3)) >> 6;   /* (its speed: 3/4 to 1 5/16 of the triangle's) */
+        int b = (al - sh + (int)(h & 15)) & 15, v = (b * (6 + (int)((h >> 4) & 7))) >> 3;   /* (a ramp along the run, its scale 3/4 to 1 5/8) */
+        return v > 15 ? 15 : v;
+    }
+}
+static int flow_shade(const tri *t, int x, int y) {      /* a flowing pixel's shade moved: half steps */
+    int al = x * t->fdx + y * t->fdy, ac = y * t->fdx - x * t->fdy, sh = (anim_t * t->fsp) >> 2;
+    if (t->flow == 3) {                                  /* lava: a plate's own */
+        int crack, id = lava_plate(t, x, y, &crack);
+        return crack ? 0 : (int)(flow_h(id * 7 + 3) % 3) - 1;
+    }
+    return (int)(flow_h(((ac >> 1) * 7919) ^ (((al - sh) >> 5) * 104729)) % 5) - 2;   /* a ribbon's */
 }
 #define FTH(t, x, y) ((t)->flow ? flow_th(t, x, y) : DTH(x, y))
 static void raster(stats *st) {
@@ -5835,7 +5870,7 @@ static void raster(stats *st) {
                         fb_iz[y][x] = (uint16_t)iz;
                         if (t->mwplane) {                        /* -matblend: B where its share beats the pattern */
                             i64 w = t->mw0 + ((t->ma16 * (px - t->x[0]) + t->mb16 * (py - t->y[0])) >> 16);
-                            fb_m[y][x] = (fb_far[y][x] ? w >= 2048 : w > FTH(t, x, y) * 256 + 128) ? t->m2 : t->m;
+                            fb_m[y][x] = (t->flow == 2 && w < FALL_CREST) || (fb_far[y][x] ? w >= 2048 : w > FTH(t, x, y) * 256 + 128) ? t->m2 : t->m;   /* (a waterfall's lip: its crest) */
                         } else
                             fb_m[y][x] = (fb_far[y][x] ? t->f >= 8 : t->f > FTH(t, x, y)) ? t->m2 : t->m;   /* transposed: not in step with the light's */
                         if (fb_m[y][x] >= 16) { fb_o[y][x] = fb_m[y][x]; fb_m[y][x] = 0; }   /* a sprite-layer pixel: BG1 clear under it */

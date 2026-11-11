@@ -1664,10 +1664,25 @@ water?"):**
   way all along it (248 to 315 degrees with its bends), the stream above the fall to the edge, both pools 0. The
   editor makes the bodies an edit touches again. Clip: rivers.mp4. (A one-pixel hole in that clip is the test's
   own 10-unit step in the ground at the pool's rim: slivers under a pixel, dropped; there without any flow.)
-- To do, the look (2026-11-11, at the game's pixels): the falls' streaks still lean (the column hash too regular);
-  the shade's variation reads as confetti, not ribbons (hold it along a column); a fall is flat (no crest at its
-  lip, no whitening downward, no mist); its foam is two spikes (whole long triangles); lava reads as tiger stripes
-  (wants slow crust plates with glowing cracks); lava into water wants a dark rim and steam.
+- The look, at the game's pixels (2026-11-11; John: "sure" to the list). A triangle's flow has a kind: 1 water
+  (streaks), 2 a waterfall, 3 lava (plates).
+  - The column hash a proper integer mix (it was a multiply: even steps column to column, the streaks leaned); the
+    shade's move held 2 pixels across, 32 along: ribbons, not confetti.
+  - A waterfall: its white's share a plane down the face, FALL_TOP 3/16 at the lip to FALL_FOOT 10/16 at the foot
+    (bluer above, whiter below); the plane's first 6% all white: the lip's crest.
+  - Its foot: an apron, a corner's share = the stream's cover above it x (1 - distance / FOAM_R 2.6 cells); three
+    mesh points out from each foot point so it is round whatever the pool's mesh (it was any whole triangle near:
+    two spikes). Water under water: foam. Lava under lava: more glow. Lava into water: a rim of crust, still.
+  - Mist (cliff_mist): a see-through white sheet along a waterfall's foot, 1.3 high, thinning to nothing at its
+    top, its dither stepping every 2 frames; lava into water: steam, 3 high, slower. 4 triangles a cell of the
+    fall's width.
+  - Lava (lava_plate): slabs about 4 across with wobbling sides, 6 to 13 long by column, cracks between always the
+    glow; a slab is glow where the blend's share beats its hash, else crust: a flow's crust dark slabs with glowing
+    cracks, its core glow with a few slabs. A lavafall: 13/16 glow at the lip, 8/16 at the foot.
+  - Lava has no apron, rim, mist or steam (John, 2026-11-11: "The lava has foam and mist and it doesn't look
+    right. The lava should just flow without splatter"): those are a waterfall's only; the lava-under-lava glow,
+    the crust rim and the steam above are off (their code stays for the water's case).
+  - No holes in 60 frames of six test views; the culling test passes. Clip: look.mp4.
 - Lava runs at a third of water's speed (John: "The lava should flow slower than water"): its flows, falls,
   curtains, its spatter (LAVA_SLOW); a lava stream on a lip, and its curtain, drawn as lava (unlit), not water.
 - Found on the way: a cliff by the world's seam (its points' cells negative) was a world off to the mesh (its
