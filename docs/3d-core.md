@@ -1541,6 +1541,33 @@ fixed colour) and the master brightness, and the layout round trip still checks 
   - Hardware: the merges are compares in the triangle's pair and share set-up. No new vertex data.
   - The emulator bakes with `-mbfam`.
 
+**A triangle-first terrain: `-tin`, a prototype (`fpga/hx422_3d/ref/tin.c`; John, 2026-11-10: "get rid of the tiny
+square cells and go with something that starts out using triangles ... That would make the fpga work better"):**
+- Tiles of 32 cells, 4 levels, built at the bake (~7 s for the 2,048-cell world). A level is a Delaunay
+  triangulation by insertion of: its edges' points (each edge's own: its ends, a 1D simplification of its
+  height to the level's error, the borders crossing it: the same for the two tiles sharing it); the material
+  borders inside (where two classes' votes tie on the level's grid lines: the nudge's field); then greedily the
+  grid point the surface misses most, to the level's error (1, 2.5, 6, 14 height units), and at levels 0-1 any
+  point of another class than its triangle's. Neighbours found through an edge hash, the worst points in a heap.
+- The surface is the drawn ground (the sea's level under the sea): open water is flat, a few big triangles;
+  the coast is a border like any other. A triangle's material is the class with the most votes at its centroid
+  (the grass a dither of its baked shades, as the blend's plane); light: flat land as -flatground, rock by its
+  face, the sea and the lava as now. No blend, no nudge needed: the borders are the triangles' edges.
+- Stored by 8-cell block (its vertices, triangles, box): culled and read by the block, as the grid's 8 x 8 quads.
+  Counted as the hardware's: 3 B a vertex (x, z in 1/8 cell, the height), 4 B a triangle (three indices, the
+  material and light). Triangles over the world: 1.17 M at level 0 (the grid's 8.39 M), 421 K, 171 K, 69 K.
+- A tile's level by its centre's distance from the rings' centre (28, 64, 128 cells). Where a neighbour is at
+  another level, skirts (its edge's segments hung down by both levels' errors, both ways) close the gap: holes
+  0 (21-33 a frame without). No geomorph yet: a tile changes level at once.
+- Measured, the walking view, the ground alone (trees off), grid -> tin: triangles drawn 8,643 -> 3,789 (the
+  start), 10,625 -> 4,179 (the east shore), 7,924 -> 3,836 (inland), 10,270 -> 1,970 (the big lake); generated
+  30,591 -> 14,014 (the shore); bytes read 67-72 KB -> 50-73 KB. Pixels tested go up (203 K against 109 K at the
+  shore: bigger triangles' boxes), but the raster is ~9% busy (r3d_pipe); the engine is the frame.
+- The rings moving 30 cells (64 frames, camera still): the grid's slide changes 6,320 pixels (8 frames over 200),
+  the tiles' switches 835 (1 frame over 200, the worst 429: a tile changing level).
+- The editor shows it with J (no picking or editing on it yet). Next: geomorph or blended level switches,
+  editing on the mesh (re-triangulating round a stroke), the trees as clustered objects (later, John).
+
 **Vertices onto the borders: `-nudge`, every level (John, 2026-11-10: "nudge the vertices of the mesh triangles
 so we could create clean contours around things"):**
 - The idea: a border on the grid is a staircase, because the triangles' edges run along the grid. Move the

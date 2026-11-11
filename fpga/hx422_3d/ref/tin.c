@@ -1,0 +1,480 @@
+/* ============================================================
+ *  tin.c -- a triangle-first terrain (a prototype: r3d_ref -tin)
+ *
+ *  John, 2026-11-10: "get rid of the tiny square cells and go with something
+ *  that starts out using triangles. That way the terrain would need less of
+ *  them ... a method of possibly generally painting on a mesh which changes
+ *  its material colours and handles triangles for shape and contour
+ *  alignment. That would make the fpga work better."
+ *
+ *  The world is cut into tiles (TIN_T cells a side), each with TIN_L levels
+ *  built at the bake. A tile's level is a triangulation (Delaunay, by
+ *  insertion) of:
+ *    - its edges' points: each edge's own (a function of the edge alone, so
+ *      the two tiles that share it have the same, and no crack opens between
+ *      them at the same level): its ends, the points a 1D simplification of
+ *      its height keeps, and the material borders crossing it;
+ *    - the material borders inside it: where two classes' votes tie on the
+ *      level's grid lines (the nudge's field: the borders as lines);
+ *    - then, greedily, the grid point the surface misses by most, until it
+ *      misses none by more than the level's error (TIN_E), or (the near
+ *      levels) a point's class differs from its triangle's.
+ *  The surface is the drawn ground (hgt: the sea's level under the sea), so
+ *  open water is flat and takes a few big triangles; the coast is a border
+ *  like any other. A triangle's material is the class with the most votes at
+ *  its centroid; the grass keeps its baked shade as a dither (m2, f).
+ *
+ *  Drawn instead of the rings: each tile at the level its distance from the
+ *  rings' centre gives (TIN_R), culled by its box. No geomorph yet (a tile's
+ *  level changes at once), no skirts yet (tiles of two levels can crack).
+ *
+ *  The hardware's view of it (counted in stats.sram): a tile's vertices, 3 B
+ *  each (x and z in 1/8 cell inside the tile, the height), its triangles, 4 B
+ *  each (three 8-bit indices, the material and light byte).
+ *
+ *  Public domain (CC0). No warranty.
+ * ============================================================ */
+#define TIN_T 32                                         /* a tile's side, cells */
+#define TIN_L 4                                          /* its levels */
+#define TIN_NT (GN / TIN_T)
+#define TIN_MAXP 2048                                    /* a tile's points at most */
+static int opt_tin = 0;
+static double TIN_E[TIN_L] = { 1.0, 2.5, 6.0, 14.0 };   /* the height error a level allows (height units) */
+static int TIN_R[TIN_L - 1] = { 28, 64, 128 };           /* a tile's level by its centre's distance from the rings' centre (cells) */
+typedef struct { float x, z, h; } tinv;
+typedef struct { uint16_t a, b, c; uint16_t m; uint8_t s, sea; } tintri;
+/* a tile's triangles filed by block (TIN_B cells a side, by the centroid), each with its own vertices and
+   box, so the culling and the reads go by the block, as the grid's (8 x 8 quads) */
+#define TIN_B 8
+#define TIN_NB (TIN_T / TIN_B)
+typedef struct { int nv, nt; tinv *v; tintri *t; float x0, x1, z0, z1; uint8_t hmin, hmax; } tinblk;
+/* a tile's edge segments (side 0 south, 1 north, 2 west, 3 east), for the skirts: hung down from them where the
+   tile next to it is at another level, so the two levels' edges, not the same points, leave no gap between */
+typedef struct { tinv a, b; uint16_t m; uint8_t s, sea, side; } tinseg;
+typedef struct { tinblk b[TIN_NB * TIN_NB]; uint8_t hmin, hmax; int nseg; tinseg *seg; } tintile;
+static tintile tin[TIN_L][TIN_NT * TIN_NT];
+static long tin_nv[TIN_L], tin_ntri[TIN_L], tin_nvb[TIN_L];   /* (tin_nvb: the vertices stored by block, the shared ones again) */
+
+/* ---- the surface and its classes ---- */
+static double tin_h(double x, double z) { return nu_h(hgt, x, z); }
+static int tin_cls(int x, int z) { return CELL(ncl[0], x, z); }
+
+/* a border's crossing on the grid line from (x0, z0) to (x1, z1) (one level step): its t, or -1 */
+static double tin_cross(int x0, int z0, int x1, int z1) {
+    int A = tin_cls(x0, z0), B = tin_cls(x1, z1), ga, gb;
+    if (A == B) return -1;
+    ga = nu_vote(0, x0, z0, A) - nu_vote(0, x0, z0, B);
+    gb = nu_vote(0, x1, z1, A) - nu_vote(0, x1, z1, B);
+    if (ga > 0 && gb < 0) return (double)ga / (ga - gb);
+    return 0.5;
+}
+
+/* ---- a Delaunay triangulation by insertion, in a convex domain (the tile) ----
+   Triangles counter-clockwise (orient > 0), each edge in a hash to its triangle, so a point's cavity (the
+   triangles whose circle holds it) is found by walking from one triangle that holds it; the triangles'
+   worst points wait in a heap */
+typedef struct { int a, b, c; double cx, cz, r2; int alive, lab, stamp; double be; int bx, bz; } dtri;   /* lab: its class (-1 not yet); be, bx, bz: its worst point */
+static tinv tp[TIN_MAXP + 8];
+static int ntp;
+static dtri *dt; static int ndt, cdt, dt_stamp;
+#define EH_N (1 << 16)
+static uint32_t eh_k[EH_N]; static int32_t eh_v[EH_N];   /* key (a << 16 | b) + 1 (0 empty, ~0 deleted) */
+static void eh_clear(void) { memset(eh_k, 0, sizeof eh_k); }
+static uint32_t eh_h(uint32_t k) { k *= 2654435761u; return k >> 16; }
+static void eh_put(int a, int b, int t) {
+    uint32_t k = ((uint32_t)a << 16 | (uint32_t)b) + 1, i = eh_h(k) & (EH_N - 1);
+    while (eh_k[i] && eh_k[i] != ~0u && eh_k[i] != k) i = (i + 1) & (EH_N - 1);
+    eh_k[i] = k; eh_v[i] = t;
+}
+static int eh_get(int a, int b) {
+    uint32_t k = ((uint32_t)a << 16 | (uint32_t)b) + 1, i = eh_h(k) & (EH_N - 1);
+    while (eh_k[i]) { if (eh_k[i] == k) return eh_v[i]; i = (i + 1) & (EH_N - 1); }
+    return -1;
+}
+static void eh_del(int a, int b) {
+    uint32_t k = ((uint32_t)a << 16 | (uint32_t)b) + 1, i = eh_h(k) & (EH_N - 1);
+    while (eh_k[i]) { if (eh_k[i] == k) { eh_k[i] = ~0u; return; } i = (i + 1) & (EH_N - 1); }
+}
+static double orient(int a, int b, int c) {
+    return (tp[b].x - tp[a].x) * (tp[c].z - tp[a].z) - (tp[b].z - tp[a].z) * (tp[c].x - tp[a].x);
+}
+static int dt_add(int a, int b, int c) {                 /* (a, b, c counter-clockwise) */
+    double ax = tp[a].x, az = tp[a].z, bx = tp[b].x, bz = tp[b].z, qx = tp[c].x, qz = tp[c].z;
+    double d = 2 * (ax * (bz - qz) + bx * (qz - az) + qx * (az - bz)), ux, uz;
+    if (ndt == cdt) { cdt = cdt ? cdt * 2 : 4096; dt = realloc(dt, sizeof *dt * cdt); }
+    if (fabs(d) < 1e-12) d = d < 0 ? -1e-12 : 1e-12;
+    ux = ((ax * ax + az * az) * (bz - qz) + (bx * bx + bz * bz) * (qz - az) + (qx * qx + qz * qz) * (az - bz)) / d;
+    uz = ((ax * ax + az * az) * (qx - bx) + (bx * bx + bz * bz) * (ax - qx) + (qx * qx + qz * qz) * (bx - ax)) / d;
+    dt[ndt].a = a; dt[ndt].b = b; dt[ndt].c = c; dt[ndt].cx = ux; dt[ndt].cz = uz;
+    dt[ndt].r2 = (ax - ux) * (ax - ux) + (az - uz) * (az - uz); dt[ndt].alive = 1; dt[ndt].lab = -1; dt[ndt].stamp = 0;
+    dt[ndt].be = -1;
+    eh_put(a, b, ndt); eh_put(b, c, ndt); eh_put(c, a, ndt);
+    return ndt++;
+}
+static void dt_kill(int t) { dt[t].alive = 0; eh_del(dt[t].a, dt[t].b); eh_del(dt[t].b, dt[t].c); eh_del(dt[t].c, dt[t].a); }
+static int dt_inc(int t, int p) {                        /* t's circle holds p */
+    double dx = tp[p].x - dt[t].cx, dz = tp[p].z - dt[t].cz;
+    return dx * dx + dz * dz < dt[t].r2 * (1 - 1e-9);
+}
+static int dt_holds(int t, int p) {                      /* t holds p (its edges too) */
+    return orient(dt[t].a, dt[t].b, p) >= -1e-9 && orient(dt[t].b, dt[t].c, p) >= -1e-9 && orient(dt[t].c, dt[t].a, p) >= -1e-9;
+}
+static int dt_locate(int p) {
+    int i;
+    for (i = ndt - 1; i >= 0; i--) if (dt[i].alive && dt_holds(i, p)) return i;
+    return -1;
+}
+static int dt_new0, dt_new1;                             /* the triangles the last insertion made */
+/* insert p, t0 a triangle holding it: its cavity walked from t0, the rim fanned to p (a rim edge p lies on
+   left out: p on an edge splits it) */
+static void dt_insert(int p, int t0) {
+    static int bad[8192], rim[8192][2];
+    int nb = 0, nr = 0, i, k;
+    dt_stamp++;
+    dt_new0 = dt_new1 = ndt;
+    if (t0 < 0) return;
+    bad[nb++] = t0; dt[t0].stamp = dt_stamp;
+    for (i = 0; i < nb; i++) {                           /* the cavity: neighbours whose circles hold p too */
+        int t = bad[i], e[3][2] = { { dt[t].a, dt[t].b }, { dt[t].b, dt[t].c }, { dt[t].c, dt[t].a } };
+        for (k = 0; k < 3; k++) {
+            int n = eh_get(e[k][1], e[k][0]);
+            if (n >= 0 && dt[n].alive && dt[n].stamp != dt_stamp && dt_inc(n, p) && nb < 8192) { dt[n].stamp = dt_stamp; bad[nb++] = n; }
+        }
+    }
+    for (i = 0; i < nb; i++) {                           /* its rim: an edge whose other side isn't in it */
+        int t = bad[i], e[3][2] = { { dt[t].a, dt[t].b }, { dt[t].b, dt[t].c }, { dt[t].c, dt[t].a } };
+        for (k = 0; k < 3; k++) {
+            int n = eh_get(e[k][1], e[k][0]);
+            if ((n < 0 || !dt[n].alive || dt[n].stamp != dt_stamp) && nr < 8192) { rim[nr][0] = e[k][0]; rim[nr][1] = e[k][1]; nr++; }
+        }
+    }
+    for (i = 0; i < nb; i++) dt_kill(bad[i]);
+    dt_new0 = ndt;
+    for (i = 0; i < nr; i++)
+        if (orient(rim[i][0], rim[i][1], p) > 1e-9) dt_add(rim[i][0], rim[i][1], p);
+    dt_new1 = ndt;
+}
+static int tp_add(double x, double z, int dedupe) {
+    int i;
+    if (dedupe) for (i = 0; i < ntp; i++) if (fabs(tp[i].x - x) < 1e-6 && fabs(tp[i].z - z) < 1e-6) return i;
+    if (ntp >= TIN_MAXP) return -1;
+    tp[ntp].x = (float)x; tp[ntp].z = (float)z; tp[ntp].h = (float)tin_h(x, z);
+    return ntp++;
+}
+static int tp_put(double x, double z) {                  /* added (once) and inserted where it lies */
+    int n0 = ntp, p = tp_add(x, z, 1);
+    if (p >= 0 && p == n0) dt_insert(p, dt_locate(p));
+    return p;
+}
+/* the heap of the triangles' worst points */
+typedef struct { double e; int t; } hent;
+static hent *hp; static int nhp, chp;
+static void hp_push(double e, int t) {
+    int i;
+    if (nhp == chp) { chp = chp ? chp * 2 : 4096; hp = realloc(hp, sizeof *hp * chp); }
+    i = nhp++;
+    while (i && hp[(i - 1) / 2].e < e) { hp[i] = hp[(i - 1) / 2]; i = (i - 1) / 2; }
+    hp[i].e = e; hp[i].t = t;
+}
+static hent hp_pop(void) {
+    hent top = hp[0], last = hp[--nhp];
+    int i = 0;
+    for (;;) {
+        int c = 2 * i + 1;
+        if (c >= nhp) break;
+        if (c + 1 < nhp && hp[c + 1].e > hp[c].e) c++;
+        if (hp[c].e <= last.e) break;
+        hp[i] = hp[c]; i = c;
+    }
+    if (nhp) hp[i] = last;
+    return top;
+}
+
+/* ---- an edge's points: the same for the two tiles that share it ---- */
+static int tin_edge(int L, int x0, int z0, int dx, int dz, double *pt) {   /* pt: positions along (cells from x0, z0) */
+    int s = 1 << L, n = TIN_T / s, keep[TIN_T + 1], i, k, np = 0, changed = 1;
+    double h[TIN_T + 1];
+    for (i = 0; i <= n; i++) { h[i] = CELL(hgt, x0 + dx * i * s, z0 + dz * i * s); keep[i] = i == 0 || i == n; }
+    while (changed) {                                    /* 1D: the worst point in, until none misses by more than the error */
+        int best = -1, a = 0, b;
+        double be = TIN_E[L];
+        changed = 0;
+        for (b = 1; b <= n; b++) {
+            if (!keep[b]) continue;
+            for (k = a + 1; k < b; k++) {
+                double e = fabs(h[k] - (h[a] + (h[b] - h[a]) * (k - a) / (double)(b - a)));
+                if (e > be) { be = e; best = k; }
+            }
+            a = b;
+        }
+        if (best >= 0) { keep[best] = 1; changed = 1; }
+    }
+    for (i = 0; i <= n; i++) if (keep[i]) pt[np++] = i * s;
+    for (i = 0; i < n; i++) {                            /* the borders crossing it */
+        double t = tin_cross(x0 + dx * i * s, z0 + dz * i * s, x0 + dx * (i + 1) * s, z0 + dz * (i + 1) * s);
+        if (t > 0.02 && t < 0.98) pt[np++] = (i + t) * s;
+    }
+    return np;
+}
+
+/* a triangle's class (the votes at its centroid) and material, light */
+static int tin_label(const tinv *a, const tinv *b, const tinv *c, int *cls) {
+    double px = (a->x + b->x + c->x) / 3, pz = (a->z + b->z + c->z) / 3, bv = -1;
+    int X = (int)floor(px), Z = (int)floor(pz), cand[8], nc = 0, k, j, best = 0, i;
+    for (j = 0; j <= 1; j++) for (i = 0; i <= 1; i++) cand[nc++] = tin_cls(X + i, Z + j);
+    for (k = 0; k < nc; k++) {
+        double v;
+        for (j = 0; j < k; j++) if (cand[j] == cand[k]) break;
+        if (j < k) continue;
+        v = nu_v(0, px, pz, cand[k]);
+        if (v > bv) { bv = v; best = cand[k]; }
+    }
+    *cls = best;
+    if (best == 4 && opt_grassbake) {                    /* the grass: its baked shade, a dither of 4 and 5 */
+        int f = CELL(gshare, (int)lrint(px), (int)lrint(pz));
+        return f ? 4 | 5 << 4 | (f > 15 ? 15 : f) << 8 : 4;
+    }
+    if (best == 7) {                                     /* the forest floor: its shade there */
+        int m = CELL(mat, (int)lrint(px), (int)lrint(pz));
+        return m == 8 ? 8 : 7;
+    }
+    return best;
+}
+static int tin_light(const tinv *a, const tinv *b, const tinv *c, int m) {
+    int m1 = m & 15;
+    double sl = sqrt(0.55 * 0.55 + 0.75 * 0.75 + 0.35 * 0.35), sun[3] = { -0.55 / sl, 0.75 / sl, -0.35 / sl };
+    double e1[3] = { b->x - a->x, (b->h - a->h) * HS / 256.0, b->z - a->z }, e2[3] = { c->x - a->x, (c->h - a->h) * HS / 256.0, c->z - a->z };
+    double n[3] = { e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0] }, nl, l;
+    if (m1 <= 2) return 22;                              /* the sea: flat */
+    if (opt_volcano && opt_merge && (m1 == 11 || m1 == 13)) return 0;   /* lava: no light */
+    if (opt_flatground && !FG_DULL(m1)) return opt_flatlevel;
+    nl = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) + 1e-12;
+    if (n[1] < 0) nl = -nl;
+    l = (n[0] * sun[0] + n[1] * sun[1] + n[2] * sun[2]) / nl;
+    return (int)lrint((l < 0 ? 0 : l) * 40);
+}
+
+/* a triangle's worst point inside the tile (not its edges: theirs are their own): the height it misses by
+   most, or (the near levels) a point of another class than its own */
+static void tin_worst(int L, int X0, int Z0, int k) {
+    dtri *t = &dt[k];
+    const tinv *a = &tp[t->a], *b = &tp[t->b], *c = &tp[t->c];
+    int s = 1 << L, gx, gz;
+    double x0 = fmin(a->x, fmin(b->x, c->x)), x1 = fmax(a->x, fmax(b->x, c->x));
+    double z0 = fmin(a->z, fmin(b->z, c->z)), z1 = fmax(a->z, fmax(b->z, c->z));
+    double D = (b->z - c->z) * (a->x - c->x) + (c->x - b->x) * (a->z - c->z);
+    t->be = -1; t->bx = t->bz = 0;
+    if (fabs(D) < 1e-12) return;
+    for (gz = (int)ceil((z0 - Z0) / s) * s + Z0; gz <= z1; gz += s)
+        for (gx = (int)ceil((x0 - X0) / s) * s + X0; gx <= x1; gx += s) {
+            double w0, w1, w2, hh, err;
+            if (gx <= X0 || gx >= X0 + TIN_T || gz <= Z0 || gz >= Z0 + TIN_T) continue;
+            w0 = ((b->z - c->z) * (gx - c->x) + (c->x - b->x) * (gz - c->z)) / D;
+            w1 = ((c->z - a->z) * (gx - c->x) + (a->x - c->x) * (gz - c->z)) / D;
+            w2 = 1 - w0 - w1;
+            if (w0 < -1e-9 || w1 < -1e-9 || w2 < -1e-9) continue;
+            if (w0 > 1 - 1e-6 || w1 > 1 - 1e-6 || w2 > 1 - 1e-6) continue;   /* (a vertex already) */
+            hh = w0 * a->h + w1 * b->h + w2 * c->h;
+            err = fabs(CELL(hgt, gx, gz) - hh);
+            if (L <= 1) {
+                if (t->lab < 0) tin_label(a, b, c, &t->lab);
+                if (tin_cls(gx, gz) != t->lab && err < TIN_E[L] + 0.5) err = TIN_E[L] + 0.5;
+            }
+            if (err > t->be) { t->be = err; t->bx = gx; t->bz = gz; }
+        }
+}
+
+/* ---- a tile's level ---- */
+static void tin_tile(int L, int tx, int tz) {
+    int s = 1 << L, X0 = tx * TIN_T, Z0 = tz * TIN_T, i, j, k, e;
+    double pt[2 * TIN_T + 4];
+    tintile *T = &tin[L][tz * TIN_NT + tx];
+    ntp = 0; ndt = 0; nhp = 0; eh_clear();
+    {   /* the square: two triangles */
+        int a = tp_add(X0, Z0, 0), b = tp_add(X0 + TIN_T, Z0, 0), c = tp_add(X0 + TIN_T, Z0 + TIN_T, 0), d = tp_add(X0, Z0 + TIN_T, 0);
+        dt_add(a, b, c); dt_add(a, c, d);
+    }
+    /* the edges' points (south, north: along x; west, east: along z) */
+    for (e = 0; e < 4; e++) {
+        int ex = e < 2 ? X0 : (e == 2 ? X0 : X0 + TIN_T), ez = e < 2 ? (e == 0 ? Z0 : Z0 + TIN_T) : Z0, dx = e < 2, dz = e >= 2, n = tin_edge(L, ex, ez, dx, dz, pt);
+        for (k = 0; k < n; k++) tp_put(ex + dx * pt[k], ez + dz * pt[k]);
+    }
+    /* the borders inside: crossings on the level's grid lines */
+    for (j = s; j < TIN_T; j += s)
+        for (i = 0; i < TIN_T; i += s) {
+            double t = tin_cross(X0 + i, Z0 + j, X0 + i + s, Z0 + j);
+            if (t > 0.02 && t < 0.98) tp_put(X0 + i + t * s, Z0 + j);
+            t = tin_cross(X0 + j, Z0 + i, X0 + j, Z0 + i + s);
+            if (t > 0.02 && t < 0.98) tp_put(X0 + j, Z0 + i + t * s);
+        }
+    /* the worst grid point in, until the surface misses none by more than the level's error: a triangle's
+       worst point found when it's made, the worst of all from the heap */
+    for (k = 0; k < ndt; k++) if (dt[k].alive) { tin_worst(L, X0, Z0, k); if (dt[k].be > TIN_E[L]) hp_push(dt[k].be, k); }
+    while (nhp && ntp < TIN_MAXP - 1) {
+        hent h = hp_pop();
+        int t = h.t, p, q;
+        if (!dt[t].alive || dt[t].be != h.e) continue;  /* (gone, or its worst changed) */
+        p = tp_add(dt[t].bx, dt[t].bz, 0);
+        if (p < 0) break;
+        dt_insert(p, t);
+        for (q = dt_new0; q < dt_new1; q++) { tin_worst(L, X0, Z0, q); if (dt[q].be > TIN_E[L]) hp_push(dt[q].be, q); }
+    }
+    {   /* (the live triangles together) */
+        int n = 0;
+        for (k = 0; k < ndt; k++) if (dt[k].alive) dt[n++] = dt[k];
+        ndt = n;
+    }
+    /* stored: by block, each its own vertices and triangles (face up, as grid_tri), their materials and light */
+    {
+        static int map[TIN_MAXP + 8], bk[1 << 14];
+        int bi;
+        T->hmin = 255; T->hmax = 0;
+        for (k = 0; k < ndt; k++) {
+            double cx = (tp[dt[k].a].x + tp[dt[k].b].x + tp[dt[k].c].x) / 3 - X0, cz = (tp[dt[k].a].z + tp[dt[k].b].z + tp[dt[k].c].z) / 3 - Z0;
+            int bx = (int)(cx / TIN_B), bz = (int)(cz / TIN_B);
+            bx = bx < 0 ? 0 : bx >= TIN_NB ? TIN_NB - 1 : bx; bz = bz < 0 ? 0 : bz >= TIN_NB ? TIN_NB - 1 : bz;
+            bk[k] = bz * TIN_NB + bx;
+        }
+        for (bi = 0; bi < TIN_NB * TIN_NB; bi++) {
+            tinblk *B = &T->b[bi];
+            int nt = 0, nv = 0;
+            for (i = 0; i < ntp; i++) map[i] = -1;
+            for (k = 0; k < ndt; k++) if (bk[k] == bi) { nt++; if (map[dt[k].a] < 0) map[dt[k].a] = nv++; if (map[dt[k].b] < 0) map[dt[k].b] = nv++; if (map[dt[k].c] < 0) map[dt[k].c] = nv++; }
+            B->nv = nv; B->nt = nt;
+            B->v = malloc(sizeof *B->v * (nv ? nv : 1)); B->t = malloc(sizeof *B->t * (nt ? nt : 1));
+            B->x0 = B->z0 = 1e9; B->x1 = B->z1 = -1e9; B->hmin = 255; B->hmax = 0;
+            for (i = 0; i < ntp; i++)
+                if (map[i] >= 0) {
+                    tinv *v = &B->v[map[i]];
+                    *v = tp[i];
+                    if (v->x < B->x0) B->x0 = v->x;
+                    if (v->x > B->x1) B->x1 = v->x;
+                    if (v->z < B->z0) B->z0 = v->z;
+                    if (v->z > B->z1) B->z1 = v->z;
+                    if (v->h < B->hmin) B->hmin = (uint8_t)floor(v->h);
+                    if (v->h > B->hmax) B->hmax = (uint8_t)ceil(v->h);
+                }
+            if (B->hmin < T->hmin) T->hmin = B->hmin;
+            if (B->hmax > T->hmax) T->hmax = B->hmax;
+            nt = 0;
+            for (k = 0; k < ndt; k++) {
+                int a, bb, c, cls, m;
+                if (bk[k] != bi) continue;
+                a = dt[k].a; bb = dt[k].c; c = dt[k].b;  /* (grid_tri's winding, (b - a) x (c - a) <= 0: ours are the other way) */
+                B->t[nt].a = (uint16_t)map[a]; B->t[nt].b = (uint16_t)map[bb]; B->t[nt].c = (uint16_t)map[c];
+                m = tin_label(&tp[a], &tp[bb], &tp[c], &cls);
+                B->t[nt].m = (uint16_t)m;
+                B->t[nt].sea = (uint8_t)(cls <= 2);
+                B->t[nt].s = (uint8_t)tin_light(&tp[a], &tp[bb], &tp[c], m);
+                nt++;
+            }
+            tin_nvb[L] += nv;
+        }
+    }
+    {   /* the edge segments: a triangle's edge along a side of the tile */
+        int ns = 0, cap = 64;
+        T->seg = malloc(sizeof *T->seg * cap);
+        for (k = 0; k < ndt; k++) {
+            int e[3][2] = { { dt[k].a, dt[k].b }, { dt[k].b, dt[k].c }, { dt[k].c, dt[k].a } }, q;
+            for (q = 0; q < 3; q++) {
+                const tinv *a = &tp[e[q][0]], *b = &tp[e[q][1]];
+                int side = -1, cls, m;
+                if (a->z == Z0 && b->z == Z0) side = 0;
+                else if (a->z == Z0 + TIN_T && b->z == Z0 + TIN_T) side = 1;
+                else if (a->x == X0 && b->x == X0) side = 2;
+                else if (a->x == X0 + TIN_T && b->x == X0 + TIN_T) side = 3;
+                if (side < 0) continue;
+                if (ns == cap) { cap *= 2; T->seg = realloc(T->seg, sizeof *T->seg * cap); }
+                m = tin_label(&tp[dt[k].a], &tp[dt[k].b], &tp[dt[k].c], &cls);
+                T->seg[ns].a = *a; T->seg[ns].b = *b; T->seg[ns].m = (uint16_t)m; T->seg[ns].sea = (uint8_t)(cls <= 2);
+                T->seg[ns].s = (uint8_t)tin_light(&tp[dt[k].a], &tp[dt[k].b], &tp[dt[k].c], m); T->seg[ns].side = (uint8_t)side;
+                ns++;
+            }
+        }
+        T->nseg = ns;
+    }
+    tin_nv[L] += ntp; tin_ntri[L] += ndt;
+}
+static void tin_build(void) {
+    int L, tx, tz;
+    for (L = 0; L < TIN_L; L++) {
+        tin_nv[L] = tin_ntri[L] = tin_nvb[L] = 0;
+        for (tz = 0; tz < TIN_NT; tz++)
+            for (tx = 0; tx < TIN_NT; tx++) tin_tile(L, tx, tz);
+        fprintf(stderr, "tin: level %d (error %.2f): %ld vertices (%ld stored by block), %ld triangles (the grid's level %d: %ld)\n", L, TIN_E[L],
+                tin_nv[L], tin_nvb[L], tin_ntri[L], L, (long)(GN >> L) * (GN >> L) * 2);
+    }
+}
+
+/* ---- drawn: each tile at its level ---- */
+static long tin_drawn_tiles[TIN_L], tin_skirts;
+static int tin_level(int tx, int tz, int cx, int cz) {
+    int X0 = tx * TIN_T, Z0 = tz * TIN_T, d = abs(X0 + TIN_T / 2 - cx), L;
+    if (abs(Z0 + TIN_T / 2 - cz) > d) d = abs(Z0 + TIN_T / 2 - cz);
+    for (L = 0; L < TIN_L - 1 && d >= TIN_R[L]; L++) ;
+    return L;
+}
+static void tin_gather(const camera *c, stats *st, int cx, int cz) {
+    int tx0 = (int)floor((cx - 256.0) / TIN_T), tx1 = (int)floor((cx + 256.0) / TIN_T);
+    int tz0 = (int)floor((cz - 256.0) / TIN_T), tz1 = (int)floor((cz + 256.0) / TIN_T), tx, tz, k;
+    static vtx tv[TIN_MAXP + 8];
+    long g0 = st->gen;
+    for (tz = tz0; tz <= tz1; tz++)
+        for (tx = tx0; tx <= tx1; tx++) {
+            int X0 = tx * TIN_T, Z0 = tz * TIN_T, L, d;
+            const tintile *T;
+            L = tin_level(tx, tz, cx, cz); (void)d;
+            T = &tin[L][(tz & (TIN_NT - 1)) * TIN_NT + (tx & (TIN_NT - 1))];
+            st->blocks += opt_cull; st->sram += 2 * opt_cull;
+            if (opt_cull && box_out(c, X0, X0 + TIN_T, Z0, Z0 + TIN_T, T->hmin, T->hmax)) { st->bculled++; continue; }
+            tin_drawn_tiles[L]++;
+            {
+                double ox = (tx - (tx & (TIN_NT - 1))) * TIN_T, oz = (tz - (tz & (TIN_NT - 1))) * TIN_T;   /* (where the tile lies in the wrapping world) */
+                int bi;
+                for (bi = 0; bi < TIN_NB * TIN_NB; bi++) {
+                    const tinblk *B = &T->b[bi];
+                    if (!B->nt) continue;
+                    st->blocks += opt_cull; st->sram += 2 * opt_cull;   /* (its box, 2 B) */
+                    if (opt_cull && box_out(c, (int)floor(B->x0 + ox), (int)ceil(B->x1 + ox), (int)floor(B->z0 + oz), (int)ceil(B->z1 + oz), B->hmin, B->hmax)) { st->bculled++; continue; }
+                    st->sram += 3 * B->nv + 4 * B->nt;   /* (the hardware's: 3 B a vertex, 4 B a triangle) */
+                    for (k = 0; k < B->nv; k++)
+                        tv[k] = transform_q(c, (i64)llround((B->v[k].x + ox) * 256), (i64)llround((B->v[k].z + oz) * 256), (i64)llround(B->v[k].h * 256));
+                    for (k = 0; k < B->nt; k++) {
+                        const tintri *t = &B->t[k];
+                        vtx a = tv[t->a], b = tv[t->b], q = tv[t->c];
+                        a.mw = b.mw = q.mw = (int)(t->m >> 8) * 256;   /* (the grass's shade: the share of its second, as the blend's plane, flat) */
+                        cur_land = 1;
+                        cur_sea = t->sea;
+                        triangle(&a, &b, &q, t->sea ? waterify(t->m) : t->m, t->s, st);
+                        cur_sea = 0; cur_land = 0;
+                    }
+                }
+                {   /* the skirts: down from a side whose neighbour is at another level, both ways (seen from either) */
+                    int nl[4] = { tin_level(tx, tz - 1, cx, cz), tin_level(tx, tz + 1, cx, cz), tin_level(tx - 1, tz, cx, cz), tin_level(tx + 1, tz, cx, cz) };
+                    double drop = TIN_E[L] + TIN_E[L < TIN_L - 1 ? L + 1 : L] + 1;
+                    for (k = 0; k < T->nseg; k++) {
+                        const tinseg *g = &T->seg[k];
+                        vtx a, b, a2, b2, p, q, r;
+                        if (nl[g->side] == L) continue;
+                        st->sram += 7;                   /* (a segment: two vertices' indices, its material and light) */
+                        a = transform_q(c, (i64)llround((g->a.x + ox) * 256), (i64)llround((g->a.z + oz) * 256), (i64)llround(g->a.h * 256));
+                        b = transform_q(c, (i64)llround((g->b.x + ox) * 256), (i64)llround((g->b.z + oz) * 256), (i64)llround(g->b.h * 256));
+                        a2 = transform_q(c, (i64)llround((g->a.x + ox) * 256), (i64)llround((g->a.z + oz) * 256), (i64)llround((g->a.h - drop) * 256));
+                        b2 = transform_q(c, (i64)llround((g->b.x + ox) * 256), (i64)llround((g->b.z + oz) * 256), (i64)llround((g->b.h - drop) * 256));
+                        a.mw = b.mw = a2.mw = b2.mw = (int)(g->m >> 8) * 256;
+                        cur_land = 1; cur_sea = g->sea;
+                        p = a; q = b; r = b2; triangle(&p, &q, &r, g->sea ? waterify(g->m) : g->m, g->s, st);
+                        p = a; q = b2; r = a2; triangle(&p, &q, &r, g->sea ? waterify(g->m) : g->m, g->s, st);
+                        p = a; q = b2; r = b; triangle(&p, &q, &r, g->sea ? waterify(g->m) : g->m, g->s, st);
+                        p = a; q = a2; r = b2; triangle(&p, &q, &r, g->sea ? waterify(g->m) : g->m, g->s, st);
+                        cur_sea = 0; cur_land = 0;
+                        tin_skirts++;
+                    }
+                }
+            }
+        }
+    {   /* (the stats charge each triangle made the grid's vertex fetch, 3 B x 3/4: these have theirs in sram) */
+        long n = st->gen - g0;
+        st->sram -= 3 * (n / 2 + n / 4);
+    }
+}

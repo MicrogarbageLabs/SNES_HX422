@@ -530,7 +530,7 @@ static void panel(HDC dc) {
     LINE("sculpting: materials %s (M)", ed_automat ? "follow the generator's rules" : "stay as they are");
     if (ed_cells) LINE("view: %s, no dither (C)  edges %s (G)  X flips a quad", ed_cells == 1 ? "SQUARES" : "FLAT TRIANGLES", ed_edges ? "on" : "off");
     else LINE("view: %s (B)  edges %s (G)  C: squares, then flat triangles", ed_view == 0 ? "game blend" : ed_view == 1 ? "exact corners" : ed_view == 2 ? "quad mix" : "plain", ed_edges ? "on" : "off");
-    LINE("levels' layout: %s (K)", LODP[ed_lodp].name);
+    LINE("levels' layout: %s (K)   terrain: %s (J)", LODP[ed_lodp].name, opt_tin ? "TRIANGLES (prototype)" : "grid");
     LINE("trees %s (T)  rings on %s (H)  levels %s (L)", opt_trees ? "on" : "off", ed_hero ? "hero ahead" : "camera", ed_lod ? "on" : ed_lodr == 64 ? "OFF: finest to 64" : ed_lodr == 128 ? "OFF: finest to 128" : "OFF: finest to 256");
     LINE("nudge %s (N): vertices onto the borders, every level", opt_nudge ? "ON" : "off");
     y += 6;
@@ -743,6 +743,12 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 ed_dirty_save = 1;
                 snprintf(ed_msg, sizeof ed_msg, "quad (%d, %d): its diagonal %s", X & (GN - 1), Z & (GN - 1), nd == 2 ? "a-d" : "b-c");
             }
+        }
+        else if (wp == 'J') {                    /* -tin: the triangle-first terrain (a prototype; built the first time, ~7 s) */
+            static int built;
+            if (!built) { tin_build(); built = 1; }
+            opt_tin ^= 1;
+            snprintf(ed_msg, sizeof ed_msg, opt_tin ? "the triangle-first terrain (prototype): tiles of %d cells, %d levels; no editing on it yet" : "the grid terrain", TIN_T, TIN_L);
         }
         else if (wp == 'K') {                    /* the levels' layout (with the levels on) */
             if (!ed_lod) snprintf(ed_msg, sizeof ed_msg, "the layouts: with the levels on (L)");

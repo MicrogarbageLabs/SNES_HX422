@@ -3658,6 +3658,7 @@ static void sky_dip_set(const camera *c);              /* (-skyhorizon: with the
 #ifndef VISN
 #define VISN 48
 #endif
+#include "tin.c"   /* -tin: a triangle-first terrain, a prototype (John, 2026-11-10) */
 static void gather(const camera *c, stats *st) {
     int cx = (int)(((ring_on ? ring_x : c->x) >> 8) & ~(i64)3) + opt_snap, cz = (int)(((ring_on ? ring_z : c->z) >> 8) & ~(i64)3) + opt_snap;
     int r, x, z;
@@ -3667,7 +3668,8 @@ static void gather(const camera *c, stats *st) {
     set_palette(c->x);
     if (opt_sun && opt_shadow && !opt_fixedlight) shadow_sweep(c->x);   /* (the core: spread over frames, the sun moves slowly) */
     if (opt_near) { near_ring(c, st); cur_fine = 0; }    /* half-cell detail in ring 0's hole */
-    {
+    if (opt_tin) tin_gather(c, st, cx, cz);             /* -tin: the tiles instead of the rings */
+    else {
     /* each ring's outer box: rings 0 and 1 on the camera's 4-cell grid; with 4 rings ring 2's outer edge
        goes out to the 8-cell grid (128 to 135 cells a side) so it is ring 3's edge, and ring 3 is centred
        on 8 cells; a ring's hole is the ring inside's box */
@@ -5817,6 +5819,7 @@ static void init(void) {
     mix_maps();
     nudge_bake();
     if (opt_nudge) nudge_bounds();
+    if (opt_tin) tin_build();
     cloud_map();
     build_meshes();
     tilemap();
@@ -5983,6 +5986,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-mbsoft") && a + 1 < argc) { opt_mbsoft = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-mbfam")) { opt_mbfam = 1; a++; continue; }
         if (!strcmp(argv[a], "-nudge")) { opt_nudge = 1; a++; continue; }
+        if (!strcmp(argv[a], "-tin")) { opt_tin = 1; a++; continue; }
         if (!strcmp(argv[a], "-despeckle") && a + 1 < argc) { opt_despeckle = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-morphw") && a + 1 < argc) {   /* -morphw A,B,C: the slides' widths, rings 0-2 (cells; a ring's slide must start past the ring inside it) */
             sscanf(argv[a + 1], "%d,%d,%d", &MORPH_W[0], &MORPH_W[1], &MORPH_W[2]); a += 2; continue;
