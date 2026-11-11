@@ -4541,6 +4541,7 @@ static uint8_t fam_dithU[49];                           /* a light's place along
 static uint8_t fb_body[SH][SW], fb_bodyc[SH][SW][3];
 static uint8_t fam_scrA[3], fam_scrB = 0, fam_scrT[49];                          /* -split -farclean: a pixel past the distance (no dither) */
 static uint16_t fb_iz[SH][SW];                          /* -split -hdark: the pixel's depth (1/cells x 65536), 0: none drawn */
+static int8_t fb_fsh[SH][SW];                            /* a flowing pixel's shade moved (half steps), 0 none (flow_shade) */
 static uint8_t fb_sm[SH][SW], fb_tw[SH][SW], fb_fine[SH][SW];                  /* for the checks: a model's shadow marked; a terrain triangle won (2: scenery, trees and rims; 3: a low wood's top) */
 static uint16_t fb_z[SH][SW];                                 /* and the depth */
 /* -fam (2026-11-09, docs/3d-core.md "The plan"): the pixel as a colour family and a shade, not a material.
@@ -5614,6 +5615,10 @@ static void fam_resolve(void) {
                 int h = (v4 + 4) >> 3;                   /*   quarters' sparse dots read as a white shimmer by day) */
                 v = (h >> 1) + ((h & 1) && ((x + y) & 1));
             }
+            if (fb_fsh[y][x]) {                          /* a flowing pixel: its shade moved, half steps dithered */
+                int hv = 2 * v + fb_fsh[y][x];
+                v = (hv >> 1) + ((hv & 1) && ((x + y) & 1));
+            }
             if (v > 7) v = 7;
             if (v < 0) v = 0;
             if (opt_skyscreen && (m == SKY || fb_body[y][x])) {   /* -skyscreen: the horizon colour or a hole */
@@ -5714,10 +5719,24 @@ static int inside(const tri *t, i64 px, i64 py) {
     return 1;
 }
 
-static const uint8_t FLOW_PH[8] = { 0, 5, 1, 6, 3, 7, 2, 4 };   /* (irregular: a steady step made the streaks a slant) */
-static int flow_th(const tri *t, int x, int y) {         /* a flowing pixel's threshold (0-15): its streak's place */
-    int al = x * t->fdx + y * t->fdy, ac = y * t->fdx - x * t->fdy, sh = (anim_t * t->fsp) >> 2, b = (al - sh) & 7, a = ac & 7;
-    return ((b + FLOW_PH[a]) & 7) * 2 + (a & 1);
+/* (John, 2026-11-11: "Could I get the flow to be more random and maybe use some shadow palette colors to help give a
+   varying pattern?") Each column across the flow its own streak: its phase, its length and its speed from a hash of
+   the column (a 16-entry table in the core), a 16-pixel run along it, so the streaks slip past each other, not in
+   step. And a second, coarser and slower field (a hash of 2-pixel columns and 4-pixel steps) moves a flowing
+   pixel's shade a half or a whole step either way: the water through the blues next to its own, the lava through
+   the darker oranges and reds, the falls' white through the grays (fb_fsh, at the colours) */
+static unsigned flow_h(int a) { return ((unsigned)a * 2654435761u) >> 24; }   /* (0-255) */
+static int flow_th(const tri *t, int x, int y) {         /* a flowing pixel's threshold: 0 a streak's (its second material), 15 not */
+    int al = x * t->fdx + y * t->fdy, ac = y * t->fdx - x * t->fdy;
+    unsigned h = flow_h(ac);
+    int sh = (anim_t * t->fsp * (12 + (int)(h >> 6) * 3)) >> 6;   /* (its speed: 3/4 to 1 5/16 of the triangle's) */
+    int b = (al - sh + (int)(h & 15)) & 15, len = (t->f * (6 + (int)((h >> 4) & 7))) >> 3;   /* (its run: 3/4 to 1 5/8 of f, out of 16: as dense as before, on average) */
+    return b < len ? 0 : 15;
+}
+static int flow_shade(const tri *t, int x, int y) {      /* a flowing pixel's shade moved: half steps, -2 to +2 */
+    int al = x * t->fdx + y * t->fdy, ac = y * t->fdx - x * t->fdy, sh = (anim_t * t->fsp) >> 3;
+    unsigned h = flow_h(((ac >> 1) * 977) ^ ((al - sh) >> 2) * 131);
+    return (int)(h % 5) - 2;
 }
 #define FTH(t, x, y) ((t)->flow ? flow_th(t, x, y) : DTH(x, y))
 static void raster(stats *st) {
@@ -5733,7 +5752,7 @@ static void raster(stats *st) {
             for (k = 0; k < RT; k++) {
                 int x;
                 if (y0 + k >= SH) break;
-                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_s[y0 + k][x] = 255; fb_cov[y0 + k][x] = 0; fb_o[y0 + k][x] = 0; fb_hm[y0 + k][x] = 0; fb_far[y0 + k][x] = 0; fb_iz[y0 + k][x] = 0; fb_tid[y0 + k][x] = -1; }
+                for (x = x0; x < x0 + RT && x < SW; x++) { fb_m[y0 + k][x] = 0; fb_l[y0 + k][x] = 0; fb_s[y0 + k][x] = 255; fb_cov[y0 + k][x] = 0; fb_o[y0 + k][x] = 0; fb_hm[y0 + k][x] = 0; fb_far[y0 + k][x] = 0; fb_iz[y0 + k][x] = 0; fb_tid[y0 + k][x] = -1; fb_fsh[y0 + k][x] = 0; }
             }
             memset(fs, 0, sizeof fs); memset(smask, 0, sizeof smask);
             for (k = 0; k < nbin[b]; k++) {
@@ -5785,6 +5804,7 @@ static void raster(stats *st) {
                             fs[y - y0][x - x0] = t->s;           /* the light, 16ths, dithered at the tile's end */
                         fb_tw[y][x] = t->terr;
                         fb_fine[y][x] = t->fine;
+                        fb_fsh[y][x] = (int8_t)(t->flow ? flow_shade(t, x, y) : 0);
                         st->written++;
                     }
             }
@@ -5815,7 +5835,7 @@ static void raster(stats *st) {
                             fs[y - y0][x - x0] = p == 5 ? I->l[5] : I->l[1 + ((p - 1 + stamp_qs * I->q + 8) & 3)];   /* the face's own light (relabelled by the quarter turn) */
                             fb_cov[y][x] |= 2;
                             fb_tw[y][x] = 2;
-                            fb_fine[y][x] = 0;
+                            fb_fine[y][x] = 0; fb_fsh[y][x] = 0;
                             st->written++;
                         }
                 }
@@ -5841,7 +5861,7 @@ static void raster(stats *st) {
                             fs[y - y0][x - x0] = x < T->xs ? T->ll : T->lr;
                             fb_cov[y][x] |= 2;
                             fb_tw[y][x] = 2;
-                            fb_fine[y][x] = 0;
+                            fb_fine[y][x] = 0; fb_fsh[y][x] = 0;
                             st->written++;
                         }
                 }
@@ -5867,7 +5887,7 @@ static void raster(stats *st) {
                             fb_o[y][x] = 0;
                             fs[y - y0][x - x0] = (uint8_t)l;
                             fb_tw[y][x] = 0;
-                            fb_fine[y][x] = 0;
+                            fb_fine[y][x] = 0; fb_fsh[y][x] = 0;
                             st->written++;
                         }
                 }

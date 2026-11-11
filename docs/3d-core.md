@@ -1637,6 +1637,13 @@ water?"):**
 - Measured, three falls (white water, lava, a curtain) over a 60-cell test cliff: no holes in 60 frames each;
   the culling check passes. Clip: falls.mp4 (model renders).
 - The editor: Y, the flows run (the picture made again every tick).
+- More random, and the shadow shades (John: "Could I get the flow to be more random and maybe use some shadow
+  palette colors to help give a varying pattern?"): each column across the flow its own streak, its phase, run
+  (3/4 to 1 5/8 of the blend's share, out of 16) and speed (3/4 to 1 5/16) from a hash of the column, so they slip
+  past each other; and a second field, coarser and slower (2-pixel columns, 4-pixel steps), moves a flowing pixel's
+  shade -1 to +1 (half steps dithered): the water through the blues next to its own, the lava through darker
+  oranges and reds, the falls' white through the grays (fb_fsh, at the colours). The core: a 16-entry hash, a few
+  adders a pixel. Clip: falls3.mp4.
 - Lava runs at a third of water's speed (John: "The lava should flow slower than water"): its flows, falls,
   curtains, its spatter (LAVA_SLOW); a lava stream on a lip, and its curtain, drawn as lava (unlit), not water.
 - Found on the way: a cliff by the world's seam (its points' cells negative) was a world off to the mesh (its
