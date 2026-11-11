@@ -1690,6 +1690,8 @@ static int flow_surface(const camera *c, const double *x, const double *z, const
 #define FALL_TOP 3                                       /* a waterfall's white, 16ths: at its lip, at its foot */
 #define FALL_FOOT 10
 #define FALL_CREST (FALL_TOP * 256 + (FALL_FOOT - FALL_TOP) * 256 * 6 / 100)   /* (the plane's first 6%: white, the lip's crest) */
+static int opt_fallvol = 0;                              /* -fallvol: a fall a sheet standing off the face (tin.c) */
+static double opt_fvwater = 0.35, opt_fvreach = 0.9, opt_fvlava = 0.55;   /* its thickness (water, lava), the water's throw, cells */
 #define FLW_R 5
 #define FLW_STEEP 0.35                                   /* cells a cell: a cascade */
 #define FLW_LONG 1.7
@@ -7043,6 +7045,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-stampelev") && a + 1 < argc) { opt_stampelev = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-trunkcol")) { opt_trunkcol = 1; a++; continue; }
         if (!strcmp(argv[a], "-lavadither")) { opt_lavadither = 1; a++; continue; }
+        if (!strcmp(argv[a], "-fallvol")) { opt_fallvol = 1; a++; continue; }
+        if (!strcmp(argv[a], "-fvdim") && a + 3 < argc) { opt_fvwater = atof(argv[a + 1]); opt_fvreach = atof(argv[a + 2]); opt_fvlava = atof(argv[a + 3]); a += 4; continue; }
         if (!strcmp(argv[a], "-tinlowmerge")) { opt_lowmerge = 1; a++; continue; }   /* (-tin: the low ground's borders no edges, the beach's kept) */   /* (-tin: the lava's crust and glow one class, dithered by the vertices) */
         if (!strcmp(argv[a], "-cliff") && a + 1 < argc) { opt_cliffadd = argv[a + 1]; a += 2; continue; }   /* (a cliff: "0 x z x z ...", the edits line's) */
         if (!strcmp(argv[a], "-cliffraise") && a + 2 < argc) { opt_cliffraise = atof(argv[a + 1]); opt_cliffw = atof(argv[a + 2]); a += 3; continue; }   /* (testing: its left side's cells up D, over W cells) */

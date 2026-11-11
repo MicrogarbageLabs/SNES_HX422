@@ -483,6 +483,139 @@ static void cliff_lips(const camera *c, stats *st) {
         }
     }
 }
+/* ---- a fall with volume (-fallvol; John, 2026-11-11: "give the lava and water some volume down the flow ... so
+ * when it falls it falls with volume") ---- The fall was paint on the cliff's face. Now also a sheet standing off
+ * it: over the lip (a cap from the top's edge), then FV_NR rows down. Water leaves the lip and arcs out (its
+ * distance from the face: its thickness + its throw x sqrt(the drop's part): a thrown stream); lava hugs the face,
+ * thick, a bulge at its middle. The sheet's distance scaled by the stream's cover (0 at the stream's sides): it
+ * closes onto the face there, its sides the turned quads (bluer, the lava's more crust: the thickness seen). Both
+ * ways round. 4 x (FV_NR + 1) triangles a half cell of the fall's width */
+#define FV_NR 5
+static long fv_tris;
+static void fv_quad(const camera *c, double P[4][3], const int *mw, int m, int s, stats *st) {
+    vtx v[4];
+    int k;
+    for (k = 0; k < 4; k++) {
+        v[k] = transform_q(c, (i64)llround(P[k][0] * 256), (i64)llround(P[k][2] * 256), (i64)llround(P[k][1] * 256));
+        v[k].mw = mw[k];
+    }
+    cur_land = 1; cur_sea = 0;
+    { vtx a = v[0], b = v[1], q = v[2]; triangle(&a, &b, &q, m, s, st); }
+    { vtx a = v[0], b = v[2], q = v[1]; triangle(&a, &b, &q, m, s, st); }
+    { vtx a = v[0], b = v[2], q = v[3]; triangle(&a, &b, &q, m, s, st); }
+    { vtx a = v[0], b = v[3], q = v[2]; triangle(&a, &b, &q, m, s, st); }
+    cur_land = 0;
+    fv_tris += 4;
+}
+/* (John, 2026-11-11: "The lava does not align on the right side. Also, yes, do depth driven thickness. The falls
+   are also very boxy": the sheet was the stream's width and a cell more each side, its top at the banks' height
+   there (over the notch's sides), flat-fronted with side walls, its thickness one number. Now a run of the line
+   with the stream above is one fall:
+   - FV_NARROW of the run's width, about its middle (inside the notch: its top the stream's own);
+   - its section round: its distance from the face x sqrt(1 - e^2), e -1..1 across it: no side walls, its edges on
+     the face, darker by the same roundness;
+   - its width by the drop: water necks in to FV_NECK at its foot, lava spreads to FV_SPREAD;
+   - lava rounds over the lip (thin at the top, full a quarter down);
+   - its thickness by the channel's depth (the banks just past the run's ends over the stream at its middle, in
+     cells): x (FV_D0 + FV_DK x the depth), FV_D0 to FV_DMAX: a brook a film, a deep channel a body of water.
+   The painted fall on the face is not made with it: the rock behind) */
+#define FV_NARROW 0.8
+#define FV_NECK 0.8
+#define FV_SPREAD 1.12
+#define FV_WAVW 0.13                                     /* its sides' waver, cells: water, lava */
+#define FV_WAVL 0.12   /* (0.22, 0.26: John, "Could it waver a little less?") */
+#define FV_D0 0.6
+#define FV_DK 1.6
+#define FV_DMAX 2.2
+static void cl_at(const cliff_t *C, double s, double *x, double *z, double *nx, double *nz) {   /* the line at s along it */
+    int k;
+    for (k = 0; k + 1 < C->n; k++) {
+        double dx = C->x[k + 1] - C->x[k], dz = C->z[k + 1] - C->z[k], l = hypot(dx, dz);
+        if (l < 1e-9) continue;
+        if (s <= l || k + 2 == C->n) { *x = C->x[k] + dx * s / l; *z = C->z[k] + dz * s / l; *nx = -dz / l; *nz = dx / l; return; }
+        s -= l;
+    }
+    *x = C->x[0]; *z = C->z[0]; *nx = 0; *nz = 1;
+}
+static void fv_run(const camera *c, const cliff_t *C, double sa, double sb, int lava, double ox, double oz, stats *st) {
+    static const double FT[FV_NR + 1] = { 0, 0.08, 0.25, 0.45, 0.7, 1 };
+    double fph = fmod(C->x[0] * 1.7 + C->z[0] * 2.3 + sa * 0.9, 6.28318), fan = lava ? 0 : anim_t * 0.22;   /* (lava's sides don't move: John, 2026-11-11, "The waver works for water but not the lava": thick rock, its outline uneven but still) */   /* (its edges' waver: this fall's own, running down it) */
+    double mid = (sa + sb) / 2, half = (sb - sa) / 2 * FV_NARROW, prev[FV_NR + 2][3] = { { 0 } }, pwv = 0, thick;
+    int ns = (int)ceil(2 * half / 0.4), i, r, pmw[FV_NR + 2] = { 0 }, on;
+    if (ns < 4) ns = 4;
+    if (half < 0.2) return;
+    {   /* the channel's depth: the banks past its ends over the stream at its middle */
+        double x, z, nx, nz, hm, ha, hb, dep;
+        cl_at(C, mid, &x, &z, &nx, &nz); hm = cliff_h(x + nx * 0.6, z + nz * 0.6, &on);
+        cl_at(C, sa - 0.7, &x, &z, &nx, &nz); ha = cliff_h(x + nx * 0.6, z + nz * 0.6, &on);
+        cl_at(C, sb + 0.7, &x, &z, &nx, &nz); hb = cliff_h(x + nx * 0.6, z + nz * 0.6, &on);
+        dep = ((ha > hb ? ha : hb) - hm) * HS / 256.0;
+        thick = FV_D0 + FV_DK * (dep < 0 ? 0 : dep);
+        if (thick > FV_DMAX) thick = FV_DMAX;
+        if (getenv("FVDBG")) fprintf(stderr, "fall: width %.2f, channel depth %.2f cells, thickness x %.2f%c", sb - sa, dep, thick, 10);
+    }
+    cur_fdx = 0; cur_fdy = 1; cur_fsp = lava ? LAVA_SLOW(10) : 10;
+    for (i = 0; i <= ns; i++) {
+        double e = -1 + 2.0 * i / ns, w = sqrt(fmax(0, 1 - e * e)), px, pz, nx, nz, ht, cur[FV_NR + 2][3];
+        int mw[FV_NR + 2];
+        cl_at(C, mid + e * half, &px, &pz, &nx, &nz);
+        ht = cliff_h(px + nx * CL_EPS, pz + nz * CL_EPS, &on);
+        cur[0][0] = px + nx * CL_EPS + ox; cur[0][2] = pz + nz * CL_EPS + oz; cur[0][1] = ht;   /* the top's edge */
+        mw[0] = lava ? (int)lrint((13 - 5 * (1 - w)) * 256) : (int)lrint(FALL_TOP * 256 * (0.35 + 0.65 * w));
+        for (r = 0; r <= FV_NR; r++) {
+            double t = FT[r], lat = lava ? 1 + (FV_SPREAD - 1) * t : 1 + (FV_NECK - 1) * t, qx, qz, qnx, qnz, out, oo, hf, sh;
+            {   /* its outline uneven (John, 2026-11-11: "make the fall less straight-sided"): each side in and out down the drop, two
+                   waves, its own each side, none at the lip (the notch holds it), running down with the flow; the middle still */
+                double ph = fph + (e < 0 ? 0 : 2.4), k = fmin(1, t * 3) * e * fabs(e) * (lava ? FV_WAVL : FV_WAVW);
+                lat = e * half * lat + k * (sin(7.0 * t + ph - fan) + 0.55 * sin(15.0 * t + 2.3 * ph - 1.7 * fan));
+            }
+            cl_at(C, mid + lat, &qx, &qz, &qnx, &qnz);
+            out = lava ? (opt_fvlava * thick * (0.35 + 0.65 * sqrt(fmin(1, t / 0.25)) + 0.2 * sin(M_PI * t)) + 0.25 * t) * w
+                       : (opt_fvwater * thick + opt_fvreach * sqrt(t)) * w;
+            oo = out > CL_EPS * 1.5 ? out : CL_EPS * 1.5;
+            hf = cliff_h(qx - qnx * oo, qz - qnz * oo, &on);
+            cur[r + 1][0] = qx - qnx * out + ox; cur[r + 1][2] = qz - qnz * out + oz; cur[r + 1][1] = ht - (ht - hf) * t;
+            sh = lava ? 13 + (8 - 13) * t - 5 * (1 - w) : (FALL_TOP + (FALL_FOOT - FALL_TOP) * t) * (0.35 + 0.65 * w);
+            mw[r + 1] = (int)lrint((sh < 0 ? 0 : sh) * 256);
+        }
+        if (i) {
+            for (r = 0; r <= FV_NR; r++) {
+                double P[4][3];
+                int q[4];
+                memcpy(P[0], prev[r], sizeof P[0]); memcpy(P[1], cur[r], sizeof P[0]); memcpy(P[2], cur[r + 1], sizeof P[0]); memcpy(P[3], prev[r + 1], sizeof P[0]);
+                q[0] = pmw[r]; q[1] = mw[r]; q[2] = mw[r + 1]; q[3] = pmw[r + 1];
+                cur_flow = lava ? 3 : (w < 0.9 || pwv < 0.9) ? 1 : 2;   /* (the crest: its front only) */
+                fv_quad(c, P, q, lava ? 13 | 11 << 4 | 8 << 8 : 2 | 12 << 4 | 8 << 8, lava ? 0 : 22, st);
+            }
+            cur_flow = 0;
+        }
+        memcpy(prev, cur, sizeof prev); memcpy(pmw, mw, sizeof pmw); pwv = w;
+    }
+}
+static void cliff_fallvol(const camera *c, stats *st) {
+    int i, k;
+    double camx = c->x / 256.0, camz = c->z / 256.0;
+    for (i = 0; i < ncliff; i++) {
+        const cliff_t *C = &cliffs[i];
+        double x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9, ox, oz, len = 0, s, sa = 0;
+        int pk = 0;
+        if (C->over > 0 || C->slope > 0 || C->n < 2) continue;
+        for (k = 0; k < C->n; k++) { x0 = fmin(x0, C->x[k]); x1 = fmax(x1, C->x[k]); z0 = fmin(z0, C->z[k]); z1 = fmax(z1, C->z[k]); }
+        for (k = 0; k + 1 < C->n; k++) len += hypot(C->x[k + 1] - C->x[k], C->z[k + 1] - C->z[k]);
+        ox = floor((camx - (x0 + x1) / 2) / GN + 0.5) * GN; oz = floor((camz - (z0 + z1) / 2) / GN + 0.5) * GN;
+        if (opt_cull && box_out(c, (int)floor(x0 + ox - 3), (int)ceil(x1 + ox + 3), (int)floor(z0 + oz - 3), (int)ceil(z1 + oz + 3), 0, 255)) continue;
+        for (s = 0; s <= len + 0.25; s += 0.25) {             /* the runs of the line with a stream above: a fall each */
+            double px, pz, nx, nz;
+            int fk = 0, kind = 0;
+            if (s <= len) { cl_at(C, s, &px, &pz, &nx, &nz); fk = tin_fall_at(px, pz, nx, nz, 0); kind = fk ? ((fk & 15) == 2 ? 1 : 2) : 0; }
+            if (kind != pk) {
+                if (pk) fv_run(c, C, sa - 0.125, s - 0.125, pk == 2, ox, oz, st);
+                sa = s;
+            }
+            pk = kind;
+        }
+    }
+}
 /* ---- a fall's mist: at a waterfall's foot a low see-through sheet of white (as the clouds: dithered, thinning to
  * nothing at its top, its pattern stepping each two frames: it shimmers); where lava falls into water, a taller
  * one, slower: steam. Two triangles a cell of the fall's width, both ways round ---- */
@@ -520,7 +653,8 @@ static void cliff_mist(const camera *c, stats *st) {
                 cv = tin_fall_cov(px, pz, nx, nz, &fk);
                 wet = (iw_at(X, Z) && CELL(mat, X, Z) >= 1 && CELL(mat, X, Z) <= 2) || CELL(hraw, X, Z) < SEA;   /* (water at its foot) */
                 if (fk && cv > 0) kind = (fk & 15) == 2 ? 1 : 0;   /* (a waterfall's only: lava just flows, no steam, no spatter: John, 2026-11-11) */   /* a waterfall's mist; lava into water: steam */
-                cb[0] = px - nx * 0.45 + ox; cb[2] = pz - nz * 0.45 + oz; cb[1] = cliff_h(px - nx * 0.45, pz - nz * 0.45, &on);
+                { double mo = opt_fallvol ? opt_fvwater + opt_fvreach + 0.25 : 0.45;   /* (in front of the sheet's foot) */
+                  cb[0] = px - nx * mo + ox; cb[2] = pz - nz * mo + oz; cb[1] = cliff_h(px - nx * mo, pz - nz * mo, &on); }
                 hh = (kind == 2 ? 3.0 : 1.3) * 256.0 / HS * cv;
                 al = (int)((kind == 2 ? 6 : 8) * 256 * cv);
                 if (have && (kind || pk) && (!kind || !pk || kind == pk)) {
@@ -916,7 +1050,7 @@ static void tin_tile(int L, int tx, int tz) {
                         int fm = 0, fk[3], q4;
                         double cv[3] = { 0, 0, 0 }, cmin = 1, cmax = 0;
                         m = C->mat; cls = C->mat;
-                        if (C->over <= 0) {                     /* a fall: its corners' cover (a cell either way along the line) */
+                        if (C->over <= 0 && !opt_fallvol) {     /* a fall: its corners' cover (a cell either way along the line); (-fallvol: the sheet in its place) */
                             const tinv *vv4[3] = { &tp[a], &tp[bb], &tp[c] };
                             for (q4 = 0; q4 < 3; q4++) {
                                 cv[q4] = tin_fall_cov(vv4[q4]->x, vv4[q4]->z, vv4[q4]->cnx, vv4[q4]->cnz, &fk[q4]);
@@ -1304,6 +1438,7 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
             }
         }
     if (ncliff) cliff_lips(c, st);                       /* the overhangs */
+    if (ncliff && opt_fallvol) cliff_fallvol(c, st);     /* the falls' volume */
     if (ncliff) cliff_mist(c, st);                       /* the falls' mist, the steam */
     {   /* (the stats charge each triangle made the grid's vertex fetch, 3 B x 3/4: these have theirs in sram) */
         long n = st->gen - g0;

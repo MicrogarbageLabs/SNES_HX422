@@ -92,7 +92,7 @@ static int ed_cmat = 0;                               /* the next cliff's materi
 static float ed_over_unused;                             /* the overhang the next cliff takes ([ ] in cliff mode set the one by the mouse's, and this) */                         /* ed_scside: a stroke begun by a cliff: its side (the other one's left alone), 0 none */
 static int ed_sc = 0;                              /* the sculpt tool: 0 raise, 1 lower, 2 smooth, 3 flatten, 4 lift, 5 trench, 6 crater */
 static int ed_trfill = 0, ed_trshape = 0;          /* the trench: its bed (L: bare, lava, rock, dirt) and its shape (P: round, V, box, cliffs) */
-static const char *TRFILL[4] = { "bare (the rules' materials: rock on its walls)", "lava", "a rock bed", "a dirt bed" };
+static const char *TRFILL[5] = { "bare (the rules' materials: rock on its walls)", "lava", "a rock bed", "a dirt bed", "water (a river: no beach)" };
 static const char *TRSHAPE[4] = { "round", "a V gorge", "a box canyon", "a ravine, cliff-walled" };
 static int ed_rad = 5;                             /* the sculpt brush's radius, cells */
 static double ed_str = 0.5;                        /* its strength: height units a tick at its centre */
@@ -394,7 +394,11 @@ static void trench_tick(int cx, int cz) {
                     }
                 }
             }
-            if (ed_trfill >= 2 && f < (ed_trshape >= 2 ? 0.8 : 0.6)) {   /* (a bed: its floor) */
+            if (ed_trfill == 4 && f < 0.8) {                    /* (water in it: inland water, as painted by hand: no beach; a river down a channel: its
+                                                                 fall off a cliff has a notch to come out of: John, 2026-11-11) */
+                if (mat[id] != 2 || !iwat || !iwat[id]) { int hp0 = ed_handpaint; ed_handpaint = 1; cell_set(x, z, 2, 1); ed_handpaint = hp0; changed = 1; }
+            }
+            if (ed_trfill >= 2 && ed_trfill <= 3 && f < (ed_trshape >= 2 ? 0.8 : 0.6)) {   /* (a bed: its floor) */
                 int m = ed_trfill == 2 ? 10 : 9;
                 if (mat[id] != m) { cell_set(x, z, m, 1); changed = 1; }
             }
@@ -1234,7 +1238,7 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (ctrl && wp == 'Z') do_undo();
         else if (ctrl && wp == 'S') save();
         else if (wp >= '1' && wp <= '7' && ed_mode == 2) ed_sc = (int)wp - '1';
-        else if (wp == 'L' && ed_mode == 2) { ed_trfill = (ed_trfill + 1) % 4; snprintf(ed_msg, sizeof ed_msg, "the trench's bed: %s", TRFILL[ed_trfill]); }
+        else if (wp == 'L' && ed_mode == 2) { ed_trfill = (ed_trfill + 1) % 5; snprintf(ed_msg, sizeof ed_msg, "the trench's bed: %s", TRFILL[ed_trfill]); }
         else if (wp == 'P' && ed_mode == 2) { ed_trshape = (ed_trshape + 1) % 4; snprintf(ed_msg, sizeof ed_msg, "the trench's shape: %s", TRSHAPE[ed_trshape]); }
         else if (wp >= '1' && wp <= '6' && key(VK_SHIFT) && ed_mode != 2) { ed_mat = 10 + (int)wp - '1'; if (ed_mode == 3) cliff_set(0, MATS[ed_mat].m == LAVA_M ? 13 : MATS[ed_mat].m); }   /* (Shift: the second set) */
         else if (wp >= '0' && wp <= '9' && !key(VK_SHIFT)) { ed_mat = wp == '0' ? 9 : (int)wp - '1'; if (ed_mode == 3) cliff_set(0, MATS[ed_mat].m); }   /* (cliff mode: the cliff by the mouse's material) */
@@ -1306,7 +1310,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                      "-sunk", "0.25", "-skyk", "0.03125",
                      "-fam", "-fixedlight", "-skydith", "-skyhorizon", "-skycurve", "-splitmtn", "-nodusk",
                      "-graymtn", "-tall", "-grassbake", "-mbsoft", "4", "-mbfam", "-flatground", "-despeckle", "8",
-                     "-treestamp", "32", "-trunkcol", "-clusters", "-cloudstamp", "-cloudr", "280", "-cloudfade", "100", "-tinlowmerge", "emu", NULL };   /* (the far pines and puffs as stamps, the trunks as columns, the pines from clusters; the mesh's low ground borders no edges: 2026-11-11) */
+                     "-treestamp", "32", "-trunkcol", "-clusters", "-cloudstamp", "-cloudr", "280", "-cloudfade", "100", "-tinlowmerge", "-fallvol", "emu", NULL };   /* (the far pines and puffs as stamps, the trunks as columns, the pines from clusters; the mesh's low ground borders no edges: 2026-11-11) */
     WNDCLASSA wc;
     RECT wr = { 0, 0, WW, VH };
     MSG msg;
@@ -1319,7 +1323,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
         if ((s = strrchr(p, '\\'))) { *s = 0; if ((s = strrchr(p, '\\'))) { strcpy(s, "\\tools\\r3d_edits.txt"); ed_path = p; } }
     }
     if (getenv("R3D_EDIT_DESPECKLE")) argv[27] = getenv("R3D_EDIT_DESPECKLE");   /* (R3D_EDIT_DESPECKLE=0: the generator's spots as they were) */
-    r3d_ref_main(39, argv);
+    r3d_ref_main(40, argv);
     opt_bands = 0; opt_adaptive = 0; opt_sprites = 0;
     ed_kfly = opt_curv; ed_kwalk = ed_kfly / 4;
     ed_soft = opt_mbsoft;

@@ -1683,6 +1683,31 @@ water?"):**
     right. The lava should just flow without splatter"): those are a waterfall's only; the lava-under-lava glow,
     the crust rim and the steam above are off (their code stays for the water's case).
   - No holes in 60 frames of six test views; the culling test passes. Clip: look.mp4.
+- A fall with volume (-fallvol, a prototype; John, 2026-11-11: "give the lava and water some volume down the flow
+  ... a trenched (but not beach showing) water so when it falls it falls with volume"). cliff_fallvol (tin.c): a
+  sheet standing off the face over the painted fall: a cap from the top's edge over the lip, 3 rows down. Water is
+  thrown: its distance from the face 0.35 + 0.9 x sqrt(the drop's part) cells; lava hugs the face, 0.55 thick, a
+  bulge at its middle (-fvdim water throw lava). The distance scaled by the stream's cover, so the sheet closes
+  onto the face at the stream's sides; those turned quads darker (water: a third of the white; lava: more crust):
+  the thickness seen. The mist stands in front of the sheet's foot. The stream in a channel (the test: 2 to 4
+  units under its banks) leaves a notch in the lip the sheet comes out of. The editor's trench has a water bed
+  (L: "water (a river: no beach)"): inland water down the channel as it is cut.
+  Cost, the fall filling the view: +1,056 triangles submitted (both ways round, half culled), +504 drawn,
+  13.07 -> 13.25 ms (+1.4%). The face's painted fall behind it is still drawn (to do: drop it where hidden; a
+  thickness from the channel's depth). No holes in 40 frames of six views; the culling test passes. On in the
+  editor. Clip: fallvol.mp4.
+  Reworked the same day (John: "The lava does not align on the right side ... do depth driven thickness. The
+  falls are also very boxy", "It should also be narrower"): the sheet was the stream's width and a cell more each
+  side, its top at the banks' height there, flat-fronted with side walls. Now a run of the line with the stream
+  above is one fall (fv_run): 0.8 of the run's width about its middle (inside the notch, its top the stream's);
+  its section round (distance from the face x sqrt(1 - e^2) across it: no side walls, its edges on the face and
+  darker); water necks in to 0.8 of that at its foot, lava spreads to 1.12; lava rounds over the lip; the
+  thickness x (0.6 + 1.6 x the channel's depth in cells), to 2.2 (the test's channel: 0.87 cells deep, x 1.99).
+  The painted fall on the face is not made with -fallvol (the rock behind the sheet).
+  Its outline uneven (John: "make the fall less straight-sided"): 5 rows down (it was 3); each side moves in and
+  out down the drop by two waves of its own (0.13 cells water, 0.15 lava; 0.22 and 0.26 were too much: John, x the square of the place across: the
+  middle still), none at the lip, running down with the flow. Lava's sides do not move (John: "The waver works
+  for water but not the lava"): its outline uneven (0.12 cells) but fixed, a heavy body; only its slabs drift.
 - Lava runs at a third of water's speed (John: "The lava should flow slower than water"): its flows, falls,
   curtains, its spatter (LAVA_SLOW); a lava stream on a lip, and its curtain, drawn as lava (unlit), not water.
 - Found on the way: a cliff by the world's seam (its points' cells negative) was a world off to the mesh (its
