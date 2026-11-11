@@ -1699,6 +1699,24 @@ water?"):**
   Driven in the editor by the test harness: made raised 20, a point dragged, one added, one removed, raised 8,
   flipped, then undone step by step back to the bare ground ("nothing to undo"). Not driven: Ctrl+Z itself (the
   harness can't hold Ctrl; U is the same call), the foot's side down, a ravine's undo.
+- Closed cliffs and the face's look (2026-11-11; John: "do 5 and 7"):
+  - A loop: a cliff whose last point is its first (cl_closed; the edits' line as before, the point twice). No
+    "past its ends" for it, no taper of its lip, its last joint as any other. cliff_near at a corner (two segments
+    as near): the one the point is more squarely off decides its side (it was the first found: wrong in a
+    corner's outer wedge).
+  - The editor: a click on the line's first point (3 points or more; the line to the mouse snaps to it) ends it
+    as a loop. With a height it is a mesa (over 0) or a pit (under), whichever way round it was drawn (turned
+    round if need be); its inside moves level, all of it, not a ramp. A loop's first point drags its last; its
+    first point can't be taken out. Driven by the harness: a 5-point mesa raised 20, a pit lowered 16 (it floods:
+    under the sea's level), a pit's corner dragged (its step with it), undone to the bare ground.
+  - The face (it was one flat colour): a face triangle of a straight cliff (tintri fl 6) carries its corners'
+    heights as the blend's plane (64ths of a unit), its top's and foot's heights with it. A pixel within 1.5 units
+    of the top takes the top's ground (the class a cell in from the edge): the grass folds over the edge. Below,
+    the rock's shade moves by level: strata, 4-unit bands (FACE_STRATA: two dark, two pale in 64 units), level
+    lines whatever the cliff's height; a shade darker in the 2 units over its foot, half a shade to 4. Nothing by
+    the screen's x: no shimmer as the camera turns. No more triangles. Still: a rolled slope's bank, a lip's
+    front and underside are as they were.
+  - No holes in the six fall views or three loop views; the culling test passes on the loops' edits.
 - A fall with volume (-fallvol, a prototype; John, 2026-11-11: "give the lava and water some volume down the flow
   ... a trenched (but not beach showing) water so when it falls it falls with volume"). cliff_fallvol (tin.c): a
   sheet standing off the face over the painted fall: a cap from the top's edge over the lip, 3 rows down. Water is

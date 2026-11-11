@@ -57,7 +57,7 @@ typedef struct { float x, z, h, hm, g, gm, sd, sdm, fo, fom, cnx, cnz, ht, htm; 
 /* mc: the material the next level shows at each corner (just inside the triangle): in the slide the triangle
    dithers to it by the corner's slide, as the blend's plane, so the borders go over to the next level's as the
    heights do (John, 2026-11-10: "do the material dither"). Hardware: 3 nibbles a triangle */
-typedef struct { uint16_t a, b, c; uint16_t m; uint8_t s, sea, mc[3], fl, fv[3]; } tintri;   /* fl: 1 a fall (fv: its white, or glow, share a corner: the lip's, the foot's), 4 its edge (fv: the stream's share), 3 its foot's apron (fv: the foam's, the glow's), 5 a rim (lava into water: fv the rock's) */   /* fl: 1 a fall (down the screen), 3 its foam, 0 none (a surface's own flow is found at the draw) */
+typedef struct { uint16_t a, b, c; uint16_t m; uint8_t s, sea, mc[3], fl, fv[3]; } tintri;   /* fl: 6 a cliff's face (fv: its corners' heights, units); 1 a fall (fv: its white, or glow, share a corner: the lip's, the foot's), 4 its edge (fv: the stream's share), 3 its foot's apron (fv: the foam's, the glow's), 5 a rim (lava into water: fv the rock's) */   /* fl: 1 a fall (down the screen), 3 its foam, 0 none (a surface's own flow is found at the draw) */
 /* a tile's triangles filed by block (TIN_B cells a side, by the centroid), each with its own vertices and
    box, so the culling and the reads go by the block, as the grid's (8 x 8 quads) */
 #define TIN_B 8
@@ -184,24 +184,29 @@ static void cliff_tiles(void) {                          /* each tile's cliffs (
             }
     }
 }
+/* a closed cliff (a loop: a mesa, a pit; John, 2026-11-11: "do 5 and 7"): its last point its first. No ends: no
+   "past its ends", no taper of its lip, its last joint as any other */
+static int cl_closed(const cliff_t *C) { return C->n >= 4 && fabs(C->x[0] - C->x[C->n - 1]) < 1e-4 && fabs(C->z[0] - C->z[C->n - 1]) < 1e-4; }
 /* the cliff nearest (x, z) within lim (+ half its slope): its distance, the side (+1 its left, -1 its right), its
    line's left normal; 0 none (or past its ends). cl_last: which */
 static int cliff_near(double x, double z, double lim, double *dist, int *side, double *nx, double *nz) {
     int t = ((int)floor(z / TIN_T) & (TIN_NT - 1)) * TIN_NT + ((int)floor(x / TIN_T) & (TIN_NT - 1)), q, k, found = 0;
-    double best = 1e9;
+    double best = 1e9, bperp = 0;
     for (q = 0; q < cl_tn[t]; q++) {
         const cliff_t *C = &cliffs[cl_tl[t][q]];
         double L = lim + C->slope / 2;
+        int closed = cl_closed(C);
         for (k = 0; k + 1 < C->n; k++) {
             double ax = wnear(C->x[k], x), az = wnear(C->z[k], z), dx = C->x[k + 1] - C->x[k], dz = C->z[k + 1] - C->z[k], l2 = dx * dx + dz * dz, u, px, pz, d;
             if (l2 < 1e-12) continue;
             u = ((x - ax) * dx + (z - az) * dz) / l2;
-            if ((k == 0 && u < 0) || (k + 2 == C->n && u > 1)) continue;   /* (past its ends: no cliff there) */
+            if (!closed && ((k == 0 && u < 0) || (k + 2 == C->n && u > 1))) continue;   /* (past its ends: no cliff there) */
             u = u < 0 ? 0 : u > 1 ? 1 : u;
             px = ax + u * dx; pz = az + u * dz;
             d = sqrt((x - px) * (x - px) + (z - pz) * (z - pz));
-            if (d < L && d < best) {
+            if (d < L && (d < best - 1e-9 || (d < best + 1e-9 && fabs((x - ax) * -dz + (z - az) * dx) / sqrt(l2) > bperp))) {   /* (at a corner two segments as near: the one it's more squarely off: its side the true one) */
                 double l = sqrt(l2), lx = -dz / l, lz = dx / l;
+                bperp = fabs((x - ax) * lx + (z - az) * lz);
                 best = d; found = 1; cl_last = cl_tl[t][q];
                 *side = (x - ax) * lx + (z - az) * lz >= 0 ? 1 : -1;
                 *nx = lx; *nz = lz;
@@ -426,7 +431,11 @@ static void cliff_lips(const camera *c, stats *st) {
                     double ex = C->x[k + 2] - C->x[k + 1], ez = C->z[k + 2] - C->z[k + 1], el = hypot(ex, ez);
                     if (el > 1e-9) { nx = (nx - ez / el) / 2; nz = (nz + ex / el) / 2; tp = hypot(nx, nz); nx /= tp; nz /= tp; }
                 }
-                {   double te = fmax(LIP_END, 1.5 * C->over); tp = fmin(1.0, fmin(s / te, (len - s) / te)); tp = tp * tp * (3 - 2 * tp); }   /* (smooth) */
+                if (((j == 0 && k == 0) || (j == n && k + 2 == C->n)) && cl_closed(C)) {   /* (a loop's first and last: the joint of its last segment and its first) */
+                    double ex = C->x[1] - C->x[0], ez = C->z[1] - C->z[0], el = hypot(ex, ez), fx = C->x[C->n - 1] - C->x[C->n - 2], fz = C->z[C->n - 1] - C->z[C->n - 2], fl2 = hypot(fx, fz);
+                    if (el > 1e-9 && fl2 > 1e-9) { nx = (-ez / el - fz / fl2) / 2; nz = (ex / el + fx / fl2) / 2; tp = hypot(nx, nz); if (tp > 1e-9) { nx /= tp; nz /= tp; } }
+                }
+                {   double te = fmax(LIP_END, 1.5 * C->over); tp = cl_closed(C) ? 1.0 : fmin(1.0, fmin(s / te, (len - s) / te)); tp = tp * tp * (3 - 2 * tp); }   /* (smooth; a loop: no ends) */
                 d = C->over * (tp < 0 ? 0 : tp);
                 ht = cliff_h(px + nx * CL_EPS, pz + nz * CL_EPS, &on);   /* the top's edge row's height */
                 hb = cliff_h(px - nx * CL_EPS, pz - nz * CL_EPS, &on);   /* the foot's */
@@ -1069,6 +1078,21 @@ static void tin_tile(int L, int tx, int tz) {
                             for (q4 = 0; q4 < 3; q4++) B->t[nt].fv[q4] = (uint8_t)lrint(cv[q4] * 16);
                         }
                     }
+                    if (!B->t[nt].fl && C->slope <= 0 && (tp[a].cside != tp[bb].cside || tp[a].cside != tp[c].cside)) {
+                        /* its face (r3d_ref.c, flow 5): its corners' heights the blend's plane; its second material the top's ground */
+                        const tinv *vv6[3] = { &tp[a], &tp[bb], &tp[c] };
+                        int q6, tm = C->mat & 15;
+                        for (q6 = 0; q6 < 3; q6++) {
+                            double hq = vv6[q6]->h < 0 ? 0 : vv6[q6]->h > 250 ? 250 : vv6[q6]->h;
+                            B->t[nt].fv[q6] = (uint8_t)lrint(hq);
+                            if (vv6[q6]->cside > 0) {       /* (a top corner: the ground's class a cell in from the edge) */
+                                int cl6 = CELL(ncl[0], (int)floor(vv6[q6]->x + vv6[q6]->cnx * 1.0), (int)floor(vv6[q6]->z + vv6[q6]->cnz * 1.0));
+                                if (cl6 > 2 && cl6 != 11 && cl6 != 13) tm = cl6;
+                            }
+                        }
+                        m = (C->mat & 15) | tm << 4;
+                        B->t[nt].fl = 6;
+                    }
                 } else if (ncliff && (cls <= 2 || cls == 11 || cls == 13)) {
                     /* a pool at a fall's foot: an apron round the foot (a corner's share: the stream above it, less with its
                        distance from the face, none past FOAM_R; it was the whole of any triangle near: two spikes): foam on
@@ -1378,6 +1402,14 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                                 m = A | Bm << 4 | 8 << 8;
                             }
                         }
+                        if (t->fl == 6) {                         /* a cliff's face: its height the blend's plane, its top's and its foot's heights */
+                            const tinv *vv7[3] = { &B->v[t->a], &B->v[t->b], &B->v[t->c] };
+                            double ht7 = 0, hf7 = 0;
+                            int q7, nt7 = 0, nf7 = 0;
+                            for (q7 = 0; q7 < 3; q7++) { if (vv7[q7]->cside > 0) { ht7 += t->fv[q7]; nt7++; } else { hf7 += t->fv[q7]; nf7++; } }
+                            m = t->m; a.mw = t->fv[0] * 64; b.mw = t->fv[1] * 64; q.mw = t->fv[2] * 64;
+                            cur_flow = 5; cur_fsp = nt7 ? (int)lrint(ht7 / nt7) : 255; cur_fdx = (int8_t)(uint8_t)(nf7 ? (int)lrint(hf7 / nf7) : 0); cur_fdy = 0;
+                        } else
                         if (t->fl) {                              /* a fall, its edge, its foot's apron, a rim: the blend's share a corner */
                             int lv = is_lava(t->m & 15) || is_lava((t->m >> 4) & 15);
                             m = t->m; a.mw = t->fv[0] * 256; b.mw = t->fv[1] * 256; q.mw = t->fv[2] * 256;

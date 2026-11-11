@@ -34,7 +34,8 @@
  *    side (walking from its first point) is the top (the ticks on its line): a sculpt stroke begun by a cliff keeps
  *    to its own side. , . set the next cliff's height (Enter raises its top side by it, a ramp behind: ; ' its
  *    width; under 0 its foot's side goes down) or move the top side of the cliff by the mouse; drag a point to move
- *    it (the step goes with the line), I adds one at the mouse, X takes one out, P flips its top to the other side;
+ *    it (the step goes with the line; a click on the line's first point ends it as a loop: a mesa, or a pit: its
+ *    inside raised or lowered level, all of it), I adds one at the mouse, X takes one out, P flips its top to the other side;
  *    Ctrl+Z (or U) undoes all of these.
  *    [ ] set the overhang of the cliff by the mouse (the lip's depth, cells; 0 none), - = its slope (the width it
  *    rolls up over, cells; 0 straight down; a sloped one has no overhang), 1-9, 0 its material (the face's).
@@ -779,7 +780,11 @@ static void compose(void) {
             int n = i2 < ncliff ? cliffs[i2].n : ed_cln, band = 0;
             uint32_t col = i2 < ncliff ? 0x40FFFF : 0xFFFF40;
             memcpy(xs, i2 < ncliff ? cliffs[i2].x : ed_clx, sizeof(float) * n); memcpy(zs, i2 < ncliff ? cliffs[i2].z : ed_clz, sizeof(float) * n);
-            if (i2 < ncliff && ed_dragging && i2 == ed_dragc && ed_dragp < n) { xs[ed_dragp] = ed_dragx; zs[ed_dragp] = ed_dragz; col = 0xFFFF40; }
+            if (i2 < ncliff && ed_dragging && i2 == ed_dragc && ed_dragp < n) {
+                xs[ed_dragp] = ed_dragx; zs[ed_dragp] = ed_dragz; col = 0xFFFF40;
+                if (cl_closed(&cliffs[i2]) && (ed_dragp == 0 || ed_dragp == n - 1)) { xs[0] = xs[n - 1] = ed_dragx; zs[0] = zs[n - 1] = ed_dragz; }
+            }
+            if (i2 == ncliff && n >= 3 && have_m && hypot(mgx - xs[0], mgz - zs[0]) < 1.2) { mgx = xs[0]; mgz = zs[0]; }   /* (by its first point: a click closes the loop) */
             if (i2 == ncliff && n && have_m && n < CLIFF_MAXP) { xs[n] = (float)mgx; zs[n] = (float)mgz; n++; band = 1; }   /* (to the mouse) */
             for (k2 = 0; k2 + 1 < n; k2++) {
                 double dx = xs[k2 + 1] - xs[k2], dz = zs[k2 + 1] - zs[k2], l = hypot(dx, dz) + 1e-9, nx = -dz / l, nz = dx / l, u;
@@ -883,9 +888,34 @@ static void cliff_box(const float *x, const float *z, int n, double *b) {
 /* a cliff's side moved D units at its line, less to none ed_cramp cells off (side 1 its top's, -1 its foot's);
    in the undo's open group */
 static void cliff_lift(const cliff_t *C, double D, int side) {
-    double b[4], W = ed_cramp < 2 ? 2 : ed_cramp;
-    int x, z;
+    double b[4], W = ed_cramp < 2 ? 2 : ed_cramp, area = 0;
+    int x, z, k, inside = 0;
     cliff_box(C->x, C->z, C->n, b);
+    if (cl_closed(C)) {                                    /* a loop: which side its inside is (its left, if it runs the way its area's sign says) */
+        for (k = 0; k + 1 < C->n; k++) area += (double)C->x[k] * C->z[k + 1] - (double)C->x[k + 1] * C->z[k];
+        inside = area > 0 ? 1 : -1;
+    }
+    if (inside == side) {                                  /* its inside moved: all of it, level (a mesa's top, a pit's floor), not a ramp */
+        for (z = (int)floor(b[2]); z <= (int)ceil(b[3]); z++)
+            for (x = (int)floor(b[0]); x <= (int)ceil(b[1]); x++) {
+                double d, nx, nz, t;
+                int sd, id = ((z & (GN - 1)) * GN) + (x & (GN - 1)), h, in = 0;
+                if (cliff_near(x, z, 2.0, &d, &sd, &nx, &nz) && &cliffs[cl_last] == C) in = sd == side;
+                else for (k = 0; k + 1 < C->n; k++)        /* (off its line: inside by the crossings) */
+                    if ((C->z[k] > z) != (C->z[k + 1] > z) && x < C->x[k] + (C->x[k + 1] - C->x[k]) * (z - C->z[k]) / (C->z[k + 1] - C->z[k])) in ^= 1;
+                if (!in) continue;
+                t = ed_hf[id] + D;
+                t = t < 0 ? 0 : t > 250 ? 250 : t;
+                h = (int)lrint(t);
+                if (h == hraw[id]) { ed_hf[id] = (float)t; continue; }
+                undo_push2(id, hraw[id], 1);
+                ed_hf[id] = (float)t;
+                height_set(x, z, h);
+                bb_add(x, z);
+            }
+        if (bb_on) { ed_hdirty = 1; relight(bb_x0, bb_z0, bb_x1, bb_z1); recompute(); }
+        return;
+    }
     for (z = (int)floor(b[2] - W); z <= (int)ceil(b[3] + W); z++)
         for (x = (int)floor(b[0] - W); x <= (int)ceil(b[1] + W); x++) {
             double d, nx, nz, t;
@@ -911,6 +941,16 @@ static void cliff_finish(void) {
     C = &cliffs[ncliff++];
     C->n = ed_cln; C->over = ed_over; C->slope = ed_slope; C->mat = ed_cmat ? ed_cmat : CL_MAT;
     memcpy(C->x, ed_clx, sizeof(float) * ed_cln); memcpy(C->z, ed_clz, sizeof(float) * ed_cln);
+    if (cl_closed(C) && ed_craise) {                       /* a loop with a height: a mesa (over 0) or a pit (under), whichever way round it was drawn */
+        double area = 0;
+        int k;
+        for (k = 0; k + 1 < C->n; k++) area += (double)C->x[k] * C->z[k + 1] - (double)C->x[k + 1] * C->z[k];
+        if ((area > 0) != (ed_craise > 0))                 /* (its inside the top for a mesa, the foot for a pit: turned round if not) */
+            for (k = 0; k < C->n / 2; k++) {
+                float t = C->x[k]; C->x[k] = C->x[C->n - 1 - k]; C->x[C->n - 1 - k] = t;
+                t = C->z[k]; C->z[k] = C->z[C->n - 1 - k]; C->z[C->n - 1 - k] = t;
+            }
+    }
     cliff_box(C->x, C->z, C->n, b);
     cliff_tiles();
     if (ed_craise > 0) cliff_lift(C, ed_craise, 1);       /* (in one gesture: its top side up) */
@@ -1017,7 +1057,10 @@ static void cliff_drag_end(void) {                    /* the dragged point let g
         static float ox[CLIFF_MAXP], oz[CLIFF_MAXP];
         double M = hypot(ed_dragx - C->x[ed_dragp], ed_dragz - C->z[ed_dragp]) + 1.5;
         memcpy(ox, C->x, sizeof(float) * C->n); memcpy(oz, C->z, sizeof(float) * C->n);
-        C->x[ed_dragp] = ed_dragx; C->z[ed_dragp] = ed_dragz;
+        {   int lp = cl_closed(C) && (ed_dragp == 0 || ed_dragp == C->n - 1);
+            C->x[ed_dragp] = ed_dragx; C->z[ed_dragp] = ed_dragz;
+            if (lp) { C->x[0] = C->x[C->n - 1] = ed_dragx; C->z[0] = C->z[C->n - 1] = ed_dragz; }   /* (a loop's first is its last) */
+        }
         cliff_tiles();
         cliff_reside(ox, oz, C->n, C, M);                 /* (the step goes with the line) */
     }
@@ -1057,6 +1100,7 @@ static void cliff_remove_point(void) {                /* X: the point by the mou
     if (!cliff_point_near(1.5, &ci, &pi)) { snprintf(ed_msg, sizeof ed_msg, "no cliff point within 1.5 cells of the mouse"); return; }
     C = &cliffs[ci];
     if (C->n <= 2) { snprintf(ed_msg, sizeof ed_msg, "cliff %d has two points only (Del removes the cliff)", ci + 1); return; }
+    if (cl_closed(C) && (pi == 0 || pi == C->n - 1 || C->n <= 4)) { snprintf(ed_msg, sizeof ed_msg, pi == 0 || pi == C->n - 1 ? "a loop's first point stays (drag it, or take out another)" : "a loop needs three corners"); return; }
     cliff_box(C->x, C->z, C->n, b0);
     cliff_snap();
     {
@@ -1308,7 +1352,7 @@ static void panel(HDC dc) {
     }
     y += 6;
     if (ed_mode == 3) {
-        LINE("click: a point   Enter: the cliff ends, raised by its height");
+        LINE("click: a point   Enter: ends it, raised by its height   on its first point: a loop");
         LINE("Backspace: a point back   Esc: drop it   Del: the cliff by the mouse");
         LINE("ticks: the top side   P: flip   , . : the top down, up   ; ' : the ramp");
         LINE("drag a point: move it   I: a point in   X: the point out   U: undo");
@@ -1473,6 +1517,10 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 ed_dragging = 1; ed_dragc = ci; ed_dragp = pi; ed_dragx = cliffs[ci].x[pi]; ed_dragz = cliffs[ci].z[pi];
                 SetCapture(w);
                 snprintf(ed_msg, sizeof ed_msg, "cliff %d: point %d ... (let go where it should be)", ci + 1, pi + 1);
+            }
+            else if (ed_cln >= 3 && ed_cln < CLIFF_MAXP && mouse_ground(&gx, &gz) && hypot(gx - ed_clx[0], gz - ed_clz[0]) < 1.2) {   /* (on its first point: a loop, ended) */
+                ed_clx[ed_cln] = ed_clx[0]; ed_clz[ed_cln] = ed_clz[0]; ed_cln++;
+                cliff_finish();
             }
             else if (ed_cln < CLIFF_MAXP && mouse_ground(&gx, &gz)) {
                 ed_clx[ed_cln] = (float)gx; ed_clz[ed_cln] = (float)gz; ed_cln++;

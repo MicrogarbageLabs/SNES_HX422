@@ -1687,6 +1687,21 @@ static int flow_surface(const camera *c, const double *x, const double *z, const
  *     its course toward its body's mouth (flow_bake, tin.c: a river runs one way, whatever the ground under it does);
  *   - else a pool (round, or wide): still, however uneven its bed.
  * A byte a cell: the way (16ths of a turn) and the speed (0 still). A triangle takes its middle's cell's */
+/* a cliff's face (a triangle's flow 5; John, 2026-11-11: "do 5 and 7"): it was one flat colour. Its blend's plane
+   carries the height (64ths of a unit); fsp its top's height there, fdx its foot's. A pixel:
+   - within FACE_CAP of the top: the top's ground (its second material): the grass folds over the edge;
+   - else the rock, its shade moved by its level: strata (4-unit bands by FACE_STRATA: a dark band, a pale one),
+     level lines whatever the cliff's height; and darker toward its foot (FACE_FOOT units up from it).
+   No pattern on the screen's x: nothing shimmers as the camera turns */
+#define FACE_CAP 96                                      /* 1.5 units */
+#define FACE_FOOT 4
+static const int8_t FACE_STRATA[16] = { 0, -2, 0, 0, -1, 0, 1, 0, -2, -2, 0, 0, 1, 0, -1, 0 };
+static int face_shade(i64 w, int foot) {                 /* the rock's shade moved, half steps */
+    int sh = FACE_STRATA[(w >> 8) & 15], up = (int)(w - (i64)foot * 64);
+    if (up < FACE_FOOT * 32) sh -= 2;                    /* (its foot: a shade down; half of one above it) */
+    else if (up < FACE_FOOT * 64) sh -= 1;
+    return sh;
+}
 #define FALL_TOP 3                                       /* a waterfall's white, 16ths: at its lip, at its foot */
 #define FALL_FOOT 10
 #define FALL_CREST (FALL_TOP * 256 + (FALL_FOOT - FALL_TOP) * 256 * 6 / 100)   /* (the plane's first 6%: white, the lip's crest) */
@@ -5870,8 +5885,14 @@ static void raster(stats *st) {
                         /* -split -farclean: far snow, no dither (the larger share) */
                         fb_far[y][x] = (uint8_t)(opt_solid || ((opt_split || (opt_fam && (opt_skybd || opt_skyld))) && opt_farclean && (t->m == 12 || t->m2 == 12) && iz * opt_farclean < 65536));
                         fb_iz[y][x] = (uint16_t)iz;
+                        int fsh5 = 0;
                         if (t->mwplane) {                        /* -matblend: B where its share beats the pattern */
                             i64 w = t->mw0 + ((t->ma16 * (px - t->x[0]) + t->mb16 * (py - t->y[0])) >> 16);
+                            if (t->flow == 5) {                  /* a cliff's face: the top's ground over its edge, the rock's strata */
+                                int cap = (i64)t->fsp * 64 - w < FACE_CAP && t->m2 != t->m;
+                                fb_m[y][x] = cap ? t->m2 : t->m;
+                                fsh5 = cap ? 0 : face_shade(w, (uint8_t)t->fdx);
+                            } else
                             fb_m[y][x] = (t->flow == 2 && w < FALL_CREST) || (fb_far[y][x] ? w >= 2048 : w > FTH(t, x, y) * 256 + 128) ? t->m2 : t->m;   /* (a waterfall's lip: its crest) */
                         } else
                             fb_m[y][x] = (fb_far[y][x] ? t->f >= 8 : t->f > FTH(t, x, y)) ? t->m2 : t->m;   /* transposed: not in step with the light's */
@@ -5884,7 +5905,7 @@ static void raster(stats *st) {
                             fs[y - y0][x - x0] = t->s;           /* the light, 16ths, dithered at the tile's end */
                         fb_tw[y][x] = t->terr;
                         fb_fine[y][x] = t->fine;
-                        fb_fsh[y][x] = (int8_t)(t->flow ? flow_shade(t, x, y) : 0);
+                        fb_fsh[y][x] = (int8_t)(t->flow == 5 ? fsh5 : t->flow ? flow_shade(t, x, y) : 0);
                         st->written++;
                     }
             }
