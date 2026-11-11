@@ -1474,7 +1474,7 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
         t->al0q = a0;
         t->aa16 = (qa * rD) >> 14; t->ab16 = (qb * rD) >> 14;
     }
-    t->mwplane = opt_matblend && ((m >> 4) & 15) && ((m >> 4) & 15) != (m & 15);
+    t->mwplane = opt_matblend && (cur_flow == 5 || (((m >> 4) & 15) && ((m >> 4) & 15) != (m & 15)));   /* (a cliff's face: its height's plane, one material or two) */
     t->mw0 = v0->mw; t->ma16 = t->mb16 = 0;
     if (t->mwplane) {
         i64 qa = (i64)(v1->mw - v0->mw) * (v2->y - v0->y) - (i64)(v2->mw - v0->mw) * (v1->y - v0->y);

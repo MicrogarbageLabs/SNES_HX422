@@ -1717,6 +1717,18 @@ water?"):**
     the screen's x: no shimmer as the camera turns. No more triangles. Still: a rolled slope's bank, a lip's
     front and underside are as they were.
   - No holes in the six fall views or three loop views; the culling test passes on the loops' edits.
+- Falls off overhangs, the lip's look (2026-11-11; John: "Could we do overhangs now? I would also like for water
+  and lava to fall off of overhangs"). With -fallvol a fall off an overhanging cliff is the sheet too (it was a
+  flat see-through curtain, kept without -fallvol): it leaves the lip's edge (lip_reach out from the line: the
+  overhang, tapered at an open line's ends), falls free to the ground under it, and has a back (the face is not
+  behind it): the same rows 0.4 of its thickness behind the edge, darker: a lens across. Water thrown and
+  necking, lava a thick column, as off a straight cliff. Its foam's apron is a ring round where it lands (the
+  overhang + 0.6 out from the line, 1.9 cells; mesh points there), its mist in front of the sheet's foot.
+  The lip's front has the face's look (the top's ground over its edge, the rock under). A face whose top's
+  ground is its own rock has its strata too (the height's plane was made only for two materials).
+  No holes in five of six views of a 3-cell overhang, 12 frames; the sixth has one pixel a frame on the far
+  skyline at the cliff's tapered end: there before this change (the committed build, with and without -fallvol),
+  not there with no overhang: the lip's taper, to look at. The culling test passes. Clip: overhang.mp4.
 - A fall with volume (-fallvol, a prototype; John, 2026-11-11: "give the lava and water some volume down the flow
   ... a trenched (but not beach showing) water so when it falls it falls with volume"). cliff_fallvol (tin.c): a
   sheet standing off the face over the painted fall: a cap from the top's edge over the lip, 3 rows down. Water is
