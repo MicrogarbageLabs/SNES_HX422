@@ -604,6 +604,19 @@ static void save(void) {
         fprintf(f, "\n");
         n++;
     }
+    if (sky_authored) {                                /* the sky: * ra dec level, K name a-b ... */
+        int k;
+        for (i = 0; i < nstar; i++) { fprintf(f, "* %.2f %.2f %d%c", star_ra[i], star_dec[i], star_lv[i], 10); n++; }
+        for (i = 0; i < nskycon; i++) {
+            char nm[24];
+            snprintf(nm, sizeof nm, "%s", skycons[i].name[0] ? skycons[i].name : "unnamed");
+            for (k = 0; nm[k]; k++) if (nm[k] == ' ') nm[k] = '_';
+            fprintf(f, "K %s", nm);
+            for (k = 0; k < skycons[i].n; k++) fprintf(f, " %d-%d", skycons[i].a[k], skycons[i].b[k]);
+            fprintf(f, "%c", 10);
+            n++;
+        }
+    }
     for (i = 0; i < nbound; i++) {                     /* the boundaries: b x z x z ... */
         int k;
         fprintf(f, bounds[i].oneway ? "b o" : "b");
@@ -716,6 +729,9 @@ static uint32_t tint(uint32_t c, uint32_t t) {
 static int mouse_ground(double *gx, double *gz);
 static int cliff_nearest(double *gxo, double *gzo);
 static int roof_nearest(void);
+/* sky mode (5): the star picked, the constellation worked on, a new star's brightness, the latitude seen from, a name typed */
+static int ed_ssel = -1, ed_scon = -1, ed_slv = 3, ed_slat = 0, ed_naming, ed_sky_sun, ed_sky_tod;
+static int sky_star_at(double lim);
 /* boundary mode (4): the line being drawn, a point being dragged, the guess's reach and slope */
 static int ed_bln, ed_bdrag, ed_bdl, ed_bdp, ed_brad = 128, ed_bthr = 12;
 static unsigned ed_bmats;                              /* the guess: these materials refused whatever their slope (a bit each) */
@@ -841,6 +857,28 @@ static void compose(void) {
                 sx = (int)(v.x * K / 16); sy = (int)(v.y * K / 16);
                 marker(sx, sy, ed_dragging && i2 == ed_dragc && k2 == ed_dragp ? 6 : 4, col);
             }
+        }
+    }
+    if (ed_mode == 5) {   /* the constellations' lines (the one worked on yellow, the rest blue), the picked star and the one under the mouse */
+        int i2, k2, q, hov = sky_star_at(5);
+        for (i2 = 0; i2 < nskycon; i2++)
+            for (k2 = 0; k2 < skycons[i2].n; k2++) {
+                double a[3], b2[3], ax, ay, bx, by;
+                uint32_t col = i2 == ed_scon ? 0xFFFF40 : 0x6090E0;
+                if (skycons[i2].a[k2] >= nstar || skycons[i2].b[k2] >= nstar) continue;
+                star_dir(skycons[i2].a[k2], a); star_dir(skycons[i2].b[k2], b2);
+                if (a[1] <= BODY_LOW || b2[1] <= BODY_LOW || !sky_project(a, &ax, &ay) || !sky_project(b2, &bx, &by)) continue;
+                for (q = 0; q <= 24; q++) {
+                    int sx = (int)((ax + (bx - ax) * q / 24 + 0.5) * K), sy = (int)((ay + (by - ay) * q / 24 + 0.5) * K);
+                    put(sx, sy, col); put(sx + 1, sy, col);
+                }
+            }
+        for (i2 = 0; i2 < nstar; i2++) {
+            double a[3], ax, ay;
+            if (i2 != ed_ssel && i2 != hov) continue;
+            star_dir(i2, a);
+            if (a[1] <= BODY_LOW || !sky_project(a, &ax, &ay)) continue;
+            marker((int)((ax + 0.5) * K), (int)((ay + 0.5) * K), i2 == ed_ssel ? 6 : 4, i2 == ed_ssel ? 0xFFFF40 : 0xFFFFFF);
         }
     }
     if (ed_mode == 4) {   /* the boundaries within 240 cells of the camera (magenta; the one by the mouse and the one drawn yellow, its points marked) */
@@ -1299,6 +1337,139 @@ static void trench_cliffs(void) {
     }
     snprintf(ed_msg, sizeof ed_msg, "ravine: its walls two cliffs (%d now; Del in cliff mode removes one)", ncliff);
 }
+/* ---- sky mode (Tab: the sixth): the stars and the constellations (r3d_ref.c: star_ra ..., skycon_t) ----
+ * The view is the night sky from where the camera stands (the sun's clock on, at midnight; - = the hour), the
+ * stars by the latitude at the true rate (-skylat 1). [ ] the latitude it is seen from instead (60 north to 60
+ * south by 15, or here).
+ *   click in the sky: a star there (its brightness 1 2 3), picked. Click a star: it is picked; with one picked
+ *   already and a constellation worked on, a line between the two is put in (or taken out), and the clicked one
+ *   is picked: a figure is drawn star to star. Esc: none picked.
+ *   C: a new constellation (worked on); , . the one before, the next; N: its name typed (Enter ends);
+ *   X: its lines out (the constellation gone). Del: the picked star (or the one under the mouse) out, its lines too.
+ *   G: 150 faint stars scattered more (a ground for the figures).
+ * The first change takes the sky as it is (the 400 scattered, if the edits had none) as the world's: saved */
+static void sky_mode_set(int on) {
+    if (on) { ed_sky_sun = opt_sun; ed_sky_tod = sun_tod; opt_sun = 1; sun_tod = 512; opt_skylat = 1; stars_scatter(); }
+    else { opt_sun = ed_sky_sun; sun_tod = ed_sky_tod; sky_phi_force = 1e9; ed_slat = 0; ed_naming = 0; }
+    ed_ssel = -1;
+}
+static int sky_star_at(double lim) {                     /* the star within lim picture pixels of the mouse, or -1 */
+    double mx = (double)ed_mx / K, my = (double)ed_my / K, best = lim;
+    int i, bi = -1;
+    for (i = 0; i < nstar; i++) {
+        double sv[3], px, py, d;
+        star_dir(i, sv);
+        if (sv[1] <= BODY_LOW || !sky_project(sv, &px, &py)) continue;
+        d = hypot(px + 0.5 - mx, py + 0.5 - my);
+        if (d < best) { best = d; bi = i; }
+    }
+    return bi;
+}
+static void sky_own(void) { sky_authored = 1; ed_dirty_save = 1; }
+static void sky_star_del(int i) {
+    int k, q, o;
+    memmove(&star_ra[i], &star_ra[i + 1], sizeof(double) * (nstar - i - 1)); memmove(&star_dec[i], &star_dec[i + 1], sizeof(double) * (nstar - i - 1));
+    memmove(&star_lv[i], &star_lv[i + 1], sizeof(int) * (nstar - i - 1));
+    nstar--;
+    for (k = 0; k < nskycon; k++) {
+        for (q = o = 0; q < skycons[k].n; q++) {
+            int a = skycons[k].a[q], b = skycons[k].b[q];
+            if (a == i || b == i) continue;
+            skycons[k].a[o] = (uint16_t)(a > i ? a - 1 : a); skycons[k].b[o] = (uint16_t)(b > i ? b - 1 : b); o++;
+        }
+        skycons[k].n = o;
+    }
+    if (ed_ssel == i) ed_ssel = -1; else if (ed_ssel > i) ed_ssel--;
+    sky_own();
+}
+static void sky_click(void) {
+    int hit = sky_star_at(5), k;
+    if (hit >= 0) {
+        if (ed_ssel >= 0 && ed_ssel != hit && ed_scon >= 0) {     /* a line between the two: in, or out if it was there */
+            skycon_t *C = &skycons[ed_scon];
+            for (k = 0; k < C->n; k++) if ((C->a[k] == ed_ssel && C->b[k] == hit) || (C->a[k] == hit && C->b[k] == ed_ssel)) break;
+            if (k < C->n) { memmove(&C->a[k], &C->a[k + 1], sizeof(uint16_t) * (C->n - k - 1)); memmove(&C->b[k], &C->b[k + 1], sizeof(uint16_t) * (C->n - k - 1)); C->n--; snprintf(ed_msg, sizeof ed_msg, "%s: the line out (%d left)", C->name, C->n); }
+            else if (C->n < SKY_MAXL) { C->a[C->n] = (uint16_t)ed_ssel; C->b[C->n] = (uint16_t)hit; C->n++; snprintf(ed_msg, sizeof ed_msg, "%s: a line (%d now)", C->name, C->n); }
+            else snprintf(ed_msg, sizeof ed_msg, "%s is full (%d lines)", C->name, SKY_MAXL);
+            sky_own();
+        } else if (ed_ssel >= 0 && ed_ssel != hit) snprintf(ed_msg, sizeof ed_msg, "star %d picked (C: a constellation to draw lines in)", hit);
+        else snprintf(ed_msg, sizeof ed_msg, "star %d picked: brightness %d", hit, star_lv[hit]);
+        ed_ssel = hit;
+        return;
+    }
+    {   /* a new star where the click is, if it is in the sky */
+        double x1 = ((double)ed_mx / K - 120) / opt_focal, cyv = (96 - (double)ed_my / K) / opt_focal;
+        double syw = SIN[ed_cam.yaw & 1023] / 16384.0, cyw = SIN[(ed_cam.yaw + 256) & 1023] / 16384.0, sp = SIN[ed_cam.pitch & 1023] / 16384.0, cp = SIN[(ed_cam.pitch + 256) & 1023] / 16384.0;
+        double w1 = cyv * cp - sp, z1 = cyv * sp + cp, sv[3], ra, dec;
+        sv[0] = x1 * cyw + z1 * syw; sv[1] = w1; sv[2] = -x1 * syw + z1 * cyw;
+        if (hov_tid >= 0 || sv[1] / sqrt(sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2]) < 0.02) { snprintf(ed_msg, sizeof ed_msg, "a star: click in the sky (look up: right-drag)"); return; }
+        if (nstar >= NSTARS) { snprintf(ed_msg, sizeof ed_msg, "the sky is full (%d stars)", NSTARS); return; }
+        star_undir(sv, &ra, &dec);
+        star_ra[nstar] = ra; star_dec[nstar] = dec; star_lv[nstar] = ed_slv;
+        ed_ssel = nstar++;
+        sky_own();
+        snprintf(ed_msg, sizeof ed_msg, "star %d: brightness %d, %.0f degrees %s of the sky's equator", ed_ssel, ed_slv, fabs(dec) * 360 / 1024, dec >= 0 ? "north" : "south");
+    }
+}
+static int sky_key(WPARAM wp) {                           /* a key in sky mode: 1 taken */
+    static const int LATS[10] = { 1000, 60, 45, 30, 15, 0, -15, -30, -45, -60 };   /* (1000: here) */
+    int i;
+    if (wp == VK_OEM_MINUS || wp == VK_OEM_PLUS) { sun_tod = (sun_tod + (wp == VK_OEM_PLUS ? 16 : 1008)) & 1023; snprintf(ed_msg, sizeof ed_msg, "the hour: %.1f of 24 (12: midnight)", sun_tod * 24.0 / 1024); }
+    else if (wp == VK_OEM_4 || wp == VK_OEM_6) {
+        ed_slat = (ed_slat + (wp == VK_OEM_6 ? 1 : 9)) % 10;
+        sky_phi_force = LATS[ed_slat] == 1000 ? 1e9 : -LATS[ed_slat] * 1024.0 / 360;
+        if (LATS[ed_slat] == 1000) snprintf(ed_msg, sizeof ed_msg, "the sky as seen from here"); else snprintf(ed_msg, sizeof ed_msg, "the sky as seen from %d degrees %s", abs(LATS[ed_slat]), LATS[ed_slat] > 0 ? "north" : LATS[ed_slat] < 0 ? "south" : "(the equator)");
+    }
+    else if (wp >= '1' && wp <= '3') {
+        ed_slv = (int)wp - '0';
+        if (ed_ssel >= 0) { star_lv[ed_ssel] = ed_slv; sky_own(); snprintf(ed_msg, sizeof ed_msg, "star %d: brightness %d", ed_ssel, ed_slv); }
+        else snprintf(ed_msg, sizeof ed_msg, "a new star's brightness: %d", ed_slv);
+    }
+    else if (wp == 'C') {
+        if (nskycon >= SKY_MAXC) { snprintf(ed_msg, sizeof ed_msg, "%d constellations at most", SKY_MAXC); return 1; }
+        memset(&skycons[nskycon], 0, sizeof skycons[0]);
+        snprintf(skycons[nskycon].name, sizeof skycons[0].name, "Constellation %d", nskycon + 1);
+        ed_scon = nskycon++;
+        sky_own();
+        snprintf(ed_msg, sizeof ed_msg, "%s: pick a star, then click the next ones (N: its name)", skycons[ed_scon].name);
+    }
+    else if (wp == VK_OEM_COMMA || wp == VK_OEM_PERIOD) {
+        if (!nskycon) { snprintf(ed_msg, sizeof ed_msg, "no constellation yet (C: a new one)"); return 1; }
+        ed_scon = (ed_scon + (wp == VK_OEM_PERIOD ? 1 : nskycon - 1) + (ed_scon < 0)) % nskycon;
+        snprintf(ed_msg, sizeof ed_msg, "%s (%d lines)", skycons[ed_scon].name, skycons[ed_scon].n);
+    }
+    else if (wp == 'N') {
+        if (ed_scon < 0) { snprintf(ed_msg, sizeof ed_msg, "N: a constellation first (C, or , .)"); return 1; }
+        ed_naming = 1; skycons[ed_scon].name[0] = 0;
+        snprintf(ed_msg, sizeof ed_msg, "its name: type it, Enter ends");
+    }
+    else if (wp == 'X') {
+        if (ed_scon < 0) return 1;
+        memmove(&skycons[ed_scon], &skycons[ed_scon + 1], sizeof skycons[0] * (nskycon - ed_scon - 1)); nskycon--;
+        ed_scon = nskycon ? ed_scon % nskycon : -1;
+        sky_own();
+        snprintf(ed_msg, sizeof ed_msg, "constellation gone (%d left; its stars stay)", nskycon);
+    }
+    else if (wp == VK_DELETE) {
+        i = ed_ssel >= 0 ? ed_ssel : sky_star_at(5);
+        if (i < 0) { snprintf(ed_msg, sizeof ed_msg, "Del: a star picked, or the mouse on one"); return 1; }
+        sky_star_del(i);
+        snprintf(ed_msg, sizeof ed_msg, "star out (%d left)", nstar);
+    }
+    else if (wp == 'G') {
+        int n0 = nstar;
+        for (i = 0; i < 150 && nstar < NSTARS; i++) {
+            uint32_t h1 = hash2(nstar * 7 + 911, 17 + n0), h2 = hash2(nstar * 13 + 77, 29 + n0);
+            star_ra[nstar] = (h1 & 0xFFFF) / 65536.0 * 1024; star_dec[nstar] = asin(2 * ((h2 & 0xFFFF) / 65536.0) - 1) * 1024 / (2 * M_PI); star_lv[nstar] = 1;
+            nstar++;
+        }
+        sky_own();
+        snprintf(ed_msg, sizeof ed_msg, "%d faint stars more (%d now, %d at most)", nstar - n0, nstar, NSTARS);
+    }
+    else if (wp == VK_ESCAPE) ed_ssel = -1;
+    else return 0;
+    return 1;
+}
 /* ---- boundary mode (Tab: the fifth): where a walker may not go (bound_t, r3d_ref.c; the rule and the guess in
  * w3d.c). Nothing of it is drawn in the game.
  *   N: the guess, in the box of ed_brad cells round the mouse ( [ ] halve, double it; 2048: the whole world), by the
@@ -1706,7 +1877,13 @@ static void panel(HDC dc) {
     LINE("camera %.1f, %.1f  height %.1f  yaw %d pitch %d", ed_cam.x / 256.0, ed_cam.z / 256.0,
          (ed_cam.y - (double)ground8(ed_cam.x, ed_cam.z) * HS / 256) / 256.0, ed_cam.yaw, ed_cam.pitch > 512 ? ed_cam.pitch - 1024 : ed_cam.pitch);
     LINE("render %.0f ms  speed %.2f  k %d (%s, O)", ed_ms, ed_speed, opt_curv, ed_globe ? "the globe's" : "the game's blend");
-    if (ed_mode == 4) {
+    if (ed_mode == 5) {
+        LINE("mode: SKY (Tab)   %d stars (%d at most), %d constellations   %s", nstar, NSTARS, nskycon, sky_authored ? "this world's" : "the scattered ones (not saved yet)");
+        LINE("the hour %.1f ( - = )   seen from %s ( [ ] )   a new star's brightness %d (1 2 3)", sun_tod * 24.0 / 1024, sky_phi_force > 1e8 ? "here" : "another latitude", ed_slv);
+        if (ed_scon >= 0) LINE("working on: %s%s, %d lines ( , . )", skycons[ed_scon].name, ed_naming ? "_" : "", skycons[ed_scon].n);
+        else LINE("no constellation worked on (C: a new one; , . : one there is)");
+    }
+    else if (ed_mode == 4) {
         LINE("mode: BOUNDARY (Tab)   %d lines, %d segments   drawing: %d points", nbound, nbseg, ed_bln);
         if (ed_brad >= 2048) LINE("the guess (N): the whole world, slope %d ( - = )   ( [ ] its box )", ed_bthr);
         else LINE("the guess (N): %d cells round the mouse ( [ ] ), slope %d ( - = )", ed_brad, ed_bthr);
@@ -1750,7 +1927,13 @@ static void panel(HDC dc) {
         y += 17;
     }
     y += 6;
-    if (ed_mode == 4) {
+    if (ed_mode == 5) {
+        LINE("click in the sky: a star   click a star: picked (Esc: none)");
+        LINE("a star picked, click another: a line in the constellation (again: out)");
+        LINE("C: a new constellation   N: its name   X: it out   Del: a star out");
+        LINE("G: 150 faint stars more   right-drag: look up");
+    }
+    else if (ed_mode == 4) {
         LINE("where a walker may not go: lines it doesn't cross (not drawn in the game)");
         LINE("N: guess them from the slope   click: a point   Enter: ends the line");
         LINE("on its first point: a loop   Backspace: a point back   Esc: drop it");
@@ -1847,7 +2030,7 @@ static void tick(void) {
     double sp = ed_speed * (key(VK_SHIFT) ? 4 : 1), fx = SIN[ed_cam.yaw & 1023] / 16384.0, fz = SIN[(ed_cam.yaw + 256) & 1023] / 16384.0;
     int moved = 0;
     if (ed_anim) { anim_t++; ed_need = 1; }              /* (the water and the lava run) */
-    if (GetForegroundWindow() != ed_wnd) goto out;     /* (the keys only when it's in front) */
+    if (GetForegroundWindow() != ed_wnd || ed_naming) goto out;     /* (the keys only when it's in front, and not typed into a name) */
     if (key('W')) { ed_cam.x += (i64)(fx * sp * 256); ed_cam.z += (i64)(fz * sp * 256); moved = 1; }
     if (key('S')) { ed_cam.x -= (i64)(fx * sp * 256); ed_cam.z -= (i64)(fz * sp * 256); moved = 1; }
     if (key('D')) { ed_cam.x += (i64)(fz * sp * 256); ed_cam.z -= (i64)(fx * sp * 256); moved = 1; }
@@ -1936,6 +2119,7 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             }
         }
         else if (ed_mode == 4) bound_click(w);
+        else if (ed_mode == 5) sky_click();
         else if (wp & MK_CONTROL) { undo_mark(); paint_last_r = -1; lava_stroke++; paint_here(); }
         else select_click((wp & MK_SHIFT) != 0);
         ed_need = 1;
@@ -1961,8 +2145,20 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (ed_speed > 8) ed_speed = 8;
         ed_need = 1;
         return 0;
+    case WM_CHAR:
+        if (ed_naming && ed_scon >= 0) {                 /* a constellation's name, typed */
+            char *nm = skycons[ed_scon].name;
+            int l = (int)strlen(nm);
+            if (wp == 13 || wp == 27) { ed_naming = 0; if (!nm[0]) snprintf(nm, 24, "Constellation %d", ed_scon + 1); snprintf(ed_msg, sizeof ed_msg, "named: %s", nm); sky_own(); }
+            else if (wp == 8) { if (l) nm[l - 1] = 0; }
+            else if (wp >= 32 && wp < 127 && l < 22) { nm[l] = (char)wp; nm[l + 1] = 0; }
+            ed_need = 1;
+            return 0;
+        }
+        break;
     case WM_KEYDOWN: {
         int ctrl = key(VK_CONTROL);
+        if (ed_naming) return 0;                         /* (typing a name: WM_CHAR has the keys) */
         /* a held key repeats: only the brush's and the strength's keys step on with it; a toggle once a press
            (John, 2026-11-10: C held went round its three views and back) */
         if (((lp >> 30) & 1) && wp != VK_OEM_4 && wp != VK_OEM_6 && wp != VK_OEM_MINUS && wp != VK_OEM_PLUS && wp != VK_OEM_COMMA && wp != VK_OEM_PERIOD && wp != VK_OEM_1 && wp != VK_OEM_7) return 0;
@@ -1972,10 +2168,13 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         else if (wp == 'L' && ed_mode == 2) { ed_trfill = (ed_trfill + 1) % 5; snprintf(ed_msg, sizeof ed_msg, "the trench's bed: %s", TRFILL[ed_trfill]); }
         else if (wp == 'P' && ed_mode == 2) { ed_trshape = (ed_trshape + 1) % 4; snprintf(ed_msg, sizeof ed_msg, "the trench's shape: %s", TRSHAPE[ed_trshape]); }
         else if (ed_mode == 4 && !key(VK_CONTROL) && bound_key(wp)) ;
+        else if (ed_mode == 5 && !key(VK_CONTROL) && sky_key(wp)) ;
         else if (wp >= '1' && wp <= '6' && key(VK_SHIFT) && ed_mode != 2) { ed_mat = 10 + (int)wp - '1'; if (ed_mode == 3) cliff_set(0, MATS[ed_mat].m == LAVA_M ? 13 : MATS[ed_mat].m); }   /* (Shift: the second set) */
         else if (wp >= '0' && wp <= '9' && !key(VK_SHIFT)) { ed_mat = wp == '0' ? 9 : (int)wp - '1'; if (ed_mode == 3) cliff_set(0, MATS[ed_mat].m); }   /* (cliff mode: the cliff by the mouse's material) */
         else if (wp == VK_TAB) {                 /* (a mode's selection not left tinted in the next; the squares: no triangle mode) */
-            ed_mode = (ed_mode + 1) % 5; ed_bln = 0; ed_bdrag = 0;
+            if (ed_mode == 5) sky_mode_set(0);
+            ed_mode = (ed_mode + 1) % 6; ed_bln = 0; ed_bdrag = 0;
+            if (ed_mode == 5) sky_mode_set(1);
             if (ed_mode == 1 && ed_cells) ed_mode = 2;
             ed_cln = 0; ed_dragging = 0;
             ed_sculpting = 0; nsel_v = nsel_t = 0;

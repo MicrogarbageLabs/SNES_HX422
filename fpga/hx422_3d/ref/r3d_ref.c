@@ -880,6 +880,48 @@ static void roof_parse(const char *ln) {
     while (Rf->n < ROOF_MAXP && sscanf(ln, "%lf %lf%n", &v[0], &v[1], &used) == 2) { Rf->x[Rf->n] = (float)v[0]; Rf->z[Rf->n] = (float)v[1]; Rf->n++; ln += used; }
     if (Rf->n >= 2) nroof++;
 }
+/* ---- the stars' catalogue and the constellations (John, 2026-11-11: "a sky of constellations that changed
+ * depending on your position on the globe"; invented, clearly different skies north and south, made in the
+ * editor) ----
+ * A star: its right ascension and declination on the celestial sphere (1024ths of a turn), its brightness 1-3.
+ * A constellation: a name and lines between stars (by their numbers). The game draws the stars; the lines and
+ * names are the editor's, and a viewing game's later.
+ * The edits: `* ra dec level` a star (in order: their numbers), `K name a-b a-b ...` a constellation (the name
+ * with _ for its spaces). With no star in the edits the sky is the 400 scattered as before (stars_scatter).
+ * -skylat K: the stars' answer to the observer's latitude (1: true: at 60 degrees north the pole star stands 60
+ * up and the southern cap, 30 degrees round its pole, never rises; -1: as -skyk, the old rule: 1/32 in the
+ * emulator, two degrees over the whole world). The travel east and west stays -skyk's */
+#define NSTARS 512
+static double star_ra[NSTARS], star_dec[NSTARS];
+static int star_lv[NSTARS], nstar, stars_made, sky_authored;   /* stars_made: the catalogue is there; sky_authored: from the edits or the editor (saved) */
+#define SKY_MAXC 64
+#define SKY_MAXL 48
+typedef struct { char name[24]; int n; uint16_t a[SKY_MAXL], b[SKY_MAXL]; } skycon_t;
+static skycon_t skycons[SKY_MAXC];
+static int nskycon;
+static double opt_skylat = -1, sky_phi_force = 1e9;      /* sky_phi_force: the stars seen from this latitude (1024ths, + south; the editor's preview), 1e9 the camera's */
+static int sky_star;                                     /* (sky_dir: a star's, not the sun's or the moon's) */
+static void star_parse(const char *ln) {
+    double ra, dec;
+    int lv;
+    if (nstar >= NSTARS || sscanf(ln, "%lf %lf %d", &ra, &dec, &lv) != 3) return;
+    if (!sky_authored) { nstar = 0; nskycon = 0; }       /* (the first: the edits' sky, not the scattered one) */
+    star_ra[nstar] = ra; star_dec[nstar] = dec < -256 ? -256 : dec > 256 ? 256 : dec; star_lv[nstar] = lv < 1 ? 1 : lv > 3 ? 3 : lv;
+    nstar++; stars_made = 1; sky_authored = 1;
+}
+static void skycon_parse(const char *ln) {
+    skycon_t *K;
+    int used, a, b;
+    if (nskycon >= SKY_MAXC) return;
+    K = &skycons[nskycon];
+    memset(K, 0, sizeof *K);
+    if (sscanf(ln, "%23s%n", K->name, &used) != 1) return;
+    ln += used;
+    { char *q; for (q = K->name; *q; q++) if (*q == '_') *q = ' '; }
+    while (K->n < SKY_MAXL && sscanf(ln, "%d-%d%n", &a, &b, &used) == 2) { if (a >= 0 && b >= 0 && a < NSTARS && b < NSTARS && a != b) { K->a[K->n] = (uint16_t)a; K->b[K->n] = (uint16_t)b; K->n++; } ln += used; }
+    nskycon++;
+}
+
 /* ---- boundaries: where a walker may not go (John, 2026-11-11: "better collision boundaries ... it is not clean
  * bounded areas"; invisible) ----
  * The pass map's WALK was by each 2 x 2-cell block's slope: a ragged edge a little way up every hill. A boundary
@@ -923,6 +965,8 @@ static void matedit_load(void) {
             if (ln[0] == 'c') { if (pass == 0) cliff_parse(ln + 1); continue; }   /* a cliff line */
             if (ln[0] == 'r') { if (pass == 0) roof_parse(ln + 1); continue; }    /* a roof: a land bridge, a tunnel */
             if (ln[0] == 'b') { if (pass == 0) bound_parse(ln + 1); continue; }   /* a boundary */
+            if (ln[0] == '*') { if (pass == 0) star_parse(ln + 1); continue; }    /* a star */
+            if (ln[0] == 'K') { if (pass == 0) skycon_parse(ln + 1); continue; }  /* a constellation */
             if (ln[0] == 'h') {
                 if (pass == 2 || sscanf(ln + 1, "%d %d %d", &x, &z, &m) != 3) continue;
                 if (pass == 0) { height_set(x, z, m); matedit_n++; }
@@ -4797,9 +4841,6 @@ static int opt_sky = 1, sky_cam_ok = 0;                   /* -nosky: no sun, moo
 static camera sky_camv;
 #define SUN_R    5
 #define SUN_GLOW 12
-#define NSTARS   400
-static double star_ra[NSTARS], star_dec[NSTARS];
-static int star_lv[NSTARS], stars_made = 0;
 
 /* -skyk K: the stars answer the observer's travel at K of the true rate (their longitude and latitude
  * both), as if their sphere were a planet 1/K the size: steady as you walk, still turning over a
@@ -4808,11 +4849,15 @@ static int star_lv[NSTARS], stars_made = 0;
  * of a turn: nothing to see, as there is nothing to check them against. */
 static double opt_skyk = 0.125, sky_k = 1.0;            /* -skyk K; the core's star-rate register, 256ths (32) */
 static double star_hour(i64 cam_x) { return sun_tod + sun_frac / 64.0 + opt_skyk * cam_x * 4.0 / opt_worldc; }
-static void sky_dir(double hour, double dec1024, double *sv) {   /* a body at this hour angle and declination */
-    double phi = opt_globe ? sky_k * lat_raw(cam_zq / 256.0) : 0, a = hour * 2 * M_PI / 1024, d = dec1024 * 2 * M_PI / 1024;
+static double sky_phi(void) {                            /* the observer's latitude for a body, radians (+ north) */
+    double phi = opt_globe ? sky_k * lat_raw(cam_zq / 256.0) : 0;
+    if (sky_star && sky_phi_force < 1e8) phi = sky_phi_force;
     if (phi > 256) phi = 256;
     if (phi < -256) phi = -256;
-    phi = -phi * 2 * M_PI / 1024;
+    return -phi * 2 * M_PI / 1024;
+}
+static void sky_dir(double hour, double dec1024, double *sv) {   /* a body at this hour angle and declination */
+    double phi = sky_phi(), a = hour * 2 * M_PI / 1024, d = dec1024 * 2 * M_PI / 1024;
     sv[1] = sin(phi) * sin(d) + cos(phi) * cos(d) * cos(a);
     sv[0] = -cos(d) * sin(a);
     sv[2] = -(cos(phi) * sin(d) - sin(phi) * cos(d) * cos(a));
@@ -5045,28 +5090,47 @@ static void b2_draw(uint8_t sky[SH][SW], double px, double py, double tx, double
 }
 static int b2_onscreen(double px, double py) { return px + 16 > 0 && px - 16 < SW && py + 16 > 0 && py - 16 < SH; }
 
+static void stars_scatter(void) {                        /* no catalogue yet: 400 scattered evenly over the sphere */
+    int i;
+    if (stars_made) return;
+    for (i = 0; i < 400; i++) {
+        uint32_t h1 = hash2(i * 7 + 31337, 17), h2 = hash2(i * 13 + 4242, 29), h3 = hash2(i * 3 + 999, 7);
+        star_ra[i] = (h1 & 0xFFFF) / 65536.0 * 1024;
+        star_dec[i] = asin(2 * ((h2 & 0xFFFF) / 65536.0) - 1) * 1024 / (2 * M_PI);   /* even over the sphere */
+        star_lv[i] = (h3 & 255) < 13 ? 3 : (h3 & 255) < 77 ? 2 : 1;
+    }
+    nstar = 400; stars_made = 1;
+}
+/* a star's direction (world) at the camera: its number */
+static void star_dir(int i, double *sv) {
+    sky_k = opt_skylat >= 0 ? opt_skylat : opt_skyk; sky_star = 1;
+    sky_dir(star_hour(sky_camv.x) - star_ra[i], star_dec[i], sv);
+    sky_k = 1.0; sky_star = 0;
+}
+/* the other way: a world direction to the right ascension and declination of the star that would stand there now
+   (the editor: a click in the sky) */
+static void star_undir(const double *sv, double *ra, double *dec) {
+    double phi, u, v, l = sqrt(sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2]), s0 = sv[0] / l, s1 = sv[1] / l, s2 = sv[2] / l;
+    sky_k = opt_skylat >= 0 ? opt_skylat : opt_skyk; sky_star = 1;
+    phi = sky_phi();
+    sky_k = 1.0; sky_star = 0;
+    v = sin(phi) * s1 - cos(phi) * s2; u = cos(phi) * s1 + sin(phi) * s2;
+    *dec = asin(v < -1 ? -1 : v > 1 ? 1 : v) * 1024 / (2 * M_PI);
+    *ra = star_hour(sky_camv.x) - atan2(-s0, u) * 1024 / (2 * M_PI);
+    *ra -= 1024 * floor(*ra / 1024);
+}
 static void sky_bodies(uint8_t sky[SH][SW]) {
     double hour = cam_hour(sky_camv.x), sv[3], px, py;
     double mpx = 0, mpy = 0, mtx = 0, mty = 0, mc = 0, ms = 0;
     int i, x, y, sun_up, moon_bg2 = 0, glow = opt_merge || opt_bg2 ? B2_GLOW : SUN_GLOW;
     double sunr = opt_merge ? 7.0 : SUN_R;
-    if (!stars_made) {
-        for (i = 0; i < NSTARS; i++) {
-            uint32_t h1 = hash2(i * 7 + 31337, 17), h2 = hash2(i * 13 + 4242, 29), h3 = hash2(i * 3 + 999, 7);
-            star_ra[i] = (h1 & 0xFFFF) / 65536.0 * 1024;
-            star_dec[i] = asin(2 * ((h2 & 0xFFFF) / 65536.0) - 1) * 1024 / (2 * M_PI);   /* even over the sphere */
-            star_lv[i] = (h3 & 255) < 13 ? 3 : (h3 & 255) < 77 ? 2 : 1;
-        }
-        stars_made = 1;
-    }
+    stars_scatter();
     /* the stars, as the daylight goes: the brightest first. Snow and the light layer (-nomerge: the
        sun's colour, white at night) */
-    for (i = 0; i < NSTARS && !(opt_split && opt_bg2sky); i++) {   /* (-bg2sky: BG2's field instead) */
+    for (i = 0; i < nstar && !(opt_split && opt_bg2sky); i++) {   /* (-bg2sky: BG2's field instead) */
         int lv = star_lv[i] - (day_k > 32 ? (day_k - 32) / 21 : 0);
         if (lv <= 0) continue;
-        sky_k = opt_skyk;
-        sky_dir(star_hour(sky_camv.x) - star_ra[i], star_dec[i], sv);
-        sky_k = 1.0;
+        star_dir(i, sv);
         if (sv[1] <= BODY_LOW || !sky_project(sv, &px, &py)) continue;   /* (to BODY_LOW, as the sun and moon: the visible sky reaches below the true horizon where the world falls away; the land hides the rest. John, 2026-11-09) */
         x = (int)floor(px); y = (int)floor(py);
         if (x < 0 || x >= SW || y < 0 || y >= SH || !sky[y][x]) continue;
@@ -7155,6 +7219,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!strcmp(argv[a], "-flatmap") && a + 1 < argc) { opt_flatmap = atof(argv[a + 1]); a += 2; continue; }
+        if (!strcmp(argv[a], "-skylat") && a + 1 < argc) { opt_skylat = atof(argv[a + 1]); a += 2; continue; }   /* (the stars by the latitude: 1 true) */
         if (!strcmp(argv[a], "-sunk") && a + 1 < argc) { opt_sunk = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-globe")) { opt_globe = 1; a++; continue; }
         if (!strcmp(argv[a], "-sky")) { opt_sky = 1; a++; continue; }
@@ -7324,7 +7389,8 @@ int main(int argc, char **argv) {
             (void)s;
             {   /* the stars' motion on the screen since the last frame */
                 double sv[3], px, py;
-                for (i = 0; i < NSTARS; i++) {
+                stars_scatter();
+                for (i = 0; i < nstar; i++) {
                     int ok = 0;
                     sky_k = opt_skyk;
                     sky_dir(star_hour(c.x) - star_ra[i], star_dec[i], sv);
@@ -7749,6 +7815,36 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[a], "world")) return world_test();
     if (!strcmp(argv[a], "fogcheck")) return fog_test();
     if (!strcmp(argv[a], "animcheck")) return anim_test();
+    if (!strcmp(argv[a], "skytest")) {
+        /* the constellations by where you stand: each one's best night (its lowest star's height, the highest that
+           gets over a day) from the world's northernmost and southernmost latitudes and its equator */
+        static const char *site[3] = { "the far north", "the equator", "the far south" };
+        int k, q, h, i;
+        double zs[3];
+        zs[0] = opt_zeq - GN / 4.0; zs[1] = opt_zeq; zs[2] = opt_zeq + GN / 4.0;
+        stars_scatter();
+        memset(&sky_camv, 0, sizeof sky_camv);
+        printf("skytest: %d stars, %d constellations; the stars' latitude rate %.3f\n", nstar, nskycon, opt_skylat >= 0 ? opt_skylat : opt_skyk);
+        for (k = 0; k < nskycon; k++) {
+            printf("  %-16s", skycons[k].name);
+            for (q = 0; q < 3; q++) {
+                double best = -9;
+                cam_zq = (i64)(zs[q] * 256);
+                for (h = 0; h < 1024; h += 4) {
+                    double lo = 9, sv[3];
+                    sun_tod = h;
+                    for (i = 0; i < skycons[k].n; i++) {
+                        star_dir(skycons[k].a[i], sv); if (sv[1] < lo) lo = sv[1];
+                        star_dir(skycons[k].b[i], sv); if (sv[1] < lo) lo = sv[1];
+                    }
+                    if (lo > best) best = lo;
+                }
+                printf("  %s: %s (%.0f deg)", site[q], best > 0.05 ? "all of it up" : best > -0.05 ? "on the horizon" : "never all up", asin(best) * 180 / M_PI);
+            }
+            printf("\n");
+        }
+        return 0;
+    }
     if (!strcmp(argv[a], "boundtest") && argc - a == 2) return bound_test(argv[a + 1]);
     if (!strcmp(argv[a], "roofgame") && argc - a == 4) {
         /* roofgame dir "x,z x,z ..." expect: the world engine's hero (the game's: 2x, the pad's Y held, its heading set

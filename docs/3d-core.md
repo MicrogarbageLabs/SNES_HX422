@@ -1931,6 +1931,35 @@ water?"):**
     a tile's list 11 at most; the snow (12) alone changes nothing: its 99,960 cells are all refused already (170
     or higher, or steep). Seen in the editor's window: the rocks marked, the guess, a line made one-way.
   - Not done: the emulator's world has none (no world file); the undo; a one-way line's drop is at once (no fall).
+- The constellations (a prototype in the model and the editor; John, 2026-11-11: "a sky of constellations that
+  changed depending on your position on the globe. This could open up an idea to be pursued later for a
+  constellation viewing minigame"; invented, clearly different skies north and south, a mode in the editor).
+  - The stars were 400 scattered by a hash. Now a catalogue in the world's edits: `* ra dec level` a star (on the
+    celestial sphere, 1024ths of a turn; its brightness 1-3; 512 at most), `K name a-b a-b ...` a constellation
+    (its lines between stars by their numbers; 64 of 48 lines at most). With no star in the edits, the 400 as
+    before. The game draws the stars; the lines and names are the editor's and a viewing game's later.
+  - Where you stand: `-skylat K`, the stars' answer to the latitude (new; the emulator and the editor: 1, the
+    true rate; unset: -skyk's, as before: 1/32, two degrees over the world). The world's latitude is a sine band
+    by z to 60 degrees (-flatmap 60), so at the far north the sky's north pole stands 60 degrees up and the cap
+    within 30 degrees of its south pole never rises, and the reverse at the far south. East and west stay
+    -skyk's (the hour's shift only).
+    Measured (`r3d_ref skytest`, a test sky of three figures): a figure at 70 north: all up from the far north
+    (74 degrees), from the equator (14), never all up from the far south; one at 70 south the reverse; one on
+    the sky's equator from all three. With the old rate all three from everywhere.
+  - The editor: a sixth mode (Tab), SKY: the night from where the camera stands (the sun's clock on, midnight;
+    `- =` the hour; `[ ]` the latitude seen from, 60 north to 60 south, or here). Click in the sky: a star there
+    (1 2 3 its brightness). Click a star: picked; with one picked and a constellation worked on, a click on
+    another puts a line between them (again: out) and picks it: a figure star to star. C a new constellation,
+    `, .` the others, N its name (typed), X it out, Del a star out (its lines too), G 150 faint stars more.
+    Seen in the window: the test sky's figure, a new constellation, two stars and a line. The rest of its keys
+    and the save not pressed there.
+  - The core (not built): the cart's planned sky is BG2's fixed field of star tiles, scrolled: it can't show a
+    sky by latitude. This needs the stars plotted as points a frame (512 x a direction turned by the hour and
+    the latitude and projected: ~10 multiplies each, the night only), in the sky's pixels as the model does. The
+    star rate's register ($3CF7) is the travel east and west; the latitude's rate has no register yet (the
+    emulator's is fixed at 1).
+  - Not done: the names and lines shown in the game (the viewing game); the undo; a chart of the whole sphere at
+    once (the view is the dome, turned by the hour and the latitude).
 - A fall with volume (-fallvol, a prototype; John, 2026-11-11: "give the lava and water some volume down the flow
   ... a trenched (but not beach showing) water so when it falls it falls with volume"). cliff_fallvol (tin.c): a
   sheet standing off the face over the painted fall: a cap from the top's edge over the lip, 3 rows down. Water is

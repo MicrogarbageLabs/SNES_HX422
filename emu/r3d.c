@@ -413,10 +413,10 @@ static void world_bake(void) {
                      "-fam", "-fixedlight", "-skydith", "-skyhorizon", "-skycurve", "-splitmtn", "-nodusk",
                      "-graymtn", "-tall", "-grassbake", "-mbsoft", "4", "-mbfam", "-despeckle", "8", "-matedit", edits,
                      "-treestamp", "32", "-trunkcol", "-clusters", "-cloudstamp", "-cloudr", "280", "-cloudfade", "100",
-                     "-tin", "-tinlowmerge", "-fallvol", "-lavadither", "-lavafringe", "-tinfar", "512", "-piner", "480", "-pineedge", "600", "-pinedense", "80", "emu", NULL };   /* (gray ranges, peaks 1.67x, the grass's light baked, soft borders, one pair a coast: John, 2026-11-09/10) */
+                     "-tin", "-tinlowmerge", "-fallvol", "-lavadither", "-lavafringe", "-tinfar", "512", "-piner", "480", "-pineedge", "600", "-pinedense", "80", "-skylat", "1", "emu", NULL };   /* (gray ranges, peaks 1.67x, the grass's light baked, soft borders, one pair a coast: John, 2026-11-09/10) */
     DWORD t0 = GetTickCount();
     if (getenv("HX422_R3DGRID")) { argv[38] = "emu"; argv[39] = NULL; }   /* (a test: the world as before the mesh, to compare) */
-    r3d_ref_main(getenv("HX422_R3DGRID") ? 39 : 52, argv);   /* (the triangle mesh: the cliffs, the falls, the roofs: 2026-11-11; and the far pines and puffs as stamps, the trunks as columns, the pines from clusters: 2026-11-11) */
+    r3d_ref_main(getenv("HX422_R3DGRID") ? 39 : 54, argv);   /* (the triangle mesh: the cliffs, the falls, the roofs: 2026-11-11; and the far pines and puffs as stamps, the trunks as columns, the pines from clusters: 2026-11-11) */
     opt_bands = 0; opt_adaptive = 0; opt_sprites = 1;   /* as the live viewer renders */
     kfly = opt_curv; kwalk = kfly / 4;
     w_reset();
