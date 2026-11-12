@@ -1788,7 +1788,10 @@ static int flow_cell(const camera *c, double cx, double cz, double ch) {
            above the camera's eye (a cone's upper slopes from its foot) then ran up the screen: a level step toward the
            camera rises on the screen there. And it turned over as the airship climbed past it. Now each point at the
            ground's own height: the step goes down the slope as the ground does) */
-        double ha = getenv("FLOWLEVEL") ? ch : nu_h(hgt, mx - ux, mz - uz), hb = getenv("FLOWLEVEL") ? ch : nu_h(hgt, mx + ux, mz + uz);
+        static int lvl = -1;
+        double ha, hb;
+        if (lvl < 0) lvl = getenv("FLOWLEVEL") != NULL;
+        ha = lvl ? ch : nu_h(hgt, mx - ux, mz - uz); hb = lvl ? ch : nu_h(hgt, mx + ux, mz + uz);
         if (hb > ha + 4) return 0;                       /* (its way climbs the ground 4 units in 2 cells, over a crater's rim: still, not run uphill) */
         a = transform_q(c, (i64)llround((mx - ux) * 256), (i64)llround((mz - uz) * 256), (i64)llround(ha * 256));
         b = transform_q(c, (i64)llround((mx + ux) * 256), (i64)llround((mz + uz) * 256), (i64)llround(hb * 256));
@@ -4565,31 +4568,44 @@ static void sky_dip_set(const camera *c);              /* (-skyhorizon: with the
    (its tile's level, slid toward the next as its vertices are), and the sink 2 units at any distance.
    The core: a pine's foot from its tile's level (its height at each level baked: a byte a level a cluster's pine,
    or the level's triangle found as here). TREEDBG: the drawn ground against the fine ground, by distance */
-static int tree_mesh(void) { return opt_tin && !getenv("TREEFINE"); }
+/* (the tests' switches read once: getenv a tree, a triangle, was a large part of the emulator's frame) */
+static int env_once(int *v, const char *name) { if (*v < 0) *v = getenv(name) != NULL; return *v; }
+static int env_treefine = -1;
+static int tree_mesh(void) { return opt_tin && !env_once(&env_treefine, "TREEFINE"); }
 static long tree_dn[4]; static double tree_dsum[4], tree_dmax[4];
 static void tree_dprint(void) {
     int i;
     for (i = 0; i < 4; i++) if (tree_dn[i]) fprintf(stderr, "trees %s cells off: %ld; the drawn ground from the fine ground: %.2f units mean, %.1f at most%c", i == 0 ? "under 64" : i == 1 ? "64-144" : i == 2 ? "144-244" : "past 244", tree_dn[i], tree_dsum[i] / tree_dn[i], tree_dmax[i], 10);
 }
+/* (each level's height under a cell's middle is kept once found: the search through its tile's triangles for every
+   tree every frame was most of the emulator's frame with the far forests dense: 18 -> 40 ms on the PC) */
+static int16_t *tree_hc[TIN_L];
+static double tree_hl(int L, int x, int z) {
+    int id = ((z & (GN - 1)) * GN) + (x & (GN - 1)), tx, tz;
+    double h;
+    if (!tree_hc[L]) { tree_hc[L] = malloc(sizeof(int16_t) * (size_t)GN * GN); memset(tree_hc[L], 0xFF, sizeof(int16_t) * (size_t)GN * GN); }
+    if (tree_hc[L][id] != -1) return tree_hc[L][id] / 16.0;
+    tx = (x & (GN - 1)) / TIN_T; tz = (z & (GN - 1)) / TIN_T;
+    h = tin_surf(&tin[L][tz * TIN_NT + tx], (x & (GN - 1)) + 0.5, (z & (GN - 1)) + 0.5);
+    tree_hc[L][id] = (int16_t)(h < 0 ? -2 : lrint(h * 16));
+    return tree_hc[L][id] / 16.0;
+}
+static void tree_hc_clear(void) { int L; for (L = 0; L < TIN_L; L++) if (tree_hc[L]) memset(tree_hc[L], 0xFF, sizeof(int16_t) * (size_t)GN * GN); }
 static int tree_ground(int x, int z, int g, double r) {
     double px = x + 0.5, pz = z + 0.5, h, hm;
-    int tx, tz, L, wx, wz;
-    const tintile *T;
+    int L;
     static int dbg = -1;
     if (!opt_tin || !tin_built) return g;
-    tx = (int)floor(px / TIN_T); tz = (int)floor(pz / TIN_T);
-    wx = tx & (TIN_NT - 1); wz = tz & (TIN_NT - 1);
-    L = tin_level(tx, tz, 0, 0);
-    T = &tin[L][wz * TIN_NT + wx];
-    h = tin_surf(T, px - (tx - wx) * TIN_T, pz - (tz - wz) * TIN_T);
+    L = tin_level((int)floor(px / TIN_T), (int)floor(pz / TIN_T), 0, 0);
+    h = tree_hl(L, x, z);
     if (h < 0) return g;
     if (L < TIN_L - 1) {
-        hm = tin_surf(&tin[L + 1][wz * TIN_NT + wx], px - (tx - wx) * TIN_T, pz - (tz - wz) * TIN_T);
+        hm = tree_hl(L + 1, x, z);
         if (hm >= 0) h += (hm - h) * tin_k(L, px, pz);
     }
     if (dbg < 0) { dbg = getenv("TREEDBG") != NULL; if (dbg) atexit(tree_dprint); }
     if (dbg) { int b = r < 64 ? 0 : r < 144 ? 1 : r < 244 ? 2 : 3; double d = fabs(h - g); tree_dn[b]++; tree_dsum[b] += d; if (d > tree_dmax[b]) tree_dmax[b] = d; }
-    return getenv("TREEFINE") ? g : (int)lrint(h);
+    return env_once(&env_treefine, "TREEFINE") ? g : (int)lrint(h);
 }
 static void gather(const camera *c, stats *st) {
     int cx = (int)(((ring_on ? ring_x : c->x) >> 8) & ~(i64)3) + opt_snap, cz = (int)(((ring_on ? ring_z : c->z) >> 8) & ~(i64)3) + opt_snap;

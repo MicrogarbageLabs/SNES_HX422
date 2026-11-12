@@ -1546,10 +1546,12 @@ static void tin_free(tintile *T) {
     free(T->seg); T->seg = NULL; T->nseg = 0;
 }
 static int tin_built;
+static void tree_hc_clear(void);
 static void tin_rebuild(int x0, int z0, int x1, int z1) {
     int tx0 = (int)floor((double)x0 / TIN_T) - 1, tx1 = (int)floor((double)x1 / TIN_T) + 1;
     int tz0 = (int)floor((double)z0 / TIN_T) - 1, tz1 = (int)floor((double)z1 / TIN_T) + 1, L, tx, tz;
     if (!tin_built) return;
+    tree_hc_clear();                                     /* (the trees' kept heights: the mesh changes) */
     if (tx1 - tx0 >= TIN_NT) { tx0 = 0; tx1 = TIN_NT - 1; }
     if (tz1 - tz0 >= TIN_NT) { tz0 = 0; tz1 = TIN_NT - 1; }
     tin_gblur(tx0 * TIN_T - 1, tz0 * TIN_T - 1, (tx1 + 1) * TIN_T + 1, (tz1 + 1) * TIN_T + 1);

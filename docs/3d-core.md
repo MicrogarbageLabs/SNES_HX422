@@ -1881,6 +1881,14 @@ water?"):**
     The bare trunks: a far pine's stamp is a crown a pixel or two tall, some of its pixels clear, over a trunk
     that is a whole brown column: brown specks with no tree. A stamp whose crown is under 5 pixels tall
     (ST_TRUNKH) has no trunk now.
+  - "raise the density of the far forests" (John, 2026-11-11): the emulator bakes with `-pinedense 80` (every
+    cell a pine within 80 cells; past it (80 / r)^2 of them: 4 x the pines at any distance past 80). Measured,
+    the model, one pass, reach 480 (a forest from 40 cells up / a walk into one): 40: 10.4 / 13.8 ms; 80: 13.9 /
+    17.7; 120: 17.7 / 21.7; 160: 22.4 / 26.7. 80 closes the gaps seen from above; 120 and 160 look the same as
+    80 there for twice the cost.
+    The emulator on the PC, its start view: 17 ms a frame. (It read 40: the tests' switches were read with getenv
+    a tree and a flowing triangle, which was most of the frame, and of the 18 and 22.5 ms read before with fewer
+    trees; read once now. A tree's ground at each level is also kept once found.)
   - Checked in the model only (a far view: no trees at 104, trees at 256: trees.png in the test folder).
 - A fall with volume (-fallvol, a prototype; John, 2026-11-11: "give the lava and water some volume down the flow
   ... a trenched (but not beach showing) water so when it falls it falls with volume"). cliff_fallvol (tin.c): a
