@@ -1528,6 +1528,11 @@ static int cur_a = 16, cur_pat = 0, cur_terr = 1, cur_shadow = 0;   /* the next 
    river's and a lava flow's down their slope (faster the steeper), a lake's and the sea's not at all. The core: a
    flag, the way and the speed a triangle, the pattern's lookup turned and offset (adders), the frame's count */
 static int cur_flow = 0, cur_fsp = 0, cur_fdx = 0, cur_fdy = 0, anim_t = 0;
+/* -noflowpat: no flow patterns (John, 2026-11-11, the FPGA's demo: "flow patterns first" to go if it doesn't fit):
+   a river, a fall, lava and a cliff's face are their materials' plain dither, still. The back end (-tridump)
+   has none yet. -skytab: the dithered sky's shade from two small tables a frame (below, skytab_make), as the
+   core has it, not each pixel's own ray */
+static int opt_noflowpat = 0, opt_skytab = 0;
 /* what the next triangles are, for measuring only (the .vtx's byte 7, r3d_cost): the core ignores it */
 enum { K_GROUND, K_PINE, K_TRUNK, K_BROAD, K_WOOD, K_CLOUD, K_SPRITE, K_OTHER };
 static int cur_kind = K_GROUND;
@@ -1585,12 +1590,19 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
         t->al0q = a0;
         t->aa16 = (qa * rD) >> 14; t->ab16 = (qb * rD) >> 14;
     }
-    t->mwplane = opt_matblend && (cur_flow == 5 || (((m >> 4) & 15) && ((m >> 4) & 15) != (m & 15)));   /* (a cliff's face: its height's plane, one material or two) */
+    t->mwplane = opt_matblend && ((cur_flow == 5 && !opt_noflowpat) || (((m >> 4) & 15) && ((m >> 4) & 15) != (m & 15)));   /* (a cliff's face: its height's plane, one material or two) */
     t->mw0 = v0->mw; t->ma16 = t->mb16 = 0;
     if (t->mwplane) {
         i64 qa = (i64)(v1->mw - v0->mw) * (v2->y - v0->y) - (i64)(v2->mw - v0->mw) * (v1->y - v0->y);
         i64 qb = (i64)(v2->mw - v0->mw) * (v1->x - v0->x) - (i64)(v1->mw - v0->mw) * (v2->x - v0->x);
         t->ma16 = (qa * rD) >> 14; t->mb16 = (qb * rD) >> 14;
+        /* (a sliver's blend plane can be steeper than the core's 32-bit fields (found by -tridump walking into a forest
+           on the mesh: mb16 2.2e9): it is then no plane, the three corners' mean share its one) */
+        if (t->ma16 >= ((i64)1 << 31) || t->ma16 < -((i64)1 << 31) || t->mb16 >= ((i64)1 << 31) || t->mb16 < -((i64)1 << 31)) {
+            int sh = (v0->mw + v1->mw + v2->mw) / 3;
+            t->mwplane = 0; t->ma16 = t->mb16 = 0;
+            t->f = (uint8_t)(sh < 0 ? 0 : sh > 15 * 256 ? 15 : (sh + 128) >> 8);
+        }
     }
     t->gplane = opt_gouraud && v0->lt >= 0 && v1->lt >= 0 && v2->lt >= 0;
     t->lt0 = 0; t->la16 = t->lb16 = 0;
@@ -1607,7 +1619,7 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
     t->s = (uint8_t)(s > 48 ? 48 : s);
     t->m = (uint8_t)(m & 15);           /* m packs m | m2 << 4 | f << 8 */
     t->a = (uint8_t)cur_a; t->pat = (uint8_t)cur_pat; t->terr = (uint8_t)cur_terr; t->shadow = (uint8_t)cur_shadow; t->sea = (uint8_t)cur_sea;
-    t->flow = (uint8_t)cur_flow; t->fsp = (uint8_t)cur_fsp; t->fdx = (int8_t)cur_fdx; t->fdy = (int8_t)cur_fdy;
+    t->flow = (uint8_t)(opt_noflowpat ? 0 : cur_flow); t->fsp = (uint8_t)cur_fsp; t->fdx = (int8_t)cur_fdx; t->fdy = (int8_t)cur_fdy;
     /* -flatground: the land keeps the 4 x 4 dither. Its light is one level plus the haze, and -dither2's
        half-level steps turned the haze's one step (32 + haze crossing 36: solid to checkerboard) into a
        hard line at a fixed distance that travelled with the camera (John, 2026-11-08); the 4 x 4 steps a
@@ -5240,6 +5252,38 @@ static int sky_shade_xy(int x, int y) {               /* -skycurve: the pixel's 
     if (y0 > 119) return 47;
     return (int)floor(y0 * 48 / 120 + 1e-6);
 }
+/* -skytab: the curved sky as the core can have it. The pixel's own ray (sky_shade_xy) is an arctangent and a
+   tangent a pixel. The shade grows down the screen and away from the middle column, so: a table of the middle
+   column's shade by row (320 rows: past the screen's foot too), and a table of how many rows further down a
+   column's shade stands (by its distance from the middle, 120), taken at the row where the middle's shade is
+   24 (the sky's middle). A pixel's shade: sky_row[y + sky_off[its column's distance]]. Two tables a frame, 440 B,
+   one add a pixel */
+static uint8_t sky_row[320], sky_off[120];
+static int sky_shade_uy(double u, double y) {            /* (sky_shade_xy's, a ray u across at row y) */
+    double sp, cp, t, w1, z1, el, a, y0;
+    if (!sky_cam_ok) return sky_shade((int)y);
+    sp = sinq(sky_camv.pitch, cam_pf) / 16384.0; cp = sinq(sky_camv.pitch + 256, cam_pf) / 16384.0;
+    t = (96 - y) / (double)opt_focal;
+    w1 = t * cp - sp; z1 = t * sp + cp;
+    el = atan2(w1, sqrt(z1 * z1 + u * u));
+    a = el + (opt_skyhz ? atan(sky_dip) - atan(23.0 / opt_focal) : 0);
+    if (a > 1.5) return 0;
+    y0 = 96 - opt_focal * tan(a);
+    if (y0 < 0) return 0;
+    if (y0 > 119) return 47;
+    return (int)floor(y0 * 48 / 120 + 1e-6);
+}
+static void skytab_make(void) {
+    int r, i, yr = 96, d;
+    for (r = 0; r < 320; r++) sky_row[r] = (uint8_t)sky_shade_uy(0.5 / opt_focal, r);
+    for (r = 0; r < 192; r++) if (sky_row[r] >= 24) { yr = r; break; }
+    for (i = 0; i < 120; i++) {
+        int want = sky_shade_uy((i + 0.5) / opt_focal, yr);
+        for (d = 0; d < 127 && sky_row[yr + d] < want; d++) ;
+        sky_off[i] = (uint8_t)d;
+    }
+}
+static int skytab(int x, int y) { return sky_row[y + sky_off[x < 120 ? 119 - x : x - 120]]; }
 static void sky_fill(void) {
     static uint8_t sky[SH][SW];
     int x, y;
@@ -5791,8 +5835,27 @@ static void split_rgb(uint8_t *rgb) {
             for (k = 0; k < 3; k++) rgb[(y * SW + x) * 3 + k] = (uint8_t)(c[k] * fam_bright / 15 * 255 / 31);
         }
 }
+/* the families' tables a frame for the core's resolve (-tridump, R3T2; emu/r3d_back.h): a material's family and
+   its shade in 16ths by its light, plain and flat (-flatground's land); as fam_resolve has them */
+static int fam_v4m(int m, int s, int flat, int *famo) {
+    int fam = FAM_MAT[m].fam, lo = FAM_MAT[m].lo, hi = FAM_MAT[m].hi, v4;
+    if (opt_graymtn && m == 14) { fam = FA_VIOLET; lo = FAM_MAT[10].lo; hi = FAM_MAT[10].hi; }
+    v4 = lo * 16 + (hi - lo) * s / 3;
+    if (flat) {
+        if (m == 13) fam = FA_YELLOW;
+        v4 = FAM_FLAT[m] * 16 * s / opt_flatlevel;
+    }
+    if (opt_fixedlight && lo < hi) {
+        int dq = (day_k + 16) / 32;
+        v4 = lo * 16 + (v4 - lo * 16) * (2 + 6 * dq / 8) / 8;
+    }
+    *famo = fam;
+    return v4 < 0 ? 0 : v4 > 127 ? 127 : v4;
+}
+static int fam_flat_ok(int m) { return opt_flatground && FAM_FLAT[m] && !(m == 13 && opt_volcano); }
 static void fam_resolve(void) {
     int x, y;
+    if (opt_skytab) skytab_make();
     if (opt_split) {                                     /* -split: a slot by terrain or object, a shade from the baked light */
         for (y = 0; y < SH; y++)
             for (x = 0; x < SW; x++) {
@@ -5929,7 +5992,7 @@ static void fam_resolve(void) {
                 }
             }
             if (opt_skydith && m == SKY) {               /* -skydith: the row's place along the shades, 4 x 4 */
-                int sr = sky_shade_xy(x, y), u, k3;
+                int sr = opt_skytab ? skytab(x, y) : sky_shade_xy(x, y), u, k3;
                 sr = sr < 0 ? 0 : sr > 48 ? 48 : sr;
                 u = fam_dithU[sr];
                 k3 = (u >> 4) + ((u & 15) > BAYER[y & 3][x & 3]);
@@ -6551,7 +6614,9 @@ static void tridump(const camera *c, int parity, const char *prefix) {
     FILE *f;
     if (opt_sky) { fprintf(stderr, "-tridump: the sky's bodies aren't the back end's yet: add -nosky\n"); exit(1); }
     if (sil_pal >= 0 && sil_mask) { fprintf(stderr, "-tridump: the hero's silhouette isn't the back end's yet\n"); exit(1); }
-    if (opt_fam) { fprintf(stderr, "-tridump: the colour families (-fam) aren't the back end's yet\n"); exit(1); }
+    if (opt_fam && (!opt_skytab || !opt_noflowpat || !opt_skydith || !opt_nodusk || opt_solid || opt_farlight || opt_skyscreen || opt_sky3 || opt_skyld || opt_split || opt_solidsky)) {
+        fprintf(stderr, "-tridump: the colour families in the back end: -fam -skydith -nodusk -skytab -noflowpat (no -solid, -split, -skybd ...)\n"); exit(1);
+    }
     if (opt_dither != 1 || opt_dither2 != 1 || !opt_water4 || opt_swf != 4 || opt_swb != 3) {
         fprintf(stderr, "-tridump: the back end has the default dither and shadow window only\n"); exit(1);
     }
@@ -6574,6 +6639,7 @@ static void tridump(const camera *c, int parity, const char *prefix) {
     vd_n = 0; vd_on = 1;
     gather(c, &st);
     vd_on = 0;
+    if (!opt_fam) {
     /* the .vtx: the same header (R3V1, haze_k at 10, f16 at 12), the triangle() calls, those that
        draw first */
     memset(hd, 0, sizeof hd);
@@ -6598,9 +6664,10 @@ static void tridump(const camera *c, int parity, const char *prefix) {
     put_le(hd + 4, n[0], 2); put_le(hd + 6, n[1], 2);
     fwrite(hd + 4, 1, 4, f);
     fclose(f);
+    }                                                    /* (the families: the .tri alone for now; the setup's .vtx to come) */
     n[0] = n[1] = 0;
     memset(hd, 0, sizeof hd);
-    memcpy(hd, "R3T1", 4);
+    memcpy(hd, opt_fam ? "R3T2" : "R3T1", 4);
     hd[8] = (uint8_t)parity;
     for (y = 0; y < SH; y++) { int s = sky_shade(y); hd[16 + y] = (uint8_t)(s > 47 ? 47 : s); }
     make_cgram(hd + 256);
@@ -6608,6 +6675,28 @@ static void tridump(const camera *c, int parity, const char *prefix) {
     f = fopen(path, "wb");
     if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
     fwrite(hd, 1, sizeof hd, f);
+    if (opt_fam) {
+        /* R3T2: after the 512 B header, 2,304 B, the families' tables this frame (the core's resolve at the encode):
+             0 the family (0-7) by variant (0 plain, 1 flat: -flatground's land) and material, 2 x 16
+             32 the two waters' shade in half steps (materials 1, 2); 34 u16: the materials that take the flat variant
+             36 u16 -farclean's K (0 off): a triangle with snow (12) past it (its 1/z x K < 65536) takes its larger share, no dither
+             40 a family's BG1 colour for its dark shades (0-3), 8 (2 x the family, but -skybg2's)
+             48 the dithered sky: its level in 16ths by its shade, 49; 112 sky_off, 120; 256 sky_row, 320
+             576 the shade in 16ths (0-127) by variant, material and light (0-48), 2 x 16 x 49 */
+        static uint8_t fb2[2304];
+        int v2, m2, s2, fam2, mask = 0;
+        memset(fb2, 0, sizeof fb2);
+        for (v2 = 0; v2 < 2; v2++)
+            for (m2 = 0; m2 < 16; m2++)
+                for (s2 = 0; s2 < 49; s2++) { fb2[576 + (v2 * 16 + m2) * 49 + s2] = (uint8_t)fam_v4m(m2, s2, v2, &fam2); fb2[v2 * 16 + m2] = (uint8_t)fam2; }
+        for (m2 = 1; m2 <= 2; m2++) { int h = 2 * FAM_MAT[m2].lo - ((256 - day_k) * 4 + 128) / 256; fb2[32 + m2 - 1] = (uint8_t)(h < 0 ? 0 : h); }
+        for (m2 = 0; m2 < 16; m2++) if (fam_flat_ok(m2)) mask |= 1 << m2;
+        put_le(fb2 + 34, mask, 2);
+        put_le(fb2 + 36, (opt_skybd || opt_skyld) ? opt_farclean : 0, 2);   /* (far snow, no dither: its distance's rule) */
+        for (m2 = 0; m2 < 8; m2++) fb2[40 + m2] = (uint8_t)(opt_skybg2 && m2 == FA_GRAY ? 2 : opt_skybg2 && m2 == FA_RED ? 2 * FA_ORANGE : 2 * m2);   /* (-skybg2: gray's dark in red's slot) */
+        memcpy(fb2 + 48, fam_dithU, 49); memcpy(fb2 + 112, sky_off, 120); memcpy(fb2 + 256, sky_row, 320);
+        fwrite(fb2, 1, sizeof fb2, f);
+    }
     for (pass = 0; pass < 2; pass++)
         for (i = 0; i < ntri; i++) {
             const tri *t = &tris[i];
@@ -7285,7 +7374,9 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-stampelev") && a + 1 < argc) { opt_stampelev = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-trunkcol")) { opt_trunkcol = 1; a++; continue; }
         if (!strcmp(argv[a], "-lavadither")) { opt_lavadither = 1; a++; continue; }
-        if (!strcmp(argv[a], "-lavafringe")) { opt_lavafringe = 1; a++; continue; }   /* (the mesh: the ground by the lava scorched, a dither thinning out) */
+        if (!strcmp(argv[a], "-lavafringe")) { opt_lavafringe = 1; a++; continue; }
+        if (!strcmp(argv[a], "-noflowpat")) { opt_noflowpat = 1; a++; continue; }
+        if (!strcmp(argv[a], "-skytab")) { opt_skytab = 1; a++; continue; }   /* (the mesh: the ground by the lava scorched, a dither thinning out) */
         if (!strcmp(argv[a], "-fallvol")) { opt_fallvol = 1; a++; continue; }
         if (!strcmp(argv[a], "-fvdim") && a + 3 < argc) { opt_fvwater = atof(argv[a + 1]); opt_fvreach = atof(argv[a + 2]); opt_fvlava = atof(argv[a + 3]); a += 4; continue; }
         if (!strcmp(argv[a], "-tinlowmerge")) { opt_lowmerge = 1; a++; continue; }   /* (-tin: the low ground's borders no edges, the beach's kept) */   /* (-tin: the lava's crust and glow one class, dithered by the vertices) */

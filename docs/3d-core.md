@@ -2383,6 +2383,44 @@ coarse block of open water nearly always has a shallow/deep gradient or a shore 
   `r3d_fam_ref.hxv` (the same flight in the old palette). r3d_play plays `r3d.hxv`: copy one over
   it to see it on the cart.
 
+### The demo on the cart (John, 2026-11-11)
+
+"I would like to work on getting a demo spun up on the fpga": interactive, with the week's look (the mesh, the
+cliffs, the falls, the roofs, the far trees), on the cart. If it doesn't fit: the flow patterns go first, the
+frame rate last. The route, each step run on the cart:
+1. The current look in the back end (the raster, the resolve, the encode), on a fixed scene.
+2. The world's data on the cart: a packer from the editor's world, the ARM streaming it from the SD card.
+3. The front end in the core: a frame's triangles from that data (mesh tiles, cliffs, roofs, trees, clouds).
+4. The world engine (the walk, the boundaries, the camera) behind the registers the emulator has.
+
+Where it stood: the core's back end and its setup (steps 3a, 3b) are the 2026-11-08 look's; `-tridump` refused
+the colour families and the sky's bodies; the fit 52-53 of 56 M9K.
+
+**Step 1a, the specification (2026-11-11).** `emu/r3d_back.h` renders the colour families:
+- The scene: R3T2, the .tri with 2,304 B of the frame's tables after its header (`r3d_ref -fam -skydith -nodusk
+  -skytab -noflowpat -nosky -tridump`): a material's family, plain and flat (-flatground's land); its shade in
+  16ths by its light (0-48), plain and flat (the night's rule and the gray mountains folded in); the waters' half
+  shades; the families' dark colours (-skybg2's gray in red's slot); -farclean's distance; the sky's tables.
+- The band keeps, a pixel: the material (4 bits), the light (6), the triangle's kind (2) and its fine bit, the
+  shadow marks (2): 15 bits where it kept 10 (the two dithered levels). The encode resolves them: the shadow's
+  cut of the light, the variant, the family, the shade to a half (a checkerboard) or by the 4 x 4 (fine), BG1's
+  colour and BG3's shade. A material 15 pixel is the sky's (a cloud's sky-coloured part). Far snow and far
+  cloud (a triangle with material 12 past -farclean) take the larger share, no dither.
+- `-skytab` (the model, new): the curved, dithered sky from two tables a frame (the middle column's shade by
+  row, 320; a column's rows further down, 120), not each pixel's own arctangent: one add a pixel in the core.
+- `-noflowpat` (the model, new): no flow patterns: rivers, falls, lava and cliffs' faces are their materials'
+  plain dither. The back end has none (the first thing to go, John).
+- A sliver's blend plane steeper than the core's 32-bit fields is no plane (the model: the triangle's flat
+  share): found walking into a forest on the mesh.
+- Checked (`r3d_backcheck`, the records byte for byte, 40 frames each, the mesh, the reach 512): a circling
+  flight by day and at midnight (10,073 triangles, 164 casters), the canyon with the tunnel and the bridge, a
+  walk into a forest (11,686 triangles, the pines as triangles), the river's fall over the cliff, the volcano
+  over a day: all pass. The four planted faults (a tie's order, the crease's rule, the sky's dither turned, the
+  shadow's window) each fail. The old scenes (R3T1, with the setup's -v) pass as before.
+- Not in it yet: the sky's bodies (the sun, the moon, the stars), the far trees' and the clouds' stamps and the
+  trunks' columns (the flights above draw them as triangles), the sprite layer and the hero's silhouette, the
+  setup's scene (.vtx) for the families.
+
 ### Order of work
 
 1. The clean-ups above; the benches byte-identical.

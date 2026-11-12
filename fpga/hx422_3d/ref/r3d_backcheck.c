@@ -58,6 +58,11 @@ int main(int argc, char **argv) {
         memset(rec, 0xA5, sizeof rec);
         if (r3b_render(sc, ns, rec, -1)) { fprintf(stderr, "f%03d: not a scene\n", f); return 2; }
         if ((d = differ(rec, pr, R3B_REC, &first)) != 0) { bad++; printf("f%03d: %d bytes differ, the first at %u\n", f, d, first); }
+        if (getenv("BACKOUT")) {                         /* (to look at a difference: the record as rendered, <dir>/fNNN.brec) */
+            FILE *o;
+            snprintf(p, sizeof p, "%s/f%03d.brec", argv[1], f);
+            if ((o = fopen(p, "wb"))) { fwrite(rec, 1, R3B_REC, o); fclose(o); }
+        }
         if (vmode) {
             int nd = sc[4] | sc[5] << 8, nst = sc[6] | sc[7] << 8, vd, vs, i, got = 0, wrong = -1, mask;
             snprintf(p, sizeof p, "%s/f%03d.vtx", argv[1], f); vx = slurp(p, &nv);

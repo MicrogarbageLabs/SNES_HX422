@@ -19,6 +19,11 @@
  *      focal length x 16; [512] nd + ns triangle() calls of 41 B: the bands
  *      they touch, flags, material, light, three camera-space vertices.
  *
+ *    R3T2 (.tri, the colour families: r3d_ref -fam -skytab -noflowpat): as R3T1, then at [512] 2,304 B, the
+ *      families' tables this frame (R3F_*), then the triangles. The band keeps the material, the light (6 bits),
+ *      the triangle's kind and its fine bit, and the shadow marks; the encode resolves them to BG1's family and
+ *      BG3's shade (r3b_encode_fam).
+ *
  *  A band is 32 lines (six, in the order the SNES needs them: even frames
  *  rows 0-5, odd 1-5 then 0). Per band, on chip: Z (16 bits a pixel) and
  *  the colour: the material (4), the lit and shadowed light levels (2 + 2,
@@ -43,6 +48,18 @@
 #define R3B_HDR    512
 #define R3B_REC    34816u
 #define R3B_AMB    4          /* moonlight: a shadowed pixel keeps this and 6/16 of the rest */
+#define R3F_LEN    2304      /* R3T2's tables: the family by variant and material; the waters' half shades; the flat
+                                variant's materials; the sky's level by its shade, its column offsets, its rows; the
+                                shade in 16ths by variant, material and light */
+#define R3F_FAM    0
+#define R3F_WAT    32
+#define R3F_FLAT   34
+#define R3F_FAR    36
+#define R3F_DARK   40
+#define R3F_SKYU   48
+#define R3F_SKYOFF 112
+#define R3F_SKYROW 256
+#define R3F_V4     576
 #define R3V_REC    41
 #define R3V_ZNEAR  256
 #define R3V_GUARD  (16384 * 16)
@@ -136,10 +153,13 @@ static int64_t r3b_plane(int64_t v0, int64_t a16, int64_t b16, const r3b_tri *t,
 static uint16_t r3b_Z[R3B_BAND][R3B_W];
 static uint8_t r3b_M[R3B_BAND][R3B_W], r3b_LL[R3B_BAND][R3B_W], r3b_LS[R3B_BAND][R3B_W];
 static uint8_t r3b_T1[R3B_BAND][R3B_W], r3b_MK[R3B_BAND][R3B_W];
+static int r3b_farclean;                                  /* (R3T2: far snow's rule, 0 off) */
+static uint8_t r3b_S[R3B_BAND][R3B_W], r3b_TW[R3B_BAND][R3B_W], r3b_FN[R3B_BAND][R3B_W];   /* (R3T2: the light, the kind, fine) */
 
 static void r3b_clear(void) {
     memset(r3b_Z, 0, sizeof r3b_Z); memset(r3b_M, 0, sizeof r3b_M); memset(r3b_LL, 0, sizeof r3b_LL);
     memset(r3b_LS, 0, sizeof r3b_LS); memset(r3b_T1, 0, sizeof r3b_T1); memset(r3b_MK, 0, sizeof r3b_MK);
+    memset(r3b_S, 0, sizeof r3b_S); memset(r3b_TW, 0, sizeof r3b_TW); memset(r3b_FN, 0, sizeof r3b_FN);
 }
 
 /* one set-up triangle into the band at y0: one that draws, or a caster */
@@ -163,23 +183,27 @@ static void r3b_draw(const r3b_tri *t, int caster, int y0) {
                 if (iz > 65535) iz = 65535;
                 if (r3b_break == 1 ? iz < r3b_Z[r][x] : iz <= r3b_Z[r][x]) continue;
                 r3b_Z[r][x] = (uint16_t)iz;
-                if (t->mwplane) {
-                    int64_t w = r3b_plane(t->mw0, t->ma16, t->mb16, t, px, py);
-                    r3b_M[r][x] = (uint8_t)(w > R3B_B2T[x & 1][y & 1] * 256 + 128 ? t->m2 : t->m);
-                } else
-                    r3b_M[r][x] = (uint8_t)(t->f > R3B_B2T[x & 1][y & 1] ? t->m2 : t->m);
+                {
+                    int farsnow = r3b_farclean && (t->m == 12 || t->m2 == 12) && iz * r3b_farclean < 65536;   /* far snow: the larger share, no dither */
+                    if (t->mwplane) {
+                        int64_t w = r3b_plane(t->mw0, t->ma16, t->mb16, t, px, py);
+                        r3b_M[r][x] = (uint8_t)((farsnow ? w >= 2048 : w > R3B_B2T[x & 1][y & 1] * 256 + 128) ? t->m2 : t->m);
+                    } else
+                        r3b_M[r][x] = (uint8_t)((farsnow ? t->f >= 8 : t->f > R3B_B2T[x & 1][y & 1]) ? t->m2 : t->m);
+                }
                 tr = r3b_M[r][x] == 1 || r3b_M[r][x] == 2 || t->fine;   /* water and the near ground: the 4 x 4 */
                 s = t->s;
                 r3b_LL[r][x] = (uint8_t)r3b_level(s, x, y, tr);
                 if (s > R3B_AMB) s = R3B_AMB + ((s - R3B_AMB) * 6 >> 4);
                 r3b_LS[r][x] = (uint8_t)r3b_level(s, x, y, tr);
                 r3b_T1[r][x] = t->terr == 1;
+                r3b_S[r][x] = (uint8_t)t->s; r3b_TW[r][x] = (uint8_t)t->terr; r3b_FN[r][x] = (uint8_t)t->fine;
             } else {
                 int64_t zp = r3b_Z[r][x];
                 if (!zp || !r3b_inside(t, px, py)) continue;
                 iz = r3b_plane(t->iz0, t->a16, t->b16, t, px, py);
                 if (t->shadow == 2 && !r3b_T1[r][x] && r3b_break != 2) continue;
-                if (zp <= iz + (iz >> (r3b_break == 4 ? 3 : 4)) + 2 && zp >= iz - (iz >> 3) - 2) r3b_MK[r][x] = 1;
+                if (zp <= iz + (iz >> (r3b_break == 4 ? 3 : 4)) + 2 && zp >= iz - (iz >> 3) - 2) r3b_MK[r][x] |= (uint8_t)t->shadow;   /* (1 a model's, 2 a crease) */
             }
         }
 }
@@ -204,6 +228,55 @@ static void r3b_encode(const uint8_t *sky, int parity, int band, uint8_t *rec) {
                 if (m & 8) b3 |= bit;
                 if (l & 1) c0 |= bit;
                 if (l & 2) c1 |= bit;
+            }
+            rec[o1 + 2 * rr] = b0; rec[o1 + 2 * rr + 1] = b1;
+            rec[o1 + 16 + 2 * rr] = b2; rec[o1 + 16 + 2 * rr + 1] = b3;
+            rec[o3 + 2 * rr] = c0; rec[o3 + 2 * rr + 1] = c1;
+        }
+    }
+}
+
+/* the band's 120 tiles, the colour families (R3T2): each pixel resolved to BG1's family (2 x family + the shade's
+   high bit) and BG3's shade (3 - its low two bits), by the frame's tables F */
+static void r3b_encode_fam(const uint8_t *F, int parity, int band, uint8_t *rec) {
+    int i, y0 = band * R3B_BAND, flat = F[R3F_FLAT] | F[R3F_FLAT + 1] << 8;
+    for (i = 0; i < 4 * 30; i++) {
+        int p = band * 120 + i, tx = (p % 30) * 8, ty = (p / 30) * 8, rr, c;
+        uint32_t o1, o3;
+        r3b_at(parity, p, &o1, &o3);
+        for (rr = 0; rr < 8; rr++) {
+            uint8_t b0 = 0, b1 = 0, b2 = 0, b3 = 0, c0 = 0, c1 = 0;
+            int yy = ty + rr, r = yy - y0;
+            for (c = 0; c < 8; c++) {
+                int xx = tx + c, m = r3b_M[r][xx], e1, e3, bit = 0x80 >> c, by = R3B_BAYER[yy & 3][(xx + (r3b_break == 3)) & 3];
+                if (!m || m == 15) {                     /* the sky (and material 15, the sky's own colour: a cloud's see-through part is the sky's dither): its shade by the two tables, its level dithered 4 x 4 */
+                    int sr = F[R3F_SKYROW + yy + F[R3F_SKYOFF + (xx < 120 ? 119 - xx : xx - 120)]], u = F[R3F_SKYU + (sr > 48 ? 48 : sr)];
+                    int k3 = (u >> 4) + ((u & 15) > by);
+                    e1 = 0; e3 = k3 > 3 ? 3 : k3;
+                } else {
+                    int s = r3b_S[r][xx], var, fam, v;
+                    if (r3b_MK[r][xx] && s > R3B_AMB) s = R3B_AMB + ((s - R3B_AMB) * 6 >> 4);
+                    if (s > 48) s = 48;
+                    var = ((flat >> m) & 1) && (r3b_TW[r][xx] == 1 || r3b_TW[r][xx] == 3);
+                    fam = F[R3F_FAM + var * 16 + m];
+                    if (m == 1 || m == 2) {               /* water: its one shade, a model's shadow one down */
+                        int h = F[R3F_WAT + m - 1];
+                        v = (h >> 1) + ((h & 1) && ((xx + yy) & 1)) - (r3b_MK[r][xx] & 1);
+                    } else {
+                        int v4 = F[R3F_V4 + (var * 16 + m) * 49 + s];
+                        if (r3b_FN[r][xx]) v = (v4 + by) >> 4;
+                        else { int h = (v4 + 4) >> 3; v = (h >> 1) + ((h & 1) && ((xx + yy) & 1)); }
+                    }
+                    if (v > 7) v = 7;
+                    if (v < 0) v = 0;
+                    e1 = v < 4 ? F[R3F_DARK + fam] : 2 * fam + 1; e3 = 3 - (v & 3);
+                }
+                if (e1 & 1) b0 |= bit;
+                if (e1 & 2) b1 |= bit;
+                if (e1 & 4) b2 |= bit;
+                if (e1 & 8) b3 |= bit;
+                if (e3 & 1) c0 |= bit;
+                if (e3 & 2) c1 |= bit;
             }
             rec[o1 + 2 * rr] = b0; rec[o1 + 2 * rr + 1] = b1;
             rec[o1 + 16 + 2 * rr] = b2; rec[o1 + 16 + 2 * rr + 1] = b3;
@@ -392,14 +465,17 @@ static int r3v_to_v2(const uint8_t *sc, uint32_t len, uint8_t **out, uint32_t *o
    draws a static scene in the layout of the frame it's on); 0, or -1 if it isn't a scene. An R3V1 or
    R3V2 scene's band bytes skip the calls outside a band unless nomask (the picture must be the same) */
 static int r3b_render_x(const uint8_t *sc, uint32_t len, uint8_t *rec, int par, int nomask) {
-    int nd, ns, parity, j, band, i, v;
+    int nd, ns, parity, j, band, i, v, fam = 0;
+    uint32_t hdr = R3B_HDR;
     if (len < R3B_HDR) return -1;
     if (!memcmp(sc, "R3T1", 4)) v = 0;
+    else if (!memcmp(sc, "R3T2", 4)) { v = 0; fam = 1; hdr = R3B_HDR + R3F_LEN; }
     else if (!memcmp(sc, "R3V1", 4)) v = 1;
     else if (!memcmp(sc, "R3V2", 4)) v = 2;
     else return -1;
     nd = sc[4] | sc[5] << 8; ns = sc[6] | sc[7] << 8; parity = par < 0 ? sc[8] & 1 : par & 1;
-    if (len < R3B_HDR + (uint32_t)(nd + ns) * (v == 2 ? R3V2_REC : v ? R3V_REC : R3B_TRI)
+    r3b_farclean = fam && len >= R3B_HDR + R3F_LEN ? sc[R3B_HDR + R3F_FAR] | sc[R3B_HDR + R3F_FAR + 1] << 8 : 0;
+    if (len < hdr + (uint32_t)(nd + ns) * (v == 2 ? R3V2_REC : v ? R3V_REC : R3B_TRI)
               + (v == 2 ? R3V2_VTX * r3v2_nv(sc) : 0)) return -1;
     for (j = 0; j < 6; j++) {
         band = parity ? (j + 1) % 6 : j;
@@ -407,7 +483,7 @@ static int r3b_render_x(const uint8_t *sc, uint32_t len, uint8_t *rec, int par, 
         for (i = 0; i < nd + ns; i++) {
             if (!v) {
                 r3b_tri t;
-                r3b_get(sc + R3B_HDR + (uint32_t)i * R3B_TRI, &t);
+                r3b_get(sc + hdr + (uint32_t)i * R3B_TRI, &t);
                 r3b_draw(&t, i >= nd, band * R3B_BAND);
             } else {
                 const uint8_t *r = sc + R3B_HDR + (uint32_t)i * R3V_REC;
@@ -420,7 +496,8 @@ static int r3b_render_x(const uint8_t *sc, uint32_t len, uint8_t *rec, int par, 
                 for (k = 0; k < n; k++) r3b_draw(&t[k], i >= nd, band * R3B_BAND);
             }
         }
-        r3b_encode(sc + 16, parity, band, rec);
+        if (fam) r3b_encode_fam(sc + R3B_HDR, parity, band, rec);
+        else r3b_encode(sc + 16, parity, band, rec);
     }
     memcpy(rec + 34560, sc + 256, 256);
     return 0;
