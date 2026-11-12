@@ -43,6 +43,7 @@
  *  Public domain (CC0). No warranty.
  * ============================================================ */
 static int opt_tinpack = 0;
+static int pk_int = 0;                                    /* the tiles are the pack's: the draw's rules in whole numbers (tin.c: tin_k, tin_qhot, tin_qlow) */
 static const char *opt_tinpackfile = NULL;
 #define PK_Q 16                                           /* x, z: 16ths of a cell */
 #define PK_DIR 5                                          /* a directory entry, bytes: the blob's place 3 (from the image's start), hmin, hmax;
@@ -79,12 +80,13 @@ static long pk_chain[2];                                  /* (the triangles give
 static double pk_ex, pk_eh, pk_em;                        /* (what the quantizing moved most: x or z, h, hm) */
 typedef struct { int tri, fl, fv[3], cs; } pks;
 typedef struct { int m, s, sea, dk; } pkp;
+static long pk_flowing;                                   /* (the river's triangles given their flowing material) */
 static long pk_fringe;                                    /* (the triangles given the lava's fringe) */
 static long pk_clamped, pk_merged, pk_sect[TIN_L][5];     /* (the sections' bits a level: the head and groups, the palette, the vertices, the triangles, the specials) */
 
 /* tile ti of level L, appended to o: its bytes */
 static long tin_pack_tile(int L, int ti, pkbuf *o) {
-    const tintile *T = &tin[L][ti];
+    tintile *T = &tin[L][ti];
     int ts = TIN_TS(L), X0 = (ti % TIN_NTS(L)) * ts, Z0 = (ti / TIN_NTS(L)) * ts, bi, k, i, nu = 0, nt = 0, np = 0, ns = 0, tot = 0;
     int D = L < TIN_L - 1, G = 0, W = 0, H = 0, grouped = L < 2, big, cb = pk_bits(ts * PK_Q), bb = pk_bits(ts), ib, pb, tb, hlo, hhi, hb, db, sb;
     static pkv *uv; static pkt *tr; static pks *sp; static int *lm; static int cap;
@@ -118,8 +120,17 @@ static long tin_pack_tile(int L, int ti, pkbuf *o) {
             if (q.ht || q.htm) H = 1;
         }
         for (k = 0; k < B->nt; k++) {
-            const tintri *t = &B->t[k];
+            tintri *t = &B->t[k];
             int dk = t->dk;
+            {   /* a river's running triangle: its flowing material, said here once (tin_gather's rule: inland water over a
+                   cell that runs; the draw finds the same again from the material it is given) */
+                int A = t->m & 15;
+                if (!t->fl && (A == 1 || A == 2)) {
+                    const tinv *va = &B->v[t->a], *vb = &B->v[t->b], *vc = &B->v[t->c];
+                    double cx = (va->x + vb->x + vc->x) / 3, cz = (va->z + vb->z + vc->z) / 3;
+                    if (iw_at((int)floor(cx), (int)floor(cz)) && flow_runs(cx, cz, (va->h + vb->h + vc->h) / 3)) { t->m = (uint16_t)flow_mat(A); pk_flowing++; }
+                }
+            }
             tr[nt].a = lm[t->a]; tr[nt].b = lm[t->b]; tr[nt].c = lm[t->c]; tr[nt].blk = grouped ? bi : 0; tr[nt].src = nt;
             if (tr[nt].a == tr[nt].b || tr[nt].b == tr[nt].c || tr[nt].a == tr[nt].c) pk_merged++;   /* (two corners one point at 16ths: kept, no area) */
             for (i = 0; i < np; i++) if (pal[i].m == (t->m & 4095) && pal[i].s == t->s && pal[i].sea == t->sea && pal[i].dk == dk) break;
@@ -292,11 +303,11 @@ static void tin_unpack_tile(const uint8_t *p, int L, int ti, int hmin, int hmax,
         if (G) { a = (int)pk_get(p, &n, 4); v->g = (float)a; v->gm = (float)(a + (D ? pk_sget(p, &n, sb) : 0)); }
         if (W) {
             a = (int)pk_get(p, &n, 4); b2 = (int)pk_get(p, &n, 4);
-            v->sd = a / 15.0f; v->fo = b2 / 15.0f;
+            v->sd = a / 15.0f; v->fo = b2 / 15.0f; v->qsd = (int16_t)a; v->qfo = (int16_t)b2;
             if (D) { a += pk_sget(p, &n, sb); b2 += pk_sget(p, &n, sb); }
-            v->sdm = a / 15.0f; v->fom = b2 / 15.0f;
+            v->sdm = a / 15.0f; v->fom = b2 / 15.0f; v->qdsd = (int16_t)(a - v->qsd); v->qdfo = (int16_t)(b2 - v->qfo);
         }
-        if (H) { a = (int)pk_get(p, &n, 4); v->ht = a / 15.0f; v->htm = (a + (D ? pk_sget(p, &n, sb) : 0)) / 15.0f; }
+        if (H) { a = (int)pk_get(p, &n, 4); v->ht = a / 15.0f; v->qht = (int16_t)a; v->qdht = (int16_t)(D ? pk_sget(p, &n, sb) : 0); v->htm = (a + v->qdht) / 15.0f; }
     }
     {
         int g = 0, gend = bnt[0];
@@ -895,7 +906,7 @@ static void tin_pack_world(void) {
     pkbuf o = { NULL, 0, 0 };
     long total = 0, *off[TIN_L], isize = 0;
     uint8_t *hm[TIN_L], *im;
-    memset(pk_sect, 0, sizeof pk_sect); pk_clamped = pk_merged = pk_dif = pk_segdif = pk_fringe = 0; pk_ex = pk_eh = pk_em = 0; pk_chain[0] = pk_chain[1] = 0;
+    memset(pk_sect, 0, sizeof pk_sect); pk_clamped = pk_merged = pk_dif = pk_segdif = pk_fringe = pk_flowing = 0; pk_ex = pk_eh = pk_em = 0; pk_chain[0] = pk_chain[1] = 0;
     for (L = 0; L < TIN_L; L++) {
         long sum = 0, *srt = malloc(sizeof(long) * TIN_NT * TIN_NT), nv = 0, nt = 0;
         int n = TIN_NTS(L) * TIN_NTS(L);
@@ -922,9 +933,10 @@ static void tin_pack_world(void) {
         total += sum;
         free(srt);
     }
-    fprintf(stderr, "tinpack: the world %.2f MB in tiles; %ld triangles carry the lava's fringe\n", total / 1e6, pk_fringe);
+    fprintf(stderr, "tinpack: the world %.2f MB in tiles; %ld triangles carry the lava's fringe, %ld a river's flowing material\n", total / 1e6, pk_fringe, pk_flowing);
     fprintf(stderr, "tinpack: packing changed: a corner by at most %.4f cells, %.3f units (the slide's end %.3f); %ld triangles not found as they were, %ld tiles' skirt segments; %ld values clamped, %ld triangles with two corners one point; %.0f%% of the triangles given by one corner\n",
             pk_ex, pk_eh, pk_em, pk_dif, pk_segdif, pk_clamped, pk_merged, 100.0 * pk_chain[1] / (pk_chain[0] + pk_chain[1] + 1e-9));
+    pk_int = 1;
     tin_pack_trees();
     tin_pack_props();
     tin_pack_domes();

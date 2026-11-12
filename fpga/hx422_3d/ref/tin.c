@@ -73,7 +73,7 @@ static int TIN_R[TIN_L - 1] = { 64, 144, 244 };      /* (full detail to 40 cells
 static int TIN_W[TIN_L - 1] = { 16, 32, 40 };
 static int opt_tinmorph = 1, opt_tinskirt = 1;
 #define TIN_SRC 0x100                                   /* (tsrc's r for a mesh triangle: this | its level; its corners in 16ths) */
-typedef struct { float x, z, h, hm, g, gm, sd, sdm, fo, fom, cnx, cnz, ht, htm; int8_t cside; int16_t cid; } tinv;   /* ht (htm): -lavadither's hot share there (the next level's) */   /* cid: its cliff + 1 (a point of its rows), 0 none */   /* cside: a cliff's pair point, its side (cnx, cnz its line's left normal), 0 none */   /* sd, fo (sdm, fom): its sand's and forest floor's shares (below), and the next level's */    /* hm: the next level's surface under it (the slide's end); g, gm: the grass's
+typedef struct { float x, z, h, hm, g, gm, sd, sdm, fo, fom, cnx, cnz, ht, htm; int8_t cside; int16_t cid; int16_t qsd, qfo, qdsd, qdfo, qht, qdht; } tinv;   /* (q...: -tinpack, the shares as the pack has them: 15ths, and their slides' differences) */   /* ht (htm): -lavadither's hot share there (the next level's) */   /* cid: its cliff + 1 (a point of its rows), 0 none */   /* cside: a cliff's pair point, its side (cnx, cnz its line's left normal), 0 none */   /* sd, fo (sdm, fom): its sand's and forest floor's shares (below), and the next level's */    /* hm: the next level's surface under it (the slide's end); g, gm: the grass's
                                                             shade there (its share of 5, 16ths) and the next level's, slid the same way */
 /* mc: the material the next level shows at each corner (just inside the triangle): in the slide the triangle
    dithers to it by the corner's slide, as the blend's plane, so the borders go over to the next level's as the
@@ -1683,21 +1683,52 @@ static double tin_ux, tin_uz;                           /* the hero (the rings' 
    110 cells up 7% of the picture is past 256. And from high up nothing is near: the levels go by the distance
    with the height in it, so the finest isn't drawn (or held) there. The reach: 256 to 16 cells up, -tinfar's by 96 */
 static int opt_tinalt = 0;
+/* The rules in whole numbers (step 3a: the core's front end runs them, emu/r3d_front.h has them again): distances in
+   256ths of a cell from the rings' centre, the larger of x's and z's. The height comes in once a frame, not at
+   every vertex: a level's three distances (where its tiles give way to the next, where its slide starts and where
+   it ends) are each the root of its square less the height's (so no vertex needs a root), and the slide runs
+   evenly between the two on the ground: k, 256ths, = ((d - lo) * rw) >> 16, rw = 2^24 / (hi - lo), 256 from hi on.
+   On the ground (the height 0) these are the distances themselves. A tile changes level with every vertex at 256:
+   root(R^2 - a^2) - T/2 >= root((R - T/2)^2 - a^2) */
 static double tin_alt;                                   /* the camera over the ground, cells (-tinalt; else 0) */
+static i64 tin_alt8;                                     /* (256ths) */
 static int tin_far = 256;                                /* this frame's reach */
-static int tin_reach(double alt) {
-    double r = 256 + (alt - 16) * (opt_tinfar - 256) / 80.0;
+static int tin_reach8(i64 alt8) {                        /* 256 to 16 cells up, -tinfar's by 96 */
+    i64 r = 256 + (alt8 - 16 * 256) * (opt_tinfar - 256) / (80 * 256);
     return !opt_tinalt ? opt_tinfar : r < 256 ? 256 : r > opt_tinfar ? opt_tinfar : (int)r;
 }
-static double tin_d(double x, double z) {
-    double d = fmax(fabs(x - tin_ux), fabs(z - tin_uz));
-    return tin_alt > 0 ? sqrt(d * d + tin_alt * tin_alt) : d;
+static i64 tin_rt8[TIN_L], tin_lo8[TIN_L], tin_hi8[TIN_L], tin_rw[TIN_L];
+static int tin_frame_ok;
+static i64 tin_isqrt(i64 v) {                            /* the whole root, down */
+    i64 r;
+    if (v <= 0) return 0;
+    r = (i64)sqrt((double)v);
+    while (r * r > v) r--;
+    while ((r + 1) * (r + 1) <= v) r++;
+    return r;
+}
+static void tin_frame(i64 alt8) {                        /* the frame's: the height, and the levels' distances by it */
+    int L;
+    tin_alt8 = alt8 < 0 ? 0 : alt8; tin_alt = tin_alt8 / 256.0;
+    for (L = 0; L < TIN_L - 1; L++) {
+        i64 a2 = tin_alt8 * tin_alt8, r8 = (i64)TIN_R[L] * 256, hi = r8 - TIN_T / 2 * 256, lo = hi - (i64)TIN_W[L] * 256;
+        tin_rt8[L] = tin_isqrt(r8 * r8 - a2); tin_hi8[L] = tin_isqrt(hi * hi - a2); tin_lo8[L] = lo > 0 ? tin_isqrt(lo * lo - a2) : 0;
+        tin_rw[L] = tin_hi8[L] > tin_lo8[L] ? ((i64)1 << 24) / (tin_hi8[L] - tin_lo8[L]) : 0;
+    }
+    tin_frame_ok = 1;
+}
+static i64 tin_d8(i64 x8, i64 z8) {
+    i64 dx = x8 - (i64)llround(tin_ux * 256), dz = z8 - (i64)llround(tin_uz * 256);
+    if (dx < 0) dx = -dx;
+    if (dz < 0) dz = -dz;
+    return dx > dz ? dx : dz;
 }
 static int tin_level(int tx, int tz, int cx, int cz) {  /* a 16-cell tile's level by its distance */
-    double d = tin_d(tx * TIN_T + TIN_T / 2, tz * TIN_T + TIN_T / 2);
+    i64 d = tin_d8(((i64)tx * TIN_T + TIN_T / 2) * 256, ((i64)tz * TIN_T + TIN_T / 2) * 256);
     int L;
     (void)cx; (void)cz;
-    for (L = 0; L < TIN_L - 1 && d >= TIN_R[L]; L++) ;
+    if (!tin_frame_ok) tin_frame(0);
+    for (L = 0; L < TIN_L - 1 && d >= tin_rt8[L]; L++) ;
     return L;
 }
 /* -tinbig: a large tile is drawn (the last level) when every 16-cell tile under it is that far; till then those are
@@ -1714,11 +1745,42 @@ static int tin_dlevel(int tx, int tz) {                 /* the level a 16-cell t
     return tin_bigfar(tx, tz) ? TIN_L - 1 : L > TIN_L - 2 ? TIN_L - 2 : L;
 }
 /* a vertex's slide (0..1: x, z where it lies in the world) and its height in it */
+static int tin_kq(int L, i64 x8, i64 z8) {              /* in 256ths, by the whole-number rule */
+    i64 d = tin_d8(x8, z8);
+    if (!tin_frame_ok) tin_frame(0);
+    if (d >= tin_hi8[L]) return 256;
+    if (d <= tin_lo8[L]) return 0;
+    return (int)(((d - tin_lo8[L]) * tin_rw[L]) >> 16);
+}
 static double tin_k(int L, double x, double z) {
-    double d = tin_d(x, z), k;
+    double d = fmax(fabs(x - tin_ux), fabs(z - tin_uz)), k;
     if (!opt_tinmorph || L >= TIN_L - 1) return 0;
-    k = (d - (TIN_R[L] - TIN_T / 2 - TIN_W[L])) / TIN_W[L];
+    if (pk_int || tin_alt8) return tin_kq(L, (i64)llround(x * 256), (i64)llround(z * 256)) / 256.0;   /* (the pack's tiles, or a height: the rule) */
+    k = (d - (TIN_R[L] - TIN_T / 2 - TIN_W[L])) / TIN_W[L];   /* (the model's own tiles on the ground: as they were) */
     return k < 0 ? 0 : k > 1 ? 1 : k;
+}
+/* -tinpack's shares, in whole numbers. The hot share: 15ths x 256 slid, to 16ths x 256: x 16 / 15 as x 4369 >> 12.
+   The low ground's: sand and forest floor each 15ths x 256 slid, grass the rest; the other kind with the most
+   anywhere on the triangle (past 115: 0.03) is blended in, its part of the two at each corner, 4096 = all, by a
+   table of 65536 / d, d the two's sum / 16 */
+static int tin_qhot(const tinv *v, int kq) { return ((v->qht * 256 + v->qdht * kq) * 4369 + 2048) >> 12; }
+static int tin_qlow(const tinv *const *v, const int *kq, int own, int *w) {
+    static int rc[512];
+    int sh[3][3], i, o, best = -1, bmax = 115;
+    if (!rc[1]) for (i = 1; i < 512; i++) rc[i] = (65536 + i / 2) / i;
+    for (i = 0; i < 3; i++) {
+        int S = v[i]->qsd * 256 + v[i]->qdsd * kq[i], F = v[i]->qfo * 256 + v[i]->qdfo * kq[i], O = 3840 - S - F;
+        sh[i][0] = S; sh[i][2] = F; sh[i][1] = O < 0 ? 0 : O;
+    }
+    for (o = 0; o < 3; o++)
+        if (o != own)
+            for (i = 0; i < 3; i++) if (sh[i][o] > bmax) { bmax = sh[i][o]; best = o; }
+    if (best < 0) return -1;
+    for (i = 0; i < 3; i++) {
+        int d = (sh[i][own] + sh[i][best]) >> 4, n = sh[i][best] >> 4, x = d ? (n * rc[d] + 8) >> 4 : 0;
+        w[i] = x > 4096 ? 4096 : x;
+    }
+    return best;
 }
 static double tin_slid(int L, double x, double z, double h, double hm) { return h + (hm - h) * tin_k(L, x, z); }
 static int opt_tindither = 0;   /* (-tindither: the corners' dither to the next level's materials in the slide. Measured, the ground
@@ -1783,6 +1845,15 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                             q.mw = (int)lrint((vc->ht + (vc->htm - vc->ht) * kv[t->c]) * 16 * 256);
                             m = 13 | 11 << 4 | 8 << 8;
                         }
+                        if (pk_int && tin_lmerge() && A == 13) {   /* (the pack's: the hot shares by the whole-number rule) */
+                            a.mw = tin_qhot(&B->v[t->a], (int)lrint(kv[t->a] * 256)); b.mw = tin_qhot(&B->v[t->b], (int)lrint(kv[t->b] * 256)); q.mw = tin_qhot(&B->v[t->c], (int)lrint(kv[t->c] * 256));
+                        }
+                        if (pk_int && TIN_SR > 0 && tin_low(A) >= 0 && !t->sea) {   /* (the pack's: the low ground's band by the whole-number rule) */
+                            static const int LOWQ[3] = { 3, 4, 7 };
+                            const tinv *v3[3] = { &B->v[t->a], &B->v[t->b], &B->v[t->c] };
+                            int kq3[3] = { (int)lrint(kv[t->a] * 256), (int)lrint(kv[t->b] * 256), (int)lrint(kv[t->c] * 256) }, w3[3], own = tin_low(A), best = tin_qlow(v3, kq3, own, w3);
+                            if (best >= 0) { a.mw = w3[0]; b.mw = w3[1]; q.mw = w3[2]; m = LOWQ[own] | LOWQ[best] << 4 | 8 << 8; }
+                        } else
                         if (TIN_SR > 0 && tin_low(A) >= 0 && !t->sea) {   /* the low ground's three: a band, dithered */
                             static const int LOWM[3] = { 3, 4, 7 };   /* (the forest floor's band: its main shade) */
                             int ci[3] = { t->a, t->b, t->c }, own = tin_low(A), o, best = -1;
@@ -1852,9 +1923,10 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                             double fx[3], fz[3], fh[3];
                             int q3;
                             for (q3 = 0; q3 < 3; q3++) { fx[q3] = vv3[q3]->x + ox; fz[q3] = vv3[q3]->z + oz; fh[q3] = vv3[q3]->h; }
-                            if (flow_cell(c, (fx[0] + fx[1] + fx[2]) / 3, (fz[0] + fz[1] + fz[2]) / 3, (fh[0] + fh[1] + fh[2]) / 3)) {   /* (its cell's flow: a pool's still) */
-                                if (is_lava(A)) { cur_fsp = LAVA_SLOW(cur_fsp); cur_flow = 3; }
-                                if (!(tin_lmerge() && A == 13)) { m = flow_mat(A); a.mw = b.mw = q.mw = (int)(m >> 8) * 256; }   /* (-lavadither: its corners' hot shares stand: the core glows through the plates, the sides crust) */
+                            if (flow_runs((fx[0] + fx[1] + fx[2]) / 3, (fz[0] + fz[1] + fz[2]) / 3, (fh[0] + fh[1] + fh[2]) / 3)) {   /* (its cell's flow: a pool's still) */
+                                /* (the material by the world alone; the pattern's way by the camera, where it can be told) */
+                                if (flow_cell(c, (fx[0] + fx[1] + fx[2]) / 3, (fz[0] + fz[1] + fz[2]) / 3, (fh[0] + fh[1] + fh[2]) / 3) && is_lava(A)) { cur_fsp = LAVA_SLOW(cur_fsp); cur_flow = 3; }
+                                if (!(tin_lmerge() && A == 13)) { m = flow_mat(m & 15); a.mw = b.mw = q.mw = (int)(m >> 8) * 256; }   /* (-lavadither: its corners' hot shares stand: the core glows through the plates, the sides crust) */
                             }
                         }
                         cur_land = 1;

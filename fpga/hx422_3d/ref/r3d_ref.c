@@ -1878,6 +1878,36 @@ static int liq_kind(int x, int z) {                      /* 1 inland water, 2 la
 static double nu_h(const uint8_t *ha, double px, double pz);
 static long flow_dir[3]; static int flow_dbg;
 static void flow_dir_print(void) { fprintf(stderr, "flow: triangles running up the screen %ld, level %ld, down %ld%c", flow_dir[0], flow_dir[1], flow_dir[2], 10); }
+/* whether a river's (a lava flow's) cell runs: flow_cell's part that is the world's alone, no camera in it. A running
+   triangle's material is its flowing one (flow_mat) by this, so the pack can say it once (tinpack.c) */
+static int flow_runs(double cx, double cz, double ch) {
+    int k = flowmap ? CELL(flowmap, (int)floor(cx), (int)floor(cz)) : 0, x0, z0, i, j, n = 0, sp = 0;
+    double ux = 0, uz = 0, l, sx, sy, mx, mz;
+    if (!(k >> 4)) return 0;
+    x0 = (int)floor(cx / FLW_PATCH) * FLW_PATCH; z0 = (int)floor(cz / FLW_PATCH) * FLW_PATCH;
+    for (j = 0; j < FLW_PATCH; j++)
+        for (i = 0; i < FLW_PATCH; i++) {
+            int q = CELL(flowmap, x0 + i, z0 + j);
+            if (!(q >> 4)) continue;
+            ux += cos((q & 15) * M_PI / 8) * (q >> 4); uz += sin((q & 15) * M_PI / 8) * (q >> 4); sp += q >> 4; n++;
+        }
+    l = hypot(ux, uz);
+    if (l < 0.5 * sp) { ux = cos((k & 15) * M_PI / 8); uz = sin((k & 15) * M_PI / 8); sp = k >> 4; n = 1; l = 1; }   /* (a patch whose cells run apart, over a crest: the middle's own cell's) */
+    ux /= l; uz /= l;
+    mx = x0 + FLW_PATCH / 2.0; mz = z0 + FLW_PATCH / 2.0;
+    {   /* (John, 2026-11-11: "It's still flowing wrong, some of it flows upwards": the two points were at one height. Ground
+           above the camera's eye (a cone's upper slopes from its foot) then ran up the screen: a level step toward the
+           camera rises on the screen there. And it turned over as the airship climbed past it. Now each point at the
+           ground's own height: the step goes down the slope as the ground does) */
+        static int lvl = -1;
+        double ha, hb;
+        if (lvl < 0) lvl = getenv("FLOWLEVEL") != NULL;
+        ha = lvl ? ch : nu_h(hgt, mx - ux, mz - uz); hb = lvl ? ch : nu_h(hgt, mx + ux, mz + uz);
+        if (hb > ha + 4) return 0;                       /* (its way climbs the ground 4 units in 2 cells, over a crater's rim: still, not run uphill) */
+    }
+    (void)sx; (void)sy; (void)n;
+    return 1;
+}
 static int flow_cell(const camera *c, double cx, double cz, double ch) {
     int k = flowmap ? CELL(flowmap, (int)floor(cx), (int)floor(cz)) : 0, x0, z0, i, j, n = 0, sp = 0;
     double ux = 0, uz = 0, l, sx, sy, mx, mz;
@@ -4734,9 +4764,8 @@ static void gather(const camera *c, stats *st) {
     int r, x, z;
     cam_zq = c->z;
     if (opt_tin) {                                         /* -tinalt: this frame's reach, and the world's fall with it */
-        tin_alt = opt_tinalt ? (double)(c->y - rground8(c->x, c->z) * HS / 256) / 256 : 0;
-        if (tin_alt < 0) tin_alt = 0;
-        tin_far = tin_reach(tin_alt);
+        tin_frame(opt_tinalt ? c->y - (i64)rground8(c->x, c->z) * HS / 256 : 0);
+        tin_far = tin_reach8(tin_alt8);
         if (opt_tinalt) FALL_R0 = tin_far - 64;
         pine_dense_now = pine_dense_at(tin_alt);
     }

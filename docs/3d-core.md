@@ -2662,7 +2662,15 @@ the colour families and the sky's bodies; the fit 52-53 of 56 M9K.
     the editor's cliffs and roofs want it: the pass map plain at 2.10 MB, the domes' vertices.
   - John, 2026-11-12: "We can go up to 14 megabytes if necessary. I can rework memory for some things." So 12
     stays the aim and 14 MiB the most: 2.3 MB to spare against it (the packer reports both).
-- Not carried: a river's flow (the flow patterns are the first thing dropped, and are).
+- **A river's flowing material in the pack.** A running river's triangle is drawn in its flowing material (its
+  own and the other water, streaked), which the draw took from the flow map each frame, and only where the
+  camera could tell the flow's way on the screen. Now whether a cell runs is the world's alone (`flow_runs`,
+  flow_cell's part without the camera), the material goes by it, and the packer says it once in the triangle's
+  material: 473 triangles on the cliff's river. The records, three flights of 8 frames: the same.
+  The flow's way and speed (the patterns) are not carried: the flow patterns are the first thing dropped.
+- **What the draw from the pack still takes from the model, for step 3 to settle:** a pine's ground at the
+  mesh's level and the next (tree_ground: the model reads the drawn mesh under each pine and slides it as the
+  mesh slides); the clouds, the sky, the places and the hero (the frame's own things, not the world's).
 - **W1, the cart's test of the plan's one unproven part** (`snes/w1_wram`, `hx422_w1.sfc`). **Passed on the cart,
   2026-11-12: ALL OK** (John): a program in work RAM runs while a core reads PSRAM without a pause.
   A core's PSRAM read was proven with the 65816 parked in a 40-byte loop for a move's few hundred microseconds
@@ -2676,6 +2684,29 @@ the colour families and the sky's bodies; the fit 52-53 of 56 M9K.
   PSRAM read back, the copy's checksum (a -BringUp core's), all to the screen and to `w1res.bin`. In the
   emulator: 18,000 frames, 117,906 moves, 299.5 s by both clocks, PSRAM right, ALL OK (it has no electrical
   truth to tell: the cart's run is the test).
+
+**Step 3a, the front end's rules in whole numbers (2026-11-12, begun).** The front end reads the image and makes
+the calls the geometry engine takes; its specification comes first (emu/r3d_front.h, to be written), checked
+against the model drawing from the pack. So the model's draw from the pack runs rules the core can:
+- **The levels and the slide** (`tin_frame`, `tin_level`, `tin_kq`): distances in 256ths of a cell from the
+  rings' centre, the larger of x's and z's. The camera's height comes in once a frame: a level's three distances
+  (where its tiles give way, where its slide starts, where it ends) are each the root of its square less the
+  height's, so no vertex needs a root, and the slide runs evenly between the two on the ground: k in 256ths =
+  ((d - lo) x rw) >> 16, rw = 2^24 / (hi - lo), 256 from hi on. On the ground they are the distances as they
+  were. (-tinalt's rule was the distance with the height in it at every vertex: a root each.) The reach by the
+  height: whole numbers too.
+- **The heights and the grass** need nothing more: a quarter-unit height and its difference, a 16th and its
+  difference, times a k in 256ths, are exact as the model computes them.
+- **The hot share** (`tin_qhot`): 15ths x 256 slid, x 4369 >> 12 (x 16 / 15). **The low ground's band**
+  (`tin_qlow`): sand and forest floor in 15ths x 256, grass the rest; the other kind with the most at any
+  corner (past 115: 0.03) blended in, its part of the two a corner by a 512-entry table of 65536 / d.
+- With them, the pack's pictures against the floating rules': 0-5 pixels of 46,080 a frame (four flights of 8
+  frames); holes 0. The model's own tiles (no pack, on the ground): byte for byte as before. A climb with
+  -tinalt: 6 frames of 40 with a hole (4 by the old rule, 2 without it): to look at.
+- **Found on the way: the low woods' bodies cost frames.** Drawn from the pack to the ground's whole reach
+  (they were the model's within 96 cells), the circling flight makes 37,094 triangles a frame where it made
+  30,505, and takes 25.7 ms where it took 20.9; the cliff's walk 20.8 for 15.1. Their reach wants a limit
+  (John's call).
 
 ### Order of work
 
