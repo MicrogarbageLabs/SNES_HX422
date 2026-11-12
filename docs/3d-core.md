@@ -1738,6 +1738,52 @@ water?"):**
   still. The fall leaves the lip in the channel's notch. The lip is whole round the loop's 45-degree corners. No
   holes in 60 frames of four views; the culling test passes. Not made by the tools yet: this scene is a script's
   edits (mk_mesa.py in the test folder), not drawn in the editor. Clip: mesa.mp4.
+- Roofs: land bridges and tunnels (a prototype in the model and the editor; John, 2026-11-11: "land bridges that
+  you can walk over and under, as well as tunnels. The camera would need to be more intuitive for both").
+  One object for both. The height map holds one surface at a place; a roof is a second one over a passage the
+  ground already has (a ravine, a cut through a hill, a valley). The mesh isn't cut.
+  - Its line runs along the passage (the way under it), with a half width to the passage's banks. Its top is the
+    banks' ground carried straight across (each bank's height at its edge; `k`: a crown at the middle), so it
+    follows a hill's profile. Its underside is a round arch over the floor: its crown the top less a thickness
+    (`t`, a bridge) or the floor plus a clearance (`h`, a tunnel), down toward the banks by 0.55 of the way to the
+    floor (a half circle of its width at most). Its two ends are closed with the cliffs' face look. A bridge's
+    ends are waisted. Edits line: `r <half width> [m<material>] [t<thickness> | h<clearance>] [k<crown>] x z x z ...`.
+  - A short roof over a ravine is a land bridge; a long one over a cut is a tunnel. A tunnel through a hill is
+    made as a ravine through it (the editor's trench: a ravine, cliff-walled), then roofed.
+  - Drawn as the lips are (roofs_draw, tin.c): a station a cell along the line, 6 pieces across the underside
+    and the ends, the top one piece (two where its banks' grounds differ). The top's grass takes the banks' baked
+    shade (it matched nothing as a flat material).
+  - The shade under it: the mesh's triangles under a roof (the floor, the walls) are baked darker (x 0.38; half
+    that in the first cell from an end). The mesh gets points under a roof (5 across at each station) so the
+    bands' edges are straight: by a triangle's middle alone the two halves of a band differed, a sawtooth.
+  - The walk over two surfaces: where a roof is over the ground, what walks is on the one nearer its own height
+    (roof_at). No stored layer: coming along the top it stays on the top; coming along the floor it stays under.
+  - The camera (roof_boom; the test's walk, FLY_PATH): a roof 8 cells long or more is a tunnel to it; a shorter
+    one (a bridge) it ignores (the hero's silhouette covers that). The camera is on a boom from the hero. The
+    open pose (18 cells, 36 degrees) is used when its whole boom is clear of tunnel roofs and no mouth is within
+    5 cells ahead; else the tunnel's (5.5 cells, 12 degrees: low behind). The pose eases (0.14 a frame); the
+    boom is never longer than is clear. So: it comes down behind the hero before the mouth, follows through, waits
+    at the far mouth until it is over the roof, then draws back up. The boom checks roofs only: a bent tunnel's
+    walls aren't seen yet.
+  - The editor (cliff mode): draw the way under it and press B, or two points bank to bank across the gap and B
+    (a bridge there, 3 cells of the passage). The half width is found from the banks (the line's middle out to
+    where the ground has risen 6 units: a ravine's cliffs exactly), the line centred between them. On a roof (the
+    mouse on its top): `[ ]` its half width, `, .` its thickness or clearance, `- =` its length (a straight one),
+    B thickness <-> clearance, Del removes it. Outlines orange (the one under the mouse yellow). Saved as `r`
+    lines. Not in the undo.
+  - The test (mk_roof.py: two box mesas 26 units up, a 4-cell canyon between; a tunnel roof over its front 14
+    cells, clearance 18; a bridge 3 cells long, 5 thick, behind): three walks, 110 to 150 frames each: through
+    the tunnel and under the bridge both ways, and over the bridge and the tunnel's roof on top. The hero took the
+    right surface every frame. The hole check counts the sky seen through an arch (its signature: sky with ground
+    over it): 99 and 128 in the two tunnel walks, all at the arches; on top, 3 single pixels that are there
+    without the roofs too (the box mesas' square corners).
+  - Cost, the tunnel and the bridge in view: +0.75 to +0.9 ms a frame (12.4 against 11.5 ms; 13.2 against
+    12.4), the roofs' own triangles and the shade's mesh points.
+  - Not done: the game. The emulator draws no cliffs or roofs yet, and the world engine's ground is one surface:
+    the two-surface rule and the camera's rule are the model's test only. A tunnel's walls and the camera (a bent
+    one). A sprite's shadow on a roof (it falls on the ground under it). Light at a tunnel's far end is the
+    ground's own, not a glow. Saving roofs from the editor's window (Ctrl+S) wasn't exercised (the line's format
+    is the loader's). Clips: rwu.mp4, rws.mp4, rwo.mp4 in the test folder.
 - A fall with volume (-fallvol, a prototype; John, 2026-11-11: "give the lava and water some volume down the flow
   ... a trenched (but not beach showing) water so when it falls it falls with volume"). cliff_fallvol (tin.c): a
   sheet standing off the face over the painted fall: a cap from the top's edge over the lip, 3 rows down. Water is

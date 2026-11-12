@@ -604,6 +604,15 @@ static void save(void) {
         fprintf(f, "\n");
         n++;
     }
+    for (i = 0; i < nroof; i++) {                      /* the roofs: r half-width [t thickness | h clearance] x z x z ... */
+        int k;
+        fprintf(f, "r %.2f m%d", roofs[i].half, roofs[i].mat);
+        if (roofs[i].thick > 0) fprintf(f, " t%.1f", roofs[i].thick); else fprintf(f, " h%.1f", roofs[i].clear);
+        if (roofs[i].crown != 0) fprintf(f, " k%.1f", roofs[i].crown);
+        for (k = 0; k < roofs[i].n; k++) fprintf(f, " %.2f %.2f", roofs[i].x[k], roofs[i].z[k]);
+        fprintf(f, "\n");
+        n++;
+    }
     fclose(f);
     ed_dirty_save = 0;
     snprintf(ed_msg, sizeof ed_msg, "saved %d edited cells", n);
@@ -699,6 +708,7 @@ static uint32_t tint(uint32_t c, uint32_t t) {
 }
 static int mouse_ground(double *gx, double *gz);
 static int cliff_nearest(double *gxo, double *gzo);
+static int roof_nearest(void);
 static void compose(void) {
     int x, y, i, k;
     for (y = 0; y < SH; y++)
@@ -819,6 +829,29 @@ static void compose(void) {
                 sx = (int)(v.x * K / 16); sy = (int)(v.y * K / 16);
                 marker(sx, sy, ed_dragging && i2 == ed_dragc && k2 == ed_dragp ? 6 : 4, col);
             }
+        }
+    }
+    if (ed_mode == 3) {   /* the roofs' outlines (orange; the one by the mouse yellow): their two sides, their ends, on their tops */
+        static rstn RS[ROOF_MAXS];
+        int i2, j2, q, near_r = ed_cln ? -1 : roof_nearest();
+        for (i2 = 0; i2 < nroof; i2++) {
+            const roof_t *Rf = &roofs[i2];
+            int ns = roof_stations(Rf, RS, ROOF_MAXS);
+            uint32_t col = i2 == near_r ? 0xFFFF40 : 0xFFA040;
+            for (j2 = 0; j2 < ns; j2++)
+                for (q = 0; q <= 12; q++) {
+                    double ee = -1 + q / 6.0, top, und, x, z;
+                    vtx v;
+                    int sx, sy;
+                    if (j2 && j2 < ns - 1 && q && q < 12) continue;   /* (between its ends: its sides only) */
+                    roof_eval(Rf, RS[j2].x, RS[j2].z, RS[j2].nx, RS[j2].nz, j2 == 0 ? 0.2 : j2 == ns - 1 ? -0.2 : 0, ee, &top, &und);
+                    x = RS[j2].x + RS[j2].nx * Rf->half * ee; z = RS[j2].z + RS[j2].nz * Rf->half * ee;
+                    v = transform_q(&ed_cam, (i64)llround(x * 256), (i64)llround(z * 256), (i64)llround(top * 256));
+                    if (v.cz < ZNEAR) continue;
+                    project(&v);
+                    sx = (int)(v.x * K / 16); sy = (int)(v.y * K / 16);
+                    put(sx, sy, col); put(sx + 1, sy, col); put(sx, sy + 1, col); put(sx + 1, sy + 1, col);
+                }
         }
     }
     if (ed_mode == 2 && hov_tid >= 0 && hov_corner >= 0) {   /* the sculpt brush: its rim, dots on the ground */
@@ -1208,6 +1241,152 @@ static void trench_cliffs(void) {
     }
     snprintf(ed_msg, sizeof ed_msg, "ravine: its walls two cliffs (%d now; Del in cliff mode removes one)", ncliff);
 }
+/* ---- the roofs: land bridges and tunnels (John, 2026-11-11; see roof_t, r3d_ref.c) ----
+ * In cliff mode: draw the way under it (a line along the passage: a ravine's floor, a cut through a hill), then B:
+ * the line is a roof. Or two points bank to bank across the gap (both on ground 6 units over the ground between
+ * them): a bridge there, roof_span cells of the passage (- = over it: its length). Its half width is found: from the line's middle out each side to where the ground has risen
+ * 6 units (the passage's banks: a ravine's cliffs exactly), the line moved to the middle between them. Shorter than
+ * ROOF_CAMLEN it is a land bridge (a thickness), else a tunnel (a clearance over the floor). By the mouse (over
+ * it): [ ] its half width, , . its thickness or clearance, B the other kind, Del removes it. Not in the undo. */
+static int roof_nearest(void) {                          /* the roof whose top the mouse is on (on the screen: the mouse's ground is the mesh's, hidden by it), or -1 */
+    static rstn RS[ROOF_MAXS];
+    int i, j, e, q;
+    for (i = 0; i < nroof; i++) {
+        const roof_t *Rf = &roofs[i];
+        int ns = roof_stations(Rf, RS, ROOF_MAXS), pok = 0;
+        double px[2] = { 0, 0 }, py[2] = { 0, 0 };
+        for (j = 0; j < ns; j++) {
+            double qx[2], qy[2];
+            int ok = 1;
+            for (e = 0; e < 2 && ok; e++) {
+                double ee = e ? 1 : -1, top, und;
+                vtx v;
+                roof_eval(Rf, RS[j].x, RS[j].z, RS[j].nx, RS[j].nz, j == 0 ? 0.2 : j == ns - 1 ? -0.2 : 0, ee, &top, &und);
+                v = transform_q(&ed_cam, (i64)llround((RS[j].x + RS[j].nx * Rf->half * ee) * 256), (i64)llround((RS[j].z + RS[j].nz * Rf->half * ee) * 256), (i64)llround(top * 256));
+                if (v.cz < ZNEAR) { ok = 0; break; }
+                project(&v);
+                qx[e] = v.x * K / 16.0; qy[e] = v.y * K / 16.0;
+            }
+            if (j && ok && pok) {                        /* the piece's four corners round: the mouse on one side of all its edges */
+                double X[4] = { px[0], px[1], qx[1], qx[0] }, Y[4] = { py[0], py[1], qy[1], qy[0] };
+                int pos = 0, neg = 0;
+                for (q = 0; q < 4; q++) {
+                    double cr = (X[(q + 1) & 3] - X[q]) * (ed_my - Y[q]) - (Y[(q + 1) & 3] - Y[q]) * (ed_mx - X[q]);
+                    if (cr > 0) pos++; else if (cr < 0) neg++;
+                }
+                if (!pos || !neg) return i;
+            }
+            px[0] = qx[0]; px[1] = qx[1]; py[0] = qy[0]; py[1] = qy[1]; pok = ok;
+        }
+    }
+    return -1;
+}
+static void roof_changed(const roof_t *Rf) {
+    double b[4];
+    cliff_box(Rf->x, Rf->z, Rf->n, b);
+    tin_rebuild((int)floor(b[0] - Rf->half) - 4, (int)floor(b[2] - Rf->half) - 4, (int)ceil(b[1] + Rf->half) + 4, (int)ceil(b[3] + Rf->half) + 4);
+    ed_dirty_save = 1;
+}
+static double roof_bank(double x, double z, double nx, double nz, double fl) {   /* from (x, z) along (nx, nz): where the ground is 6 units over fl, cells; -1 none in 10 */
+    double d, lo, hi;
+    int q;
+    for (d = 0.25; d <= 10; d += 0.25)
+        if (tin_h(x + nx * d, z + nz * d) > fl + 6) {
+            lo = d - 0.25; hi = d;
+            for (q = 0; q < 6; q++) { double m = (lo + hi) / 2; if (tin_h(x + nx * m, z + nz * m) > fl + 6) hi = m; else lo = m; }
+            return hi;
+        }
+    return -1;
+}
+static void roof_mid(const roof_t *Rf, double *x, double *z, double *nx, double *nz, double *len) {   /* its line's middle, its left normal there, its length */
+    double tot = 0, s;
+    int k;
+    for (k = 0; k + 1 < Rf->n; k++) tot += hypot(Rf->x[k + 1] - Rf->x[k], Rf->z[k + 1] - Rf->z[k]);
+    *len = tot; s = tot / 2;
+    *x = Rf->x[0]; *z = Rf->z[0]; *nx = 0; *nz = 1;
+    for (k = 0; k + 1 < Rf->n; k++) {
+        double dx = Rf->x[k + 1] - Rf->x[k], dz = Rf->z[k + 1] - Rf->z[k], l = hypot(dx, dz);
+        if (l < 1e-9) continue;
+        if (s <= l || k + 2 == Rf->n) { *x = Rf->x[k] + dx * s / l; *z = Rf->z[k] + dz * s / l; *nx = -dz / l; *nz = dx / l; return; }
+        s -= l;
+    }
+}
+static double roof_span = 3;                             /* a bridge drawn across its gap: this long along the passage (its deck's width), cells */
+static void roof_finish(void) {
+    roof_t *Rf;
+    double mx, mz, nx, nz, len, fl, dL, dR, bank;
+    int k;
+    if (ed_cln < 2) { snprintf(ed_msg, sizeof ed_msg, "a roof needs two points at least: the way under it"); return; }
+    if (ed_cln > ROOF_MAXP) { snprintf(ed_msg, sizeof ed_msg, "a roof's line: %d points at most", ROOF_MAXP); return; }
+    if (nroof >= ROOF_MAX) { snprintf(ed_msg, sizeof ed_msg, "too many roofs (%d)", ROOF_MAX); return; }
+    Rf = &roofs[nroof];
+    memset(Rf, 0, sizeof *Rf);
+    Rf->n = ed_cln; Rf->mat = ed_cmat ? ed_cmat : CL_MAT;
+    memcpy(Rf->x, ed_clx, sizeof(float) * ed_cln); memcpy(Rf->z, ed_clz, sizeof(float) * ed_cln);
+    if (Rf->n == 2) {   /* (two points, both on ground 6 units over the ground between them: drawn across the gap, bank to bank, the way over it: the roof_span cells of the passage under its middle) */
+        double ax = Rf->x[0], az = Rf->z[0], bx = Rf->x[1], bz = Rf->z[1], l = hypot(bx - ax, bz - az), hm = tin_h((ax + bx) / 2, (az + bz) / 2);
+        if (l > 1e-6 && tin_h(ax, az) > hm + 6 && tin_h(bx, bz) > hm + 6) {
+            double ux = -(bz - az) / l, uz = (bx - ax) / l;
+            Rf->x[0] = (float)((ax + bx) / 2 - ux * roof_span / 2); Rf->z[0] = (float)((az + bz) / 2 - uz * roof_span / 2);
+            Rf->x[1] = (float)((ax + bx) / 2 + ux * roof_span / 2); Rf->z[1] = (float)((az + bz) / 2 + uz * roof_span / 2);
+        }
+    }
+    roof_mid(Rf, &mx, &mz, &nx, &nz, &len);
+    fl = tin_h(mx, mz);
+    dL = roof_bank(mx, mz, nx, nz, fl); dR = roof_bank(mx, mz, -nx, -nz, fl);
+    if (dL < 0 || dR < 0) { snprintf(ed_msg, sizeof ed_msg, "no passage there: the ground doesn't rise 6 units within 10 cells each side of the line's middle"); return; }
+    Rf->half = (float)((dL + dR) / 2);
+    for (k = 0; k < Rf->n; k++) { Rf->x[k] += (float)(nx * (dL - dR) / 2); Rf->z[k] += (float)(nz * (dL - dR) / 2); }   /* (to the middle between its banks) */
+    mx += nx * (dL - dR) / 2; mz += nz * (dL - dR) / 2;
+    bank = fmin(tin_h(mx + nx * (Rf->half + 0.3), mz + nz * (Rf->half + 0.3)), tin_h(mx - nx * (Rf->half + 0.3), mz - nz * (Rf->half + 0.3)));
+    if (len < ROOF_CAMLEN) Rf->thick = (float)fmax(2, fmin(5, (bank - fl) * 0.3));
+    else if (bank - fl >= 14) Rf->clear = (float)fmin(18, bank - fl - 4);
+    else Rf->thick = (float)fmax(2, (bank - fl) * 0.3);
+    nroof++;
+    ed_cln = 0;
+    roof_changed(Rf);
+    if (getenv("ROOFDBG")) { fprintf(stderr, "roof: drawn (%.2f, %.2f) (%.2f, %.2f) -> (%.2f, %.2f) (%.2f, %.2f) half %.2f dL %.2f dR %.2f%c", ed_clx[0], ed_clz[0], ed_clx[1], ed_clz[1], Rf->x[0], Rf->z[0], Rf->x[1], Rf->z[1], Rf->half, dL, dR, 10); fflush(stderr); }
+    snprintf(ed_msg, sizeof ed_msg, "roof %d: a %s, %.1f cells long, half width %.2f, %s %.0f units (banks %.0f over the floor)", nroof, len < ROOF_CAMLEN ? "land bridge" : "tunnel", len, Rf->half,
+             Rf->thick > 0 ? "thickness" : "clearance", Rf->thick > 0 ? Rf->thick : Rf->clear, bank - fl);
+}
+static void roof_kind(void) {                            /* the roof by the mouse: its underside by a thickness <-> by a clearance (the same underside) */
+    int i = roof_nearest();
+    roof_t *Rf;
+    double mx, mz, nx, nz, len, top, und;
+    if (i < 0) { snprintf(ed_msg, sizeof ed_msg, "B: draw the way under it first (two points or more), or the mouse over a roof"); return; }
+    Rf = &roofs[i];
+    roof_mid(Rf, &mx, &mz, &nx, &nz, &len);
+    roof_eval(Rf, mx, mz, nx, nz, 0, 0, &top, &und);
+    if (Rf->thick > 0) { Rf->clear = (float)fmax(4, und - tin_h(mx, mz)); Rf->thick = 0; }
+    else { Rf->thick = (float)fmax(2, top - und); Rf->clear = 0; }
+    roof_changed(Rf);
+    snprintf(ed_msg, sizeof ed_msg, "roof %d: its underside by its %s, %.0f units", i + 1, Rf->thick > 0 ? "thickness" : "clearance over the floor", Rf->thick > 0 ? Rf->thick : Rf->clear);
+}
+static void roof_adjust(int i, int what, double d) {     /* what 0: its half width (cells), 1: its thickness or clearance (units), 2: its length (a straight one: each end d / 2) */
+    roof_t *Rf = &roofs[i];
+    roof_changed(Rf);                                    /* (the ground it was over, too) */
+    if (what == 2) {
+        double dx = Rf->x[1] - Rf->x[0], dz = Rf->z[1] - Rf->z[0], l = hypot(dx, dz);
+        if (Rf->n != 2 || l < 1e-6) { snprintf(ed_msg, sizeof ed_msg, "roof %d: its length by - = only for a straight one (two points)", i + 1); return; }
+        if (l + d < 1) d = 1 - l;
+        Rf->x[0] -= (float)(dx / l * d / 2); Rf->z[0] -= (float)(dz / l * d / 2); Rf->x[1] += (float)(dx / l * d / 2); Rf->z[1] += (float)(dz / l * d / 2);
+        roof_changed(Rf);
+        snprintf(ed_msg, sizeof ed_msg, "roof %d: %.1f cells long (%s to the camera)", i + 1, l + d, l + d < ROOF_CAMLEN ? "a bridge" : "a tunnel");
+        return;
+    }
+    if (what == 0) Rf->half = (float)fmax(0.5, fmin(12, Rf->half + d));
+    else if (Rf->thick > 0) Rf->thick = (float)fmax(2, fmin(60, Rf->thick + d));
+    else Rf->clear = (float)fmax(4, fmin(120, Rf->clear + d));
+    roof_changed(Rf);
+    snprintf(ed_msg, sizeof ed_msg, "roof %d: half width %.2f cells, %s %.0f units", i + 1, Rf->half, Rf->thick > 0 ? "thickness" : "clearance", Rf->thick > 0 ? Rf->thick : Rf->clear);
+}
+static void roof_delete(int i) {
+    roof_t old = roofs[i];
+    memmove(&roofs[i], &roofs[i + 1], sizeof(roof_t) * (nroof - i - 1));
+    nroof--;
+    roof_changed(&old);
+    snprintf(ed_msg, sizeof ed_msg, "roof deleted (%d left; not in the undo)", nroof);
+}
 static void cliff_delete_near(void) {
     double gx, gz, d, nx, nz, best = 3, b[4];
     int i, k, bi = -1, sd;
@@ -1320,7 +1499,11 @@ static void panel(HDC dc) {
     if (ed_mode == 3) {
         int bi = cliff_nearest(NULL, NULL);
         LINE("mode: CLIFF (Tab)   %d cliffs   drawing: %d points", ncliff, ed_cln);
-        if (bi >= 0 && !ed_cln) LINE("by the mouse: cliff %d: %s, slope %.1f ( - = ), overhang %.1f ( [ ] )", bi + 1, MNAME[cliffs[bi].mat & 15], cliffs[bi].slope, cliffs[bi].over);
+        if (!ed_cln && roof_nearest() >= 0) {
+            const roof_t *Rf = &roofs[roof_nearest()];
+            LINE("on roof %d of %d: half width %.2f ( [ ] ), %s %.0f ( , . ), length ( - = )  B: by its %s  Del", roof_nearest() + 1, nroof, Rf->half, Rf->thick > 0 ? "thickness" : "clearance", Rf->thick > 0 ? Rf->thick : Rf->clear, Rf->thick > 0 ? "clearance" : "thickness");
+        }
+        else if (bi >= 0 && !ed_cln) LINE("by the mouse: cliff %d: %s, slope %.1f ( - = ), overhang %.1f ( [ ] )", bi + 1, MNAME[cliffs[bi].mat & 15], cliffs[bi].slope, cliffs[bi].over);
         else LINE("the next cliff: %s, slope %.1f ( - = ), overhang %.1f ( [ ] )", MNAME[(ed_cmat ? ed_cmat : CL_MAT) & 15], ed_slope, ed_over);
         LINE("the next cliff's height: %s%.0f units ( , . )   the ramp behind: %.0f cells ( ; ' )", ed_craise > 0 ? "top side up " : ed_craise < 0 ? "foot's side down " : "none, ", fabs(ed_craise), ed_cramp);
     }
@@ -1357,6 +1540,7 @@ static void panel(HDC dc) {
         LINE("ticks: the top side   P: flip   , . : the top down, up   ; ' : the ramp");
         LINE("drag a point: move it   I: a point in   X: the point out   U: undo");
         LINE("[ ]: the overhang   - =: the slope   1-9, 0: its material");
+        LINE("B: the line drawn is a roof: along the way under it (a tunnel, a bridge), or bank to bank (a bridge)");
     }
     else if (ed_mode == 2) LINE("left-drag sculpts   edited marks %s (V)", ed_marks ? "on" : "off");
     else LINE("selected: %d %s (Enter applies)   edited marks %s (V)", ed_mode ? nsel_t : nsel_v, ed_mode ? "triangles" : "vertices", ed_marks ? "on" : "off");
@@ -1573,6 +1757,13 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         else if (wp == VK_OEM_MINUS && ed_mode != 3) { ed_str /= 1.5; if (ed_str < 0.1) ed_str = 0.1; }
         else if (wp == VK_OEM_PLUS && ed_mode != 3) { ed_str *= 1.5; if (ed_str > 8) ed_str = 8; }
         else if (wp == VK_RETURN && ed_mode == 2) ;
+        else if (wp == 'B' && ed_mode == 3) { if (ed_cln >= 2) roof_finish(); else roof_kind(); }
+        else if (ed_mode == 3 && !ed_cln && roof_nearest() >= 0 && (wp == VK_OEM_4 || wp == VK_OEM_6 || wp == VK_OEM_COMMA || wp == VK_OEM_PERIOD || wp == VK_OEM_MINUS || wp == VK_OEM_PLUS || wp == VK_DELETE)) {   /* (over a roof: its own) */
+            int ri = roof_nearest();
+            if (wp == VK_DELETE) roof_delete(ri);
+            else if (wp == VK_OEM_MINUS || wp == VK_OEM_PLUS) roof_adjust(ri, 2, wp == VK_OEM_MINUS ? -0.5 : 0.5);
+            else roof_adjust(ri, wp == VK_OEM_COMMA || wp == VK_OEM_PERIOD, wp == VK_OEM_4 ? -0.25 : wp == VK_OEM_6 ? 0.25 : wp == VK_OEM_COMMA ? -1 : 1);
+        }
         else if (wp == VK_RETURN && ed_mode == 3) cliff_finish();
         else if (wp == 'U' && ed_mode == 3) do_undo();   /* (as Ctrl+Z) */
         else if (wp == 'P' && ed_mode == 3) cliff_flip();   /* (F is the camera's down) */

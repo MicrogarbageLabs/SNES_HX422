@@ -724,6 +724,208 @@ static void cliff_mist(const camera *c, stats *st) {
     }
 }
 static double tin_h(double x, double z) { int on; return cliff_h(x, z, &on); }
+/* ---- the roofs (see roof_t, r3d_ref.c): drawn as the lips are, an object's triangles made from its line ----
+ * A station each ROOF_STEP cells along the passage; across it ROOF_NE pieces, e -1..1 (its right bank to its left):
+ *   the top: the banks' heights (taken just past its edges, on the banks) straight across, + the crown x (1 - e^2);
+ *            its edges CL_EPS past the banks' (a cliff's top row: no seam, as a lip's);
+ *   the underside: its crown (the top's middle - the thickness, or the floor + the clearance), down by an arch to the
+ *            banks (round: flat at the middle, steep at the walls; to 0.55 of the way to the floor, a half circle
+ *            of its width at most);
+ *   its two ends: the section closed, the cliffs' face look (the top's ground over its edge, the rock's strata).
+ * A bridge's ends (t: its thickness given) are waisted: drawn in at the middle of the span. Every triangle both
+ * ways round. 4 x ROOF_NE triangles a station, 2 x ROOF_NE an end */
+#define ROOF_NE 6
+#define ROOF_STEP 1.0
+#define ROOF_MAXS 256
+#define ROOF_CAMLEN 8.0                                  /* a roof this long is a tunnel to the camera (shorter: a bridge, the silhouette) */
+#define ROOF_CAMD 5.5                                    /* the camera in a tunnel: cells behind, degrees up */
+#define ROOF_CAME 12.0
+#define ROOF_CAMEASE 0.14                                /* its ease, a frame */
+#define ROOF_CAMAHEAD 5.0                                /* a tunnel's mouth this near ahead: the camera comes down */
+typedef struct { double x, z, nx, nz, s; } rstn;
+static long roof_tris;
+static int roof_stations(const roof_t *Rf, rstn *S, int max) {
+    int k, j, n, ns = 0;
+    double sacc = 0;
+    for (k = 0; k + 1 < Rf->n; k++) {
+        double ax = Rf->x[k], az = Rf->z[k], dx = Rf->x[k + 1] - ax, dz = Rf->z[k + 1] - az, l = hypot(dx, dz);
+        if (l < 1e-9) continue;
+        n = (int)ceil(l / ROOF_STEP);
+        for (j = (k ? 1 : 0); j <= n && ns < max; j++) {
+            double u = (double)j / n, nx = -dz / l, nz = dx / l, t;
+            if (j == n && k + 2 < Rf->n) {              /* a joint: the two segments' normals' mean */
+                double ex = Rf->x[k + 2] - Rf->x[k + 1], ez = Rf->z[k + 2] - Rf->z[k + 1], el = hypot(ex, ez);
+                if (el > 1e-9) { nx = (nx - ez / el) / 2; nz = (nz + ex / el) / 2; t = hypot(nx, nz); if (t > 1e-9) { nx /= t; nz /= t; } }
+            }
+            S[ns].x = ax + u * dx; S[ns].z = az + u * dz; S[ns].nx = nx; S[ns].nz = nz; S[ns].s = sacc + u * l; ns++;
+        }
+        sacc += l;
+    }
+    return ns;
+}
+/* the section at a point of the line (x, z; its left normal): the top's and the underside's heights at e across it.
+   in: the banks taken this far along the line from the point (an end: inside it, off the face it ends at) */
+static void roof_eval(const roof_t *Rf, double x, double z, double nx, double nz, double in, double e, double *top, double *und) {
+    double bx = x + nz * in, bz = z - nx * in, w = Rf->half + 0.3;
+    double hL = tin_h(bx + nx * w, bz + nz * w), hR = tin_h(bx - nx * w, bz - nz * w), hF = tin_h(bx, bz);
+    double tc = (hL + hR) / 2 + Rf->crown, uc = Rf->thick > 0 ? tc - Rf->thick : hF + Rf->clear, drop, a;
+    if (uc > tc - 2) uc = tc - 2;
+    drop = fmin(0.55 * (uc - hF), 0.8 * Rf->half * 256.0 / HS);
+    if (drop < 0) drop = 0;
+    a = (1 - sqrt(fmax(0, 1 - 0.96 * e * e))) / 0.8;
+    *top = hR + (hL - hR) * (1 + e) / 2 + Rf->crown * (1 - e * e);
+    *und = uc - drop * a;
+    if (*und > *top - 1) *und = *top - 1;
+}
+static double roof_sp;                                   /* (roof_at's: its stations' spacing there) */
+static double roof_pad, roof_end;                        /* (roof_at's: its sides this much wider; the point's distance from its nearer end) */
+static int roof_at(double x, double z, double *top, double *und, double *len) {   /* a roof over (x, z): its top and underside there, its length */
+    int i, k;
+    for (i = 0; i < nroof; i++) {
+        const roof_t *Rf = &roofs[i];
+        double tot = 0, sacc = 0;
+        for (k = 0; k + 1 < Rf->n; k++) tot += hypot(Rf->x[k + 1] - Rf->x[k], Rf->z[k + 1] - Rf->z[k]);
+        for (k = 0; k + 1 < Rf->n; k++) {
+            double ax = wnear(Rf->x[k], x), az = wnear(Rf->z[k], z), dx = Rf->x[k + 1] - Rf->x[k], dz = Rf->z[k + 1] - Rf->z[k], l = hypot(dx, dz), u, p;
+            if (l < 1e-9) continue;
+            u = ((x - ax) * dx + (z - az) * dz) / l;
+            p = ((x - ax) * -dz + (z - az) * dx) / l;      /* (toward its left) */
+            if (u >= 0 && u <= l && fabs(p) <= Rf->half + roof_pad) {
+                double s = sacc + u, in = s < 0.2 ? 0.2 - s : s > tot - 0.2 ? tot - 0.2 - s : 0;
+                roof_eval(Rf, ax + dx * u / l - (ax - Rf->x[k]), az + dz * u / l - (az - Rf->z[k]), -dz / l, dx / l, in, fmax(-1, fmin(1, p / Rf->half)), top, und);
+                *len = tot; roof_end = fmin(s, tot - s); roof_sp = l / ceil(l / ROOF_STEP);
+                return 1;
+            }
+            sacc += l;
+        }
+    }
+    return 0;
+}
+/* the ground under a roof is in its shade: a triangle of the mesh with its middle under one (and under its top: the
+   passage's floor, its walls) is baked darker: by ROOF_DK, and ROOF_DK0 of that in its first station's band from
+   an end (the light let in). The passage's floor is flat (a few big triangles), so the mesh gets points under
+   the roof: five across at each station along it (level 0; each second one at level 1): their rows are the
+   bands' edges (a band's triangles one shade: by the middle's distance the two halves of a band differed, a
+   sawtooth) */
+#define ROOF_DK 0.62
+#define ROOF_DK0 0.5
+static int roof_dark(double x, double z, double h, int s) {
+    double top, und, len, k;
+    int r;
+    if (!nroof) return s;
+    roof_pad = 0.15; r = roof_at(x, z, &top, &und, &len); roof_pad = 0;
+    if (!r || h > top - 1) return s;
+    k = roof_end < roof_sp ? ROOF_DK0 : 1;
+    return (int)lrint(s * (1 - ROOF_DK * k));
+}
+static int tp_put(double x, double z);
+static void roof_points(int L, int X0, int Z0) {
+    static rstn S[ROOF_MAXS];
+    int i, j, e, step = L == 0 ? 1 : 2;
+    double lo = 0.05;
+    if (L > 1) return;
+    for (i = 0; i < nroof; i++) {
+        const roof_t *Rf = &roofs[i];
+        int ns = roof_stations(Rf, S, ROOF_MAXS);
+        for (j = 0; j < ns; j += step)
+            for (e = -2; e <= 2; e++) {
+                double qx = wnear(S[j].x + S[j].nx * e * 0.3 * Rf->half, X0 + TIN_T / 2), qz = wnear(S[j].z + S[j].nz * e * 0.3 * Rf->half, Z0 + TIN_T / 2);
+                if (qx <= X0 + lo || qx >= X0 + TIN_T - lo || qz <= Z0 + lo || qz >= Z0 + TIN_T - lo) continue;
+                if (cliff_excl(qx, qz)) continue;
+                tp_put(qx, qz);
+            }
+    }
+}
+/* the camera and a tunnel (a roof ROOF_CAMLEN long or more; a bridge is left to the silhouette: the camera goes
+   by it as if it weren't there). The camera is on a boom from what it follows (a cell over its feet), az round, e
+   up, as objmock_cam's. roof_boom: how far along the boom is clear, to `want` at most: a point of it under a
+   tunnel's roof must be over its top (0.3 cells) or under its underside (0.4): not in the rock.
+   The rule (the walk's, FLY_PATH; the game's to be the same):
+   - the pose is the open one (18 cells, 36 degrees) when its whole boom is clear, and no tunnel's mouth is just
+     ahead (ROOF_CAMAHEAD cells); else the tunnel's (ROOF_CAMD cells, ROOF_CAME degrees: low behind it);
+   - the pose eases to it (ROOF_CAMEASE a frame);
+   - the boom is never longer than is clear at the angle it has (so on the way out it waits at the mouth until it
+     is over the roof, then draws back) */
+#define ROOF_CAMMIN 1.5
+static double roof_boom(double hx, double hz, double hy, double az, double e, double want) {
+    double a = az * 2 * M_PI / 1024, er = e * M_PI / 180, L, ok = 0, top, und, len;
+    for (L = 0.25; L <= want + 1e-9; L += 0.25) {
+        double px = hx + L * cos(er) * cos(a), pz = hz - L * cos(er) * sin(a), py = hy * HS / 256.0 + 1.0 + L * sin(er);
+        if (roof_at(px, pz, &top, &und, &len) && len >= ROOF_CAMLEN && py >= und * HS / 256.0 - 0.4 && py <= top * HS / 256.0 + 0.3) break;
+        ok = L;
+    }
+    return ok;
+}
+static int roof_topmat(double x, double z) {
+    int cl = CELL(ncl[0], (int)floor(x), (int)floor(z)), m = cl <= 2 ? 4 : cl;
+    return m == 7 ? 7 | 8 << 4 | 4 << 8 : m;
+}
+static void roofs_draw(const camera *c, stats *st) {
+    static rstn S[ROOF_MAXS];
+    int i, j, e, k;
+    double camx = c->x / 256.0, camz = c->z / 256.0;
+    for (i = 0; i < nroof; i++) {
+        const roof_t *Rf = &roofs[i];
+        int ns = roof_stations(Rf, S, ROOF_MAXS), mL, mR, pG[ROOF_NE + 1] = { 0 };
+        double x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9, ox, oz, len, waist, pT[ROOF_NE + 1][3] = { { 0 } }, pU[ROOF_NE + 1][3] = { { 0 } };
+        if (ns < 2) continue;
+        len = S[ns - 1].s;
+        for (k = 0; k < Rf->n; k++) { x0 = fmin(x0, Rf->x[k]); x1 = fmax(x1, Rf->x[k]); z0 = fmin(z0, Rf->z[k]); z1 = fmax(z1, Rf->z[k]); }
+        ox = floor((camx - (x0 + x1) / 2) / GN + 0.5) * GN; oz = floor((camz - (z0 + z1) / 2) / GN + 0.5) * GN;
+        st->blocks++; st->sram += 2;
+        if (opt_cull && box_out(c, (int)floor(x0 + ox - Rf->half - 1), (int)ceil(x1 + ox + Rf->half + 1), (int)floor(z0 + oz - Rf->half - 1), (int)ceil(z1 + oz + Rf->half + 1), 0, 255)) continue;
+        mL = roof_topmat(S[ns / 2].x + S[ns / 2].nx * (Rf->half + 1), S[ns / 2].z + S[ns / 2].nz * (Rf->half + 1));
+        mR = roof_topmat(S[ns / 2].x - S[ns / 2].nx * (Rf->half + 1), S[ns / 2].z - S[ns / 2].nz * (Rf->half + 1));
+        waist = Rf->thick > 0 ? fmin(0.2 * len, 0.7) : 0;
+        for (j = 0; j < ns; j++) {
+            const rstn *q = &S[j];
+            double cT[ROOF_NE + 1][3], cU[ROOF_NE + 1][3], in = j == 0 ? 0.2 : j == ns - 1 ? -0.2 : 0;
+            double gL = tin_gsh(q->x + q->nx * (Rf->half + 0.5), q->z + q->nz * (Rf->half + 0.5)), gR = tin_gsh(q->x - q->nx * (Rf->half + 0.5), q->z - q->nz * (Rf->half + 0.5));
+            int cG[ROOF_NE + 1];
+            for (e = 0; e <= ROOF_NE; e++) {
+                double ee = -1 + 2.0 * e / ROOF_NE, off = ee * (Rf->half + (e == 0 || e == ROOF_NE ? CL_EPS : 0));
+                double sh = j == 0 ? waist * (1 - ee * ee) : j == ns - 1 ? -waist * (1 - ee * ee) : 0, top, und;
+                roof_eval(Rf, q->x, q->z, q->nx, q->nz, in, ee, &top, &und);
+                cT[e][0] = cU[e][0] = q->x + q->nx * off + q->nz * sh + ox;
+                cT[e][2] = cU[e][2] = q->z + q->nz * off - q->nx * sh + oz;
+                cT[e][1] = top; cU[e][1] = und;
+                cG[e] = (int)lrint((gR + (gL - gR) * e / ROOF_NE) * 256);
+            }
+            if (j) {
+                /* (the top is flat across with no crown: one piece, or two where its banks' grounds differ; all of them at a waisted end) */
+                int ts = Rf->crown == 0 && !(waist > 0 && (j == 1 || j == ns - 1)) ? (mL == mR ? ROOF_NE : ROOF_NE / 2) : 1;
+                for (e = 0; e < ROOF_NE; e += ts) {
+                    int m = e >= ROOF_NE / 2 ? mL : mR;
+                    if ((m & 15) == 4 && opt_grassbake) {  /* (the grass: the banks' baked shade, across; as the mesh's) */
+                        double P[4][3];
+                        int g4[4] = { pG[e], cG[e], cG[e + ts], pG[e + ts] };
+                        memcpy(P[0], pT[e], sizeof P[0]); memcpy(P[1], cT[e], sizeof P[0]); memcpy(P[2], cT[e + ts], sizeof P[0]); memcpy(P[3], pT[e + ts], sizeof P[0]);
+                        fv_quad(c, P, g4, 4 | 5 << 4 | 8 << 8, lip_light(0, 1, 0, 4), st);
+                    } else
+                        lip_quad(c, pT[e], cT[e], cT[e + ts], pT[e + ts], m, lip_light(0, 1, 0, m & 15), st);
+                    roof_tris += 4;
+                }
+                for (e = 0; e < ROOF_NE; e++) {
+                    lip_quad(c, pU[e], cU[e], cU[e + 1], pU[e + 1], Rf->mat, AMB + 2, st);
+                    roof_tris += 4;
+                }
+            }
+            if (j == 0 || j == ns - 1)                    /* an end: the face's look */
+                for (e = 0; e < ROOF_NE; e++) {
+                    double P[4][3], tx = j == 0 ? -q->nz : q->nz, tz = j == 0 ? q->nx : -q->nx, ht = (cT[e][1] + cT[e + 1][1]) / 2;
+                    int mwq[4], v, m = e >= ROOF_NE / 2 ? mL : mR;
+                    memcpy(P[0], cT[e], sizeof P[0]); memcpy(P[1], cT[e + 1], sizeof P[0]); memcpy(P[2], cU[e + 1], sizeof P[0]); memcpy(P[3], cU[e], sizeof P[0]);
+                    for (v = 0; v < 4; v++) mwq[v] = (int)lrint((P[v][1] < 0 ? 0 : P[v][1] > 250 ? 250 : P[v][1]) * 64);
+                    cur_flow = 5; cur_fsp = (int)lrint(ht < 0 ? 0 : ht > 250 ? 250 : ht); cur_fdx = 0; cur_fdy = 0;
+                    fv_quad(c, P, mwq, (Rf->mat & 15) | (m & 15) << 4, lip_light(tx, 0.05, tz, Rf->mat), st);
+                    cur_flow = 0;
+                    roof_tris += 4;
+                }
+            memcpy(pT, cT, sizeof pT); memcpy(pU, cU, sizeof pU); memcpy(pG, cG, sizeof pG);
+            st->sram += 3 * 2 * (ROOF_NE + 1);
+        }
+    }
+}
 /* -lavadither (John, 2026-11-11: "measure the dither option on the volcano"): the lava's two (the crust 13, the hot
    glow 11) one class to the mesh, so their borders (the core's edge, every crack) make no edges; a vertex's hot
    share (the hot cells' part of the lava within a cell, smoothed) drawn as a dither of the two across the
@@ -1041,6 +1243,7 @@ static void tin_tile(int L, int tx, int tz) {
             if (t > 0.02 && t < 0.98 && !cliff_excl(X0 + j, Z0 + i + t * s)) tp_put(X0 + j, Z0 + i + t * s);
         }
     if (ncliff) cliff_pairs(L, X0, Z0);                  /* the cliffs inside: their pairs */
+    if (nroof) roof_points(L, X0, Z0);                   /* under the roofs: their shade's */
     /* the worst grid point in, until the surface misses none by more than the level's error: a triangle's
        worst point found when it's made, the worst of all from the heap */
     for (k = 0; k < ndt; k++) if (dt[k].alive) { tin_worst(L, X0, Z0, k); if (dt[k].be > TIN_E[L]) hp_push(dt[k].be, k); }
@@ -1164,7 +1367,7 @@ static void tin_tile(int L, int tx, int tz) {
                 }
                 B->t[nt].m = (uint16_t)m;
                 B->t[nt].sea = (uint8_t)(cls <= 2);
-                B->t[nt].s = (uint8_t)tin_light(&tp[a], &tp[bb], &tp[c], m);
+                B->t[nt].s = (uint8_t)roof_dark((tp[a].x + tp[bb].x + tp[c].x) / 3, (tp[a].z + tp[bb].z + tp[c].z) / 3, (tp[a].h + tp[bb].h + tp[c].h) / 3, tin_light(&tp[a], &tp[bb], &tp[c], m));
                 nt++;
             }
             tin_nvb[L] += nv;
@@ -1516,6 +1719,7 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
             }
         }
     if (ncliff) cliff_lips(c, st);                       /* the overhangs */
+    if (nroof) roofs_draw(c, st);                        /* the roofs: land bridges, tunnels */
     if (ncliff && opt_fallvol) cliff_fallvol(c, st);     /* the falls' volume */
     if (ncliff) cliff_mist(c, st);                       /* the falls' mist, the steam */
     {   /* (the stats charge each triangle made the grid's vertex fetch, 3 B x 3/4: these have theirs in sram) */

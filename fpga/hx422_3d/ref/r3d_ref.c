@@ -841,6 +841,45 @@ static void cliff_parse(const char *ln) {               /* "<overhang> x z x z .
     (void)k;
     if (C->n >= 2) ncliff++;
 }
+/* ---- roofs: land bridges and tunnels (John, 2026-11-11: "land bridges that you can walk over and under, as well
+ * as tunnels") ----
+ * The height map holds one surface at a place. A roof is a second one over a passage: a line along the passage
+ * (the way under it), a half width (to the passage's banks each side). Its top is the banks' ground carried across
+ * (each bank's height at its edge, straight across, a crown more at the middle); its underside an arch over the
+ * passage's floor. A short one over a ravine is a land bridge (t: its thickness at the crown, units); a long one
+ * over a cut through a hill is a tunnel (h: the arch's height over the floor, units). The terrain's mesh isn't
+ * touched: the passage is the ground's own (a ravine, a valley).
+ * An edits line: r <half width> [m<material>] [t<thickness>] [h<clearance>] [k<crown>] x z x z ... */
+#define ROOF_MAX 64
+#define ROOF_MAXP 32
+typedef struct { int n; float x[ROOF_MAXP], z[ROOF_MAXP]; float half, thick, clear, crown; int mat; } roof_t;
+static roof_t roofs[ROOF_MAX];
+static int nroof;
+static void roof_parse(const char *ln) {
+    roof_t *Rf;
+    int used;
+    double v[2];
+    if (nroof >= ROOF_MAX) return;
+    Rf = &roofs[nroof];
+    memset(Rf, 0, sizeof *Rf);
+    if (sscanf(ln, "%f%n", &Rf->half, &used) != 1) return;
+    ln += used;
+    Rf->mat = 14; Rf->thick = 0; Rf->clear = 0; Rf->crown = 0;
+    for (;;) {
+        while (*ln == ' ' || *ln == '\t') ln++;
+        if (*ln == 'm' && sscanf(ln + 1, "%d%n", &Rf->mat, &used) == 1) { ln += 1 + used; continue; }
+        if (*ln == 't' && sscanf(ln + 1, "%f%n", &Rf->thick, &used) == 1) { ln += 1 + used; continue; }
+        if (*ln == 'h' && sscanf(ln + 1, "%f%n", &Rf->clear, &used) == 1) { ln += 1 + used; continue; }
+        if (*ln == 'k' && sscanf(ln + 1, "%f%n", &Rf->crown, &used) == 1) { ln += 1 + used; continue; }
+        break;
+    }
+    if (Rf->mat < 1 || Rf->mat > 15) Rf->mat = 14;
+    if (Rf->half < 0.5) Rf->half = 0.5;
+    if (Rf->half > 12) Rf->half = 12;
+    if (Rf->thick <= 0 && Rf->clear <= 0) Rf->thick = 6;
+    while (Rf->n < ROOF_MAXP && sscanf(ln, "%lf %lf%n", &v[0], &v[1], &used) == 2) { Rf->x[Rf->n] = (float)v[0]; Rf->z[Rf->n] = (float)v[1]; Rf->n++; ln += used; }
+    if (Rf->n >= 2) nroof++;
+}
 static const char *opt_cliffadd;                         /* -cliff "0 x z x z ...": a cliff (testing) */
 static double opt_cliffraise, opt_cliffw;                /* -cliffraise D W: its left side's cells raised (testing) */
 static uint8_t *iwat;                                    /* inland water (see sandify) */
@@ -856,6 +895,7 @@ static void matedit_load(void) {
         while (fgets(ln, sizeof ln, f)) {
             if (ln[0] == '#') continue;
             if (ln[0] == 'c') { if (pass == 0) cliff_parse(ln + 1); continue; }   /* a cliff line */
+            if (ln[0] == 'r') { if (pass == 0) roof_parse(ln + 1); continue; }    /* a roof: a land bridge, a tunnel */
             if (ln[0] == 'h') {
                 if (pass == 2 || sscanf(ln + 1, "%d %d %d", &x, &z, &m) != 3) continue;
                 if (pass == 0) { height_set(x, z, m); matedit_n++; }
@@ -8098,6 +8138,57 @@ int main(int argc, char **argv) {
             }
             snprintf(pre, sizeof pre, "%s/f%03d", argv[a + 1], f);
             snprintf(what, sizeof what, "f%03d", f);
+            if (getenv("FLY_PATH")) {                   /* FLY_PATH="x,z x,z ...": the hero walks the path over the flight, the on-foot camera */
+                /* behind it: the walk's rule over two surfaces (the ground, a roof's top: the one nearer its own
+                   height), and the camera's under a roof (see roof_cam) */
+                static double px[32], pz[32], tot, hy, cd, ce, caz;
+                static int np = 0;
+                double d, hx = 0, hz = 0, dx = 1, dz = 0, g, rt, ru, rl, td = 0, te = 0, taz, da;
+                int k, yaw, under = 0, tunnel = 0;
+                if (!np) {
+                    const char *p = getenv("FLY_PATH");
+                    int used;
+                    while (np < 32 && sscanf(p, "%lf,%lf%n", &px[np], &pz[np], &used) == 2) { np++; p += used; }
+                    for (k = 0; k + 1 < np; k++) tot += hypot(px[k + 1] - px[k], pz[k + 1] - pz[k]);
+                }
+                d = tot * f / (n > 1 ? n - 1 : 1);
+                for (k = 0; k + 1 < np; k++) {
+                    double l = hypot(px[k + 1] - px[k], pz[k + 1] - pz[k]);
+                    dx = (px[k + 1] - px[k]) / l; dz = (pz[k + 1] - pz[k]) / l;
+                    hx = px[k] + dx * d; hz = pz[k] + dz * d;
+                    if (d <= l) break;
+                    d -= l; hx = px[k + 1]; hz = pz[k + 1];
+                }
+                yaw = (int)lrint(atan2(-dz, dx) * 512 / M_PI) & 1023;
+                g = tin_h(hx, hz);
+                if (!f) hy = g;
+                if (roof_at(hx, hz, &rt, &ru, &rl)) {
+                    if (fabs(rt - hy) < fabs(g - hy)) hy = rt;         /* on it */
+                    else { hy = g; under = 1; tunnel = rl >= ROOF_CAMLEN; }
+                } else hy = g;
+                taz = (yaw + 512) & 1023;
+                if (!f) { cd = OMDIST; ce = OMELEV; caz = taz; }
+                da = taz - caz; while (da > 512) da -= 1024; while (da < -512) da += 1024;
+                caz += da * ROOF_CAMEASE;
+                {   /* the pose: the open one if its boom is clear and no tunnel's mouth is just ahead (see roof_boom) */
+                    double at, au, al, ax = hx + dx * ROOF_CAMAHEAD, az2 = hz + dz * ROOF_CAMAHEAD, lim;
+                    tunnel = (under && rl >= ROOF_CAMLEN) || roof_boom(hx, hz, hy, caz, OMELEV, OMDIST) < OMDIST - 0.01;
+                    if (!tunnel && !under && roof_at(ax, az2, &at, &au, &al) && al >= ROOF_CAMLEN && fabs(at - hy) > fabs(tin_h(ax, az2) - hy)) tunnel = 1;
+                    if (getenv("FLY_NOROOFCAM")) tunnel = 0;
+                    td = tunnel ? ROOF_CAMD : OMDIST; te = tunnel ? ROOF_CAME : OMELEV;
+                    ce += (te - ce) * ROOF_CAMEASE;
+                    lim = getenv("FLY_NOROOFCAM") ? td : roof_boom(hx, hz, hy, caz, ce, cd > td ? cd : td);
+                    if (lim < ROOF_CAMMIN) lim = ROOF_CAMMIN;
+                    cd += ((td < lim ? td : lim) - cd) * ROOF_CAMEASE;
+                    if (cd > lim) cd = lim;
+                }
+                objmock_cam(&c, (i64)(hx * 256), (i64)(hz * 256), (i64)((hy + 256.0 / HS) * 256), cd, ce, (int)lrint(caz) & 1023);   /* (looking at its middle, a cell up) */
+                cam_yf = 0; cam_pf = 0;
+                nmoam = 1; opt_sprites = 1; sil_pal = 0;
+                moam[0] = (msprite){ (uint8_t)(8 + (f / 2) % 4), MS_SHOW, (int32_t)(hx * 256), (int32_t)(hz * 256), (int32_t)(hy * 256), (uint16_t)yaw, 0, 0, 16, 0, 0, 0, 0, 0, 4 };
+                ring_on = 1; ring_x = (i64)(hx * 256); ring_z = (i64)(hz * 256);
+                if (getenv("FLY_PATHDBG")) fprintf(stderr, "walk %d: (%.1f, %.1f) height %.1f %s%s, camera %.1f cells %.1f deg%c", f, hx, hz, hy, under ? "under a roof" : hy != g ? "on a roof" : "the ground", tunnel ? " (a tunnel)" : "", cd, ce, 10);
+            }
             if (getenv("FLY_NOFRAC")) { cam_pf = 0; cam_yf = 0; }   /* (a check: the angles rounded, as before) */
             {   /* the day turns over the flight; FLY_DAYS: a fraction of a day (0: the time held) */
                 double days = getenv("FLY_DAYS") ? atof(getenv("FLY_DAYS")) : opt_days;
@@ -8106,7 +8197,7 @@ int main(int argc, char **argv) {
             }
             wind_x = (i64)f * opt_wind; wind_z = (i64)f * opt_wind / 2;   /* the clouds drift */
             anim_t = f;                                  /* (the flows run) */
-            if (opt_sprites) {                             /* the core steps the sprites; the game places the ship */
+            if (opt_sprites && !getenv("FLY_PATH")) {      /* the core steps the sprites; the game places the ship */
                 if (!f) fly_sprites_init(); else moam_step();
                 fly_ship(&c, f);
             }
