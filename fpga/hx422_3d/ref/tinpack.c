@@ -486,13 +486,59 @@ static long tin_pack_pines(int lev, int ti, pkbuf *o) {
     return (o->n >> 3) - a;
 }
 static pkbuf pk_pines;                                    /* the pines' blobs, tile after tile */
+static long *pk_pine_off;                                 /* (where a tile's lies in them) */
+/* a tile's pines out of its blob: each one's cell, ground, edge, kind; how many */
+static int pk_pines_read(const uint8_t *b, pkpine *p) {
+    long q = 0;
+    int n = (int)pk_get(b, &q, 9), g0 = (int)pk_get(b, &q, 8), gb = (int)pk_get(b, &q, 4), hm = (int)pk_get(b, &q, 2), form = (int)pk_get(b, &q, 1), dm = (int)pk_get(b, &q, 1), i, k = 0, gp = g0;
+    if (form) { for (i = 0; i < TIN_T * TIN_T; i++) if (pk_get(b, &q, 1)) p[k++].cell = i; }
+    for (i = 0; i < n; i++) {
+        if (!form) p[i].cell = (int)pk_get(b, &q, 8);
+        p[i].g = dm ? (gp += pk_sget(b, &q, gb)) : g0 + (int)pk_get(b, &q, gb);
+        p[i].e = (int)pk_get(b, &q, 2);
+        p[i].h = hm == 3 ? (int)pk_get(b, &q, 2) : hm;
+    }
+    return n;
+}
+/* -tinpack: the pines and the low woods' trees drawn from the blobs: the tiles the pines' reach covers, a tile's
+   in its cells' order (the model's own walk is the cells' rows across the whole reach: the same trees) */
+static void pines_draw(const camera *c, stats *st) {
+    int cx = (int)((ring_on ? ring_x : c->x) >> 8), cz = (int)((ring_on ? ring_z : c->z) >> 8), R = FOREST_LOOP;
+    int tx0 = (int)floor((cx - (double)R) / TIN_T), tx1 = (int)floor((cx + (double)R) / TIN_T), tz0 = (int)floor((cz - (double)R) / TIN_T), tz1 = (int)floor((cz + (double)R) / TIN_T), tx, tz, i;
+    pkpine p[TIN_T * TIN_T];
+    if (!(pk_pines.n >> 3)) return;
+    for (tz = tz0; tz <= tz1; tz++)
+        for (tx = tx0; tx <= tx1; tx++) {
+            int ti = (tz & (TIN_NT - 1)) * TIN_NT + (tx & (TIN_NT - 1)), n;
+            if (!pk_len[TIN_L][ti]) continue;
+            {   /* the tile's pines' box: its ground's heights (level 0's, the directory's) 24 under to the tallest tip over; and its
+                   nearest cell within the reach */
+                int lo = tin[0][ti].hmin - 24, hi = tin[0][ti].hmax + (int)ceil(1.5 * lrint(26 * 24.0 / HS)) + 2;
+                double ddx = cx < tx * TIN_T ? tx * TIN_T - cx : cx > tx * TIN_T + TIN_T - 1 ? cx - (tx * TIN_T + TIN_T - 1) : 0, ddz = cz < tz * TIN_T ? tz * TIN_T - cz : cz > tz * TIN_T + TIN_T - 1 ? cz - (tz * TIN_T + TIN_T - 1) : 0;
+                if (ddx * ddx + ddz * ddz >= (double)PINE_R * PINE_R) continue;
+                st->blocks += opt_cull; st->sram += 5 * opt_cull;
+                if (opt_cull && box_out(c, tx * TIN_T, tx * TIN_T + TIN_T, tz * TIN_T, tz * TIN_T + TIN_T, lo < 0 ? 0 : lo, hi > 255 ? 255 : hi)) continue;
+            }
+            n = pk_pines_read(pk_pines.p + pk_pine_off[ti], p);
+            st->sram += pk_len[TIN_L][ti];
+            for (i = 0; i < n; i++) {
+                int x = tx * TIN_T + p[i].cell % TIN_T, z = tz * TIN_T + p[i].cell / TIN_T, dx = x - cx, dz = z - cz, f = CELL(fid, x, z);
+                double r = sqrt((double)(dx * dx + dz * dz));
+                if (r > FOREST_LOOP) continue;
+                if (p[i].h == 2 ? r > opt_forest_r || r >= TREE_R : r >= PINE_R) continue;   /* (a low wood's tree: near only) */
+                forest_tree(c, x, z, f, r, st);
+            }
+        }
+}
 static void tin_pack_trees(void) {
     int i;
+    if (!pk_pine_off) pk_pine_off = malloc(sizeof(long) * TIN_NT * TIN_NT);
     pk_tdif = pk_lowwood = 0;
     free(pk_pines.p); pk_pines.p = NULL; pk_pines.n = pk_pines.cap = 0;
     if (!pk_len[TIN_L]) pk_len[TIN_L] = malloc(sizeof(long) * TIN_NT * TIN_NT);
     pk_tpines[0] = pk_tbytes[0] = pk_tblobs[0] = 0;
-    for (i = 0; i < TIN_NT * TIN_NT; i++) { long b = nforest ? tin_pack_pines(0, i, &pk_pines) : 0; pk_len[TIN_L][i] = b; pk_tbytes[0] += b; }
+    for (i = 0; i < TIN_NT * TIN_NT; i++) { long b; pk_pine_off[i] = pk_pines.n >> 3; b = nforest ? tin_pack_pines(0, i, &pk_pines) : 0; pk_len[TIN_L][i] = b; pk_tbytes[0] += b; }
+    pk_pines_on = !getenv("PK_LIVEPROPS");
     fprintf(stderr, "tinpack: the pines: %ld in %ld tiles, %.2f MB (%.2f B a pine); read back: %ld differ; %ld of them the low woods' trees\n",
             pk_tpines[0], pk_tblobs[0], pk_tbytes[0] / 1e6, pk_tpines[0] ? (double)pk_tbytes[0] / pk_tpines[0] : 0, pk_tdif, pk_lowwood);
 }

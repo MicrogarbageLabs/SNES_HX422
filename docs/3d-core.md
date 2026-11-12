@@ -2743,6 +2743,19 @@ against the model drawing from the pack. So the model's draw from the pack runs 
   - What the culling leaves: a frame's 43-51 K calls with every tile in reach are 21-33 K over its 12 bands
     together (1,700-2,800 a band): each still to be transformed and most then turned away (behind, facing
     away, off the band). That count against the engine's time a call is step 3's question for the hardware.
+- **The pines, stage 1: drawn from the pack's blobs** (2026-11-12; `pines_draw`, tinpack.c). With -tinpack the
+  model takes the pines and the low woods' trees a tile at a time from their blobs (a tile within the reach,
+  its box culled: level 0's heights 24 under to the tallest tip over), each still made by the model's own
+  generator, in floating point. Three flights (the forest's walk, a low wood, the circling one) against the
+  model's walk over the cells: the records the same.
+  To come: (2) the ground a pine stands on, for the core (the model reads the drawn mesh under each: no core
+  can; a coarse grid of each level's surface a tile is the plan); (3) the generator in whole numbers (its
+  jitter, width, turn, faces' lights, the trunk's and the reach's fades, the thinning); (4) the specification
+  and its check.
+  The model's clocks with the emulator's forests, the pines as triangles to 480 cells: 59 ms the forest's
+  walk as the model walks it, 73 from the blobs (a 16-cell tile's blob is read whole where the model counted
+  an 8-cell block's): over the 50 either way. The far pines as stamps are what brings it under (step 1's
+  leftover: the back end has none yet).
 - **Found on the way: the low woods' bodies cost frames.** Drawn from the pack to the ground's whole reach
   (they were the model's within 96 cells), the circling flight makes 37,094 triangles a frame where it made
   30,505, and takes 25.7 ms where it took 20.9; the cliff's walk 20.8 for 15.1. Their reach wants a limit

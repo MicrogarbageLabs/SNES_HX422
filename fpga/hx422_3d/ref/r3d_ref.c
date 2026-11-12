@@ -4357,6 +4357,8 @@ static void forest_scan_cost(const camera *c, int cx, int cz, stats *st) {
 }
 static int pk_domes_on;                                  /* (tinpack.c: the low woods' bodies drawn from the pack) */
 static void domes_draw(const camera *c, stats *st);
+static int pk_pines_on;                                  /* (the pines and the low woods' trees: from the pack's blobs, a tile at a time) */
+static void pines_draw(const camera *c, stats *st);
 static void forest_mesh(const camera *c, stats *st) {
     int cx = (int)((ring_on ? ring_x : c->x) >> 8), cz = (int)((ring_on ? ring_z : c->z) >> 8), dx, dz, lv;   /* (on the rings' centre) */
     sun_q14(c->x, fsun);
@@ -4366,6 +4368,7 @@ static void forest_mesh(const camera *c, stats *st) {
     if (opt_clusters) clusters_draw(c, cx, cz, st);
     cur_terr = 1;                                        /* scenery: terrain to the fog and the holes checks */
     if (pk_domes_on) { domes_draw(c, st); cur_terr = 1; }
+    if (pk_pines_on && opt_trees && !opt_clusters && !opt_cellforest) { pines_draw(c, st); cur_terr = 1; }
     for (dz = -FOREST_LOOP; dz <= FOREST_LOOP; dz++)      /* near: every quad */
         for (dx = -FOREST_LOOP; dx <= FOREST_LOOP; dx++) {
             int x = cx + dx, z = cz + dz, f = CELL(fid, x, z), nbr[4];
@@ -4375,7 +4378,7 @@ static void forest_mesh(const camera *c, stats *st) {
             if (!opt_cellforest) {                       /* the rounded object's piece in this cell (a low wood's) */
                 int fn = f ? f : fnear(x, z);
                 if (fn && FPINE(fn)) {                    /* a pine forest: its pines, no body */
-                    if (f && opt_trees && r < PINE_R && !opt_clusters) forest_tree(c, x, z, f, r, st);   /* (-clusters: drawn from them, below) */
+                    if (f && opt_trees && r < PINE_R && !opt_clusters && !pk_pines_on) forest_tree(c, x, z, f, r, st);   /* (-clusters: drawn from them, below) */
                     continue;
                 }
                 if (opt_cull && CELL(fv, x, z) < 0.5 && CELL(fv, x + 1, z) < 0.5 && CELL(fv, x, z + 1) < 0.5 && CELL(fv, x + 1, z + 1) < 0.5) continue;
@@ -4384,7 +4387,7 @@ static void forest_mesh(const camera *c, stats *st) {
                     if (box_out(c, x - 1, x + 2, z - 1, z + 2, g - 8, g + F + 8)) continue;
                 }
                 if (!pk_domes_on) fobj_cell(c, x, z, lift, st);   /* (-tinpack: from the pack, below, whole and at any distance) */
-                if (f && opt_trees && r < TREE_R && CELL(fv, x, z) >= 0.75 && CELL(fv, x + 1, z + 1) >= 0.75) forest_tree(c, x, z, f, r, st);
+                if (f && opt_trees && r < TREE_R && CELL(fv, x, z) >= 0.75 && CELL(fv, x + 1, z + 1) >= 0.75 && !pk_pines_on) forest_tree(c, x, z, f, r, st);
                 continue;
             }
             if (!f) continue;
