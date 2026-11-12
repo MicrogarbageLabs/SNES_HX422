@@ -1721,6 +1721,7 @@ static vtx wv_vertex(const camera *c, i64 x0, i64 z0, i64 h0, int dx, int dz, in
     v.wx = x0; v.wz = z0; v.wh = h0; v.wdx = dx; v.wdz = dz; v.wdh = dh; v.wa = a8; v.wb = b8;
     return v;
 }
+static int front_cap = 0;                                /* (-frontdump, tin.c: tin_front_dump) */
 static int bake_on = 0;
 static void bake_tri(const vtx *a, const vtx *b, const vtx *c, int m, int s);
 static int stamp_cap = 0, cap_n = 0;                    /* (-treestamp: a tree's triangles caught, not drawn) */
@@ -1731,6 +1732,7 @@ static void triangle(const vtx *a, const vtx *b, const vtx *c, int m, int s, sta
     vtx p[4];
     int i, n = 0, in = 0;
     if (bake_on) { bake_tri(a, b, c, m, s); return; }    /* (tinpack.c: the pieces baked to triangles, not drawn) */
+    if (front_cap) { const vtx *fv3[3] = { a, b, c }; vd_rec(fv3, m, s); return; }   /* (-frontdump: the ground's calls caught as the .vtx's records) */
     if (stamp_cap) {
         if (cap_n < 16) { cap_v[cap_n][0] = *a; cap_v[cap_n][1] = *b; cap_v[cap_n][2] = *c; cap_m[cap_n] = (uint8_t)m; cap_s[cap_n] = (uint8_t)s; cap_n++; }
         return;
@@ -6980,6 +6982,7 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
     snprintf(path, sizeof path, "%s.png", prefix);
     write_png(path, rgb, SW, SH, opt_scale);
     if (opt_tridump) tridump(c, parity, prefix);
+    if (opt_frontdump) tin_front_dump(c, prefix);
     return st;
 }
 
@@ -7468,6 +7471,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-fvdim") && a + 3 < argc) { opt_fvwater = atof(argv[a + 1]); opt_fvreach = atof(argv[a + 2]); opt_fvlava = atof(argv[a + 3]); a += 4; continue; }
         if (!strcmp(argv[a], "-tinbig")) { opt_tinbig = 1; a++; continue; }   /* (-tin: the last level on 64-cell tiles) */
         if (!strcmp(argv[a], "-tinalt")) { opt_tinalt = 1; a++; continue; }
+        if (!strcmp(argv[a], "-frontdump")) { opt_frontdump = 1; a++; continue; }   /* (-tinpack: each frame's camera and its ground's calls, <frame>.fin: the front end's check, r3d_frontcheck) */
         if (!strcmp(argv[a], "-woodpines")) { opt_woodpines = 1; a++; continue; }
         if (!strcmp(argv[a], "-tinerr") && a + 1 < argc) { sscanf(argv[a + 1], "%lf,%lf,%lf,%lf", &TIN_E[0], &TIN_E[1], &TIN_E[2], &TIN_E[3]); a += 2; continue; }   /* (-tin: the levels' height errors, units: 2,4,8,16; the first look's: 1,2.5,6,14) */   /* (-tin: the reach and the levels by the camera's height) */
         if (!strcmp(argv[a], "-tinpack")) { opt_tinpack = 1; a++; continue; }   /* (-tin: the tiles packed for the cart and unpacked in place: the pictures are the packed world's; its sizes) */

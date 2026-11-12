@@ -1879,7 +1879,7 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                         if (t->fl == 7) {                         /* (-tinpack: the scorched fringe as the pack carries it: the crust's share a corner, 16ths x 16) */
                             a.mw = t->fv[0] * 16; b.mw = t->fv[1] * 16; q.mw = t->fv[2] * 16; m = (m & 15) | 13 << 4 | 8 << 8;
                         } else
-                        if (tin_lfringe() && tin_lvf && A > 2 && A != 11 && A != 13 && !t->sea && !t->fl) {   /* by the lava: scorched (the crust over its own, thinning out) */
+                        if (!pk_int && tin_lfringe() && tin_lvf && A > 2 && A != 11 && A != 13 && !t->sea && !t->fl) {   /* (the pack's tiles carry it: fl 7, above) */   /* by the lava: scorched (the crust over its own, thinning out) */
                             const tinv *vf[3] = { &B->v[t->a], &B->v[t->b], &B->v[t->c] };
                             int w[3], any = 0;
                             double e0 = hypot(vf[0]->x - vf[1]->x, vf[0]->z - vf[1]->z), e1 = hypot(vf[1]->x - vf[2]->x, vf[1]->z - vf[2]->z), e2 = hypot(vf[2]->x - vf[0]->x, vf[2]->z - vf[0]->z);
@@ -1917,6 +1917,8 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                                 cur_flow = t->fl == 4 ? 1 : lv ? 3 : t->fl == 1 ? 2 : 1;   /* (an edge: streaks; lava: plates; a waterfall: its crest and ramp) */
                                 if (lv) cur_fsp = LAVA_SLOW(cur_fsp);
                             }
+                        } else if (pk_int) {
+                            /* (the pack's tiles: a running river's material is in the triangle; the flow's way, the patterns', isn't carried) */
                         } else if ((A <= 2 && A && iw_at((int)floor((B->v[t->a].x + B->v[t->b].x + B->v[t->c].x) / 3 + ox), (int)floor((B->v[t->a].z + B->v[t->b].z + B->v[t->c].z) / 3 + oz)))
                                    || (opt_volcano && (A == 11 || A == 13))) {   /* a river, a lava flow: it runs downhill */
                             const tinv *vv3[3] = { &B->v[t->a], &B->v[t->b], &B->v[t->c] };
@@ -1974,6 +1976,7 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                 }
             }
         }
+    if (front_cap) return;                               /* (-frontdump: the ground alone) */
     if (pk_props_on) props_draw(c, st, tx0, tx1, tz0, tz1);   /* -tinpack: the same pieces, baked to triangles by tile */
     else {
     if (ncliff) cliff_lips(c, st);                       /* the overhangs */
@@ -1985,6 +1988,55 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
         long n = st->gen - g0;
         st->sram -= 3 * (n / 2 + n / 4);
     }
+}
+
+/* ---- -frontdump: a frame for the front end's check (emu/r3d_front.h, r3d_frontcheck) ----
+   <frame>.fin: what the front end is given (the camera, the rings' centre, the height, the reach, the world's
+   curve, the look's switches), then the ground's calls as the model makes them from the pack, every tile in reach
+   (no culling: that is the bands', later), as the .vtx's 41 B records, their band bits 0:
+      0 "R3FI"   4 calls   8 the camera x, y, z (8 each)   32 yaw, pitch, their 64ths (4 each)   48 the rings'
+      centre x, z, 256ths (8 each)   64 the height, 256ths (8)   72 the reach   76 the curve's k   80 the fall's
+      start, its k   88 a height unit (HS)   92 the switches (bit 0 the slide, 1 the skirts, 2 the flat ground,
+      3 the merge (12: -split with it), 4 gray mountains, 5 the blend's plane, 6 the grass's bake, 7 the lava's dither, 8 the low
+      ground's band, 9 the volcano, 10 large last tiles, 11 the colour families)   96 the flat ground's level
+      100 the ground flag and 104 the kind the calls are made in   108 the gather's centre cell x, z   116 the
+      levels' reaches (3), 128 their slides' widths (3), 140 the skirts' drops x 256 (4)   156 0 ... 192 */
+static int opt_frontdump = 0;
+static void tin_front_dump(const camera *c, const char *prefix) {
+    uint8_t hd[192], *sb = vd_buf;
+    int sn = vd_n, sc = vd_cap, cull0 = opt_cull, L, i;
+    int cx = (int)(((ring_on ? ring_x : c->x) >> 8) & ~(i64)3) + opt_snap, cz = (int)(((ring_on ? ring_z : c->z) >> 8) & ~(i64)3) + opt_snap;
+    char path[600];
+    stats st;
+    FILE *f;
+    if (!pk_int) { fprintf(stderr, "-frontdump wants -tinpack\n"); exit(1); }
+    memset(&st, 0, sizeof st); memset(hd, 0, sizeof hd);
+    tin_frame(opt_tinalt ? c->y - (i64)rground8(c->x, c->z) * HS / 256 : 0);
+    tin_far = tin_reach8(tin_alt8);
+    if (opt_tinalt) FALL_R0 = tin_far - 64;
+    vd_buf = NULL; vd_n = vd_cap = 0; opt_cull = 0; front_cap = 1;
+    cur_terr = 1; cur_kind = K_GROUND; cur_shadow = 0; cur_fine = 0; cur_a = 16; cur_pat = 0;
+    tin_gather(c, &st, cx, cz);
+    front_cap = 0; opt_cull = cull0;
+    memcpy(hd, "R3FI", 4);
+    vd_put(hd + 4, vd_n, 4);
+    vd_put(hd + 8, c->x, 8); vd_put(hd + 16, c->y, 8); vd_put(hd + 24, c->z, 8);
+    vd_put(hd + 32, c->yaw, 4); vd_put(hd + 36, c->pitch, 4); vd_put(hd + 40, cam_yf, 4); vd_put(hd + 44, cam_pf, 4);
+    vd_put(hd + 48, (i64)llround(tin_ux * 256), 8); vd_put(hd + 56, (i64)llround(tin_uz * 256), 8); vd_put(hd + 64, tin_alt8, 8);
+    vd_put(hd + 72, tin_far, 4); vd_put(hd + 76, opt_curv, 4); vd_put(hd + 80, FALL_R0, 4); vd_put(hd + 84, opt_fall, 4); vd_put(hd + 88, HS, 4);
+    vd_put(hd + 92, (opt_tinmorph != 0) | (opt_tinskirt != 0) << 1 | (opt_flatground != 0) << 2 | (opt_merge != 0) << 3 | (opt_graymtn != 0) << 4 | (opt_matblend != 0) << 5
+                    | (opt_grassbake != 0) << 6 | (tin_lmerge() != 0) << 7 | (TIN_SR > 0) << 8 | (opt_volcano != 0) << 9 | (TIN_TS(TIN_L - 1) > TIN_T) << 10 | (opt_fam != 0) << 11 | (opt_split != 0) << 12, 4);
+    vd_put(hd + 96, opt_flatlevel, 4); vd_put(hd + 100, 1, 4); vd_put(hd + 104, K_GROUND, 4); vd_put(hd + 108, cx, 4); vd_put(hd + 112, cz, 4);
+    for (L = 0; L < TIN_L - 1; L++) { vd_put(hd + 116 + 4 * L, TIN_R[L], 4); vd_put(hd + 128 + 4 * L, TIN_W[L], 4); }
+    for (L = 0; L < TIN_L; L++) vd_put(hd + 140 + 4 * L, (i64)llround(((opt_tinmorph ? 0 : TIN_E[L]) + TIN_E[L < TIN_L - 1 ? L + 1 : L] + 1) * 256), 4);
+    snprintf(path, sizeof path, "%s.fin", prefix);
+    f = fopen(path, "wb");
+    if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
+    fwrite(hd, 1, sizeof hd, f);
+    for (i = 0; i < vd_n; i++) fwrite(vd_buf + (size_t)i * VTX_B, 1, VTX_B, f);
+    fclose(f);
+    free(vd_buf);
+    vd_buf = sb; vd_n = sn; vd_cap = sc;
 }
 
 /* ---- the flow's bake (see flowmap, r3d_ref.c): each body of liquid toward its mouth ----

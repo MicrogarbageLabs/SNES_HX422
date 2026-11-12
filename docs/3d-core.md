@@ -2703,6 +2703,24 @@ against the model drawing from the pack. So the model's draw from the pack runs 
 - With them, the pack's pictures against the floating rules': 0-5 pixels of 46,080 a frame (four flights of 8
   frames); holes 0. The model's own tiles (no pack, on the ground): byte for byte as before. A climb with
   -tinalt: 6 frames of 40 with a hole (4 by the old rule, 2 without it): to look at.
+- **The front end's specification, the ground: `emu/r3d_front.h`** (2026-11-12). From the image's bytes and a
+  frame's givens it makes the ground's calls, the .vtx's 41 B records: the levels' distances; the tiles in reach
+  at their levels, the large last tiles; a blob read (the vertices and their slide, the strip's codes, the
+  palette, the specials); a triangle's material and its corners' shares by its kind; the flat ground's light;
+  the skirts (an edge along a tile's side, hung where the neighbour is drawn finer); each corner into camera
+  space with the world's curve and fall. No culling yet: every tile in reach.
+  - The model gives the check its frames: `-frontdump` writes `<frame>.fin`, the camera and the rest of what
+    the front end is given (192 B) and the ground's calls as the model's draw from the pack makes them.
+  - `r3d_frontcheck world.r3w dir N`: the front end's calls must be the model's, in order, byte for byte.
+    Seven flights: the circling one (4 frames, 115,431 calls), a cliff with an overhang, its fall and river
+    (8, 240,516), close under the volcano (8), the forest's walk (8), a climb from 16 to 140 cells with
+    -tinalt (40, 793,742), the canyon's tunnel (8), and one across the world's seam (8): all the same.
+    Planted faults, each caught: the slide a 256th off, a strip's code's corners turned, the flat ground's
+    light left out, the skirts' drop a unit less. (The sea's remap changes no triangle in these worlds: a sea
+    triangle's material is water already; it is the model's rule, unexercised.)
+  - For it the model's draw from the pack no longer asks the model's own maps: the lava's fringe is the pack's
+    (fl 7) alone, and a river's material the triangle's (the flow's way, the patterns', is not set there). The
+    records as before (two flights of 8).
 - **Found on the way: the low woods' bodies cost frames.** Drawn from the pack to the ground's whole reach
   (they were the model's within 96 cells), the circling flight makes 37,094 triangles a frame where it made
   30,505, and takes 25.7 ms where it took 20.9; the cliff's walk 20.8 for 15.1. Their reach wants a limit
