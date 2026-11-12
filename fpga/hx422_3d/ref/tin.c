@@ -39,6 +39,11 @@
 #define TIN_NT (GN / TIN_T)
 #define TIN_MAXP 2048                                    /* a tile's points at most */
 static int opt_tin = 0;
+/* -tinfar R: the mesh out to R cells (256: the rings' reach), the world's fall from R - 64 (John, 2026-11-11: "The
+   draw distance is too short": on foot the world is 4 x flatter (k / 4), its horizon ~200 cells off for the ground
+   and ~400 for a peak, and the fall took everything away from 192). The tiles past 244 are the last level's:
+   ~5 triangles each */
+static int opt_tinfar = 256;
 static double TIN_E[TIN_L] = { 1.0, 2.5, 6.0, 14.0 };   /* the height error a level allows (height units) */
 /* a tile's level by its centre's distance from the hero (cells), and the slide (geomorph): a vertex of level L
    goes to the height level L + 1's surface has under it (hm) by its own distance, all the way by TIN_R[L] - 16
@@ -57,7 +62,7 @@ typedef struct { float x, z, h, hm, g, gm, sd, sdm, fo, fom, cnx, cnz, ht, htm; 
 /* mc: the material the next level shows at each corner (just inside the triangle): in the slide the triangle
    dithers to it by the corner's slide, as the blend's plane, so the borders go over to the next level's as the
    heights do (John, 2026-11-10: "do the material dither"). Hardware: 3 nibbles a triangle */
-typedef struct { uint16_t a, b, c; uint16_t m; uint8_t s, sea, mc[3], fl, fv[3]; } tintri;   /* fl: 6 a cliff's face (fv: its corners' heights, units); 1 a fall (fv: its white, or glow, share a corner: the lip's, the foot's), 4 its edge (fv: the stream's share), 3 its foot's apron (fv: the foam's, the glow's), 5 a rim (lava into water: fv the rock's) */   /* fl: 1 a fall (down the screen), 3 its foam, 0 none (a surface's own flow is found at the draw) */
+typedef struct { uint16_t a, b, c; uint16_t m; uint8_t s, sea, mc[3], fl, fv[3], dk; } tintri;   /* s: its light, lit (tin_s: flat at the draw with -flatground); dk: a roof's shade over it, 255 none */   /* fl: 6 a cliff's face (fv: its corners' heights, units); 1 a fall (fv: its white, or glow, share a corner: the lip's, the foot's), 4 its edge (fv: the stream's share), 3 its foot's apron (fv: the foam's, the glow's), 5 a rim (lava into water: fv the rock's) */   /* fl: 1 a fall (down the screen), 3 its foam, 0 none (a surface's own flow is found at the draw) */
 /* a tile's triangles filed by block (TIN_B cells a side, by the centroid), each with its own vertices and
    box, so the culling and the reads go by the block, as the grid's (8 x 8 quads) */
 #define TIN_B 8
@@ -148,7 +153,8 @@ static double tin_gsh(double x, double z) {              /* the field at a point
 #define CL_ROWMAX 24
 static uint8_t cl_tn[TIN_NT * TIN_NT];
 static uint8_t cl_tl[TIN_NT * TIN_NT][CL_TMAX];
-static int cl_last;                                      /* (the cliff cliff_near found) */
+#define TLS __thread                                     /* (the emulator: the world's step and the renderer are two threads; these are each call's own results) */
+static TLS int cl_last;                                  /* (the cliff cliff_near found) */
 /* the world wraps: a cliff's line taken where it lies nearest ref (a cliff by the seam, or one drawn past it, its
    points' cells negative: the mesh's tiles are made where they wrap to, and a cliff measured from there was a whole
    world off: no cliff at all) */
@@ -777,8 +783,8 @@ static void roof_eval(const roof_t *Rf, double x, double z, double nx, double nz
     *und = uc - drop * a;
     if (*und > *top - 1) *und = *top - 1;
 }
-static double roof_sp;                                   /* (roof_at's: its stations' spacing there) */
-static double roof_pad, roof_end;                        /* (roof_at's: its sides this much wider; the point's distance from its nearer end) */
+static TLS double roof_sp;                               /* (roof_at's: its stations' spacing there) */
+static TLS double roof_pad, roof_end;                        /* (roof_at's: its sides this much wider; the point's distance from its nearer end) */
 static int roof_at(double x, double z, double *top, double *und, double *len) {   /* a roof over (x, z): its top and underside there, its length */
     int i, k;
     for (i = 0; i < nroof; i++) {
@@ -942,6 +948,37 @@ static void tin_hblur(int x0, int z0, int x1, int z1) {
             for (j = -1; j <= 1; j++)
                 for (i = -1; i <= 1; i++) { int k = CELL(ncl[0], x + i, z + j); nh += k == 11; nl += k == 11 || k == 13; }
             CELL(tin_hotf, x, z) = nl ? (float)nh / nl : 0.0f;
+        }
+}
+/* -lavafringe (John, 2026-11-11: the emulator's volcano on the mesh "nerfed": the grid's flow had a scorched,
+   dithered fringe fading into the grass; the mesh's a hard edge). The ground by the lava is scorched: a field, the
+   lava's part of the 5 x 5 cells round a cell; a ground triangle with a corner in it is the crust dithered over its
+   own material by the corners' shares, thinning out over ~2 cells. The mesh gets points in the band (the ground
+   there is a few big triangles: the fringe would be as wide as they are) */
+static int opt_lavafringe = 0;
+static float *tin_lvf;
+static int tin_lfringe(void) { return opt_lavafringe && opt_volcano; }
+static void tin_lblur(int x0, int z0, int x1, int z1) {
+    int x, z, i, j;
+    if (!tin_lvf) tin_lvf = calloc((size_t)GN * GN, sizeof *tin_lvf);
+    for (z = z0; z <= z1; z++)
+        for (x = x0; x <= x1; x++) {
+            int nl = 0;
+            for (j = -2; j <= 2; j++)
+                for (i = -2; i <= 2; i++) { int k = CELL(ncl[0], x + i, z + j); nl += k == 11 || k == 13; }
+            CELL(tin_lvf, x, z) = nl / 25.0f;
+        }
+}
+static void fringe_points(int L, int X0, int Z0) {       /* the lava's fringe: a point each second cell of its band (level 0), each fourth (1) */
+    int x, z, step = L == 0 ? 1 : 2;
+    if (L > 1 || !tin_lvf) return;
+    for (z = Z0 + 1; z < Z0 + TIN_T - 1; z += step)
+        for (x = X0 + 1; x < X0 + TIN_T - 1; x += step) {
+            double f = CELL(tin_lvf, x, z);
+            int k = CELL(ncl[0], x, z);
+            if (f < 0.03 || f > 0.7 || k == 11 || k == 13 || ((x / step + z / step) & 1)) continue;
+            if (ncliff && cliff_excl(x + 0.5, z + 0.5)) continue;
+            tp_put(x + 0.5, z + 0.5);
         }
 }
 static int tin_lmerge(void) { return opt_lavadither && opt_volcano; }
@@ -1170,6 +1207,13 @@ static int tin_label(const tinv *a, const tinv *b, const tinv *c, int *cls) {
                                                             reshuffled at each level's switch) */
     return best;
 }
+/* a triangle's light at the draw: the baked one is lit; -flatground (the game's switch, any frame: the emulator's
+   mesh was baked before the ROM set it, and drew lit facets) is the flat level on all but the dull materials */
+static int tin_s(int m, int s, int dk) {
+    int m1 = m & 15, v = s;
+    if (opt_flatground && m1 > 2 && !(opt_volcano && opt_merge && (m1 == 11 || m1 == 13)) && !FG_DULL(m1)) v = opt_flatlevel;
+    return v * dk / 255;
+}
 static int tin_light(const tinv *a, const tinv *b, const tinv *c, int m) {
     int m1 = m & 15;
     double sl = sqrt(0.55 * 0.55 + 0.75 * 0.75 + 0.35 * 0.35), sun[3] = { -0.55 / sl, 0.75 / sl, -0.35 / sl };
@@ -1177,7 +1221,6 @@ static int tin_light(const tinv *a, const tinv *b, const tinv *c, int m) {
     double n[3] = { e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0] }, nl, l;
     if (m1 <= 2) return 22;                              /* the sea: flat */
     if (opt_volcano && opt_merge && (m1 == 11 || m1 == 13)) return 0;   /* lava: no light */
-    if (opt_flatground && !FG_DULL(m1)) return opt_flatlevel;
     nl = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) + 1e-12;
     if (n[1] < 0) nl = -nl;
     l = (n[0] * sun[0] + n[1] * sun[1] + n[2] * sun[2]) / nl;
@@ -1244,6 +1287,7 @@ static void tin_tile(int L, int tx, int tz) {
         }
     if (ncliff) cliff_pairs(L, X0, Z0);                  /* the cliffs inside: their pairs */
     if (nroof) roof_points(L, X0, Z0);                   /* under the roofs: their shade's */
+    if (tin_lfringe()) fringe_points(L, X0, Z0);         /* by the lava: its fringe's */
     /* the worst grid point in, until the surface misses none by more than the level's error: a triangle's
        worst point found when it's made, the worst of all from the heap */
     for (k = 0; k < ndt; k++) if (dt[k].alive) { tin_worst(L, X0, Z0, k); if (dt[k].be > TIN_E[L]) hp_push(dt[k].be, k); }
@@ -1367,7 +1411,8 @@ static void tin_tile(int L, int tx, int tz) {
                 }
                 B->t[nt].m = (uint16_t)m;
                 B->t[nt].sea = (uint8_t)(cls <= 2);
-                B->t[nt].s = (uint8_t)roof_dark((tp[a].x + tp[bb].x + tp[c].x) / 3, (tp[a].z + tp[bb].z + tp[c].z) / 3, (tp[a].h + tp[bb].h + tp[c].h) / 3, tin_light(&tp[a], &tp[bb], &tp[c], m));
+                B->t[nt].s = (uint8_t)tin_light(&tp[a], &tp[bb], &tp[c], m);
+                B->t[nt].dk = (uint8_t)roof_dark((tp[a].x + tp[bb].x + tp[c].x) / 3, (tp[a].z + tp[bb].z + tp[c].z) / 3, (tp[a].h + tp[bb].h + tp[c].h) / 3, 255);
                 nt++;
             }
             tin_nvb[L] += nv;
@@ -1510,6 +1555,7 @@ static void tin_rebuild(int x0, int z0, int x1, int z1) {
     tin_gblur(tx0 * TIN_T - 1, tz0 * TIN_T - 1, (tx1 + 1) * TIN_T + 1, (tz1 + 1) * TIN_T + 1);
     tin_sblur(tx0 * TIN_T - 1, tz0 * TIN_T - 1, (tx1 + 1) * TIN_T + 1, (tz1 + 1) * TIN_T + 1);
     if (tin_lmerge()) tin_hblur(tx0 * TIN_T - 1, tz0 * TIN_T - 1, (tx1 + 1) * TIN_T + 1, (tz1 + 1) * TIN_T + 1);
+    if (tin_lfringe()) tin_lblur(tx0 * TIN_T - 3, tz0 * TIN_T - 3, (tx1 + 1) * TIN_T + 3, (tz1 + 1) * TIN_T + 3);
     if (opt_lowmerge) tin_shorefill(tx0 * TIN_T - 3, tz0 * TIN_T - 3, (tx1 + 1) * TIN_T + 3, (tz1 + 1) * TIN_T + 3);
     for (L = 0; L < TIN_L; L++)
         for (tz = tz0; tz <= tz1; tz++)
@@ -1531,6 +1577,7 @@ static void tin_build(void) {
     tin_gblur(0, 0, GN - 1, GN - 1);
     tin_sblur(0, 0, GN - 1, GN - 1);
     if (tin_lmerge()) tin_hblur(0, 0, GN - 1, GN - 1);
+    if (tin_lfringe()) tin_lblur(0, 0, GN - 1, GN - 1);
     if (opt_lowmerge) tin_shorefill(0, 0, GN - 1, GN - 1);
     for (L = 0; L < TIN_L; L++) {
         tin_nv[L] = tin_ntri[L] = tin_nvb[L] = 0;
@@ -1571,8 +1618,8 @@ static int opt_tindither = 0;   /* (-tindither: the corners' dither to the next 
                                    41 -> 55 at the shore), the changes more: off) */
 static int tin_fam(int m) { return m == 5 || m == 6 ? 4 : m == 8 ? 7 : m; }   /* (the grass's shades one, the forest floor's one) */
 static void tin_gather(const camera *c, stats *st, int cx, int cz) {
-    int tx0 = (int)floor((cx - 256.0 - TIN_T) / TIN_T), tx1 = (int)floor((cx + 256.0 + TIN_T) / TIN_T);
-    int tz0 = (int)floor((cz - 256.0) / TIN_T), tz1 = (int)floor((cz + 256.0) / TIN_T), tx, tz, k;
+    int tx0 = (int)floor((cx - (double)opt_tinfar - TIN_T) / TIN_T), tx1 = (int)floor((cx + (double)opt_tinfar + TIN_T) / TIN_T);
+    int tz0 = (int)floor((cz - (double)opt_tinfar) / TIN_T), tz1 = (int)floor((cz + (double)opt_tinfar) / TIN_T), tx, tz, k;
     static vtx tv[TIN_MAXP + 8];
     static double kv[TIN_MAXP + 8];
     long g0 = st->gen;
@@ -1641,6 +1688,18 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                                 m = LOWM[own] | LOWM[best] << 4 | 8 << 8;
                             }
                         }
+                        if (tin_lfringe() && tin_lvf && A > 2 && A != 11 && A != 13 && !t->sea && !t->fl) {   /* by the lava: scorched (the crust over its own, thinning out) */
+                            const tinv *vf[3] = { &B->v[t->a], &B->v[t->b], &B->v[t->c] };
+                            int w[3], any = 0;
+                            double e0 = hypot(vf[0]->x - vf[1]->x, vf[0]->z - vf[1]->z), e1 = hypot(vf[1]->x - vf[2]->x, vf[1]->z - vf[2]->z), e2 = hypot(vf[2]->x - vf[0]->x, vf[2]->z - vf[0]->z);
+                            double el = fmax(e0, fmax(e1, e2)), fk = el > 3 ? 3 / el * 3 / el : 1;   /* (a long triangle carried it out along itself, a streak: less of it there) */
+                            for (i2 = 0; i2 < 3; i2++) {
+                                double f = (tin_bil(tin_lvf, vf[i2]->x, vf[i2]->z) - 0.04) * 2.2 * fk;
+                                w[i2] = (int)lrint((f < 0 ? 0 : f > 0.85 ? 0.85 : f) * 16 * 256);
+                                any |= w[i2] > 128;
+                            }
+                            if (any) { a.mw = w[0]; b.mw = w[1]; q.mw = w[2]; m = (m & 15) | 13 << 4 | 8 << 8; }
+                        }
                         if (opt_tindither && (kv[t->a] > 0 || kv[t->b] > 0 || kv[t->c] > 0)) {
                             /* in the slide: the next level's material where a corner's differs, by the corner's slide */
                             for (i2 = 0; i2 < 3; i2++) if (tin_fam(t->mc[i2]) != tin_fam(A)) { if (Bm < 0 || t->mc[i2] == Bm) Bm = t->mc[i2]; }
@@ -1675,7 +1734,7 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                             for (q3 = 0; q3 < 3; q3++) { fx[q3] = vv3[q3]->x + ox; fz[q3] = vv3[q3]->z + oz; fh[q3] = vv3[q3]->h; }
                             if (flow_cell(c, (fx[0] + fx[1] + fx[2]) / 3, (fz[0] + fz[1] + fz[2]) / 3, (fh[0] + fh[1] + fh[2]) / 3)) {   /* (its cell's flow: a pool's still) */
                                 if (is_lava(A)) { cur_fsp = LAVA_SLOW(cur_fsp); cur_flow = 3; }
-                                m = flow_mat(A); a.mw = b.mw = q.mw = (int)(m >> 8) * 256;
+                                if (!(tin_lmerge() && A == 13)) { m = flow_mat(A); a.mw = b.mw = q.mw = (int)(m >> 8) * 256; }   /* (-lavadither: its corners' hot shares stand: the core glows through the plates, the sides crust) */
                             }
                         }
                         cur_land = 1;
@@ -1686,7 +1745,7 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                             cur_src.r = TIN_SRC | L;
                             for (q2 = 0; q2 < 3; q2++) { cur_src.x[q2] = (int)lrint((vv[q2]->x + ox) * 16); cur_src.z[q2] = (int)lrint((vv[q2]->z + oz) * 16); }
                         }
-                        triangle(&a, &b, &q, t->sea && !t->fl ? waterify(m) : m, t->s, st);
+                        triangle(&a, &b, &q, t->sea && !t->fl ? waterify(m) : m, tin_s(t->m, t->s, t->dk), st);
                         cur_src.r = -1;
                         cur_flow = 0;
                         cur_sea = 0; cur_land = 0;
@@ -1708,10 +1767,10 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                         b2 = transform_q(c, (i64)llround((g->b.x + ox) * 256), (i64)llround((g->b.z + oz) * 256), (i64)llround((hb - drop) * 256));
                         a.mw = b.mw = a2.mw = b2.mw = (int)(g->m >> 8) * 256;
                         cur_land = 1; cur_sea = g->sea;
-                        p = a; q = b; r = b2; triangle(&p, &q, &r, g->sea ? waterify(g->m) : g->m, g->s, st);
-                        p = a; q = b2; r = a2; triangle(&p, &q, &r, g->sea ? waterify(g->m) : g->m, g->s, st);
-                        p = a; q = b2; r = b; triangle(&p, &q, &r, g->sea ? waterify(g->m) : g->m, g->s, st);
-                        p = a; q = a2; r = b2; triangle(&p, &q, &r, g->sea ? waterify(g->m) : g->m, g->s, st);
+                        p = a; q = b; r = b2; triangle(&p, &q, &r, g->sea ? waterify(g->m) : g->m, tin_s(g->m, g->s, 255), st);
+                        p = a; q = b2; r = a2; triangle(&p, &q, &r, g->sea ? waterify(g->m) : g->m, tin_s(g->m, g->s, 255), st);
+                        p = a; q = b2; r = b; triangle(&p, &q, &r, g->sea ? waterify(g->m) : g->m, tin_s(g->m, g->s, 255), st);
+                        p = a; q = a2; r = b2; triangle(&p, &q, &r, g->sea ? waterify(g->m) : g->m, tin_s(g->m, g->s, 255), st);
                         cur_sea = 0; cur_land = 0;
                         tin_skirts++;
                     }
@@ -1739,7 +1798,7 @@ static uint32_t *fl_seen, fl_stamp;
 static int32_t *fl_dist, *fl_q;
 #define FL_ID(x, z) ((((z) & (GN - 1)) * GN) + ((x) & (GN - 1)))
 static void flow_body(int sx, int sz, int k) {
-    int n = 0, head, i, j, q, nm = 0, hmin = 256;
+    int n = 0, head, i, j, q, nm = 0, hmin = 256, hmax = -1;
     uint32_t me = ++fl_stamp;
     fl_q[n++] = FL_ID(sx, sz); fl_seen[FL_ID(sx, sz)] = me;
     for (head = 0; head < n; head++) {                   /* the body */
@@ -1759,12 +1818,13 @@ static void flow_body(int sx, int sz, int k) {
                 }
             }
     }
-    for (q = 0; q < n; q++) { fl_dist[fl_q[q]] = -1; if (hgt[fl_q[q]] < hmin) hmin = hgt[fl_q[q]]; }
+    for (q = 0; q < n; q++) { fl_dist[fl_q[q]] = -1; if (hgt[fl_q[q]] < hmin) hmin = hgt[fl_q[q]]; if (hgt[fl_q[q]] > hmax) hmax = hgt[fl_q[q]]; }
     {   /* its mouth: at a cliff's top edge (a fall); else its lowest */
         static int32_t *bq; static int cbq;
         int nb = 0, hb;
         if (cbq < n) { cbq = n + 1024; bq = realloc(bq, sizeof *bq * cbq); }
-        for (q = 0; q < n && ncliff; q++) {
+        if (k == 2) { for (q = 0; q < n; q++) if (hgt[fl_q[q]] >= hmax) { fl_dist[fl_q[q]] = 0; bq[nb++] = fl_q[q]; nm++; } }   /* (lava: from its source, its highest: below) */
+        for (q = 0; q < n && ncliff && k != 2; q++) {
             double d, nx, nz;
             int sd, x = fl_q[q] % GN, z = fl_q[q] / GN;
             if (cliff_near(x, z, 1.5, &d, &sd, &nx, &nz) && sd > 0 && cliffs[cl_last].slope <= 0) { fl_dist[fl_q[q]] = 0; bq[nb++] = fl_q[q]; nm++; }
@@ -1798,7 +1858,24 @@ static void flow_body(int sx, int sz, int k) {
             g = hypot(gx, gz) * HS / 256.0;
             d = sqrt((cxx - czz) * (cxx - czz) / 4 + cxz * cxz);
             l1 = (cxx + czz) / 2 + d; l2 = (cxx + czz) / 2 - d;
-            if (g > FLW_STEEP) { ux = -gx; uz = -gz; out = 4 + (int)fmin(11, g * 8); }   /* a cascade: straight down */
+            if (k == 2) {   /* lava runs along its course: away from its source (the body's highest cells), by each cell's distance from it
+                               through the lava (the distances' slope over 2 cells round it), whatever the ground does under it. It ran
+                               down the ground's own slope: at a flow's foot the ground dips back toward the cone, and the lava there ran
+                               back up its course (John: "some of it flows upwards"). Its speed by the ground's slope (a plane through
+                               the 7 x 7 cells), 3 at least: it creeps on the flat. Its source's own cells are still (a crater's lake) */
+                double sxh2 = 0, szh2 = 0, g2;
+                for (j = -3; j <= 3; j++) for (i = -3; i <= 3; i++) { double hh = hgt[FL_ID(x + i, z + j)]; sxh2 += i * hh; szh2 += j * hh; }
+                g2 = hypot(sxh2, szh2) / 196 * HS / 256.0;
+                for (j = -2; j <= 2; j++)
+                    for (i = -2; i <= 2; i++) {
+                        int id = FL_ID(x + i, z + j);
+                        if (fl_seen[id] == me && fl_dist[id] >= 0) { ux += i * (double)(fl_dist[id] - fl_dist[fl_q[q]]); uz += j * (double)(fl_dist[id] - fl_dist[fl_q[q]]); }
+                    }
+                if (fl_dist[fl_q[q]] > 0 && hypot(ux, uz) > 1e-9) out = 3 + (int)fmin(12, g2 * 14);
+                if (out && g2 >= 0.3 && ux * -sxh2 + uz * -szh2 < 0) out = 0;   /* (its course up steep ground, by a crater's rim: still, a crust; not run uphill) */
+            }
+            if (out) ;
+            else if (g > FLW_STEEP) { ux = -gx; uz = -gz; out = 4 + (int)fmin(11, g * 8); }   /* a cascade: straight down */
             else if (sqrt(l1 / (l2 < 0.08 ? 0.08 : l2)) >= FLW_LONG && c < 0.6 * (2 * FLW_R + 1) * (2 * FLW_R + 1)) {   /* a channel */
                 double along;
                 for (j = -2; j <= 2; j++)                /* toward the less distance to the mouth */
@@ -1828,4 +1905,25 @@ static void flow_bake(int x0, int z0, int x1, int z1) {
             flow_body(x, z, k);
         }
 }
-static void flow_bake_all(void) { flow_bake(0, 0, GN - 1, GN - 1); }
+/* (FLOWDBG: each liquid's flowing cells against the ground's own way down there (a plane through the 7 x 7 cells
+   round it, every cell): still, within 45 degrees of it, 45 to 90, against it; on ground sloping 0.05 or more) */
+static void flow_check(void) {
+    long n[3][5] = { { 0 } };
+    int x, z, i, j;
+    for (z = 0; z < GN; z++)
+        for (x = 0; x < GN; x++) {
+            int k = liq_kind(x, z), f = flowmap[FL_ID(x, z)];
+            double sxh = 0, szh = 0, gx, gz, g, a, d;
+            if (!k) continue;
+            for (j = -3; j <= 3; j++) for (i = -3; i <= 3; i++) { double hh = hgt[FL_ID(x + i, z + j)]; sxh += i * hh; szh += j * hh; }
+            gx = sxh / 196; gz = szh / 196; g = hypot(gx, gz) * HS / 256.0;
+            if (g < 0.05) { n[k][4]++; continue; }
+            if (!(f >> 4)) { n[k][0]++; continue; }
+            a = (f & 15) * M_PI / 8;
+            d = (cos(a) * -gx + sin(a) * -gz) / hypot(gx, gz);
+            n[k][d > 0.707 ? 1 : d > 0 ? 2 : 3]++;
+        }
+    for (i = 1; i <= 2; i++)
+        fprintf(stderr, "flow, %s: on a slope: still %ld, down it %ld, across (45-90) %ld, against %ld; on the flat %ld%c", i == 1 ? "water" : "lava", n[i][0], n[i][1], n[i][2], n[i][3], n[i][4], 10);
+}
+static void flow_bake_all(void) { flow_bake(0, 0, GN - 1, GN - 1); if (getenv("FLOWDBG")) flow_check(); }

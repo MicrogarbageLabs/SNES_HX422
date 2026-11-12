@@ -25,6 +25,8 @@ Environment, for the bsnes chip:
 | `HX422_WAV=<file>` | the DAC's output, every frame, as a 46,875 Hz WAV |
 | `HX422_TRACE=<file>` | the first 400 bus accesses and ticks, and the log |
 | `HX422_DISABLE=1` | load the ROM as an ordinary cart |
+| `HX422_R3DSHOT=<folder>` | the 3D core: every 20th frame's picture (`eNNNNN.png`) and its camera (`cam.txt`) to that folder |
+| `HX422_R3DGRID=1` | the 3D world as before the triangle mesh (the grid's rings), to compare |
 
 ## The 3D demo (snes/r3d_game)
 
@@ -42,7 +44,7 @@ is the ROM's: the pad word, FRAME DONE, and boarding and landing by flags, the p
 followed slot. The core moves, collides, follows and renders.
 
 The world is `r3d-world.bat`'s (2,048 cells, clouds, the volcano, true curvature, the flat wrapping
-map), baked by the emulator when the 3D core is first loaded (~3 s): the cart's world data in SRAM has no
+map), baked by the emulator when the 3D core is first loaded (~9 s; the triangle mesh since 2026-11-11: cliffs, falls, land bridges and tunnels): the cart's world data in SRAM has no
 file format yet. The hero starts by the volcano's flow. No places, labels or towns yet (the game's
 streaming of the 40 places isn't written).
 

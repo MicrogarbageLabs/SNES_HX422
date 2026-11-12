@@ -1757,23 +1757,52 @@ static int liq_kind(int x, int z) {                      /* 1 inland water, 2 la
     if (opt_volcano && (m == 11 || m == 13)) return 2;
     return 0;
 }
-/* a triangle's flow from its middle's cell: its way turned onto the screen (one of 8), its speed. 0: still */
+/* a triangle's flow: its way turned onto the screen (one of 8), its speed. 0: still (its middle's cell is).
+   (John, 2026-11-11: "The lava in the emulator flows in non downward directions and changes direction with either
+   LOD or going higher in the airship": the way was its middle's one cell's, so two triangles side by side, or the
+   same ground at another level, took two cells' ways, and each snapped to its own of the 8.) Now the way is the
+   FLW_PATCH x FLW_PATCH cells' its middle is in (their flowing cells' ways' sum, by their speeds), turned onto the
+   screen at the patch's middle over 2 cells: every triangle of a patch, at any level, has the patch's.
+   The core: a way a patch, baked (a byte) */
+#define FLW_PATCH 4
+static double nu_h(const uint8_t *ha, double px, double pz);
+static long flow_dir[3]; static int flow_dbg;
+static void flow_dir_print(void) { fprintf(stderr, "flow: triangles running up the screen %ld, level %ld, down %ld%c", flow_dir[0], flow_dir[1], flow_dir[2], 10); }
 static int flow_cell(const camera *c, double cx, double cz, double ch) {
-    int k = flowmap ? CELL(flowmap, (int)floor(cx), (int)floor(cz)) : 0;
-    double ux, uz, sx, sy;
+    int k = flowmap ? CELL(flowmap, (int)floor(cx), (int)floor(cz)) : 0, x0, z0, i, j, n = 0, sp = 0;
+    double ux = 0, uz = 0, l, sx, sy, mx, mz;
     vtx a, b;
     if (!(k >> 4)) return 0;
-    ux = cos((k & 15) * M_PI / 8); uz = sin((k & 15) * M_PI / 8);
-    a = transform_q(c, (i64)llround(cx * 256), (i64)llround(cz * 256), (i64)llround(ch * 256));
-    b = transform_q(c, (i64)llround((cx + ux) * 256), (i64)llround((cz + uz) * 256), (i64)llround(ch * 256));
+    x0 = (int)floor(cx / FLW_PATCH) * FLW_PATCH; z0 = (int)floor(cz / FLW_PATCH) * FLW_PATCH;
+    for (j = 0; j < FLW_PATCH; j++)
+        for (i = 0; i < FLW_PATCH; i++) {
+            int q = CELL(flowmap, x0 + i, z0 + j);
+            if (!(q >> 4)) continue;
+            ux += cos((q & 15) * M_PI / 8) * (q >> 4); uz += sin((q & 15) * M_PI / 8) * (q >> 4); sp += q >> 4; n++;
+        }
+    l = hypot(ux, uz);
+    if (l < 0.5 * sp) { ux = cos((k & 15) * M_PI / 8); uz = sin((k & 15) * M_PI / 8); sp = k >> 4; n = 1; l = 1; }   /* (a patch whose cells run apart, over a crest: the middle's own cell's) */
+    ux /= l; uz /= l;
+    mx = x0 + FLW_PATCH / 2.0; mz = z0 + FLW_PATCH / 2.0;
+    {   /* (John, 2026-11-11: "It's still flowing wrong, some of it flows upwards": the two points were at one height. Ground
+           above the camera's eye (a cone's upper slopes from its foot) then ran up the screen: a level step toward the
+           camera rises on the screen there. And it turned over as the airship climbed past it. Now each point at the
+           ground's own height: the step goes down the slope as the ground does) */
+        double ha = getenv("FLOWLEVEL") ? ch : nu_h(hgt, mx - ux, mz - uz), hb = getenv("FLOWLEVEL") ? ch : nu_h(hgt, mx + ux, mz + uz);
+        if (hb > ha + 4) return 0;                       /* (its way climbs the ground 4 units in 2 cells, over a crater's rim: still, not run uphill) */
+        a = transform_q(c, (i64)llround((mx - ux) * 256), (i64)llround((mz - uz) * 256), (i64)llround(ha * 256));
+        b = transform_q(c, (i64)llround((mx + ux) * 256), (i64)llround((mz + uz) * 256), (i64)llround(hb * 256));
+    }
     if (a.cz < ZNEAR || b.cz < ZNEAR) return 0;
     project(&a); project(&b);
     sx = (double)(b.x - a.x); sy = (double)(b.y - a.y);
     if (fabs(sx) < 1e-6 && fabs(sy) < 1e-6) return 0;
     cur_fdx = fabs(sx) > 2 * fabs(sy) ? (sx > 0 ? 1 : -1) : fabs(sy) > 2 * fabs(sx) ? 0 : (sx > 0 ? 1 : -1);
     cur_fdy = fabs(sy) > 2 * fabs(sx) ? (sy > 0 ? 1 : -1) : fabs(sx) > 2 * fabs(sy) ? 0 : (sy > 0 ? 1 : -1);
-    cur_fsp = k >> 4;
+    cur_fsp = (sp + n / 2) / n;
     cur_flow = 1;
+    if (flow_dbg && cur_fdy < 0 && getenv("FLOWUP")) fprintf(stderr, "up: patch (%.0f, %.0f) way (%.2f, %.2f) heights %.1f -> %.1f%c", mx, mz, ux, uz, nu_h(hgt, mx - ux, mz - uz), nu_h(hgt, mx + ux, mz + uz), 10);
+    if (flow_dbg) flow_dir[cur_fdy + 1]++;               /* (FLOWDBG: the triangles' ways up, level, down the screen) */
     return 1;
 }
 /* lava runs slower than water (John, 2026-11-11: "The lava should flow slower than water"): a third of the speed */
@@ -3310,14 +3339,15 @@ static int opt_piner = 104;                               /* -piner R: the pines
 #define PINE_R    opt_piner
 #define PINE_TRUNK_R 32                                   /* trunks only within (the crowns hide them further) */
 #define PINE_FADE 12
-#define PINE_DENSE 40                                     /* every cell a pine within; past it fewer, wider, (40 / r)^2 of them */
+static double opt_pinedense = 40, opt_pineedge = 80;   /* -pinedense R, -pineedge R */
+#define PINE_DENSE opt_pinedense                                     /* every cell a pine within; past it fewer, wider, (40 / r)^2 of them */
 #define PINE_TRUNK 10                                     /* the trunk under a pine's crown, height units (~0.9 cells) */
 /* a forest's edge keeps its trunks further out (John, 2026-11-09: "the trees rise up slightly when getting closer ...
    the perimeter of trees in a swath having their trunks visible farther out"): pines within PINE_EDGE_W cells of the
    edge (fdist) keep them to PINE_EDGE_R, the ones a forest shows from outside; inside, the crowns hide them past
    PINE_TRUNK_R. The change spread over PINE_TRUNK_BAND cells (it was 8) */
 #define PINE_EDGE_W 3
-#define PINE_EDGE_R 80
+#define PINE_EDGE_R opt_pineedge
 #define PINE_TRUNK_BAND 16
 #define FBULGE 0.35                                       /* a low wood's side: how far its middle bulges, cells */                                 /* -flod1/2: far blocks too (they stick up from the coarse rings' skyline: notches, holes) */
 static void fquad(const camera *c, const i64 *qx, const i64 *qz, const int *qh, int m, stats *st) {   /* corners counter-clockwise seen from outside */
@@ -3489,6 +3519,7 @@ static void forest_tree_(const camera *c, int x, int z, int f, double r, stats *
  * switch (a still camera, the hero walking): the changed pixels 3,578 (3D) -> 4,609 at 32, 4,091 at 40.
  * The core: one vertex a pine (its foot; the height from its depth), a set-up, a bin entry a tile; the pixels as
  * a triangle's. -piner R: the pines further (160: +3 ms, nearly all the forests' scan, not the stamps) */
+#define ST_TRUNKH 5
 static double opt_treestamp = 0, opt_stampband = 8;
 static int opt_stamprot = 1, opt_stampelev = 2;
 #ifndef ST_H
@@ -3644,7 +3675,7 @@ static int stamp_add(const camera *c, int x, int z, int f, double r, stats *st) 
         if (ri == opt_stamprot) { ri = 0; q++; }
         q &= 3;
         if (stamp_dump) fprintf(stamp_dump, "%d %.3f %.1f %.1f\n", h, a, r, e);
-        if (tmxx >= tmnx) {                               /* the trunk: its columns (one at least, on the tip's), to its foot */
+        if (tmxx >= tmnx && h >= ST_TRUNKH) {             /* the trunk: its columns (one at least, on the tip's), to its foot; (a crown under ST_TRUNKH pixels has none: John, 2026-11-11, "the trunks can draw in the distance with no trees": a far crown is a pixel or two, some of them clear, its trunk a whole brown column) */
             int c0 = (int)((tmnx + 8) >> 4), c1 = (int)((tmxx - 8) >> 4);
             if (c1 < c0) c0 = c1 = tipx;
             stamp_tr[0] = c0; stamp_tr[1] = c1; stamp_tr[2] = (int)((tmxy - 8) >> 4);
@@ -3777,9 +3808,11 @@ static void forest_tree(const camera *c, int x, int z, int f, double r, stats *s
     forest_tree_(c, x, z, f, r, st);
     cur_kind = was;
 }
+static int tree_ground(int x, int z, int g, double r);
+static int tree_mesh(void);
 static void forest_tree_(const camera *c, int x, int z, int f, double r, stats *st) {
     int pine = FPINE(f) && !opt_cellforest, R = pine ? PINE_R : TREE_R;
-    int H = fheight[f], g = CELL(hgtg, x, z), lid = pine ? g : g + ffloor[f], base, tip, k, foot = g - 1;
+    int H = fheight[f], g = tree_ground(x, z, CELL(hgtg, x, z), r), lid = pine ? g : g + ffloor[f], base, tip, k, foot = g - 1;
     double FD = pine ? PINE_FADE : 6, fade = r < R - FD ? 1.0 : (R - r) / FD, jx, jz, jh, w, ox, oz, thin = 1;
     vtx vb[4], vt;
     jx = ((hash2(x * 17 + 3, z * 29 + 7) & 255) / 255.0 - 0.5) * 0.5;
@@ -3806,7 +3839,7 @@ static void forest_tree_(const camera *c, int x, int z, int f, double r, stats *
         /* far off the ground is drawn from the coarse rings, up to several units under the fine ground:
            sunk deeper with the distance (2 units at 36 cells, 10 at 104) so no crown hangs over sky; a trunk
            kept out there reaches as far down instead, so it stands on that ground, not over a gap */
-        double sinkp = 2 + (r > PINE_TRUNK_R + 4 ? (r - PINE_TRUNK_R - 4) / (104.0 - PINE_TRUNK_R - 4) * 8 : 0);
+        double sinkp = 2 + (!tree_mesh() && r > PINE_TRUNK_R + 4 ? (r - PINE_TRUNK_R - 4) / (104.0 - PINE_TRUNK_R - 4) * 8 : 0);   /* (the mesh: it stands on the drawn ground, tree_ground: no deeper) */
         base = g + (int)lrint((PINE_TRUNK * (0.8 + 0.4 * jh) * kt - sinkp * (1 - kt)) * fade);
         foot = g - 1 - (int)lrint((sinkp - 2) * kt);
         tip = g + (int)lrint((tip - g) * fade);
@@ -4523,6 +4556,41 @@ static void sky_dip_set(const camera *c);              /* (-skyhorizon: with the
 #define VISN 48
 #endif
 #include "tin.c"   /* -tin: a triangle-first terrain, a prototype (John, 2026-11-10) */
+/* the ground a tree stands on (John, 2026-11-11: "the trees in the distance, that might be stamps, rise from the
+   ground when getting closer. I believe it has to do with the trunks and we've run into this before"). It was the
+   fine ground's height at its cell, and a far pine sunk 2 to 10 units deeper (the coarse rings' ground was under
+   the fine ground). The mesh's far ground is its coarser levels': over or under the fine ground by up to their
+   errors (2.5, 6, 14 units), not under it by rule: far pines stood 10 units into it, or more, and came up as the
+   level under them changed and the sink eased. Now, with the mesh: the height of the mesh as it is drawn there
+   (its tile's level, slid toward the next as its vertices are), and the sink 2 units at any distance.
+   The core: a pine's foot from its tile's level (its height at each level baked: a byte a level a cluster's pine,
+   or the level's triangle found as here). TREEDBG: the drawn ground against the fine ground, by distance */
+static int tree_mesh(void) { return opt_tin && !getenv("TREEFINE"); }
+static long tree_dn[4]; static double tree_dsum[4], tree_dmax[4];
+static void tree_dprint(void) {
+    int i;
+    for (i = 0; i < 4; i++) if (tree_dn[i]) fprintf(stderr, "trees %s cells off: %ld; the drawn ground from the fine ground: %.2f units mean, %.1f at most%c", i == 0 ? "under 64" : i == 1 ? "64-144" : i == 2 ? "144-244" : "past 244", tree_dn[i], tree_dsum[i] / tree_dn[i], tree_dmax[i], 10);
+}
+static int tree_ground(int x, int z, int g, double r) {
+    double px = x + 0.5, pz = z + 0.5, h, hm;
+    int tx, tz, L, wx, wz;
+    const tintile *T;
+    static int dbg = -1;
+    if (!opt_tin || !tin_built) return g;
+    tx = (int)floor(px / TIN_T); tz = (int)floor(pz / TIN_T);
+    wx = tx & (TIN_NT - 1); wz = tz & (TIN_NT - 1);
+    L = tin_level(tx, tz, 0, 0);
+    T = &tin[L][wz * TIN_NT + wx];
+    h = tin_surf(T, px - (tx - wx) * TIN_T, pz - (tz - wz) * TIN_T);
+    if (h < 0) return g;
+    if (L < TIN_L - 1) {
+        hm = tin_surf(&tin[L + 1][wz * TIN_NT + wx], px - (tx - wx) * TIN_T, pz - (tz - wz) * TIN_T);
+        if (hm >= 0) h += (hm - h) * tin_k(L, px, pz);
+    }
+    if (dbg < 0) { dbg = getenv("TREEDBG") != NULL; if (dbg) atexit(tree_dprint); }
+    if (dbg) { int b = r < 64 ? 0 : r < 144 ? 1 : r < 244 ? 2 : 3; double d = fabs(h - g); tree_dn[b]++; tree_dsum[b] += d; if (d > tree_dmax[b]) tree_dmax[b] = d; }
+    return getenv("TREEFINE") ? g : (int)lrint(h);
+}
 static void gather(const camera *c, stats *st) {
     int cx = (int)(((ring_on ? ring_x : c->x) >> 8) & ~(i64)3) + opt_snap, cz = (int)(((ring_on ? ring_z : c->z) >> 8) & ~(i64)3) + opt_snap;
     int r, x, z;
@@ -6840,6 +6908,7 @@ static void init(void) {
     matedit_load();
     if (opt_cliffadd) { cliff_parse(opt_cliffadd); cliff_tiles(); if (opt_cliffraise > 0) cliff_raise(&cliffs[ncliff - 1], opt_cliffraise, opt_cliffw); }
     flow_bake_all();                                     /* where the water and the lava run */
+    if (getenv("FLOWDBG")) { flow_dbg = 1; atexit(flow_dir_print); }
     lod_maps();
     cull_maps();
     nudge_classes();
@@ -7102,10 +7171,13 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-farlight")) { opt_farlight = 1; a++; continue; }
         if (!strcmp(argv[a], "-treestamp") && a + 1 < argc) { opt_treestamp = atof(argv[a + 1]); a += 2; continue; }   /* (far pines as stamps past D cells; 0 off) */
         if (!strcmp(argv[a], "-stampband") && a + 1 < argc) { opt_stampband = atof(argv[a + 1]); a += 2; continue; }
+        if (!strcmp(argv[a], "-pinedense") && a + 1 < argc) { opt_pinedense = atof(argv[a + 1]); a += 2; continue; }   /* (every cell a pine within R; past it thinned) */
+        if (!strcmp(argv[a], "-pineedge") && a + 1 < argc) { opt_pineedge = atof(argv[a + 1]); a += 2; continue; }     /* (a forest's edge pines keep their trunks to R) */
         if (!strcmp(argv[a], "-stamprot") && a + 1 < argc) { opt_stamprot = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-stampelev") && a + 1 < argc) { opt_stampelev = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-trunkcol")) { opt_trunkcol = 1; a++; continue; }
         if (!strcmp(argv[a], "-lavadither")) { opt_lavadither = 1; a++; continue; }
+        if (!strcmp(argv[a], "-lavafringe")) { opt_lavafringe = 1; a++; continue; }   /* (the mesh: the ground by the lava scorched, a dither thinning out) */
         if (!strcmp(argv[a], "-fallvol")) { opt_fallvol = 1; a++; continue; }
         if (!strcmp(argv[a], "-fvdim") && a + 3 < argc) { opt_fvwater = atof(argv[a + 1]); opt_fvreach = atof(argv[a + 2]); opt_fvlava = atof(argv[a + 3]); a += 4; continue; }
         if (!strcmp(argv[a], "-tinlowmerge")) { opt_lowmerge = 1; a++; continue; }   /* (-tin: the low ground's borders no edges, the beach's kept) */   /* (-tin: the lava's crust and glow one class, dithered by the vertices) */
@@ -7146,6 +7218,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "-flatlevel")) opt_flatlevel = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-fall")) opt_fall = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-fallr")) FALL_R0 = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-tinfar")) { opt_tinfar = atoi(argv[a + 1]); if (opt_tinfar < 256) opt_tinfar = 256; if (opt_tinfar > GN / 2 - 64) opt_tinfar = GN / 2 - 64; FALL_R0 = opt_tinfar - 64; }
         else if (!strcmp(argv[a], "-soft")) opt_soft = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-wind")) opt_wind = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-swf")) opt_swf = atoi(argv[a + 1]);
@@ -7633,6 +7706,69 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[a], "world")) return world_test();
     if (!strcmp(argv[a], "fogcheck")) return fog_test();
     if (!strcmp(argv[a], "animcheck")) return anim_test();
+    if (!strcmp(argv[a], "roofgame") && argc - a == 4) {
+        /* roofgame dir "x,z x,z ..." expect: the world engine's hero (the game's: 2x, the pad's Y held, its heading set
+           toward the next point as the game sets it) along the path, the core's orbit camera as r3d_game has it
+           (18 back, 11 up, pitch 59; the floor rule; then w_cam_roof), a picture a third step (20 a second):
+           dir/gNNN.png. expect: 1 it must reach the last point, 0 it must be stopped before it. A line a picture
+           with ROOFGAMEDBG */
+        const char *dir = argv[a + 1], *p = argv[a + 2];
+        int expect = atoi(argv[a + 3]), np = 0, used, cur = 1, step, f = 0, reached = 0, onroof = 0, under = 0, maxlow = 0;
+        double px[32], pz[32];
+        while (np < 32 && sscanf(p, "%lf,%lf%n", &px[np], &pz[np], &used) == 2) { np++; p += used; }
+        if (np < 2 || !opt_tin) { printf("roofgame: two points at least, and -tin\n"); return 1; }
+        opt_sprites = 1;
+        w_reset(); w_choose_pass(); pass_build();
+        wlive[0] = (wsprite){ (int32_t)(px[0] * 256), (int32_t)(pz[0] * 256), 0, 0, 0, 0, 32, 7, WF_SHOWN | WF_SITS | WF_MOVES | WF_COLLIDES | WF_PAD, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0 };
+        wst[0] = (wastate){ 3, WAC_RUN | WAC_MOTION, 12, 0 };
+        wan[3] = (wanim){ 1, 4, 4, WA_LOOP, 0, 0, 0, 6, 1, 16 };
+        wreg.cam_mode = 2; wreg.follow = 0; wreg.padslot = 0; wreg.back = 18 * 256; wreg.up = 11 * 256; wreg.pitch = 59;
+        for (step = 0; step < 6000 && !reached; step++) {
+            double hx = wlive[0].x / 256.0, hz = wlive[0].z / 256.0, dx = px[cur] - hx, dz = pz[cur] - hz;
+            int yaw;
+            if (hypot(dx, dz) < 0.3) { if (++cur >= np) { reached = 1; break; } dx = px[cur] - hx; dz = pz[cur] - hz; }
+            yaw = (int)lrint(atan2(-dz, dx) * 512 / M_PI) & 1023;
+            wlive[0].yaw = (uint16_t)yaw;
+            if (!step) wreg.yaw = (uint16_t)((yaw + 256) & 1023);
+            {   /* the camera's heading eases round behind the hero (the game: L/R; here so the walk is seen) */
+                int want = (yaw + 256) & 1023, d = (want - wreg.yaw) & 1023;
+                if (d > 512) d -= 1024;
+                wreg.yaw = (uint16_t)((wreg.yaw + (d > 6 ? 6 : d < -6 ? -6 : d)) & 1023);
+            }
+            wreg.pad = PAD_Y;
+            w_step();
+            if ((wres[0].status & WR_BLOCKED) && step > 30 && hypot(wlive[0].x / 256.0 - hx, wlive[0].z / 256.0 - hz) < 1e-6) {
+                static int stuck; if (++stuck > 90) break;
+            }
+            if (step % 3 == 2) {
+                camera c;
+                char pre[600];
+                int rf;
+                i64 g1, g2, fy, floor_y;
+                w_snapshot(&c);
+                g1 = ground8(wp[0].x, wp[0].z); g2 = ground8(c.x, c.z); fy = wp[0].h8 * HS / 256;   /* (emu/r3d.c's floor: 16 cells over the ground) */
+                floor_y = (g1 > g2 ? g1 : g2) * HS / 256 + 16 * 256;
+                if (c.y < floor_y) {
+                    double a0 = atan2((double)(c.y - fy), (double)wreg.back), a1 = atan2((double)(floor_y - fy), (double)wreg.back);
+                    c.y = floor_y; c.pitch = (c.pitch + (int)lrint((a1 - a0) * 512 / M_PI)) & 1023;
+                }
+                if (!getenv("ROOFGAMENOCAM")) w_cam_roof(&c);
+                ring_on = 1; ring_x = wp[0].x; ring_z = wp[0].z;
+                w_ground(wp[0].x, wp[0].z, wp[0].h8, &rf);
+                {   double t2, u2, l2; int ov = roof_at(wp[0].x / 256.0, wp[0].z / 256.0, &t2, &u2, &l2);
+                    onroof += rf; under += ov && !rf; maxlow += wcam_low;
+                    if (getenv("ROOFGAMEDBG")) printf("g%03d: hero (%.1f, %.1f) height %.1f %s; camera (%.1f, %.1f) %.1f cells up, pitch %d, tunnel %.2f, boom %.2f\n", f, wp[0].x / 256.0, wp[0].z / 256.0, wp[0].h8 / 256.0,
+                                                       rf ? "on a roof" : ov ? "under a roof" : "the ground", c.x / 256.0, c.z / 256.0, (c.y - fy) / 256.0, c.pitch > 512 ? c.pitch - 1024 : c.pitch, wcam_t, wcam_k); }
+                anim_t = f;
+                snprintf(pre, sizeof pre, "%s/g%03d", dir, f);
+                frame(&c, f & 1, f ? (f - 1) & 1 : -1, pre);
+                f++;
+            }
+        }
+        printf("roofgame: %d steps, %d pictures; the hero at (%.1f, %.1f), height %.1f: %s the last point; on a roof %d pictures, under one %d, the camera moved %d: %s\n", step, f,
+               wlive[0].x / 256.0, wlive[0].z / 256.0, wp[0].h8 / 256.0, reached ? "reached" : "stopped before", onroof, under, maxlow, reached == expect ? "PASS" : "FAIL");
+        return reached == expect ? 0 : 1;
+    }
     if (!strcmp(argv[a], "objmock") && argc - a == 2) return objmock(argv[a + 1]);
     if (!strcmp(argv[a], "wfly") && argc - a == 3) return world_fly(argv[a + 1], atoi(argv[a + 2]));
     if (!strcmp(argv[a], "sshadows") && argc - a == 1) {

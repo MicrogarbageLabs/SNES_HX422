@@ -1784,6 +1784,104 @@ water?"):**
     one). A sprite's shadow on a roof (it falls on the ground under it). Light at a tunnel's far end is the
     ground's own, not a glow. Saving roofs from the editor's window (Ctrl+S) wasn't exercised (the line's format
     is the loader's). Clips: rwu.mp4, rws.mp4, rwo.mp4 in the test folder.
+- Roofs, the game side (John, 2026-11-11: "do the game side"): the world engine (w3d.c) and the emulator.
+  - The emulator's world is the triangle mesh now (`-tin -tinlowmerge -fallvol` in emu/r3d.c's bake): cliffs,
+    falls and roofs are drawn there. The bake is ~8.5 s (was ~3); the demo ran at 1.00x real time, 7.5 to 10 ms
+    a frame on the PC.
+  - The ground under what sits or walks (w_ground): by a cliff its own side's height (a step at the line, as
+    drawn; it was the height map's blend); under or on a roof, the roof's top or the ground, the one nearer the
+    height it has. A slot's reference is its last pose; dropped when the game moves it 2 cells at once.
+  - A walker's rules: the step up as before, on that ground. New: no step down of more than 6 units (or its
+    clearance) at once: a cliff's top, a deck's side. The pass grid's 2-cell blocks are no footing where a cliff
+    runs through them (the height map blends across it: a 4-cell ravine had 2 cells of floor); a point by a cliff
+    on dry ground at the walker's own level is footing now, and so is a roof's top and its banks within 2 cells
+    at the top's level (the way onto a bridge).
+  - The camera (w_cam_roof, after the core's floor rule; follow and orbit modes): as the model's walk had it, on
+    the game's own pose. The game's pose stands while the line from the sprite to the camera is clear of tunnel
+    rock, the sprite isn't under a tunnel's roof and no mouth is 6 cells ahead of it; else 7 cells behind it, 12
+    degrees up. Eased; the line never longer than is clear. A bridge is gone by.
+  - The results' ground word is what the slot stands on (a roof's top on one).
+  - Tested in the model (`roofgame dir "x,z x,z ..." expect`: the engine's hero, 2x as r3d_game's, the pad's Y
+    held, the orbit camera 18 back, 11 up, pitch 59, the 16-cell floor): through the tunnel both ways (reached;
+    72 and 73 pictures under a roof; the camera down for 147 and 125), over the bridge and the tunnel's roof
+    (reached; 34 pictures on a roof), off the bridge's side (stopped on the deck), into a cliff's foot (stopped),
+    off a cliff's top (stopped): 6 of 6. The scene: mk_roofg.py (the mesas 36 units up, the tunnel's clearance
+    28: the 2x hero is 2.8 cells tall).
+  - Not done: seen in the emulator with a roof (tools/r3d_edits.txt, the game's world file, isn't in the repo:
+    the emulator's world has no cliffs or roofs until the editor saves one there; the demo ran, on the mesh).
+    Flyers ignore roofs. A walker's head isn't tested against a roof's underside. The hero under a bridge isn't
+    shown through it in the emulator (its sprites are BG1's: no silhouette). The cart: none of this is RTL.
+- The volcano on the mesh in the emulator (John, 2026-11-11: "The volcano made before changes is nerfed"; "The
+  lava in the emulator flows in non downward directions and changes direction with either LOD or going higher in
+  the airship"). The emulator had drawn the grid until the game side of the roofs; the mesh's lava was hard-edged,
+  two flat tones.
+  - The emulator bakes with `-lavadither` (the crust and the glow by the corners' hot shares) and `-lavafringe`
+    (new: the ground by the lava scorched: the lava's part of the 5 x 5 cells round a cell; a ground triangle with
+    a corner in it is the crust dithered over its own material, thinning out over ~2 cells; the mesh gets points
+    in the band; a triangle longer than 3 cells takes less of it: it carried it out as a streak).
+  - A flowing lava triangle keeps its corners' hot shares under -lavadither (it took the flow's flat 4/16: the core
+    was lost under the plates).
+  - The bake: lava on ground sloping 0.05 or more runs down it, by the ground's own slope (a plane through all
+    49 cells round it). Before, the volcano's 358 lava cells on a slope: 178 still (the flow's wide foot is a pool
+    by its shape), 146 down the slope, 4 across, 1 against. Now 329 of 329 down it (FLOWDBG prints this).
+  - The draw: a triangle's flow was its middle's one cell's, turned onto the screen and snapped to one of 8: two
+    triangles side by side, or the same ground at another level, took different cells' ways, and still and
+    flowing triangles lay mixed. Now it is its 4 x 4-cell patch's (the flowing cells' ways summed), turned onto
+    the screen at the patch's middle: every triangle of a patch has one way at any level. It still turns with the
+    view (it is a screen direction, one of 8): a patch's changes when its true direction on the screen crosses a
+    22.5-degree line. The core: a way a patch, baked.
+  - "It's still flowing wrong, some of it flows upwards" (John, the same day). Two causes.
+    The way was turned onto the screen as a level step. Ground above the camera's eye (the cone's upper slopes
+    from its foot) then runs up the screen: a level step toward the camera rises there; and it turned over as
+    the airship climbed past it. Now the step's two ends are at the ground's own heights. Lava triangles from a
+    camera 3 cells up at the foot: 333 up the screen, 72 down before; 3 up, 420 down after.
+    And the ground's own slope is not the lava's course: at the flow's foot the ground dips back toward the cone,
+    and the lava there ran back up its course. Lava now runs away from its source (the body's highest cells), by
+    each cell's distance from it through the lava; its speed by the slope, 3 at least. A cell whose course
+    climbs steep ground (a crater's rim) is still, and a triangle whose way climbs 4 units in 2 cells.
+    A patch whose cells' ways cancel (over a crest) takes its middle's own cell's.
+    The old volcano was not flattened and carved again: the cause was the draw's and the bake's rule, which a new
+    one would have had too.
+  - Not seen in the emulator by me (it builds; the model's pictures with the emulator's options: volc.png,
+    volcano.mp4 in the test folder).
+- The mesh's reach, and its light in the emulator (John, 2026-11-11: "The draw distance in the rom was larger
+  before"; "The draw distance is too short").
+  - `-tinfar R`: the mesh out to R cells (256 was the rings' reach), the world's fall from R - 64 (it took
+    everything away from 192). The emulator bakes with 512. On foot the world is 4 x flatter (k / 4): the ground's
+    horizon ~200 to 280 cells off, a peak's ~400; flying, peaks past 192 were cut. The tiles past 244 cells are the
+    last level's (~5 triangles each). The model, one pass: +2.1 to +2.5 ms a frame (5.2 -> 7.3 on foot, 7.3 -> 9.8
+    at the volcano); the emulator's start view 11.4 ms against the grid's 10.1.
+    Measured, not seen to be the cause: at the same camera the grid and the mesh ended the land at the same place
+    (the model, three headings; the emulator's start view), and from 30 cells up at k 25 the 512 reach changed 0
+    to 50 pixels of four views. What John saw shorter in the ROM wasn't reproduced.
+  - The emulator's mesh was baked before the ROM sets the flat ground ($3C2F bit 0), so it drew lit facets (found
+    in the emulator's own frames). A mesh triangle's baked light is the lit one now, and the flat level is taken
+    at the draw (tin_s); a roof's shade is its own byte (dk).
+  - The emulator, for tests: `HX422_R3DSHOT=<folder>` writes every 20th frame's picture and its camera there;
+    `HX422_R3DGRID=1` bakes the world as before the mesh.
+- Far trees on the mesh (John, 2026-11-11: "the trees in the distance, that might be stamps, rise from the ground
+  when getting closer. I believe it has to do with the trunks and we've run into this before"). Three things rose:
+  - The pines' reach was 104 cells (`-piner`, from when the ground fell away past 112), each growing from nothing
+    over its last 12: a forest 100 cells off came up out of the ground as you walked to it, and past 104 a forest
+    was bare floor (the short draw distance, at least in part). The emulator bakes with `-piner 256`: the growing
+    is 244 to 256 cells off. +0.9 to +1.0 ms a frame (the model: a forest walk 12.5 -> 13.4, a far view 7.8 ->
+    8.8; they are stamps past 32 cells, thinned by (40 / r)^2).
+  - A far pine was sunk 2 to 10 units by its distance (for the rings' coarse ground, under the fine ground). With
+    the mesh a tree stands on the mesh as drawn there (tree_ground: its tile's level, slid as its vertices are;
+    measured over a forest walk: the drawn ground 1.0 unit from the fine ground on average, 3.7 at most, 64 to
+    144 cells off), sunk 2 units at any distance.
+  - A forest's edge pines kept their trunks to 80 cells (the 2026-11-09 fix); past it the crown came down to the
+    ground, so it lifted a cell as you came within 80. `-pineedge R` (new; the emulator: 400): they keep them as
+    far as they are drawn. The inner pines still drop theirs past 32 (hidden by the crowns round them).
+  - `-pinedense R` (new, 40 as before): every cell a pine within R. Not changed: past it a pine going shrinks away,
+    one coming grows, as the density passes its rank; that is still a tree rising, a few at a time.
+  - "Could I get the trees to draw out further? Also, the trunks can draw in the distance with no trees" (John,
+    the same day). The emulator: `-piner 480` (the mesh's reach is 512), `-pineedge 600`. The model: 256 -> 480
+    is +0.6 to +0.8 ms a frame (a far view 8.8 -> 9.6, a forest walk 13.2 -> 13.8).
+    The bare trunks: a far pine's stamp is a crown a pixel or two tall, some of its pixels clear, over a trunk
+    that is a whole brown column: brown specks with no tree. A stamp whose crown is under 5 pixels tall
+    (ST_TRUNKH) has no trunk now.
+  - Checked in the model only (a far view: no trees at 104, trees at 256: trees.png in the test folder).
 - A fall with volume (-fallvol, a prototype; John, 2026-11-11: "give the lava and water some volume down the flow
   ... a trenched (but not beach showing) water so when it falls it falls with volume"). cliff_fallvol (tin.c): a
   sheet standing off the face over the painted fall: a cap from the top's edge over the lip, 3 rows down. Water is

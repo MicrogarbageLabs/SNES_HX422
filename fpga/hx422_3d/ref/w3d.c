@@ -211,6 +211,52 @@ static void pass_zone(int32_t x, int32_t z, double radius, int zone) {
 typedef struct { i64 x, z, h8; int yaw, pitch, roll, ok; } wpose;   /* x, z Q8 cells; h8 the absolute height x 256 */
 static wpose wp[64];
 
+/* ---- the ground under what sits or walks (John, 2026-11-11: "do the game side" of the roofs) ----
+ * It was ground8: the height map's one surface, blended across a cliff. With the mesh (-tin):
+ *   - by a cliff (CL_NEAR), its own side's height (cliff_h): a step at the line, as it is drawn;
+ *   - where a roof is over the ground (a land bridge, a tunnel: roof_t), the roof's top or the ground, the one
+ *     nearer the height it has (ref8; W_NOREF: the ground). No stored layer: along the top it stays on the top,
+ *     along the floor it stays under.
+ * A slot's reference is its last pose's height (wref_ok; dropped when it is moved 2 cells at once: the game put
+ * it somewhere else). */
+#define W_NOREF ((i64)1 << 40)
+#define W_DROP 6                                         /* a walker doesn't step down more than this (or its clearance) at once, units: a cliff's top, a deck's side */
+static uint8_t wref_ok[64];
+static i64 wref_x[64], wref_z[64];
+static i64 w_ground(i64 x, i64 z, i64 ref8, int *roof) {
+    double xc = x / 256.0, zc = z / 256.0, d, nx, nz, top, und, len;
+    int side, on;
+    i64 g = ground8(x, z);
+    if (roof) *roof = 0;
+    if (!opt_tin) return g;
+    if (ncliff && cliff_near(xc, zc, CL_NEAR, &d, &side, &nx, &nz)) g = (i64)llround(cliff_h(xc, zc, &on) * 256);
+    if (nroof && ref8 != W_NOREF && roof_at(xc, zc, &top, &und, &len)) {
+        i64 t8 = (i64)llround(top * 256);
+        if (llabs(t8 - ref8) < llabs(g - ref8)) { g = t8; if (roof) *roof = 1; }
+    }
+    return g;
+}
+/* a point by a cliff (CL_NEAR + 1.5), on dry ground at the walker's own level (its side of the line): walkable whatever
+   the pass grid says. The grid's 2-cell blocks are flat or not by the height map, which blends across a cliff:
+   a block with a cliff through it was no footing either side (a 4-cell ravine's floor: 2 cells of it). The step
+   rules stop the crossing */
+static int w_by_cliff(double x, double z, i64 base8, int clear) {
+    double d, nx, nz;
+    int side, on, cx = (int)floor(x), cz = (int)floor(z);
+    if (!opt_tin || !ncliff || !cliff_near(x, z, CL_NEAR + 1.5, &d, &side, &nx, &nz)) return 0;   /* (+ 1.5: a block reaches that far from a line through its corner) */
+    if (CELL(hraw, cx, cz) < SEA || vo_lava(cx, cz)) return 0;
+    return fabs(cliff_h(x, z, &on) * 256 - base8) <= clear * 256.0;
+}
+/* a point at a roof's top's level, on it or on its bank within 2 cells of its side: walkable whatever the pass
+   grid says (the grid's 2-cell blocks along a ravine's edge aren't: the way onto a bridge) */
+static int w_on_roof(double x, double z, i64 base8, int clear) {
+    double top, und, len;
+    int r;
+    if (!opt_tin || !nroof) return 0;
+    roof_pad = 2.0; r = roof_at(x, z, &top, &und, &len); roof_pad = 0;
+    return r && fabs(top * 256 - base8) <= (clear + 2) * 256.0;
+}
+
 static void pose_one(int s, int depth) {
     const wsprite *w = &wlive[s];
     wpose *p = &wp[s];
@@ -227,7 +273,11 @@ static void pose_one(int s, int depth) {
         p->yaw = (q->yaw + w->yaw) & 1023; p->pitch = (q->pitch + w->pitch) & 1023; p->roll = (q->roll + w->roll) & 1023;
     } else {
         p->x = w->x; p->z = w->z;
-        p->h8 = (w->flags & WF_SITS) ? ground8(w->x, w->z) + w->y : w->y;
+        if (w->flags & WF_SITS) {
+            if (wref_ok[s] && (llabs(w->x - wref_x[s]) > 512 || llabs(w->z - wref_z[s]) > 512)) wref_ok[s] = 0;
+            p->h8 = w_ground(w->x, w->z, wref_ok[s] ? p->h8 - w->y : W_NOREF, NULL) + w->y;
+            wref_ok[s] = 1; wref_x[s] = w->x; wref_z[s] = w->z;
+        } else { p->h8 = w->y; wref_ok[s] = 0; }
         p->yaw = w->yaw & 1023; p->pitch = w->pitch & 1023; p->roll = w->roll & 1023;
     }
     p->ok = 1;
@@ -330,9 +380,14 @@ static int move_ok(int s, i64 x, i64 z, i64 h8, int yaw, i64 ox, i64 oz) {
     if (p->mode == WM_WALK) {
         for (i = 0; i < np; i++) {
             int cx = (int)floor(px[i]), cz = (int)floor(pz[i]);
-            if (!(pflag[PIDX(cx, cz)] & PF_WALK) && opt_worldbreak != 1) return 0;
+            if (!(pflag[PIDX(cx, cz)] & PF_WALK) && opt_worldbreak != 1 && !w_on_roof(px[i], pz[i], h8 - ((w->flags & WF_SITS) ? w->y : 0), p->clear)
+                && !w_by_cliff(px[i], pz[i], h8 - ((w->flags & WF_SITS) ? w->y : 0), p->clear)) return 0;
         }
-        if (ground8(x, z) - ground8(ox, oz) > (i64)p->clear * 256 && opt_worldbreak != 1) return 0;   /* the step-up */
+        {
+            i64 ref = wref_ok[s] ? wp[s].h8 - ((w->flags & WF_SITS) ? w->y : 0) : W_NOREF, gn = w_ground(x, z, ref, NULL), go = w_ground(ox, oz, ref, NULL);
+            if (gn - go > (i64)p->clear * 256 && opt_worldbreak != 1) return 0;   /* the step-up */
+            if (opt_tin && (ncliff || nroof) && go - gn > (i64)(p->clear > W_DROP ? p->clear : W_DROP) * 256 && opt_worldbreak != 1) return 0;   /* the step down: a cliff's top, a deck's side */
+        }
     } else if (p->mode == WM_FLY) {
         for (i = 0; i < np; i++) {
             int cx = (int)floor(px[i]), cz = (int)floor(pz[i]), b = pblock[PIDX(cx, cz)];
@@ -442,7 +497,7 @@ static void w_step(void) {
             for (i = 0; i < 3 && !moved; i++) {
                 if (i && !(i == 1 ? dx : dz)) continue;
                 nx = tx[i]; nz = tz[i];
-                if (move_ok(s, nx, nz, (w->flags & WF_SITS) ? ground8(nx, nz) + base_off : h8, yaw, w->x, w->z)) {
+                if (move_ok(s, nx, nz, (w->flags & WF_SITS) ? w_ground(nx, nz, wref_ok[s] ? wp[s].h8 - base_off : W_NOREF, NULL) + base_off : h8, yaw, w->x, w->z)) {
                     w->x = (int32_t)nx; w->z = (int32_t)nz; moved = 1;
                     if (i) wres[s].status |= WR_BUMPED;   /* slid */
                 }
@@ -459,7 +514,7 @@ static void w_step(void) {
         const wsprite *w = &wlive[s];
         const wpreset *p = &wpre[w->preset & 15];
         int cx = (int)(wp[s].x >> 8), cz = (int)(wp[s].z >> 8), f = pflag[PIDX(cx, cz)], b = pblock[PIDX(cx, cz)];
-        i64 g = ground8(wp[s].x, wp[s].z);
+        i64 g = (w->flags & WF_SITS) ? wp[s].h8 - w->y : w_ground(wp[s].x, wp[s].z, wp[s].h8, NULL);   /* (what it stands on, or is over: a roof's top if nearer) */
         wres[s].ground = (uint16_t)(g >> 8);
         wres[s].zone = (uint8_t)(f & 63);
         if ((w->flags & WF_SITS) || (p->mode == WM_FLY && b != 255 && wp[s].h8 <= (i64)(b + p->clear) * 256 + 256)) wres[s].status |= WR_ONGROUND;
@@ -546,6 +601,67 @@ static void w_snapshot(camera *cam) {
     }
 }
 
+/* ---- the follow camera and a tunnel (after w_snapshot and the core's own floor rule; modes 1 and 2) ----
+ * A roof ROOF_CAMLEN long or more is a tunnel to the camera; a shorter one (a bridge) it goes by.
+ * The game's pose stands when the line from the followed sprite (W_CAMLOOK cells over its feet) to the camera is
+ * clear of tunnel rock, the sprite isn't under a tunnel's roof, and no tunnel's mouth is W_CAMAHEAD cells ahead
+ * of it (along its heading). Else the tunnel's pose: W_CAMD cells behind it (the same bearing), W_CAME degrees up,
+ * looking at it. wcam_t eases between them (ROOF_CAMEASE a snapshot); the line is never longer than is clear at
+ * the pose it has (wcam_k, eased out, cut at once). wcam_low: the camera was moved (the core's floor rule is off) */
+#define W_CAMLOOK 1.5
+#define W_CAMD 7.0
+#define W_CAME 12.0
+#define W_CAMAHEAD 6.0
+static double wcam_t, wcam_k = 1;
+static int wcam_low;
+static int w_rock(double px, double pz, double py) {     /* (cells) in a tunnel's rock */
+    double top, und, len;
+    return roof_at(px, pz, &top, &und, &len) && len >= ROOF_CAMLEN && py >= und * HS / 256.0 - 0.4 && py <= top * HS / 256.0 + 0.3;
+}
+static double w_boom(double lx, double lz, double ly, double cx, double cz, double cy) {   /* the part of the line l -> c that is clear, 0..1 */
+    double L = sqrt((cx - lx) * (cx - lx) + (cz - lz) * (cz - lz) + (cy - ly) * (cy - ly)), ok = 0;
+    int n = (int)ceil(L / 0.25), i;
+    if (n < 1) return 1;
+    for (i = 1; i <= n; i++) {
+        double k = (double)i / n;
+        if (w_rock(lx + (cx - lx) * k, lz + (cz - lz) * k, ly + (cy - ly) * k)) break;
+        ok = k;
+    }
+    return ok;
+}
+static void w_cam_roof(camera *cam) {
+    const wpose *q = &wp[wreg.follow & 63];
+    double hx = q->x / 256.0, hz = q->z / 256.0, hy = q->h8 / 256.0, ly = hy * HS / 256.0 + W_CAMLOOK;
+    double gx = cam->x / 256.0, gz = cam->z / 256.0, gy = cam->y / 256.0, bx = gx - hx, bz = gz - hz, bl = hypot(bx, bz);
+    double fx = SIN[(q->yaw + 256) & 1023] / 16384.0, fz = -SIN[q->yaw & 1023] / 16384.0, er = W_CAME * M_PI / 180;
+    double top, und, len, t, px, pz, py, kmax, dist;
+    int tunnel, gp;
+    wcam_low = 0;
+    if (!(wreg.cam_mode == 1 || wreg.cam_mode == 2) || !opt_tin || !nroof) { wcam_t = 0; wcam_k = 1; return; }
+    if (bl < 1e-6) { bx = -fx; bz = -fz; bl = 1; }
+    bx /= bl; bz /= bl;
+    tunnel = roof_at(hx, hz, &top, &und, &len) && len >= ROOF_CAMLEN && hy < und;
+    if (!tunnel) tunnel = w_boom(hx, hz, ly, gx, gz, gy) < 0.999;
+    if (!tunnel) {
+        double ax = hx + fx * W_CAMAHEAD, az = hz + fz * W_CAMAHEAD;
+        tunnel = roof_at(ax, az, &top, &und, &len) && len >= ROOF_CAMLEN && fabs(top - hy) > fabs(w_ground((i64)(ax * 256), (i64)(az * 256), W_NOREF, NULL) / 256.0 - hy);
+    }
+    wcam_t += ((tunnel ? 1 : 0) - wcam_t) * ROOF_CAMEASE;
+    if (!tunnel && wcam_t < 0.003) wcam_t = 0;
+    t = wcam_t;
+    px = gx + (hx + bx * W_CAMD * cos(er) - gx) * t; pz = gz + (hz + bz * W_CAMD * cos(er) - gz) * t; py = gy + (ly + W_CAMD * sin(er) - gy) * t;
+    kmax = w_boom(hx, hz, ly, px, pz, py);
+    dist = sqrt((px - hx) * (px - hx) + (pz - hz) * (pz - hz) + (py - ly) * (py - ly));
+    if (kmax * dist < ROOF_CAMMIN) kmax = dist > ROOF_CAMMIN ? ROOF_CAMMIN / dist : 1;
+    wcam_k += (kmax - wcam_k) * ROOF_CAMEASE;
+    if (wcam_k > kmax) wcam_k = kmax;
+    if (t == 0 && wcam_k > 0.997) { wcam_k = 1; return; }
+    gp = cam->pitch > 512 ? cam->pitch - 1024 : cam->pitch;
+    cam->x = (i64)llround((hx + (px - hx) * wcam_k) * 256); cam->z = (i64)llround((hz + (pz - hz) * wcam_k) * 256); cam->y = (i64)llround((ly + (py - ly) * wcam_k) * 256);
+    cam->pitch = (int)lrint(gp + (W_CAME * 1024 / 360 - gp) * t) & 1023;
+    wcam_low = 1;
+}
+
 /* the cut pass (the tool's job, done here): a line through the highest
  * peak, low at both ends (40 cells out), with high ground 10 cells to
  * each side; the first heading that has all that */
@@ -576,6 +692,7 @@ static void w_choose_pass(void) {
 
 /* ---- the presets, shapes and lights the demo and the checks use ---- */
 static void w_reset(void) {
+    memset(wref_ok, 0, sizeof wref_ok); wcam_t = 0; wcam_k = 1; wcam_low = 0;
     memset(wlive, 0, sizeof wlive); memset(wpre, 0, sizeof wpre); memset(wsh, 0, sizeof wsh);
     memset(wlt, 0, sizeof wlt); memset(wres, 0, sizeof wres); memset(&wreg, 0, sizeof wreg);
     memset(wfz, 0, sizeof wfz);

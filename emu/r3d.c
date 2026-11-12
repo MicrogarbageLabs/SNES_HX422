@@ -139,6 +139,20 @@ static DWORD WINAPI render_worker(LPVOID arg) {
             if (opt_fam) { fam_palette(); fam_resolve(); }   /* (the colour families, the sky) */
             encode();
             record(job.parity, rec, job.prev);
+            if (getenv("HX422_R3DSHOT") && job.n % 20 == 0) {   /* (a test: every 20th frame's picture and its camera, to that folder) */
+                static uint8_t rgb[SW * SH * 3];
+                char p[600];
+                FILE *lf;
+                preview(job.parity, rgb);
+                snprintf(p, sizeof p, "%s/e%05u.png", getenv("HX422_R3DSHOT"), (unsigned)job.n);
+                write_png(p, rgb, SW, SH, 3);
+                snprintf(p, sizeof p, "%s/cam.txt", getenv("HX422_R3DSHOT"));
+                if ((lf = fopen(p, "a"))) {
+                    fprintf(lf, "e%05u: camera (%.1f, %.1f) %.1f cells up, yaw %d pitch %d; k %d; rings on (%.1f, %.1f); %ld triangles, %ld drawn%c", (unsigned)job.n, job.c.x / 256.0, job.c.z / 256.0,
+                            job.c.y / 256.0, job.c.yaw, job.c.pitch, opt_curv, ring_x / 256.0, ring_z / 256.0, st.gen, st.drawn, 10);
+                    fclose(lf);
+                }
+            }
         }
         make_cgram(cg);
         pack_record(rec, cg, rw_out);
@@ -262,6 +276,7 @@ static void snapshot(camera *c) {
             c->pitch = (c->pitch + (int)lrint((a1 - a0) * 512 / M_PI)) & 1023;
         }
     }
+    w_cam_roof(c);                                       /* a tunnel: the camera down behind what it follows (w3d.c) */
     wind_x = (i64)(E.passes / 2344) * opt_wind; wind_z = wind_x / 2;
     anim_t = (int)(E.passes / 2344);                    /* (the rivers and the lava run) */
 }
@@ -397,9 +412,11 @@ static void world_bake(void) {
                      "-sunk", "0.25", "-skyk", "0.03125",
                      "-fam", "-fixedlight", "-skydith", "-skyhorizon", "-skycurve", "-splitmtn", "-nodusk",
                      "-graymtn", "-tall", "-grassbake", "-mbsoft", "4", "-mbfam", "-despeckle", "8", "-matedit", edits,
-                     "-treestamp", "32", "-trunkcol", "-clusters", "-cloudstamp", "-cloudr", "280", "-cloudfade", "100", "emu", NULL };   /* (gray ranges, peaks 1.67x, the grass's light baked, soft borders, one pair a coast: John, 2026-11-09/10) */
+                     "-treestamp", "32", "-trunkcol", "-clusters", "-cloudstamp", "-cloudr", "280", "-cloudfade", "100",
+                     "-tin", "-tinlowmerge", "-fallvol", "-lavadither", "-lavafringe", "-tinfar", "512", "-piner", "480", "-pineedge", "600", "emu", NULL };   /* (gray ranges, peaks 1.67x, the grass's light baked, soft borders, one pair a coast: John, 2026-11-09/10) */
     DWORD t0 = GetTickCount();
-    r3d_ref_main(39, argv);   /* (and the far pines and puffs as stamps, the trunks as columns, the pines from clusters: 2026-11-11) */
+    if (getenv("HX422_R3DGRID")) { argv[38] = "emu"; argv[39] = NULL; }   /* (a test: the world as before the mesh, to compare) */
+    r3d_ref_main(getenv("HX422_R3DGRID") ? 39 : 50, argv);   /* (the triangle mesh: the cliffs, the falls, the roofs: 2026-11-11; and the far pines and puffs as stamps, the trunks as columns, the pines from clusters: 2026-11-11) */
     opt_bands = 0; opt_adaptive = 0; opt_sprites = 1;   /* as the live viewer renders */
     kfly = opt_curv; kwalk = kfly / 4;
     w_reset();
