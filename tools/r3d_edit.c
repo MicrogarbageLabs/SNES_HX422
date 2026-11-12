@@ -604,6 +604,13 @@ static void save(void) {
         fprintf(f, "\n");
         n++;
     }
+    for (i = 0; i < nbound; i++) {                     /* the boundaries: b x z x z ... */
+        int k;
+        fprintf(f, "b");
+        for (k = 0; k < bounds[i].n; k++) fprintf(f, " %.2f %.2f", bounds[i].x[k], bounds[i].z[k]);
+        fprintf(f, "%c", 10);
+        n++;
+    }
     for (i = 0; i < nroof; i++) {                      /* the roofs: r half-width [t thickness | h clearance] x z x z ... */
         int k;
         fprintf(f, "r %.2f m%d", roofs[i].half, roofs[i].mat);
@@ -709,6 +716,10 @@ static uint32_t tint(uint32_t c, uint32_t t) {
 static int mouse_ground(double *gx, double *gz);
 static int cliff_nearest(double *gxo, double *gzo);
 static int roof_nearest(void);
+/* boundary mode (4): the line being drawn, a point being dragged, the guess's reach and slope */
+static int ed_bln, ed_bdrag, ed_bdl, ed_bdp, ed_brad = 128, ed_bthr = 12;
+static float ed_blx[BOUND_MAXP], ed_blz[BOUND_MAXP], ed_bdx, ed_bdz;
+static int bound_line_near(int *seg, double *dist);
 static void compose(void) {
     int x, y, i, k;
     for (y = 0; y < SH; y++)
@@ -828,6 +839,42 @@ static void compose(void) {
                 project(&v);
                 sx = (int)(v.x * K / 16); sy = (int)(v.y * K / 16);
                 marker(sx, sy, ed_dragging && i2 == ed_dragc && k2 == ed_dragp ? 6 : 4, col);
+            }
+        }
+    }
+    if (ed_mode == 4) {   /* the boundaries within 240 cells of the camera (magenta; the one by the mouse and the one drawn yellow, its points marked) */
+        int i2, k2, q, near_l = ed_bln || ed_bdrag ? (ed_bdrag ? ed_bdl : -1) : bound_line_near(NULL, NULL);
+        double ccx = ed_cam.x / 256.0, ccz = ed_cam.z / 256.0, mgx = 0, mgz = 0;
+        int have_m = mouse_ground(&mgx, &mgz);
+        for (i2 = 0; i2 <= nbound; i2++) {
+            static float xs[BOUND_MAXP + 1], zs[BOUND_MAXP + 1];
+            int n = i2 < nbound ? bounds[i2].n : ed_bln;
+            uint32_t col = i2 == nbound || i2 == near_l ? 0xFFFF40 : 0xFF40FF;
+            if (!n) continue;
+            memcpy(xs, i2 < nbound ? bounds[i2].x : ed_blx, sizeof(float) * n); memcpy(zs, i2 < nbound ? bounds[i2].z : ed_blz, sizeof(float) * n);
+            if (i2 < nbound && fabs(wnear(xs[0], ccx) - ccx) > 240 + 130 && fabs(wnear(zs[0], ccz) - ccz) > 240 + 130) continue;
+            if (ed_bdrag && i2 == ed_bdl) { xs[ed_bdp] = ed_bdx; zs[ed_bdp] = ed_bdz; }
+            if (i2 == nbound && have_m && n < BOUND_MAXP) { xs[n] = (float)mgx; zs[n] = (float)mgz; n++; }
+            for (k2 = 0; k2 + 1 < n; k2++) {
+                double ax = wnear(xs[k2], ccx), az = wnear(zs[k2], ccz), dx = xs[k2 + 1] - xs[k2], dz = zs[k2 + 1] - zs[k2], l = hypot(dx, dz);
+                int nd = (int)ceil(l * 3);
+                if (fabs(ax - ccx) > 240 || fabs(az - ccz) > 240) continue;
+                if (nd < 2) nd = 2;
+                for (q = 0; q <= nd; q++) {
+                    double x = ax + dx * q / nd, z = az + dz * q / nd;
+                    vtx v = transform_q(&ed_cam, (i64)llround(x * 256), (i64)llround(z * 256), (i64)llround((tin_h(x, z) + 0.5) * 256));
+                    int sx, sy;
+                    if (v.cz < ZNEAR) continue;
+                    project(&v);
+                    sx = (int)(v.x * K / 16); sy = (int)(v.y * K / 16);
+                    put(sx, sy, col); put(sx + 1, sy, col); put(sx, sy + 1, col); put(sx + 1, sy + 1, col);
+                }
+            }
+            for (k2 = 0; k2 < (i2 == nbound ? ed_bln : n) && (i2 == nbound || i2 == near_l); k2++) {
+                vtx v = transform_q(&ed_cam, (i64)llround(wnear(xs[k2], ccx) * 256), (i64)llround(wnear(zs[k2], ccz) * 256), (i64)llround((tin_h(xs[k2], zs[k2]) + 0.5) * 256));
+                if (v.cz < ZNEAR) continue;
+                project(&v);
+                marker((int)(v.x * K / 16), (int)(v.y * K / 16), ed_bdrag && i2 == ed_bdl && k2 == ed_bdp ? 6 : 4, col);
             }
         }
     }
@@ -1241,6 +1288,138 @@ static void trench_cliffs(void) {
     }
     snprintf(ed_msg, sizeof ed_msg, "ravine: its walls two cliffs (%d now; Del in cliff mode removes one)", ncliff);
 }
+/* ---- boundary mode (Tab: the fifth): where a walker may not go (bound_t, r3d_ref.c; the rule and the guess in
+ * w3d.c). Nothing of it is drawn in the game.
+ *   N: the guess, in the box of ed_brad cells round the mouse ( [ ] halve, double it; 2048: the whole world), by the
+ *      slope ( - = : the ground's range over a cell's 3 x 3 vertices, 12 the pass map's own): the lines wholly in
+ *      the box are made again, the rest kept.
+ *   click: a point of a new line; Enter ends it; on its first point: a loop; Backspace a point back; Esc drops it.
+ *   drag a point (of the line by the mouse); I: a point in at the mouse; X: the point out; Del: the line out.
+ * A long outline is several lines end to end (BOUND_MAXP points each): a dragged end takes the next line's with
+ * it. Not in the undo ---- */
+static int bound_line_near(int *seg, double *dist) {     /* the line within 3 cells of the mouse (its segment), or -1 */
+    double gx, gz, best = 3;
+    int i, k, bi = -1, bk = 0;
+    if (!mouse_ground(&gx, &gz)) return -1;
+    for (i = 0; i < nbound; i++) {
+        if (fabs(wnear(bounds[i].x[0], gx) - gx) > 140 || fabs(wnear(bounds[i].z[0], gz) - gz) > 140) continue;
+        for (k = 0; k + 1 < bounds[i].n; k++) {
+            double ax = wnear(bounds[i].x[k], gx), az = wnear(bounds[i].z[k], gz), dx = bounds[i].x[k + 1] - bounds[i].x[k], dz = bounds[i].z[k + 1] - bounds[i].z[k], l2 = dx * dx + dz * dz, u, d;
+            if (l2 < 1e-12) continue;
+            u = ((gx - ax) * dx + (gz - az) * dz) / l2; u = u < 0 ? 0 : u > 1 ? 1 : u;
+            d = hypot(gx - ax - u * dx, gz - az - u * dz);
+            if (d < best) { best = d; bi = i; bk = k; }
+        }
+    }
+    if (seg) *seg = bk;
+    if (dist) *dist = best;
+    return bi;
+}
+static int bound_point_near(double lim, int *li, int *pi) {   /* a point of the line by the mouse within lim of it */
+    double gx, gz, best = lim;
+    int i = bound_line_near(NULL, NULL), k, bk = -1;
+    if (i < 0 || !mouse_ground(&gx, &gz)) return 0;
+    for (k = 0; k < bounds[i].n; k++) {
+        double d = hypot(wnear(bounds[i].x[k], gx) - gx, wnear(bounds[i].z[k], gz) - gz);
+        if (d < best) { best = d; bk = k; }
+    }
+    if (bk < 0) return 0;
+    *li = i; *pi = bk;
+    return 1;
+}
+static void bound_changed(void) { bound_stale = 1; ed_dirty_save = 1; }
+static void bound_move_point(float ox, float oz, float nx, float nz) {   /* every point there (a loop's two ends, the next line's end) */
+    int i, k;
+    for (i = 0; i < nbound; i++)
+        for (k = 0; k < bounds[i].n; k++)
+            if (fabs(bounds[i].x[k] - ox) < 1e-3 && fabs(bounds[i].z[k] - oz) < 1e-3) { bounds[i].x[k] = nx; bounds[i].z[k] = nz; }
+}
+static void bound_drag_end(void) {
+    ed_bdrag = 0;
+    if (ed_bdl < nbound && ed_bdp < bounds[ed_bdl].n) bound_move_point(bounds[ed_bdl].x[ed_bdp], bounds[ed_bdl].z[ed_bdp], ed_bdx, ed_bdz);
+    bound_changed();
+    snprintf(ed_msg, sizeof ed_msg, "boundary %d: point %d moved", ed_bdl + 1, ed_bdp + 1);
+}
+static void bound_finish(void) {
+    bound_t *B;
+    if (ed_bln < 2) { snprintf(ed_msg, sizeof ed_msg, "a boundary needs two points at least"); return; }
+    B = bound_new();
+    B->n = ed_bln;
+    memcpy(B->x, ed_blx, sizeof(float) * ed_bln); memcpy(B->z, ed_blz, sizeof(float) * ed_bln);
+    ed_bln = 0;
+    bound_changed();
+    snprintf(ed_msg, sizeof ed_msg, "boundary %d: %d points (%d lines now)", nbound, B->n, nbound);
+}
+static void bound_click(HWND w) {
+    double gx, gz;
+    int li, pi;
+    if (!ed_bln && bound_point_near(1.0, &li, &pi)) {
+        ed_bdrag = 1; ed_bdl = li; ed_bdp = pi; ed_bdx = bounds[li].x[pi]; ed_bdz = bounds[li].z[pi];
+        SetCapture(w);
+        snprintf(ed_msg, sizeof ed_msg, "boundary %d: point %d ... (let go where it should be)", li + 1, pi + 1);
+    }
+    else if (ed_bln >= 3 && ed_bln < BOUND_MAXP && mouse_ground(&gx, &gz) && hypot(gx - ed_blx[0], gz - ed_blz[0]) < 1.2) {
+        ed_blx[ed_bln] = ed_blx[0]; ed_blz[ed_bln] = ed_blz[0]; ed_bln++;
+        bound_finish();
+    }
+    else if (ed_bln < BOUND_MAXP && mouse_ground(&gx, &gz)) {
+        ed_blx[ed_bln] = (float)gx; ed_blz[ed_bln] = (float)gz; ed_bln++;
+        snprintf(ed_msg, sizeof ed_msg, "boundary: %d points (Enter ends it, Backspace takes one back, Esc drops it)", ed_bln);
+    }
+}
+static void bound_guess_here(void) {
+    double gx, gz;
+    int made, was = nbound, x0, z0, x1, z1;
+    if (ed_brad >= 2048) { x0 = 0; z0 = 0; x1 = GN - 1; z1 = GN - 1; }
+    else {
+        if (!mouse_ground(&gx, &gz)) { snprintf(ed_msg, sizeof ed_msg, "the guess: the mouse on the ground first (its box is round it)"); return; }
+        x0 = (int)floor(gx) - ed_brad; z0 = (int)floor(gz) - ed_brad; x1 = (int)floor(gx) + ed_brad; z1 = (int)floor(gz) + ed_brad;
+    }
+    made = bound_guess(x0, z0, x1, z1, ed_bthr);
+    bound_index();
+    bound_changed();
+    snprintf(ed_msg, sizeof ed_msg, "the guess, %s, slope %d: %d lines made (%d before, %d now; %d segments)", ed_brad >= 2048 ? "the whole world" : "the box round the mouse", ed_bthr, made, was, nbound, nbseg);
+}
+static int bound_key(WPARAM wp) {                         /* a key in boundary mode: 1 taken */
+    int i, k;
+    if (wp == VK_RETURN) bound_finish();
+    else if (wp == VK_BACK) { if (ed_bln) ed_bln--; }
+    else if (wp == VK_ESCAPE) { ed_bln = 0; snprintf(ed_msg, sizeof ed_msg, "boundary dropped"); }
+    else if (wp == 'N') bound_guess_here();
+    else if (wp == VK_OEM_4) { ed_brad = ed_brad > 32 ? ed_brad / 2 : 32; snprintf(ed_msg, sizeof ed_msg, "the guess's box: %d cells each way", ed_brad); }
+    else if (wp == VK_OEM_6) { ed_brad = ed_brad < 2048 ? ed_brad * 2 : 2048; if (ed_brad >= 2048) snprintf(ed_msg, sizeof ed_msg, "the guess: the whole world"); else snprintf(ed_msg, sizeof ed_msg, "the guess's box: %d cells each way", ed_brad); }
+    else if (wp == VK_OEM_MINUS) { ed_bthr = ed_bthr > 4 ? ed_bthr - 2 : 4; snprintf(ed_msg, sizeof ed_msg, "the guess's slope: %d units over a cell's 3 x 3 vertices (lower: more refused)", ed_bthr); }
+    else if (wp == VK_OEM_PLUS) { ed_bthr = ed_bthr < 60 ? ed_bthr + 2 : 60; snprintf(ed_msg, sizeof ed_msg, "the guess's slope: %d units over a cell's 3 x 3 vertices (higher: less refused)", ed_bthr); }
+    else if (wp == VK_DELETE) {
+        i = bound_line_near(NULL, NULL);
+        if (i < 0) { snprintf(ed_msg, sizeof ed_msg, "no boundary within 3 cells of the mouse"); return 1; }
+        memmove(&bounds[i], &bounds[i + 1], sizeof(bound_t) * (nbound - i - 1)); nbound--;
+        bound_changed();
+        snprintf(ed_msg, sizeof ed_msg, "boundary deleted (%d left; not in the undo)", nbound);
+    }
+    else if (wp == 'I') {
+        double gx, gz;
+        i = bound_line_near(&k, NULL);
+        if (i < 0 || !mouse_ground(&gx, &gz)) { snprintf(ed_msg, sizeof ed_msg, "I: the mouse by a boundary (the point goes in its nearest segment)"); return 1; }
+        if (bounds[i].n >= BOUND_MAXP) { snprintf(ed_msg, sizeof ed_msg, "boundary %d is full (%d points)", i + 1, BOUND_MAXP); return 1; }
+        memmove(&bounds[i].x[k + 2], &bounds[i].x[k + 1], sizeof(float) * (bounds[i].n - k - 1)); memmove(&bounds[i].z[k + 2], &bounds[i].z[k + 1], sizeof(float) * (bounds[i].n - k - 1));
+        bounds[i].x[k + 1] = (float)wnear(gx, bounds[i].x[k]); bounds[i].z[k + 1] = (float)wnear(gz, bounds[i].z[k]); bounds[i].n++;
+        bound_changed();
+        snprintf(ed_msg, sizeof ed_msg, "boundary %d: a point in (%d now)", i + 1, bounds[i].n);
+    }
+    else if (wp == 'X') {
+        if (!bound_point_near(1.5, &i, &k)) { snprintf(ed_msg, sizeof ed_msg, "X: the mouse on a boundary's point"); return 1; }
+        if (bounds[i].n <= 2) { memmove(&bounds[i], &bounds[i + 1], sizeof(bound_t) * (nbound - i - 1)); nbound--; snprintf(ed_msg, sizeof ed_msg, "boundary deleted (its last segment)"); }
+        else {
+            memmove(&bounds[i].x[k], &bounds[i].x[k + 1], sizeof(float) * (bounds[i].n - k - 1)); memmove(&bounds[i].z[k], &bounds[i].z[k + 1], sizeof(float) * (bounds[i].n - k - 1));
+            bounds[i].n--;
+            snprintf(ed_msg, sizeof ed_msg, "boundary %d: the point out (%d left)", i + 1, bounds[i].n);
+        }
+        bound_changed();
+    }
+    else return 0;
+    return 1;
+}
 /* ---- the roofs: land bridges and tunnels (John, 2026-11-11; see roof_t, r3d_ref.c) ----
  * In cliff mode: draw the way under it (a line along the passage: a ravine's floor, a cut through a hill), then B:
  * the line is a roof. Or two points bank to bank across the gap (both on ground 6 units over the ground between
@@ -1496,7 +1675,12 @@ static void panel(HDC dc) {
     LINE("camera %.1f, %.1f  height %.1f  yaw %d pitch %d", ed_cam.x / 256.0, ed_cam.z / 256.0,
          (ed_cam.y - (double)ground8(ed_cam.x, ed_cam.z) * HS / 256) / 256.0, ed_cam.yaw, ed_cam.pitch > 512 ? ed_cam.pitch - 1024 : ed_cam.pitch);
     LINE("render %.0f ms  speed %.2f  k %d (%s, O)", ed_ms, ed_speed, opt_curv, ed_globe ? "the globe's" : "the game's blend");
-    if (ed_mode == 3) {
+    if (ed_mode == 4) {
+        LINE("mode: BOUNDARY (Tab)   %d lines, %d segments   drawing: %d points", nbound, nbseg, ed_bln);
+        if (ed_brad >= 2048) LINE("the guess (N): the whole world, slope %d ( - = )   ( [ ] its box )", ed_bthr);
+        else LINE("the guess (N): %d cells round the mouse ( [ ] ), slope %d ( - = )", ed_brad, ed_bthr);
+    }
+    else if (ed_mode == 3) {
         int bi = cliff_nearest(NULL, NULL);
         LINE("mode: CLIFF (Tab)   %d cliffs   drawing: %d points", ncliff, ed_cln);
         if (!ed_cln && roof_nearest() >= 0) {
@@ -1534,7 +1718,13 @@ static void panel(HDC dc) {
         y += 17;
     }
     y += 6;
-    if (ed_mode == 3) {
+    if (ed_mode == 4) {
+        LINE("where a walker may not go: lines it doesn't cross (not drawn in the game)");
+        LINE("N: guess them from the slope   click: a point   Enter: ends the line");
+        LINE("on its first point: a loop   Backspace: a point back   Esc: drop it");
+        LINE("drag a point: move it   I: a point in   X: the point out   Del: the line");
+    }
+    else if (ed_mode == 3) {
         LINE("click: a point   Enter: ends it, raised by its height   on its first point: a loop");
         LINE("Backspace: a point back   Esc: drop it   Del: the cliff by the mouse");
         LINE("ticks: the top side   P: flip   , . : the top down, up   ; ' : the ramp");
@@ -1668,6 +1858,7 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             if (is_tin(tsrc[hov_tid].r)) { ed_scx = (int)lrint(ed_scx / 16.0); ed_scz = (int)lrint(ed_scz / 16.0); }
         }
         if (ed_dragging) { double gx, gz; if (mouse_ground(&gx, &gz)) { ed_dragx = (float)gx; ed_dragz = (float)gz; } }   /* (a cliff's point follows the mouse) */
+        if (ed_bdrag) { double gx, gz; if (mouse_ground(&gx, &gz)) { ed_bdx = (float)wnear(gx, bounds[ed_bdl].x[ed_bdp]); ed_bdz = (float)wnear(gz, bounds[ed_bdl].z[ed_bdp]); } }
         if ((wp & MK_LBUTTON) && (wp & MK_CONTROL)) { paint_here(); ed_need = 1; return 0; }
         compose();
         InvalidateRect(w, NULL, FALSE);
@@ -1711,12 +1902,14 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
                 snprintf(ed_msg, sizeof ed_msg, "cliff: %d points (Enter ends it, Backspace takes one back, Esc drops it)", ed_cln);
             }
         }
+        else if (ed_mode == 4) bound_click(w);
         else if (wp & MK_CONTROL) { undo_mark(); paint_last_r = -1; lava_stroke++; paint_here(); }
         else select_click((wp & MK_SHIFT) != 0);
         ed_need = 1;
         return 0;
     case WM_LBUTTONUP:
         if (ed_dragging) { cliff_drag_end(); ReleaseCapture(); ed_need = 1; return 0; }
+        if (ed_bdrag) { bound_drag_end(); ReleaseCapture(); ed_need = 1; return 0; }
         if (ed_sculpting && ed_sc == 6) {                  /* the crater: where it began, spilling toward here */
             double dx = ed_scx - ed_crx, dz = ed_scz - ed_crz;
             crater_apply(ed_crx, ed_crz, hypot(dx, dz) < 1.5 ? 0 : atan2(dz, dx));
@@ -1748,11 +1941,12 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         else if (wp >= '1' && wp <= '6' && key(VK_SHIFT) && ed_mode != 2) { ed_mat = 10 + (int)wp - '1'; if (ed_mode == 3) cliff_set(0, MATS[ed_mat].m == LAVA_M ? 13 : MATS[ed_mat].m); }   /* (Shift: the second set) */
         else if (wp >= '0' && wp <= '9' && !key(VK_SHIFT)) { ed_mat = wp == '0' ? 9 : (int)wp - '1'; if (ed_mode == 3) cliff_set(0, MATS[ed_mat].m); }   /* (cliff mode: the cliff by the mouse's material) */
         else if (wp == VK_TAB) {                 /* (a mode's selection not left tinted in the next; the squares: no triangle mode) */
-            ed_mode = (ed_mode + 1) % 4;
+            ed_mode = (ed_mode + 1) % 5; ed_bln = 0; ed_bdrag = 0;
             if (ed_mode == 1 && ed_cells) ed_mode = 2;
             ed_cln = 0; ed_dragging = 0;
             ed_sculpting = 0; nsel_v = nsel_t = 0;
         }
+        else if (ed_mode == 4 && !key(VK_CONTROL) && bound_key(wp)) ;
         else if (wp == 'M') ed_automat ^= 1;
         else if (wp == VK_OEM_MINUS && ed_mode != 3) { ed_str /= 1.5; if (ed_str < 0.1) ed_str = 0.1; }
         else if (wp == VK_OEM_PLUS && ed_mode != 3) { ed_str *= 1.5; if (ed_str > 8) ed_str = 8; }

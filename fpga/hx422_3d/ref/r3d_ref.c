@@ -880,6 +880,30 @@ static void roof_parse(const char *ln) {
     while (Rf->n < ROOF_MAXP && sscanf(ln, "%lf %lf%n", &v[0], &v[1], &used) == 2) { Rf->x[Rf->n] = (float)v[0]; Rf->z[Rf->n] = (float)v[1]; Rf->n++; ln += used; }
     if (Rf->n >= 2) nroof++;
 }
+/* ---- boundaries: where a walker may not go (John, 2026-11-11: "better collision boundaries ... it is not clean
+ * bounded areas"; invisible) ----
+ * The pass map's WALK was by each 2 x 2-cell block's slope: a ragged edge a little way up every hill. A boundary
+ * is a line on the map (as a cliff's, with no height and nothing drawn): a walker doesn't cross it, either way,
+ * and slides along it. With any boundary in the world the lines are the rule: the pass map's WALK is then dry
+ * ground alone (w3d.c). An edits line: b x z x z ... (BOUND_MAXP points at most; a longer line is several, end to
+ * end; a loop ends on its first point) */
+#define BOUND_MAXP 128
+typedef struct { int n; float x[BOUND_MAXP], z[BOUND_MAXP]; } bound_t;
+static bound_t *bounds;
+static int nbound, cbound, bound_stale = 1;              /* (bound_stale: the index (w3d.c) to be made again) */
+static bound_t *bound_new(void) {
+    if (nbound == cbound) { cbound = cbound ? cbound * 2 : 256; bounds = realloc(bounds, sizeof *bounds * cbound); }
+    memset(&bounds[nbound], 0, sizeof *bounds);
+    bound_stale = 1;
+    return &bounds[nbound++];
+}
+static void bound_parse(const char *ln) {
+    bound_t *B = bound_new();
+    double v[2];
+    int used;
+    while (B->n < BOUND_MAXP && sscanf(ln, "%lf %lf%n", &v[0], &v[1], &used) == 2) { B->x[B->n] = (float)v[0]; B->z[B->n] = (float)v[1]; B->n++; ln += used; }
+    if (B->n < 2) nbound--;
+}
 static const char *opt_cliffadd;                         /* -cliff "0 x z x z ...": a cliff (testing) */
 static double opt_cliffraise, opt_cliffw;                /* -cliffraise D W: its left side's cells raised (testing) */
 static uint8_t *iwat;                                    /* inland water (see sandify) */
@@ -896,6 +920,7 @@ static void matedit_load(void) {
             if (ln[0] == '#') continue;
             if (ln[0] == 'c') { if (pass == 0) cliff_parse(ln + 1); continue; }   /* a cliff line */
             if (ln[0] == 'r') { if (pass == 0) roof_parse(ln + 1); continue; }    /* a roof: a land bridge, a tunnel */
+            if (ln[0] == 'b') { if (pass == 0) bound_parse(ln + 1); continue; }   /* a boundary */
             if (ln[0] == 'h') {
                 if (pass == 2 || sscanf(ln + 1, "%d %d %d", &x, &z, &m) != 3) continue;
                 if (pass == 0) { height_set(x, z, m); matedit_n++; }
@@ -7722,6 +7747,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[a], "world")) return world_test();
     if (!strcmp(argv[a], "fogcheck")) return fog_test();
     if (!strcmp(argv[a], "animcheck")) return anim_test();
+    if (!strcmp(argv[a], "boundtest") && argc - a == 2) return bound_test(argv[a + 1]);
     if (!strcmp(argv[a], "roofgame") && argc - a == 4) {
         /* roofgame dir "x,z x,z ..." expect: the world engine's hero (the game's: 2x, the pad's Y held, its heading set
            toward the next point as the game sets it) along the path, the core's orbit camera as r3d_game has it

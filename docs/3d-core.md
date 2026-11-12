@@ -1890,6 +1890,39 @@ water?"):**
     a tree and a flowing triangle, which was most of the frame, and of the 18 and 22.5 ms read before with fewer
     trees; read once now. A tree's ground at each level is also kept once found.)
   - Checked in the model only (a far view: no trees at 104, trees at 256: trees.png in the test folder).
+- Boundaries: where a walker may not go (a prototype in the model, the world engine and the editor; John,
+  2026-11-11: "better collision boundaries. You can partially walk up rocks and hills and mountains and on the
+  snow, which is fine, but it is not clean bounded areas. The editor would need to be able to create and edit
+  them for large areas, and possibly even try to auto guess the initial boundaries"; asked whether a boundary
+  should show: "invisible").
+  - The pass map's WALK is each 2 x 2-cell block's slope: a ragged edge a little way up every hill. A boundary is
+    a line on the map (as a cliff's, with no height, nothing drawn): `b x z x z ...` in the edits (128 points a
+    line; a longer outline is several, end to end; a loop ends on its first point).
+  - The rule (w3d.c, move_ok): a walker, a circle of its shape's radius, may not cross a segment, nor end within
+    its radius of one nearer than it began. Standing by a line, along it and away are free. Refused, the step
+    tries the move's part along that segment (it slides), then x alone, z alone as before. Two-sided.
+  - With any boundary in the world the lines are the rule: WALK is then dry ground under 170 alone (pdry), not
+    the slope. With none, as before.
+  - The guess (bound_guess): a cell is refused if dry and the ground's range over its 3 x 3 vertices is over the
+    slope (12: the pass map's own) or it is 170 or higher; a 3 x 3 majority twice; refused patches and free holes
+    under 48 cells go; the outline's unit edges joined corner to corner and thinned to 0.9 cells
+    (Douglas-Peucker), so runs at any angle. In a box: the lines wholly in it are made again, the rest kept.
+  - The editor: a fifth mode (Tab), BOUNDARY. N the guess (its box `[ ]`, 32 cells to the whole world; its slope
+    `- =`); click a point, Enter ends the line, on its first point a loop, Backspace, Esc; drag a point (a
+    line's end takes the next line's with it), I a point in, X the point out, Del the line. Lines magenta within
+    240 cells, the one by the mouse yellow with its points. Saved as `b` lines. Not in the undo.
+  - Measured (`r3d_ref boundtest dir`; the generator's world, 2,048 cells): the whole world's guess 94 lines,
+    2,900 segments; a tile's list (8-cell tiles: the segments within a cell of it) 10 at most, 2.9 mean over
+    the 2,573 tiles with any. 60 walkers, 3,000 frames, 179,357 moves: none crossed a line, none ended on refused
+    ground; 643 steps refused outright (no way along). A map: bounds.ppm.
+    In the editor's window: the guess, a point put in and dragged: seen. Ctrl+S and the others' keys not pressed.
+  - The core (not built): a directory word a tile (the list's start, its count) and 8 B a segment (its ends,
+    12.4 each) in SRAM by the pass map: this world 23 KB of segments, 8 KB of directory at 2 B a tile. A walker's
+    move reads the lists of the tiles its circle touches (4 at most): a segment 6 multiplies and compares on the
+    core's multiplier; 64 slots x ~12 segments a frame at the worst. The slide is one more try. With boundaries
+    the cart's pass map carries WALK as dry ground (the packer's job).
+  - Not done: one-way lines (a ledge to drop off); the guess by material (keep off the snow whatever its slope);
+    the emulator's world has none (no world file); the undo.
 - A fall with volume (-fallvol, a prototype; John, 2026-11-11: "give the lava and water some volume down the flow
   ... a trenched (but not beach showing) water so when it falls it falls with volume"). cliff_fallvol (tin.c): a
   sheet standing off the face over the painted fall: a cap from the top's edge over the lip, 3 rows down. Water is

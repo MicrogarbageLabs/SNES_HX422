@@ -154,7 +154,7 @@ static void ws_unpack(const uint8_t *b, wsprite *s) {
 
 /* ---- the pass map: 2 B per 2 x 2 cells of the 256-cell window ---- */
 #define PN (GN / 2)                                       /* the pass map's side, 2 x 2-cell blocks (128 for the 256-cell window) */
-static uint8_t pblock[PN * PN], pflag[PN * PN];
+static uint8_t pblock[PN * PN], pflag[PN * PN], pdry[PN * PN];   /* pdry: dry ground under 170 (WALK without the slope: the rule with boundaries) */
 #define PIDX(x, z) (((((z) >> 1)) & (PN - 1)) * PN + ((((x) >> 1)) & (PN - 1)))   /* x, z: cells (arithmetic shift: floor) */
 #define PF_WALK 0x80
 #define PF_LAND 0x40
@@ -190,6 +190,7 @@ static void pass_build(void) {
             for (j = 0; j < 2; j++)                      /* lava is no footing (-volcano) */
                 for (i = 0; i < 2; i++) if (vo_lava(bx * 2 + i, bz * 2 + j)) water = 1;
             pflag[idx] = (uint8_t)((!water && hmax - hmin <= 12 && hmax < 170 ? PF_WALK : 0) | (!water && hmax - hmin <= 5 ? PF_LAND : 0));
+            pdry[idx] = (uint8_t)(!water && hmax < 170);
         }
 }
 /* the 2 x 2-cell blocks any part of which is within radius of (x, z) Q8. (It tested the distance from one
@@ -210,6 +211,232 @@ static void pass_zone(int32_t x, int32_t z, double radius, int zone) {
 /* ---- poses: where each slot is, children resolved ---- */
 typedef struct { i64 x, z, h8; int yaw, pitch, roll, ok; } wpose;   /* x, z Q8 cells; h8 the absolute height x 256 */
 static wpose wp[64];
+
+/* ---- the boundaries (bound_t, r3d_ref.c): their index and the walker's rule ----
+ * The segments by BT-cell tile (each tile's list: those within a cell of it), made again when the lines change.
+ * The rule, a walker as a circle of its shape's radius: a move is refused if it crosses a segment, or ends within
+ * the radius of one and nearer it than it began (so standing by a line, moving along it or away is free: it
+ * never sticks). Refused, the step tries the move's part along that segment first (it slides), then x alone, z
+ * alone as before.
+ * The core: a tile's directory word (the list's start, its count) and 8 B a segment (its ends, 12.4 each) in SRAM
+ * by the pass map; a walker's move reads its tile's list (the tiles its circle touches: 4 at most): a segment 6
+ * multiplies. 64 slots x ~12 segments a frame */
+#define BT 8
+#define BNT (GN / BT)
+static float *bseg;                                      /* x0, z0, x1, z1 a segment */
+static int nbseg, cbseg, *bt_off, *bt_id, nbt_id;
+static void bound_index(void) {
+    int i, k, pass, tx, tz;
+    static int *cnt;
+    nbseg = 0;
+    for (i = 0; i < nbound; i++)
+        for (k = 0; k + 1 < bounds[i].n; k++) {
+            if (nbseg == cbseg) { cbseg = cbseg ? cbseg * 2 : 4096; bseg = realloc(bseg, sizeof *bseg * 4 * cbseg); }
+            bseg[4 * nbseg] = bounds[i].x[k]; bseg[4 * nbseg + 1] = bounds[i].z[k]; bseg[4 * nbseg + 2] = bounds[i].x[k + 1]; bseg[4 * nbseg + 3] = bounds[i].z[k + 1];
+            nbseg++;
+        }
+    if (!bt_off) { bt_off = malloc(sizeof *bt_off * (BNT * BNT + 1)); cnt = malloc(sizeof *cnt * BNT * BNT); }
+    for (pass = 0; pass < 2; pass++) {
+        memset(cnt, 0, sizeof *cnt * BNT * BNT);
+        for (i = 0; i < nbseg; i++) {
+            const float *g = &bseg[4 * i];
+            int x0 = (int)floor((fmin(g[0], g[2]) - 1) / BT), x1 = (int)floor((fmax(g[0], g[2]) + 1) / BT);
+            int z0 = (int)floor((fmin(g[1], g[3]) - 1) / BT), z1 = (int)floor((fmax(g[1], g[3]) + 1) / BT);
+            for (tz = z0; tz <= z1; tz++)
+                for (tx = x0; tx <= x1; tx++) {
+                    int t = (tz & (BNT - 1)) * BNT + (tx & (BNT - 1));
+                    if (pass) bt_id[bt_off[t] + cnt[t]] = i;
+                    cnt[t]++;
+                }
+        }
+        if (!pass) {
+            int at = 0;
+            for (i = 0; i < BNT * BNT; i++) { bt_off[i] = at; at += cnt[i]; }
+            bt_off[BNT * BNT] = at; nbt_id = at;
+            bt_id = realloc(bt_id, sizeof *bt_id * (at ? at : 1));
+        }
+    }
+    bound_stale = 0;
+}
+static double bseg_dist(const float *g, double x, double z, double *tx, double *tz) {   /* (x, z) to a segment (brought near it in the wrapping world); its direction */
+    double ax = g[0], az = g[1], dx = g[2] - g[0], dz = g[3] - g[1], l2 = dx * dx + dz * dz, u, l = sqrt(l2);
+    ax += GN * floor((x - ax) / GN + 0.5); az += GN * floor((z - az) / GN + 0.5);
+    u = l2 > 1e-12 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
+    u = u < 0 ? 0 : u > 1 ? 1 : u;
+    if (tx) { *tx = l > 1e-9 ? dx / l : 1; *tz = l > 1e-9 ? dz / l : 0; }
+    return hypot(x - ax - u * dx, z - az - u * dz);
+}
+static int bseg_cross(const float *g, double ox, double oz, double x, double z) {       /* the move (o -> x) crosses it */
+    double ax = g[0], az = g[1], bx, bz, d1, d2, d3, d4;
+    ax += GN * floor((x - ax) / GN + 0.5); az += GN * floor((z - az) / GN + 0.5);
+    bx = ax + g[2] - g[0]; bz = az + g[3] - g[1];
+    d1 = (bx - ax) * (oz - az) - (bz - az) * (ox - ax); d2 = (bx - ax) * (z - az) - (bz - az) * (x - ax);
+    d3 = (x - ox) * (az - oz) - (z - oz) * (ax - ox); d4 = (x - ox) * (bz - oz) - (z - oz) * (bx - ox);
+    return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+static double bseg_near(double x, double z) {            /* the nearest segment's distance (the tiles round it), 99 none */
+    int tx, tz, k;
+    double best = 99;
+    if (bound_stale) bound_index();
+    for (tz = (int)floor((z - 3) / BT); tz <= (int)floor((z + 3) / BT); tz++)
+        for (tx = (int)floor((x - 3) / BT); tx <= (int)floor((x + 3) / BT); tx++) {
+            int t = (tz & (BNT - 1)) * BNT + (tx & (BNT - 1));
+            for (k = bt_off[t]; k < bt_off[t + 1]; k++) { double d = bseg_dist(&bseg[4 * bt_id[k]], x, z, NULL, NULL); if (d < best) best = d; }
+        }
+    return best;
+}
+static double w_btx, w_btz;                              /* (the segment that refused the last move: its direction) */
+static int w_bhit;
+static int bound_hit(double ox, double oz, double x, double z, double Rr) {
+    int tx, tz, k;
+    if (bound_stale) bound_index();
+    if (!nbseg) return 0;
+    for (tz = (int)floor((z - Rr) / BT); tz <= (int)floor((z + Rr) / BT); tz++)
+        for (tx = (int)floor((x - Rr) / BT); tx <= (int)floor((x + Rr) / BT); tx++) {
+            int t = (tz & (BNT - 1)) * BNT + (tx & (BNT - 1));
+            for (k = bt_off[t]; k < bt_off[t + 1]; k++) {
+                const float *g = &bseg[4 * bt_id[k]];
+                double ux, uz, d1 = bseg_dist(g, x, z, &ux, &uz);
+                if ((d1 < Rr && d1 < bseg_dist(g, ox, oz, NULL, NULL) - 1e-7) || bseg_cross(g, ox, oz, x, z)) { w_btx = ux; w_btz = uz; w_bhit = 1; return 1; }
+            }
+        }
+    return 0;
+}
+
+/* ---- the boundaries guessed (the editor's, and the test's): round what the slope's rule refused ----
+ * In a box of cells: a cell is refused if it is dry and the ground's range over its 3 x 3 vertices is over thr
+ * (12: the pass map's own) or it is 170 or higher. Cleaned: twice a 3 x 3 majority (the ragged edge), then a
+ * refused patch under BG_MIN cells is dropped and a free hole under BG_MIN filled. Its outline: the edges between
+ * a refused and a free cell, joined into lines corner to corner, each thinned to BG_TOL cells (Douglas-Peucker:
+ * the stair of unit edges becomes straight runs at any angle). Lines wholly inside the box are replaced; a line
+ * that leaves the box is left (the box's own edge isn't an outline). Returns the lines made */
+#define BG_MIN 48
+#define BG_TOL 0.9
+static uint8_t *bg_m, *bg_e;
+static int bg_w, bg_h, bg_x0, bg_z0;
+#define BGM(x, z) bg_m[(z) * bg_w + (x)]
+static void bg_dp(const int *px, const int *pz, int a, int b, uint8_t *keep) {   /* (iterative Douglas-Peucker a..b) */
+    static int *stk; static int cstk;
+    int sp = 0;
+    if (cstk < 2 * (b - a + 4)) { cstk = 2 * (b - a + 4) + 1024; stk = realloc(stk, sizeof *stk * cstk); }
+    stk[sp++] = a; stk[sp++] = b;
+    while (sp) {
+        int e = stk[--sp], s0 = stk[--sp], i, bi = -1;
+        double dx = px[e] - px[s0], dz = pz[e] - pz[s0], l = hypot(dx, dz), best = BG_TOL;
+        for (i = s0 + 1; i < e; i++) {
+            double d = l > 1e-9 ? fabs((px[i] - px[s0]) * dz - (pz[i] - pz[s0]) * dx) / l : hypot(px[i] - px[s0], pz[i] - pz[s0]);
+            if (d > best) { best = d; bi = i; }
+        }
+        if (bi >= 0) { keep[bi] = 1; stk[sp++] = s0; stk[sp++] = bi; stk[sp++] = bi; stk[sp++] = e; }
+    }
+}
+static int bound_guess(int x0, int z0, int x1, int z1, int thr) {
+    static const int DX[4] = { 1, 0, -1, 0 }, DZ[4] = { 0, 1, 0, -1 };
+    int w = x1 - x0 + 1, h = z1 - z0 + 1, x, z, i, j, pass, made = 0, cw = w + 1;
+    uint8_t *t2;
+    int32_t *q, *lab;
+    int *px, *pz;
+    uint8_t *keep;
+    if (w < 4 || h < 4) return 0;
+    bg_w = w; bg_h = h; bg_x0 = x0; bg_z0 = z0;
+    bg_m = realloc(bg_m, (size_t)w * h); t2 = malloc((size_t)w * h);
+    for (z = 0; z < h; z++)
+        for (x = 0; x < w; x++) {
+            int hmax = 0, hmin = 255, wx = x0 + x, wz = z0 + z, water = CELL(hraw, wx, wz) < SEA || vo_lava(wx, wz);
+            for (j = 0; j <= 2; j++) for (i = 0; i <= 2; i++) { int hh = CELL(hgtg, wx + i - 1, wz + j - 1 + 0); if (hh > hmax) hmax = hh; if (hh < hmin) hmin = hh; }
+            BGM(x, z) = (uint8_t)(!water && (hmax - hmin > thr || hmax >= 170));
+        }
+    for (pass = 0; pass < 2; pass++) {                    /* the majority, twice */
+        for (z = 0; z < h; z++)
+            for (x = 0; x < w; x++) {
+                int n = 0, c = 0;
+                for (j = -1; j <= 1; j++) for (i = -1; i <= 1; i++) if (x + i >= 0 && x + i < w && z + j >= 0 && z + j < h) { n += BGM(x + i, z + j); c++; }
+                t2[z * w + x] = (uint8_t)(2 * n > c);
+            }
+        memcpy(bg_m, t2, (size_t)w * h);
+    }
+    q = malloc(sizeof *q * (size_t)w * h); lab = calloc((size_t)w * h, sizeof *lab);
+    for (z = 0; z < h; z++)                              /* small patches, small holes: the other kind */
+        for (x = 0; x < w; x++) {
+            int n = 0, head, v = BGM(x, z), edge = 0;
+            if (lab[z * w + x]) continue;
+            q[n++] = z * w + x; lab[z * w + x] = 1;
+            for (head = 0; head < n; head++) {
+                int cx = q[head] % w, cz = q[head] / w, d;
+                if (cx == 0 || cz == 0 || cx == w - 1 || cz == h - 1) edge = 1;
+                for (d = 0; d < 4; d++) {
+                    int ex = cx + DX[d], ez = cz + DZ[d];
+                    if (ex < 0 || ez < 0 || ex >= w || ez >= h || lab[ez * w + ex] || BGM(ex, ez) != v) continue;
+                    lab[ez * w + ex] = 1; q[n++] = ez * w + ex;
+                }
+            }
+            if (n < BG_MIN && !edge) for (i = 0; i < n; i++) bg_m[q[i]] = (uint8_t)!v;
+        }
+    free(lab); free(t2);
+    /* the outline's edges: a bit a corner a way (0 +x, 1 +z, 2 -x, 3 -z) */
+    bg_e = realloc(bg_e, (size_t)cw * (h + 1)); memset(bg_e, 0, (size_t)cw * (h + 1));
+    for (z = 0; z < h; z++)
+        for (x = 0; x < w; x++) {
+            if (x + 1 < w && BGM(x, z) != BGM(x + 1, z)) { bg_e[z * cw + x + 1] |= 2; bg_e[(z + 1) * cw + x + 1] |= 8; }   /* (the edge between them: corners (x+1, z) - (x+1, z+1)) */
+            if (z + 1 < h && BGM(x, z) != BGM(x, z + 1)) { bg_e[(z + 1) * cw + x] |= 1; bg_e[(z + 1) * cw + x + 1] |= 4; }
+        }
+    {   /* the lines wholly inside the box go */
+        int k, o = 0;
+        for (i = 0; i < nbound; i++) {
+            int in = 1;
+            for (k = 0; k < bounds[i].n; k++) {
+                double bx = bounds[i].x[k] - x0, bz = bounds[i].z[k] - z0;
+                bx -= GN * floor(bx / GN); bz -= GN * floor(bz / GN);
+                if (bx > w || bz > h) in = 0;
+            }
+            if (!in) bounds[o++] = bounds[i];
+        }
+        nbound = o;
+    }
+    px = malloc(sizeof *px * ((size_t)cw * (h + 1) + 2)); pz = malloc(sizeof *pz * ((size_t)cw * (h + 1) + 2)); keep = malloc((size_t)cw * (h + 1) + 2);
+    for (pass = 0; pass < 2; pass++)                      /* the open lines first (from a corner with one edge), then the loops */
+        for (z = 0; z <= h; z++)
+            for (x = 0; x <= w; x++) {
+                int e = bg_e[z * cw + x], deg = (e & 1) + ((e >> 1) & 1) + ((e >> 2) & 1) + ((e >> 3) & 1), n = 0, cx = x, cz = z, d = -1, k, first, closed;
+                if (!e || (!pass && deg != 1)) continue;
+                px[n] = cx; pz[n] = cz; n++;
+                for (;;) {
+                    int ee = bg_e[cz * cw + cx], nd = -1;
+                    if (d >= 0 && (ee >> d) & 1) nd = d;                       /* straight on, else a turn */
+                    else for (k = 0; k < 4; k++) if ((ee >> k) & 1) { nd = k; break; }
+                    if (nd < 0) break;
+                    bg_e[cz * cw + cx] &= (uint8_t)~(1 << nd);
+                    cx += DX[nd]; cz += DZ[nd];
+                    bg_e[cz * cw + cx] &= (uint8_t)~(1 << ((nd + 2) & 3));
+                    px[n] = cx; pz[n] = cz; n++;
+                    d = nd;
+                }
+                if (n < 6) continue;                                           /* (a speck) */
+                closed = px[0] == px[n - 1] && pz[0] == pz[n - 1];
+                memset(keep, 0, (size_t)n);
+                keep[0] = keep[n - 1] = 1;
+                if (closed) { keep[n / 2] = 1; bg_dp(px, pz, 0, n / 2, keep); bg_dp(px, pz, n / 2, n - 1, keep); }
+                else bg_dp(px, pz, 0, n - 1, keep);
+                first = 1;
+                {
+                    bound_t *B = NULL;
+                    for (k = 0; k < n; k++) {
+                        if (!keep[k]) continue;
+                        if (!B || B->n == BOUND_MAXP) {                            /* (a long one: the next begins on this one's last point) */
+                            bound_t *N = bound_new();
+                            if (B) { N->x[0] = B->x[B->n - 1]; N->z[0] = B->z[B->n - 1]; N->n = 1; }
+                            B = N; made++;
+                        }
+                        B->x[B->n] = (float)(x0 + px[k]); B->z[B->n] = (float)(z0 + pz[k]); B->n++;
+                    }
+                    (void)first;
+                }
+            }
+    {   int o = 0; for (i = 0; i < nbound; i++) if (bounds[i].n >= 2) bounds[o++] = bounds[i]; nbound = o; }
+    free(px); free(pz); free(keep); free(q);
+    bound_stale = 1;
+    return made;
+}
 
 /* ---- the ground under what sits or walks (John, 2026-11-11: "do the game side" of the roofs) ----
  * It was ground8: the height map's one surface, blended across a cliff. With the mesh (-tin):
@@ -380,8 +607,12 @@ static int move_ok(int s, i64 x, i64 z, i64 h8, int yaw, i64 ox, i64 oz) {
     if (p->mode == WM_WALK) {
         for (i = 0; i < np; i++) {
             int cx = (int)floor(px[i]), cz = (int)floor(pz[i]);
-            if (!(pflag[PIDX(cx, cz)] & PF_WALK) && opt_worldbreak != 1 && !w_on_roof(px[i], pz[i], h8 - ((w->flags & WF_SITS) ? w->y : 0), p->clear)
+            if (!(nbound ? pdry[PIDX(cx, cz)] : pflag[PIDX(cx, cz)] & PF_WALK) && opt_worldbreak != 1 && !w_on_roof(px[i], pz[i], h8 - ((w->flags & WF_SITS) ? w->y : 0), p->clear)
                 && !w_by_cliff(px[i], pz[i], h8 - ((w->flags & WF_SITS) ? w->y : 0), p->clear)) return 0;
+        }
+        if (nbound && opt_worldbreak != 1 && (x != ox || z != oz)) {   /* the boundaries: the walker a circle of its shape's radius */
+            double Rr = n ? me[0].hx : 0.3;
+            if (bound_hit(ox / 256.0, oz / 256.0, x / 256.0, z / 256.0, Rr < 0.2 ? 0.2 : Rr)) return 0;
         }
         {
             i64 ref = wref_ok[s] ? wp[s].h8 - ((w->flags & WF_SITS) ? w->y : 0) : W_NOREF, gn = w_ground(x, z, ref, NULL), go = w_ground(ox, oz, ref, NULL);
@@ -493,9 +724,17 @@ static void w_step(void) {
         }
         if (dx || dz) {
             int moved = 0;
-            i64 tx[3] = { w->x + dx, w->x + dx, w->x }, tz[3] = { w->z + dz, w->z, w->z + dz };
-            for (i = 0; i < 3 && !moved; i++) {
-                if (i && !(i == 1 ? dx : dz)) continue;
+            i64 tx[4] = { w->x + dx, w->x, w->x + dx, w->x }, tz[4] = { w->z + dz, w->z, w->z, w->z + dz };   /* (1: along the boundary that refused it) */
+            w_bhit = 0;
+            for (i = 0; i < 4 && !moved; i++) {
+                if (i == 1) {
+                    double t;
+                    if (!w_bhit) continue;
+                    t = dx * w_btx + dz * w_btz;
+                    tx[1] = w->x + (i64)llround(t * w_btx); tz[1] = w->z + (i64)llround(t * w_btz);
+                    if (tx[1] == w->x && tz[1] == w->z) continue;
+                }
+                if (i > 1 && !(i == 2 ? dx : dz)) continue;
                 nx = tx[i]; nz = tz[i];
                 if (move_ok(s, nx, nz, (w->flags & WF_SITS) ? w_ground(nx, nz, wref_ok[s] ? wp[s].h8 - base_off : W_NOREF, NULL) + base_off : h8, yaw, w->x, w->z)) {
                     w->x = (int32_t)nx; w->z = (int32_t)nz; moved = 1;
@@ -718,9 +957,79 @@ static void w_reset(void) {
     wpre[3] = (wpreset){ WM_FREE, 64, 8, 8, 8, 0, 0, 1, 16 };
 }
 
-/* ---- the checks ---- */
 static uint32_t wrs = 99;
 static int wrand(int n) { wrs = wrs * 1103515245u + 12345u; return (int)((wrs >> 8) % (uint32_t)n); }
+/* boundtest dir: the boundaries guessed for the whole world; their count; then 60 walkers put on free ground walk
+   for 3,000 frames, turning now and then: none may end on ground the guess refused (its cleaned map), nor cross a
+   line (each step's move against every segment near). A map of 512 x 512 cells round the volcano: dir/bounds.ppm
+   (free green, refused gray, water blue, the lines red) */
+static int bound_test(const char *dir) {
+    int made, i, s, f, fails = 0, maxt = 0, onref = 0, crossed = 0, stuck = 0;
+    uint8_t *mask;
+    long moved = 0;
+    w_reset(); w_choose_pass(); pass_build();
+    nbound = 0;
+    made = bound_guess(0, 0, GN - 1, GN - 1, 12);
+    bound_index();
+    mask = malloc((size_t)GN * GN); memcpy(mask, bg_m, (size_t)GN * GN);
+    for (i = 0; i < BNT * BNT; i++) if (bt_off[i + 1] - bt_off[i] > maxt) maxt = bt_off[i + 1] - bt_off[i];
+    printf("boundtest: %d lines, %d segments (%d B at 8 B each); a tile's list %d at most, %.1f mean of the %d tiles with any\n", made, nbseg, nbseg * 8, maxt,
+           (double)nbt_id / (double)({ int c2 = 0; for (i = 0; i < BNT * BNT; i++) c2 += bt_off[i + 1] > bt_off[i]; c2 ? c2 : 1; }), ({ int c2 = 0; for (i = 0; i < BNT * BNT; i++) c2 += bt_off[i + 1] > bt_off[i]; c2; }));
+    wrs = 12345;
+    for (s = 0; s < 60; s++) {
+        int x, z, tries = 0;
+        do { x = wrand(GN); z = wrand(GN); } while (++tries < 100000 && (mask[z * GN + x] || !(pdry[PIDX(x, z)]) || !(pflag[PIDX(x, z)] & PF_WALK) || bseg_near(x + 0.5, z + 0.5) < 2));
+        wlive[s] = (wsprite){ (int32_t)((x + 0.5) * 256), (int32_t)((z + 0.5) * 256), 0, (uint16_t)wrand(1024), 0, 0, 16, 1, WF_SHOWN | WF_SITS | WF_MOVES, 0, 0, 0, 0, 0, 20, 0, 1, 0, 0 };
+    }
+    for (f = 0; f < 3000; f++) {
+        i64 ox[60], oz[60];
+        for (s = 0; s < 60; s++) { ox[s] = wlive[s].x; oz[s] = wlive[s].z; if (wrand(90) == 0) wlive[s].vyaw = (int8_t)(wrand(9) - 4); }
+        w_step();
+        for (s = 0; s < 60; s++) {
+            if (wlive[s].x == ox[s] && wlive[s].z == oz[s]) { stuck++; if (wrand(8) == 0) wlive[s].yaw = (uint16_t)wrand(1024); continue; }
+            moved++;
+            {   /* (the tiles round it: a step is a fraction of a cell) */
+                int tx, tz, k;
+                double qx = wlive[s].x / 256.0, qz = wlive[s].z / 256.0;
+                for (tz = (int)floor((qz - 1) / BT); tz <= (int)floor((qz + 1) / BT); tz++)
+                    for (tx = (int)floor((qx - 1) / BT); tx <= (int)floor((qx + 1) / BT); tx++) {
+                        int t = (tz & (BNT - 1)) * BNT + (tx & (BNT - 1));
+                        for (k = bt_off[t]; k < bt_off[t + 1]; k++) if (bseg_cross(&bseg[4 * bt_id[k]], ox[s] / 256.0, oz[s] / 256.0, qx, qz)) { crossed++; k = bt_off[t + 1]; tx = 1 << 28; tz = 1 << 28; }
+                    }
+            }
+        }
+    }
+    for (s = 0; s < 60; s++) onref += mask[(((wlive[s].z >> 8) & (GN - 1)) * GN) + ((wlive[s].x >> 8) & (GN - 1))];
+    fails = crossed + onref;
+    printf("boundtest: 60 walkers, 3,000 frames: %ld moves, %d steps refused; crossed a line %d, ended on refused ground %d: %s\n", moved, stuck, crossed, onref, fails ? "FAIL" : "PASS");
+    {
+        char p[600];
+        FILE *o;
+        int x, z, X0 = vo_x - 256, Z0 = vo_z - 256;
+        static uint8_t img[512 * 512 * 3];
+        for (z = 0; z < 512; z++)
+            for (x = 0; x < 512; x++) {
+                int wx = (X0 + x) & (GN - 1), wz = (Z0 + z) & (GN - 1), wat = CELL(hraw, wx, wz) < SEA, lv = vo_lava(wx, wz), m = mask[wz * GN + wx];
+                uint8_t *q = &img[((511 - z) * 512 + x) * 3];
+                q[0] = wat ? 30 : lv ? 230 : m ? 120 : 60; q[1] = wat ? 80 : lv ? 120 : m ? 120 : 150; q[2] = wat ? 190 : lv ? 30 : m ? 120 : 50;
+            }
+        for (i = 0; i < nbseg; i++) {
+            const float *g = &bseg[4 * i];
+            int k, n = (int)ceil(hypot(g[2] - g[0], g[3] - g[1]) * 2) + 1;
+            for (k = 0; k <= n; k++) {
+                double bx = g[0] + (g[2] - g[0]) * k / n - X0, bz = g[1] + (g[3] - g[1]) * k / n - Z0;
+                bx -= GN * floor(bx / GN); bz -= GN * floor(bz / GN);
+                if (bx >= 0 && bx < 512 && bz >= 0 && bz < 512) { uint8_t *q = &img[((511 - (int)bz) * 512 + (int)bx) * 3]; q[0] = 255; q[1] = 30; q[2] = 30; }
+            }
+        }
+        snprintf(p, sizeof p, "%s/bounds.ppm", dir);
+        if ((o = fopen(p, "wb"))) { fprintf(o, "P6 512 512 255%c", 10); fwrite(img, 1, sizeof img, o); fclose(o); }
+    }
+    free(mask);
+    return fails ? 1 : 0;
+}
+
+/* ---- the checks ---- */
 
 /* is (x, z) inside a shape, by the definition (an independent test for the narrow phase) */
 /* the reference, from the definition alone: a sprite (centre, yaw) and its one shape's sizes,
