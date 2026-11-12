@@ -2663,6 +2663,19 @@ the colour families and the sky's bodies; the fit 52-53 of 56 M9K.
   - John, 2026-11-12: "We can go up to 14 megabytes if necessary. I can rework memory for some things." So 12
     stays the aim and 14 MiB the most: 2.3 MB to spare against it (the packer reports both).
 - Not carried: a river's flow (the flow patterns are the first thing dropped, and are).
+- **W1, the cart's test of the plan's one unproven part** (`snes/w1_wram`, `hx422_w1.sfc`). **Passed on the cart,
+  2026-11-12: ALL OK** (John): a program in work RAM runs while a core reads PSRAM without a pause.
+  A core's PSRAM read was proven with the 65816 parked in a 40-byte loop for a move's few hundred microseconds
+  (MV1), and sharing the bus with a 65816 running from PSRAM kills it (T6). The world in PSRAM wants the third
+  thing: a program in work RAM running frames for as long as the overworld is up, while PSRAM is read without
+  a pause. W1 is that with the mover standing in for the 3D core's reader, on the game's own core: a frame
+  loop in work RAM (its own assembly, `extra.asm`: build-rom takes a project's now) waits for the vblank's
+  handler (block RAM; its OAM DMA from work RAM), reads the pad, writes the backdrop, and starts the mover
+  again the moment a move ends (32 KB of a pattern, PSRAM to the SRAM), for 18,000 frames, 5 minutes. Then,
+  back in ROM: the frames counted, the moves started, the core's clock against the frames', the pattern in
+  PSRAM read back, the copy's checksum (a -BringUp core's), all to the screen and to `w1res.bin`. In the
+  emulator: 18,000 frames, 117,906 moves, 299.5 s by both clocks, PSRAM right, ALL OK (it has no electrical
+  truth to tell: the cart's run is the test).
 
 ### Order of work
 
