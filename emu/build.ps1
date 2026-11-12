@@ -77,9 +77,9 @@ if (-not (Test-Path $scene) -or -not (Test-Path $vert)) {
     } finally { Pop-Location }
 }
 # C7 (snes/c7_look, the demo's step 1): six still scenes of the current look, r3dlook0-5.vf2 (R3F2) and their pictures
-if (-not (Test-Path (Join-Path $repo "build\sd\hx4223dlook0.vf2"))) {
+if (-not (Test-Path (Join-Path $repo "build\sd\hx422\r3dlook0.vf2"))) {
     Write-Host "r3dlook0-5.vf2 ..."
-    & (Join-Path $repo "tools3d-look.ps1")
+    & (Join-Path $repo "tools\r3d-look.ps1")
 }
 if ($NoBsnes) { return }
 

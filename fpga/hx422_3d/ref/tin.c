@@ -41,7 +41,9 @@
 #define TIN_NT (GN / TIN_T)
 /* -tinbig: the last level on larger tiles (TIN_TF cells): its size is mostly its tiles' edges' points (97 K vertices
    for 75 K triangles on 16-cell tiles), and it is most of what a streamed window holds at a long reach */
+#ifndef TIN_TF
 #define TIN_TF 64
+#endif
 #define TIN_TMAX (TIN_TF > TIN_T ? TIN_TF : TIN_T)
 static int opt_tinbig = 0;
 #define TIN_TS(L) (opt_tinbig && (L) == TIN_L - 1 && TIN_TF > TIN_T && GN >= 4 * TIN_TF ? TIN_TF : TIN_T)   /* a level's tile, cells */

@@ -2528,8 +2528,62 @@ the colour families and the sky's bodies; the fit 52-53 of 56 M9K.
   - Held then (`-tinbig -tinalt -tinpack`, the same flights, 16-cell margin): walking 225-291 KB; 50 up
     (reach 364) 254-320; 100 up (reach 512) 254-289; 150 up 189-222. Against the 355 KB: all fit, the least
     spare 35 KB (50 up, the densest row). Streamed at boost 11-37 KB/s, the worst second 74 KB.
+- **The window's heap** (`-tinpack`'s report, 2026-11-12): the blobs kept as a stream's manager would, best fit,
+  the free blocks joined, nothing moved; with it wandering flights (the heading drifting, a turn back every
+  minute, the height rising and falling), 10 minutes each. The heap reaches 1-12% past the bytes held (the
+  worst where the height keeps changing). With the table (6 B a held tile, 8-13 KB): the straight flights
+  192-333 KB; wandering on foot 275; at boost 16 up 323; 16-150 up 336 and 340; 16-60 up 355: all of the 355
+  KB, nothing spare. On 32-cell far tiles (`-DTIN_TF=32`) the last three 329, 349, 344: no better to speak of.
+  What's left to take, none of it the look's: the triangles as strips (they are 40% of level 0), the heap's
+  gaps (the levels apart, or a tidy-up read again from the card), the frame ring's slots at the record's
+  34,820 B where they are the file's 38,400 (10 KB), the margin a tile is held by (16 cells).
+- **The triangles as strips** (John, 2026-11-12: "do strips and the tight frame slots, then pack the trees"): a
+  triangle is its three corners, or one corner and the triangle before's edge turned (2 bits say which of its
+  three); the packer orders a group's triangles so (greedy: the next one across an edge of the last) and turns
+  a triangle's corners to fit; a bit says the palette entry is the one before's. 80% of the triangles are given
+  by one corner. The world 12.7 -> 11.2 MB (level 0 7.84 -> 6.69). Every triangle is found again in the
+  unpacked tile (as sets: the order and the turn are the packer's); the pictures against the first format's: 0-2
+  pixels a frame (a triangle's first corner is another). The wandering flights' worst 355 -> 322 KB.
+- **The frame ring's slots, tried and not kept.** A slot is the file's 38,400 B where a record is 34,820: 10 KB
+  over three. The player's stride and the emulator's follow a constant (the generator's bench and C7 in the
+  emulator passed with either), but the core's doesn't fit: SLOT 34,820 missed timing on seeds 1-3 (-0.23 ns
+  the best), 35,840 on seeds 1-6 (-0.06 the best; and 14,100-14,216 LE where 38,400 has 13,793). Back to
+  38,400: 13,793 LE, +0.133 ns, seed 3, as before. For when the core has LE to spare.
+- **The pines packed** (`tin_pack_pines`): a pine is its cell's (its place in it, height, turn, rank: the cell's
+  hashes); the cart holds which cells have one, a pine's ground (the cell's, in the bits the tile's range
+  takes), its edge (2 bits) and its forest's height (a bit, if the tile has both). Three levels a 16-cell tile,
+  as the thinning goes ((PINE_DENSE / r)^2 by rank): all (to 2 PINE_DENSE), rank under a quarter (to 4), under
+  a sixteenth. A tile's cells as 256 bits or 8 bits a pine, the less. The 2,048 world: 599,769 pines, 0.64 MB
+  (1.07 B a pine), 0.24, 0.08; read back, the same pines. Held, with the emulator's forests (-piner 480
+  -pinedense 80: every pine to 160 cells): 40-105 KB of pines; the heap with the table then 254-349 KB on foot
+  and low, 281-411 from 50 up: past the 355 KB on the densest flights (376-411). The pines' ground is most
+  of a pine's byte. Not packed: the low woods (5,241 cells), and the ground a pine stands on at the mesh's
+  other levels (the model takes the drawn mesh's).
+- **Clusters of trees by a brush, measured** (John, 2026-11-12: "a coordinate that indicated a tree cluster of a
+  certain brush size goes here ... in addition to individual trees"). As aligned squares (2-16 cells, all inner
+  pines, their grounds within 2 units of the plane through the square's corners: four grounds for the lot), the
+  rest single: 0.64 -> 0.42 MB, 59% of the pines in squares, nearly all of 2 and 4 cells (no 16, 127 of 8). A
+  pine's place is 2 bits already; its byte is its ground (4 bits) and its edge (2), and these forests are ragged
+  (a third of the pines within 3 cells of an edge) on ground no plane fits for 8 cells. And a square has no
+  thinned levels: held on foot 29-60 KB (40-74), from the air 84-165 (58-106). The turn and the rest are the
+  cell's hashes, so a cluster's trees are the list's; two clusters over a cell give the one tree twice. It
+  would pay with forests made of strokes in the editor (the edge from the stroke's rim, the ground a plane or
+  the mesh's): another forest, not another packing. John: "keep as is and continue".
+- **The pines by the height** (`-tinalt` now does this too): every pine to -pinedense's reach 16 up, to half of
+  it by 60 up (`pine_dense_at`), the levels' reaches with it. Over a forest, off against on: 16 up 23 pixels of
+  46,080, 60 up 2,597, 110 up 4,117 (the forest's shape the same, its texture a little lighter). Held then:
+  the straight flights 203-356 KB; wandering on foot 323, at boost 16 up 349; with the height changing 356-392
+  (the pines 56-76 KB, the table 17-20, the heap's gaps up to 19): still up to 37 KB past the 355.
+  (And the frames over a forest, the model's clocks, the pines as triangles to 480 cells: 59-61 ms off, 40-52 on.)
+- **The table shorter** (John, 2026-11-12: "as long as the smaller table won't affect performance"): a tile's
+  pines' blob is 3 B more in the tile's own entry (a place; their box is the tile's, a pine taller; their level
+  2 bits of the tile's level byte) where it was an entry of 6. A pass walks the table, so shorter is fewer
+  reads, and the pines were culled by the tile already. The table 13-15 KB (17-20); the flights 200-353 KB, the
+  height changing 363, 370, 388. (The walk itself is the cost to mind in step 3: ~3,000 entries read each of
+  the 12 passes is ~200 KB a frame, as much as the geometry; a tile's bands kept on the chip from the first
+  pass, 12 bits a tile, would save eleven of them.)
 - Not carried yet: the lava's scorched fringe (a field), a river's flow, the roofs, the cliffs' lips, the
-  falls' volume and mist, the trees.
+  falls' volume and mist, the low woods.
 
 ### Order of work
 

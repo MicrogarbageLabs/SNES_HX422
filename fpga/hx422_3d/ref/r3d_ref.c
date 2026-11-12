@@ -3436,7 +3436,16 @@ static int opt_piner = 104;                               /* -piner R: the pines
 #define PINE_TRUNK_R 32                                   /* trunks only within (the crowns hide them further) */
 #define PINE_FADE 12
 static double opt_pinedense = 40, opt_pineedge = 80;   /* -pinedense R, -pineedge R */
-#define PINE_DENSE opt_pinedense                                     /* every cell a pine within; past it fewer, wider, (40 / r)^2 of them */
+/* -tinalt: fewer pines from higher up (John, 2026-11-12: "keep as is and continue": the forests as they are, the
+   pines thinned by the camera's height): every pine to -pinedense's reach on foot (16 cells up), to half of it by 60
+   up, between by the height. What a streamed window holds of pines goes with its square */
+static int opt_tinalt;
+static double pine_dense_at(double alt) {
+    double t = (alt - 16) / 44;
+    return !opt_tinalt ? opt_pinedense : opt_pinedense * (1 - 0.5 * (t < 0 ? 0 : t > 1 ? 1 : t));
+}
+static double pine_dense_now = -1;                       /* (this frame's, set at the gather) */
+#define PINE_DENSE (pine_dense_now > 0 ? pine_dense_now : opt_pinedense)                                     /* every cell a pine within; past it fewer, wider, (40 / r)^2 of them */
 #define PINE_TRUNK 10                                     /* the trunk under a pine's crown, height units (~0.9 cells) */
 /* a forest's edge keeps its trunks further out (John, 2026-11-09: "the trees rise up slightly when getting closer ...
    the perimeter of trees in a swath having their trunks visible farther out"): pines within PINE_EDGE_W cells of the
@@ -4709,6 +4718,7 @@ static void gather(const camera *c, stats *st) {
         if (tin_alt < 0) tin_alt = 0;
         tin_far = tin_reach(tin_alt);
         if (opt_tinalt) FALL_R0 = tin_far - 64;
+        pine_dense_now = pine_dense_at(tin_alt);
     }
     sky_camv = *c; sky_cam_ok = 1;                         /* (the sky's bodies are drawn with the sky, after the raster) */
     sky_dip_set(c);
