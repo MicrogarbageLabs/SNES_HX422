@@ -1,11 +1,13 @@
 /* r3d_frontcheck.c -- the core's front end as specified (emu/r3d_front.h) against the model.
  *   r3d_frontcheck <world.r3w> <dir> N [-break K]
  * The world's image (r3d_ref ... -tinpackfile world.r3w) and each <dir>/fNNN.fin (r3d_ref ... -tinpack -frontdump
- * fly <dir> N: the frame's camera and the ground's calls as the model makes them from the pack, every tile in
- * reach). The front end, given the image and the .fin's head, must make the same calls, in the same order, byte
+ * fly <dir> N: the frame's camera and the calls as the model makes them from the pack: the ground's, the baked
+ * pieces', the low woods' bodies', every tile in reach). The front end, given the image and the .fin's head, must make the same calls, in the same order, byte
  * for byte.
  * -break K plants a fault, and it must then fail: 1 the slide a 256th off, 2 a strip's second code's corners
- * turned, 3 the flat ground's light left out, 4 the skirts' drop a unit less.
+ * turned, 3 the flat ground's light left out, 4 the skirts' drop a unit less, 5 the sway's second sine at
+ * the first's rate, 6 a low wood's body's shadow flag dropped, 7 a band's first row 4 lines high (culls too
+ * little: more calls than the model's).
  *   gcc -O2 -o r3d_frontcheck r3d_frontcheck.c -lm
  * Public domain (CC0). No warranty. */
 #include <stdio.h>
@@ -33,7 +35,7 @@ int main(int argc, char **argv) {
     uint8_t *wb, *fb;
     r3f_world W;
     int n, f, bad = 0;
-    long calls = 0;
+    long calls = 0, all = 0, culled = 0;
     if (argc < 4) { fprintf(stderr, "r3d_frontcheck <world.r3w> <dir> N [-break K]\n"); return 2; }
     if (argc >= 6 && !strcmp(argv[4], "-break")) brk = atoi(argv[5]);
     wb = slurp(argv[1], &wl);
@@ -49,25 +51,33 @@ int main(int argc, char **argv) {
         fb = slurp(p, &fl);
         if (!fb || fl < 192 || (want = r3f_frame_read(fb, &F)) < 0) { fprintf(stderr, "%s: not a frame\n", p); return 2; }
         if (brk == 4) F.drop8[0] -= 256, F.drop8[1] -= 256, F.drop8[2] -= 256, F.drop8[3] -= 256;
-        r3f_ground(&W, &F, &o);
-        calls += o.n;
-        if ((int)o.n != want) { printf("f%03d: %u calls, the model's %d\n", f, o.n, want); bad++; }
-        else {
-            for (i = 0; i < o.n; i++)
-                if (memcmp(o.p + (size_t)i * R3F_CALL, fb + 192 + (size_t)i * R3F_CALL, R3F_CALL)) {
-                    const uint8_t *a = o.p + (size_t)i * R3F_CALL, *b = fb + 192 + (size_t)i * R3F_CALL;
-                    int k;
-                    printf("f%03d: call %u of %u differs\n  front:", f, i, o.n);
-                    for (k = 0; k < R3F_CALL; k++) printf(" %02x", a[k]);
-                    printf("\n  model:");
-                    for (k = 0; k < R3F_CALL; k++) printf(" %02x", b[k]);
-                    printf("\n");
-                    bad++;
-                    break;
-                }
+        {   /* every tile in reach; then each band's, the culling on */
+            const uint8_t *mc = fb + 192, *cnt = mc + (size_t)want * R3F_CALL;
+            int nb = (int)r3f_le(fb + 168, 4), b;
+            for (b = -1; b < nb; b++) {
+                if (b >= 0) { F.cull = 1; F.y0 = b * 16 - (brk == 7 ? 4 : 0); F.y1 = b * 16 + 16; want = (int)r3f_le(cnt + 4 * b, 4); o.n = 0; }
+                r3f_ground(&W, &F, &o);
+                calls += o.n;
+                if (b >= 0) culled += o.n; else all += o.n;
+                if ((int)o.n != want) { printf("f%03d band %d: %u calls, the model's %d\n", f, b, o.n, want); bad++; }
+                else
+                    for (i = 0; i < o.n; i++)
+                        if (memcmp(o.p + (size_t)i * R3F_CALL, mc + (size_t)i * R3F_CALL, R3F_CALL)) {
+                            const uint8_t *x = o.p + (size_t)i * R3F_CALL, *y = mc + (size_t)i * R3F_CALL;
+                            int k;
+                            printf("f%03d band %d: call %u of %u differs\n  front:", f, b, i, o.n);
+                            for (k = 0; k < R3F_CALL; k++) printf(" %02x", x[k]);
+                            printf("\n  model:");
+                            for (k = 0; k < R3F_CALL; k++) printf(" %02x", y[k]);
+                            printf("\n");
+                            bad++;
+                            break;
+                        }
+                mc = b < 0 ? cnt + 4 * (size_t)nb : mc + (size_t)want * R3F_CALL;
+            }
         }
         free(o.p); free(fb);
     }
-    printf("r3d_frontcheck: %d frames, %ld calls: %s\n", n, calls, bad ? "FAIL" : "the front end's calls are the model's");
+    printf("r3d_frontcheck: %d frames, %ld calls (a frame's %ld with every tile in reach; its 12 bands' %ld together): %s\n", n, calls, all / (n ? n : 1), culled / (n ? n : 1), bad ? "FAIL" : "the front end's calls are the model's");
     return bad != 0;
 }

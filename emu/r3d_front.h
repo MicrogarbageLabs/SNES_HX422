@@ -4,8 +4,9 @@
  *  frame's camera, the ground's triangle calls, as the geometry engine
  *  takes them (the .vtx's 41 B records, emu/r3d_back.h: camera space).
  *
- *  Step 3a (docs/3d-core.md): the ground alone, every tile in reach, no
- *  culling. Whole numbers throughout; the model draws from the pack by the
+ *  Step 3a (docs/3d-core.md): the ground, the baked pieces and the low
+ *  woods' bodies; every tile in reach, or, a band's rows given, those whose
+ *  boxes may reach them. Whole numbers throughout; the model draws from the pack by the
  *  same rules (tin.c: tin_frame, tin_kq, tin_qhot, tin_qlow, tin_gather),
  *  and r3d_frontcheck holds the two together, call for call.
  *
@@ -25,8 +26,17 @@
  *      neighbour there is drawn finer;
  *    - each corner into camera space (the world's curve and its fall in it).
  *
- *  Not here yet: the pines, the baked pieces, the low woods' bodies, the
- *  culling by band, the flow patterns' state (the cart has none).
+ *    - the baked pieces (a cliff's lip, a roof, a fall's volume, its mist),
+ *      a tile's records, a piece in turn; a fall's sides sway by the sine
+ *      table; the mist's pattern steps with the frame;
+ *    - the low woods' bodies, a tile's mesh.
+ *
+ *    - the culling: a box of cells and heights against the screen's sides
+ *      and a band's rows (the model's box_out): a tile's, a block's of its
+ *      triangles, a tile's pieces', a tile's bodies'. The skirts go with
+ *      their tile.
+ *
+ *  Not here yet: the pines, the flow patterns' state (the cart has none).
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -52,6 +62,9 @@ typedef struct {
     int sw;                                               /* the switches (the .fin's 92) */
     int flatlevel, terr, kind, gx, gz;                    /* gx, gz: the gather's centre cell */
     int R[R3F_NL - 1], W[R3F_NL - 1], drop8[R3F_NL];
+    int npiece, ndome, t;                                 /* the model's calls after the ground's; the frame's number */
+    int focal, znear;
+    int cull, y0, y1;                                     /* the culling on: the band's rows y0..y1 (the caller's, not the .fin's) */
 } r3f_frame;
 #define R3F_MORPH 1
 #define R3F_SKIRT 2
@@ -85,6 +98,9 @@ static int r3f_frame_read(const uint8_t *h, r3f_frame *F) {
     F->gx = (int)r3f_le(h + 108, 4); F->gz = (int)r3f_le(h + 112, 4);
     for (i = 0; i < R3F_NL - 1; i++) { F->R[i] = (int)r3f_le(h + 116 + 4 * i, 4); F->W[i] = (int)r3f_le(h + 128 + 4 * i, 4); }
     for (i = 0; i < R3F_NL; i++) F->drop8[i] = (int)r3f_le(h + 140 + 4 * i, 4);
+    F->npiece = (int)r3f_le(h + 156, 4); F->ndome = (int)r3f_le(h + 160, 4); F->t = (int)r3f_le(h + 164, 4);
+    F->focal = (int)r3f_le(h + 172, 4); F->znear = (int)r3f_le(h + 176, 4);
+    F->cull = 0; F->y0 = 0; F->y1 = 192;
     return (int)r3f_le(h + 4, 4);
 }
 
@@ -93,6 +109,7 @@ typedef struct {
     const uint8_t *im;
     int gn, t, tf, nt, ntf;                               /* the world's cells, a tile's, a large one's; tiles a side */
     uint32_t dir[R3F_NL];                                 /* each level's directory */
+    uint32_t dpine, dpiece, ddome;                        /* the pines', the baked pieces', the low woods' bodies' (3 B a 16-cell tile) */
 } r3f_world;
 static int r3f_world_open(const uint8_t *im, uint32_t len, r3f_world *w) {
     int L;
@@ -100,6 +117,9 @@ static int r3f_world_open(const uint8_t *im, uint32_t len, r3f_world *w) {
     if (len < 32 || memcmp(im, "R3W2", 4) || im[7] != R3F_NL || im[10] != 5) return -1;
     w->im = im; w->gn = im[4] | im[5] << 8; w->t = im[6]; w->tf = im[9]; w->nt = w->gn / w->t; w->ntf = w->gn / w->tf;
     for (L = 0; L < R3F_NL; L++) { int n = L == R3F_NL - 1 ? w->ntf : w->nt; w->dir[L] = d; d += 5u * (uint32_t)n * (uint32_t)n; }
+    w->dpine = d; d += 3u * ((uint32_t)w->nt * w->nt + 1);
+    w->dpiece = d; d += 3u * ((uint32_t)w->nt * w->nt + 1);
+    w->ddome = d;
     return 0;
 }
 static uint32_t r3f_u24(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16; }
@@ -182,6 +202,33 @@ static void r3f_xform(const r3f_frame *F, int64_t xq, int64_t zq, int64_t h8, r3
     v->cx = x1; v->cy = (dy * cp + z1 * sp) >> 14; v->cz = (z1 * cp - dy * sp) >> 14;
 }
 
+/* ---- the culling (the model's box_out): the box [X0, X1] x [Z0, Z1] cells, heights lo..hi: 1 if it is surely off
+   the screen, or off the band's rows. Its eight corners (the low ones at the farthest point's drop, the high ones
+   at the nearest's) into camera space; out if all eight are behind the near plane, or past one side, or above
+   the band's first row, or below its last. 240 x 192: 121 and 97 a pixel past the half sizes ---- */
+static int r3f_box_out(const r3f_frame *F, int X0, int X1, int Z0, int Z1, int lo, int hi) {
+    int64_t dx0 = (int64_t)X0 * 256 - F->cx, dx1 = (int64_t)X1 * 256 - F->cx, dz0 = (int64_t)Z0 * 256 - F->cz, dz1 = (int64_t)Z1 * 256 - F->cz;
+    int64_t nx = dx0 > 0 ? dx0 : dx1 < 0 ? dx1 : 0, nz = dz0 > 0 ? dz0 : dz1 < 0 ? dz1 : 0;
+    int64_t fx = -dx0 > dx1 ? dx0 : dx1, fz = -dz0 > dz1 ? dz0 : dz1;
+    int64_t d2f = fx * fx + fz * fz, d2n = nx * nx + nz * nz, tf = d2f - (int64_t)F->fall_r0 * F->fall_r0 * 65536, tn = d2n - (int64_t)F->fall_r0 * F->fall_r0 * 65536;
+    int64_t dy0 = (int64_t)lo * F->hs - F->cy - ((d2f * F->curv) >> 24) - (tf > 0 ? (tf * F->fall) >> 24 : 0);
+    int64_t dy1 = (int64_t)hi * F->hs - F->cy - ((d2n * F->curv) >> 24) - (tn > 0 ? (tn * F->fall) >> 24 : 0);
+    int64_t sy = r3f_sinq(F->yaw, F->yf), cy = r3f_sinq(F->yaw + 256, F->yf), sp = r3f_sinq(F->pitch, F->pf), cp = r3f_sinq(F->pitch + 256, F->pf);
+    int64_t f = F->focal, M = 64;
+    int k, out_n = 1, out_r = 1, out_l = 1, out_t = 1, out_b = 1;
+    for (k = 0; k < 8; k++) {
+        int64_t dx = k & 1 ? dx1 : dx0, dz = k & 2 ? dz1 : dz0, dy = k & 4 ? dy1 : dy0;
+        int64_t x1 = (dx * cy - dz * sy) >> 14, z1 = (dx * sy + dz * cy) >> 14;
+        int64_t vx = x1, vy = (dy * cp + z1 * sp) >> 14, vz = (z1 * cp - dy * sp) >> 14;
+        out_n &= vz < F->znear - M;
+        out_r &= vx * f - 121 * vz > M * (f + 121);
+        out_l &= -vx * f - 121 * vz > M * (f + 121);
+        out_t &= vy * f - (97 - F->y0) * vz > M * (f + 97);
+        out_b &= -vy * f - (F->y1 - 95) * vz > M * (f + 97);
+    }
+    return out_n | out_r | out_l | out_t | out_b;
+}
+
 /* ---- the materials' rules ---- */
 /* (the worlds checked so far have no sea triangle it changes: a sea triangle's material is water already) */
 static int r3f_remap_sea(int m) {                        /* all sea: land -> shallow water (the model's waterify) */
@@ -222,23 +269,32 @@ static int r3f_qlow(const r3f_pv *const *v, const int *kq, int own, int *w) {
 /* ---- the calls ---- */
 typedef struct { uint8_t *p; uint32_t n, cap; } r3f_out;
 static void r3f_put(uint8_t *p, int64_t v, int n) { int i; for (i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i)); }
-/* a call (the model's vd_rec): the ground flag terr, the sea's and the land's, the material m (two and a share), the
-   light s, the corners' camera-space places and shares; solid, no pattern */
-static void r3f_call(const r3f_frame *F, r3f_out *o, const r3f_v *const *v, const int *mw, int m, int s, int sea, int land) {
+/* the state a call is made in (the model's cur_...): the ground flag, the shadow, fine, the sea's, the land's, the
+   opacity (16 solid), the pattern's offset, the kind */
+typedef struct { int terr, shadow, fine, sea, land, a, pat, kind; } r3f_st;
+/* a call (the model's vd_rec): the material m (two and a share), the light s, the corners' camera-space places and
+   their blend shares (mw) or, where the material is one, their opacities (al) */
+static void r3f_call_st(const r3f_frame *F, r3f_out *o, const r3f_v *const *v, const int *mw, const int *al, int m, int s, const r3f_st *S) {
     uint8_t *b;
     int k, mm = m & 15, m2 = (m >> 4) & 15, mwp = (F->sw & R3F_BLEND) && m2 && m2 != mm;
-    int flat = (F->sw & R3F_FLATG) && (F->terr == 1 || F->terr == 3) && !sea;
+    int flat = (F->sw & R3F_FLATG) && (S->terr == 1 || S->terr == 3) && !S->sea;
     if (o->n == o->cap) { o->cap = o->cap ? o->cap * 2 : 8192; o->p = (uint8_t *)realloc(o->p, (size_t)o->cap * R3F_CALL); }
     b = o->p + (size_t)o->n++ * R3F_CALL;
     memset(b, 0, R3F_CALL);
-    if ((F->sw & R3F_MERGE) && !((F->sw & R3F_GRAYM) && land)) { if (mm == 14) mm = 9; if (m2 == 14) m2 = 9; }
-    b[1] = (uint8_t)(F->terr | flat << 4 | mwp << 5 | flat << 6);
-    b[2] = (uint8_t)(mm | m2 << 4); b[3] = (uint8_t)(m >> 8); b[4] = (uint8_t)s; b[5] = 16; b[6] = 0;
-    b[7] = (uint8_t)((F->sw & R3F_FAM) ? F->kind << 4 : F->kind);
+    if ((F->sw & R3F_MERGE) && !((F->sw & R3F_GRAYM) && S->land)) { if (mm == 14) mm = 9; if (m2 == 14) m2 = 9; }
+    b[1] = (uint8_t)(S->terr | S->shadow << 2 | (S->fine || flat) << 4 | mwp << 5 | flat << 6);
+    b[2] = (uint8_t)(mm | m2 << 4); b[3] = (uint8_t)(m >> 8); b[4] = (uint8_t)s; b[5] = (uint8_t)S->a; b[6] = (uint8_t)S->pat;
+    b[7] = (uint8_t)((F->sw & R3F_FAM) ? S->kind << 4 : S->kind);
     for (k = 0; k < 3; k++) {
         r3f_put(b + 8 + 11 * k, v[k]->cx, 3); r3f_put(b + 11 + 11 * k, v[k]->cy, 3); r3f_put(b + 14 + 11 * k, v[k]->cz, 3);
-        r3f_put(b + 17 + 11 * k, mwp ? mw[k] : 4096, 2);
+        r3f_put(b + 17 + 11 * k, mwp ? mw[k] : al[k], 2);
     }
+}
+/* the ground's: the frame's ground flag and kind, solid, no pattern */
+static void r3f_call(const r3f_frame *F, r3f_out *o, const r3f_v *const *v, const int *mw, int m, int s, int sea, int land) {
+    static const int solid[3] = { 4096, 4096, 4096 };
+    r3f_st S = { F->terr, 0, 0, sea, land, 16, 0, F->kind };
+    r3f_call_st(F, o, v, mw, solid, m, s, &S);
 }
 
 /* a tile's blob, its ground's calls and its skirts'. (tx, tz): the 16-cell tile it is drawn from (a large one: its first) */
@@ -250,10 +306,12 @@ static int r3f_tile(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, in
     const uint8_t *de = w->im + w->dir[L] + 5u * (uint32_t)ti;
     r3f_bits B = { w->im + r3f_u24(de), 0 };
     int big, nu, nt, np, ns = 0, fl, G, Wf, H, D, grouped, hlo, hb, db = 0, sb = 0, cb = r3f_nbits(ts * 16), bb = r3f_nbits(ts), ib, pb, tb;
-    int bnt[4] = { 0, 0, 0, 0 }, i, k, q, g, gend, bigf = w->tf / w->t;
-    static r3f_pv *pv; static r3f_v *cv; static r3f_pt *tr; static uint8_t *sfl, (*sfv)[3]; static int cap;
+    int bnt[4] = { 0, 0, 0, 0 }, box[4][6], gout[4] = { 0, 0, 0, 0 }, i, k, q, g, gend, bigf = w->tf / w->t;
+    int X0c = r3f_fdiv(tx, f) * ts, Z0c = r3f_fdiv(tz, f) * ts;   /* the tile's corner, cells */
+    static r3f_pv *pv; static r3f_v *cv; static r3f_pt *tr; static uint8_t *sfl, (*sfv)[3], *tgr; static int cap;
     r3f_pp pal[256];
     static const int LOWM[3] = { 3, 4, 7 };
+    if (F->cull && r3f_box_out(F, X0c, X0c + ts, Z0c, Z0c + ts, de[3], de[4])) return 0;   /* the tile's box: the directory's heights */
     big = (int)r3f_get(&B, 1);
     if (big) { nu = (int)r3f_get(&B, 14); nt = (int)r3f_get(&B, 14); np = (int)r3f_get(&B, 8); ns = (int)r3f_get(&B, 14); }
     else { nu = (int)r3f_get(&B, 6); nt = (int)r3f_get(&B, 6); np = (int)r3f_get(&B, 4); }
@@ -265,7 +323,10 @@ static int r3f_tile(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, in
     if (grouped) {
         for (i = 0; i < 4; i++) {
             bnt[i] = (int)r3f_get(&B, tb);
-            if (bnt[i]) r3f_get(&B, 4 * bb + 16);        /* (its box and its heights: the culling's, later) */
+            if (!bnt[i]) continue;
+            for (k = 0; k < 4; k++) box[i][k] = (int)r3f_get(&B, bb);   /* its box x0, x1, z0, z1 (cells in the tile), its heights */
+            box[i][4] = (int)r3f_get(&B, 8); box[i][5] = (int)r3f_get(&B, 8);
+            gout[i] = F->cull && r3f_box_out(F, X0c + box[i][0], X0c + box[i][1], Z0c + box[i][2], Z0c + box[i][3], box[i][4], box[i][5]);
         }
     } else bnt[0] = nt;
     for (i = 0; i < np; i++) {
@@ -275,7 +336,7 @@ static int r3f_tile(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, in
     if (nu + nt + 8 > cap) {
         cap = nu + nt + 4096;
         pv = (r3f_pv *)realloc(pv, sizeof *pv * cap); cv = (r3f_v *)realloc(cv, sizeof *cv * cap); tr = (r3f_pt *)realloc(tr, sizeof *tr * cap);
-        sfl = (uint8_t *)realloc(sfl, cap); sfv = (uint8_t (*)[3])realloc(sfv, 3 * (size_t)cap);
+        sfl = (uint8_t *)realloc(sfl, cap); sfv = (uint8_t (*)[3])realloc(sfv, 3 * (size_t)cap); tgr = (uint8_t *)realloc(tgr, cap);
     }
     for (i = 0; i < nu; i++) {
         r3f_pv *v = &pv[i];
@@ -309,7 +370,7 @@ static int r3f_tile(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, in
         }
         tr[i].pal = 0;
         if (pb) { if (r3f_get(&B, 1)) tr[i].pal = first ? 0 : tr[i - 1].pal; else tr[i].pal = (int)r3f_get(&B, pb); }
-        sfl[i] = 0;
+        sfl[i] = 0; tgr[i] = (uint8_t)g;
     }
     for (i = 0; i < ns; i++) {
         int t = (int)r3f_get(&B, tb);
@@ -319,6 +380,7 @@ static int r3f_tile(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, in
     for (i = 0; i < nt; i++) {                           /* the ground */
         const r3f_pp *p = &pal[tr[i].pal];
         int ci[3] = { tr[i].a, tr[i].b, tr[i].c }, m = p->m, A = p->m & 15, mw[3], kq[3];
+        if (grouped && gout[tgr[i]]) continue;           /* its block is off the band */
         const r3f_v *v3[3] = { &cv[ci[0]], &cv[ci[1]], &cv[ci[2]] };
         const r3f_pv *p3[3] = { &pv[ci[0]], &pv[ci[1]], &pv[ci[2]] };
         for (k = 0; k < 3; k++) { mw[k] = (p->m >> 8) * 256; kq[k] = cv[ci[k]].kq; }
@@ -377,7 +439,78 @@ static int r3f_tile(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, in
     return nt;
 }
 
-/* a frame's ground: every tile in reach, as the model's gather walks them */
+/* ---- the baked pieces: a tile's records (tinpack.c: 12 B of head, a triangle 48 B, 24 more if its corners sway) ---- */
+static int r3f_s16(const uint8_t *p) { int v = p[0] | p[1] << 8; return v >= 32768 ? v - 65536 : v; }
+static int r3f_s24(const uint8_t *p) { int v = p[0] | p[1] << 8 | p[2] << 16; return v >= 1 << 23 ? v - (1 << 24) : v; }
+static void r3f_pieces(const r3f_world *w, const r3f_frame *F, int tx0, int tx1, int tz0, int tz1, r3f_out *o) {
+    int pass, tx, tz, k;
+    for (pass = 1; pass <= 4; pass++)                    /* a piece in turn: the lips, the roofs, the falls' volume, the mist */
+        for (tz = tz0; tz <= tz1; tz++)
+            for (tx = tx0; tx <= tx1; tx++) {
+                const uint8_t *de = w->im + w->dpiece + 3u * (uint32_t)((tz & (w->nt - 1)) * w->nt + (tx & (w->nt - 1)));
+                uint32_t at = r3f_u24(de), end = r3f_u24(de + 3);
+                const uint8_t *p = w->im + at, *r;
+                int n, j;
+                if (end == at) continue;
+                if (F->cull && r3f_box_out(F, tx * w->t + r3f_s16(p + 4), tx * w->t + r3f_s16(p + 6), tz * w->t + r3f_s16(p + 8), tz * w->t + r3f_s16(p + 10), p[2], p[3])) continue;
+                n = p[0] | p[1] << 8;
+                for (j = 0, r = p + 12; j < n; j++, r += 48 + (r[3] & 0x80 ? 24 : 0)) {
+                    r3f_v v[3];
+                    const r3f_v *v3[3] = { &v[0], &v[1], &v[2] };
+                    int mw[3], al[3];
+                    r3f_st S;
+                    if ((r[3] & 0x7F) != pass) continue;
+                    for (k = 0; k < 3; k++) {
+                        const uint8_t *q = r + 12 + 12 * k, *sw = r + 48 + 8 * k;
+                        int64_t x8 = (int64_t)tx * w->t * 256 + r3f_s16(q), z8 = (int64_t)tz * w->t * 256 + r3f_s16(q + 2), h8 = r3f_s24(q + 4);
+                        if (r[3] & 0x80) {               /* it sways: its place plus its sway x S, S = s1 + (s2 x 9011 >> 14), the table's sines */
+                            int dx = r3f_s16(sw), dz = r3f_s16(sw + 2), dh = r3f_s16(sw + 4);
+                            int64_t S14 = (dx | dz | dh) ? r3f_sin[((sw[6] - 9 * F->t) & 255) * 4] + ((r3f_sin[((sw[7] - (R3F_BRK == 5 ? 9 : 15) * F->t) & 255) * 4] * 9011) >> 14) : 0;
+                            x8 += (dx * S14 + 8192) >> 14; z8 += (dz * S14 + 8192) >> 14; h8 += (dh * S14 + 8192) >> 14;
+                        }
+                        r3f_xform(F, x8, z8, h8, &v[k]);
+                        al[k] = r3f_s16(q + 7); mw[k] = r3f_s16(q + 9);
+                    }
+                    S.terr = r[0] & 3; S.shadow = r[0] >> 2 & 3; S.fine = r[0] >> 4 & 1; S.sea = r[0] >> 5 & 1; S.land = r[0] >> 6 & 1;
+                    S.a = r[1]; S.kind = r[2]; S.pat = pass == 4 ? (F->t >> 1) & 15 : r[11];
+                    r3f_call_st(F, o, v3, mw, al, r[8] | r[9] << 8, r[10], &S);
+                }
+            }
+}
+/* ---- the low woods' bodies: a tile's mesh (16 B of head, its states 8 B, its vertices 9 B, its triangles) ---- */
+static void r3f_domes(const r3f_world *w, const r3f_frame *F, r3f_out *o) {
+    int cx = (int)(F->ux8 >> 8), cz = (int)(F->uz8 >> 8), T = w->t, tx, tz, k;
+    int tx0 = r3f_fdiv(cx - F->far_, T), tx1 = r3f_fdiv(cx + F->far_, T), tz0 = r3f_fdiv(cz - F->far_, T), tz1 = r3f_fdiv(cz + F->far_, T);
+    static r3f_v *tv; static int tvcap;
+    static const int solid[3] = { 4096, 4096, 4096 };
+    for (tz = tz0; tz <= tz1; tz++)
+        for (tx = tx0; tx <= tx1; tx++) {
+            const uint8_t *de = w->im + w->ddome + 3u * (uint32_t)((tz & (w->nt - 1)) * w->nt + (tx & (w->nt - 1)));
+            uint32_t at = r3f_u24(de), end = r3f_u24(de + 3);
+            const uint8_t *p = w->im + at, *pp, *pvx, *pt;
+            int n, nv, np, ib, j;
+            if (end == at) continue;
+            if (F->cull && r3f_box_out(F, tx * T + r3f_s16(p + 8), tx * T + r3f_s16(p + 10), tz * T + r3f_s16(p + 12), tz * T + r3f_s16(p + 14), p[6], p[7])) continue;
+            n = p[0] | p[1] << 8; nv = p[2] | p[3] << 8; np = p[4] ? p[4] : 256; ib = nv <= 256 ? 1 : 2;
+            pp = p + 16; pvx = pp + 8 * np; pt = pvx + 9 * nv;
+            if (nv > tvcap) { tvcap = nv + 1024; tv = (r3f_v *)realloc(tv, sizeof *tv * tvcap); }
+            for (j = 0; j < nv; j++) {
+                const uint8_t *q = pvx + 9 * j;
+                r3f_xform(F, (int64_t)tx * T * 256 + r3f_s16(q), (int64_t)tz * T * 256 + r3f_s16(q + 2), r3f_s24(q + 4), &tv[j]);
+                tv[j].mw = r3f_s16(q + 7);
+            }
+            for (j = 0; j < n; j++) {
+                const uint8_t *r = pt + (uint32_t)j * (3 * ib + 1), *s8 = pp + 8 * r[3 * ib];
+                const r3f_v *v3[3];
+                int mw[3];
+                r3f_st S = { s8[0] & 3, R3F_BRK == 6 ? 0 : s8[0] >> 2 & 3, s8[0] >> 4 & 1, s8[0] >> 5 & 1, s8[0] >> 6 & 1, s8[1], s8[2], s8[3] };
+                for (k = 0; k < 3; k++) { v3[k] = &tv[ib == 1 ? r[k] : r[2 * k] | r[2 * k + 1] << 8]; mw[k] = v3[k]->mw; }
+                r3f_call_st(F, o, v3, mw, solid, s8[4] | s8[5] << 8, s8[6], &S);
+            }
+        }
+}
+
+/* a frame's ground, its baked pieces, its low woods' bodies: every tile in reach, as the model walks them */
 static void r3f_ground(const r3f_world *w, const r3f_frame *F, r3f_out *o) {
     r3f_lev V;
     int T = w->t, bigf = w->tf / w->t, tx, tz, i;
@@ -397,5 +530,7 @@ static void r3f_ground(const r3f_world *w, const r3f_frame *F, r3f_out *o) {
             }
             r3f_tile(w, F, &V, L, tx, tz, o);
         }
+    r3f_pieces(w, F, tx0, tx1, tz0, tz1, o);
+    r3f_domes(w, F, o);
 }
 #endif

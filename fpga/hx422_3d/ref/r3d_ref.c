@@ -1713,11 +1713,12 @@ static void vd_rec(const vtx *const *v, int m, int s) {
    still): it lies at its place plus its sway (dx, dz, dh: Q8, a unit of the wave) times
        S = sin(a - 9 t) + 0.55 sin(b - 15 t)      (a, b: 256ths of a turn, the vertex's own; t: the frame)
    The same numbers made each frame by the model or read from the pack: the core's rule (two sines of its table
-   and three multiplies a vertex) */
+   and three multiplies a vertex). In whole numbers: the table's sines (Q14, every fourth entry: a 256th of a
+   turn), S = s1 + (s2 x 9011 >> 14), a sway x S to the nearest (+ 8192 >> 14) */
 static int anim_t;
 static vtx wv_vertex(const camera *c, i64 x0, i64 z0, i64 h0, int dx, int dz, int dh, int a8, int b8) {
-    double S = (dx | dz | dh) ? sin((a8 - 9 * anim_t) * (M_PI / 128)) + 0.55 * sin((b8 - 15 * anim_t) * (M_PI / 128)) : 0;
-    vtx v = transform_q(c, x0 + (i64)llround(dx * S), z0 + (i64)llround(dz * S), h0 + (i64)llround(dh * S));
+    i64 S = (dx | dz | dh) ? SIN[((a8 - 9 * anim_t) & 255) * 4] + ((SIN[((b8 - 15 * anim_t) & 255) * 4] * 9011) >> 14) : 0;
+    vtx v = transform_q(c, x0 + ((dx * S + 8192) >> 14), z0 + ((dz * S + 8192) >> 14), h0 + ((dh * S + 8192) >> 14));
     v.wx = x0; v.wz = z0; v.wh = h0; v.wdx = dx; v.wdz = dz; v.wdh = dh; v.wa = a8; v.wb = b8;
     return v;
 }

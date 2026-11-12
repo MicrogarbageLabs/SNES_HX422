@@ -2721,6 +2721,28 @@ against the model drawing from the pack. So the model's draw from the pack runs 
   - For it the model's draw from the pack no longer asks the model's own maps: the lava's fringe is the pack's
     (fl 7) alone, and a river's material the triangle's (the flow's way, the patterns', is not set there). The
     records as before (two flights of 8).
+- **The baked pieces and the low woods' bodies in the specification** (2026-11-12). `r3f_pieces`: a tile's
+  records, a piece in turn (the lips, the roofs, the falls' volume, the mist), each with the state it was
+  made in; the mist's pattern steps with the frame. `r3f_domes`: a tile's mesh, its vertices once. The .fin
+  carries the model's calls for all three parts and the frame's number.
+  - **The sway in whole numbers** (the model's `wv_vertex` and the specification's the same): the sine table's
+    entries (Q14, every fourth: a 256th of a turn), S = s1 + (s2 x 9011 >> 14), a sway x S + 8192 >> 14.
+  - The check: a cliff with an overhang, its fall and mist (16 frames, 819,332 calls: 1,220 of a frame's
+    51,089 the pieces', 19,831 the bodies'), the canyon's tunnel (8, 409,216), a low wood close by (4), the
+    circling flight (4), a climb with -tinalt (20, 709,306): the same, byte for byte. Faults 5 (the sway's
+    second sine at the first's rate) and 6 (a body's shadow flag dropped) caught, with the first four.
+  - A third and more of a frame's calls before any culling are the low woods' bodies'.
+- **The culling by band in the specification** (2026-11-12; `r3f_box_out`, the model's box_out, whole numbers
+  already: a box's eight corners against the near plane, the screen's sides and a band's first and last rows).
+  A tile's box (the directory's heights), a block's of its triangles (the blob's), a tile's pieces' and its
+  bodies' blobs' boxes; the skirts go with their tile. The .fin carries, after the calls for every tile in
+  reach, the model's calls for each of the 12 bands of 16 lines with its culling on.
+  - The check, all of a frame and each band, byte for byte: the cliff with its overhang and fall (8 frames),
+    the tunnel (8), a low wood (4), the circling flight (8), a climb with -tinalt (20): 3.36 M calls, the same.
+    Fault 7 (a band's first row 4 lines high: too little culled) caught, with the six before.
+  - What the culling leaves: a frame's 43-51 K calls with every tile in reach are 21-33 K over its 12 bands
+    together (1,700-2,800 a band): each still to be transformed and most then turned away (behind, facing
+    away, off the band). That count against the engine's time a call is step 3's question for the hardware.
 - **Found on the way: the low woods' bodies cost frames.** Drawn from the pack to the ground's whole reach
   (they were the model's within 96 cells), the circling flight makes 37,094 triangles a frame where it made
   30,505, and takes 25.7 ms where it took 20.9; the cliff's walk 20.8 for 15.1. Their reach wants a limit

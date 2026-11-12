@@ -2000,11 +2000,16 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
       3 the merge (12: -split with it), 4 gray mountains, 5 the blend's plane, 6 the grass's bake, 7 the lava's dither, 8 the low
       ground's band, 9 the volcano, 10 large last tiles, 11 the colour families)   96 the flat ground's level
       100 the ground flag and 104 the kind the calls are made in   108 the gather's centre cell x, z   116 the
-      levels' reaches (3), 128 their slides' widths (3), 140 the skirts' drops x 256 (4)   156 0 ... 192 */
+      levels' reaches (3), 128 their slides' widths (3), 140 the skirts' drops x 256 (4)   156 the baked pieces'
+      calls, 160 the low woods' bodies', after the ground's (the head's count is all three)   164 the frame's
+      number (the sway, the mist's pattern)   168 the bands (12, of 16 lines)   172 the focal length   176 the
+      near plane   180 0 ... 192
+   After those calls: a count for each band (4 each), then each band's calls: the same three parts with the
+   culling on, the band's rows the pass's (a tile's box, a block's, a piece's blob's, a body's blob's) */
 static int opt_frontdump = 0;
 static void tin_front_dump(const camera *c, const char *prefix) {
     uint8_t hd[192], *sb = vd_buf;
-    int sn = vd_n, sc = vd_cap, cull0 = opt_cull, L, i;
+    int sn = vd_n, sc = vd_cap, cull0 = opt_cull, L, i, nfull, nband[12];
     int cx = (int)(((ring_on ? ring_x : c->x) >> 8) & ~(i64)3) + opt_snap, cz = (int)(((ring_on ? ring_z : c->z) >> 8) & ~(i64)3) + opt_snap;
     char path[600];
     stats st;
@@ -2017,9 +2022,45 @@ static void tin_front_dump(const camera *c, const char *prefix) {
     vd_buf = NULL; vd_n = vd_cap = 0; opt_cull = 0; front_cap = 1;
     cur_terr = 1; cur_kind = K_GROUND; cur_shadow = 0; cur_fine = 0; cur_a = 16; cur_pat = 0;
     tin_gather(c, &st, cx, cz);
+    {   /* the baked pieces, then the low woods' bodies, as the gather and the forest's draw them */
+        int ng = vd_n, np2, bigf = TIN_TS(TIN_L - 1) / TIN_T;
+        int tx0 = (int)floor((cx - (double)tin_far - TIN_T) / TIN_T), tx1 = (int)floor((cx + (double)tin_far + TIN_T) / TIN_T);
+        int tz0 = (int)floor((cz - (double)tin_far) / TIN_T), tz1 = (int)floor((cz + (double)tin_far) / TIN_T);
+        if (bigf > 1) {
+            tx0 = (int)floor((double)tx0 / bigf) * bigf; tx1 = (int)floor((double)tx1 / bigf) * bigf + bigf - 1;
+            tz0 = (int)floor((double)tz0 / bigf) * bigf; tz1 = (int)floor((double)tz1 / bigf) * bigf + bigf - 1;
+        }
+        if (pk_props_on) props_draw(c, &st, tx0, tx1, tz0, tz1);
+        np2 = vd_n;
+        if (pk_domes_on) domes_draw(c, &st);
+        vd_put(hd + 156, np2 - ng, 4); vd_put(hd + 160, vd_n - np2, 4); vd_put(hd + 164, anim_t, 4);
+        cur_terr = 1; cur_kind = K_GROUND; cur_shadow = 0; cur_fine = 0; cur_a = 16; cur_pat = 0;
+    }
+    nfull = vd_n;
+    {   /* the bands: the same with the culling on, a band's rows at a time */
+        int b, y0s = band_y0, y1s = band_y1, bigf = TIN_TS(TIN_L - 1) / TIN_T;
+        int tx0 = (int)floor((cx - (double)tin_far - TIN_T) / TIN_T), tx1 = (int)floor((cx + (double)tin_far + TIN_T) / TIN_T);
+        int tz0 = (int)floor((cz - (double)tin_far) / TIN_T), tz1 = (int)floor((cz + (double)tin_far) / TIN_T);
+        if (bigf > 1) {
+            tx0 = (int)floor((double)tx0 / bigf) * bigf; tx1 = (int)floor((double)tx1 / bigf) * bigf + bigf - 1;
+            tz0 = (int)floor((double)tz0 / bigf) * bigf; tz1 = (int)floor((double)tz1 / bigf) * bigf + bigf - 1;
+        }
+        opt_cull = 1;
+        for (b = 0; b < 12; b++) {
+            int n0 = vd_n;
+            band_y0 = b * 16; band_y1 = b * 16 + 16;
+            tin_gather(c, &st, cx, cz);
+            if (pk_props_on) props_draw(c, &st, tx0, tx1, tz0, tz1);
+            if (pk_domes_on) domes_draw(c, &st);
+            cur_terr = 1; cur_kind = K_GROUND; cur_shadow = 0; cur_fine = 0; cur_a = 16; cur_pat = 0;
+            nband[b] = vd_n - n0;
+        }
+        band_y0 = y0s; band_y1 = y1s;
+        vd_put(hd + 168, 12, 4); vd_put(hd + 172, opt_focal, 4); vd_put(hd + 176, ZNEAR, 4);
+    }
     front_cap = 0; opt_cull = cull0;
     memcpy(hd, "R3FI", 4);
-    vd_put(hd + 4, vd_n, 4);
+    vd_put(hd + 4, nfull, 4);
     vd_put(hd + 8, c->x, 8); vd_put(hd + 16, c->y, 8); vd_put(hd + 24, c->z, 8);
     vd_put(hd + 32, c->yaw, 4); vd_put(hd + 36, c->pitch, 4); vd_put(hd + 40, cam_yf, 4); vd_put(hd + 44, cam_pf, 4);
     vd_put(hd + 48, (i64)llround(tin_ux * 256), 8); vd_put(hd + 56, (i64)llround(tin_uz * 256), 8); vd_put(hd + 64, tin_alt8, 8);
@@ -2033,7 +2074,9 @@ static void tin_front_dump(const camera *c, const char *prefix) {
     f = fopen(path, "wb");
     if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
     fwrite(hd, 1, sizeof hd, f);
-    for (i = 0; i < vd_n; i++) fwrite(vd_buf + (size_t)i * VTX_B, 1, VTX_B, f);
+    fwrite(vd_buf, 1, (size_t)nfull * VTX_B, f);
+    for (i = 0; i < 12; i++) { uint8_t q4[4]; vd_put(q4, nband[i], 4); fwrite(q4, 1, 4, f); }
+    fwrite(vd_buf + (size_t)nfull * VTX_B, 1, (size_t)(vd_n - nfull) * VTX_B, f);
     fclose(f);
     free(vd_buf);
     vd_buf = sb; vd_n = sn; vd_cap = sc;
