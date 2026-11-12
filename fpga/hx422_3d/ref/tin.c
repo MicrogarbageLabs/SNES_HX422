@@ -60,7 +60,7 @@ static int opt_tin = 0;
    and ~400 for a peak, and the fall took everything away from 192). The tiles past 244 are the last level's:
    ~5 triangles each */
 static int opt_tinfar = 256;
-static double TIN_E[TIN_L] = { 1.0, 2.5, 6.0, 14.0 };   /* the height error a level allows (height units) */
+static double TIN_E[TIN_L] = { 2.0, 4.0, 8.0, 16.0 };   /* the height error a level allows (height units; -tinerr). It was 1, 2.5, 6, 14: John, 2026-11-12, "error 2 is fine": a third fewer triangles at level 0, the packed world 11.55 -> 9.05 MiB, the pictures nearly the same but the lava close by */
 /* a tile's level by its centre's distance from the hero (cells), and the slide (geomorph): a vertex of level L
    goes to the height level L + 1's surface has under it (hm) by its own distance, all the way by TIN_R[L] - 16
    (a tile's corners are 16 cells from its centre: when the tile changes level, every vertex of it is already
@@ -558,11 +558,15 @@ static void cliff_lips(const camera *c, stats *st) {
  * ways round. 4 x (FV_NR + 1) triangles a half cell of the fall's width */
 #define FV_NR 5
 static long fv_tris;
+typedef struct { double d[3]; int a, b; } fvsway;         /* a corner's sway (cells, units a unit of the wave) and its phases */
+static const fvsway *fv_sw;                              /* (fv_run's: the four corners' of the quad it gives fv_quad; NULL none) */
 static void fv_quad(const camera *c, double P[4][3], const int *mw, int m, int s, stats *st) {
     vtx v[4];
     int k;
     for (k = 0; k < 4; k++) {
-        v[k] = transform_q(c, (i64)llround(P[k][0] * 256), (i64)llround(P[k][2] * 256), (i64)llround(P[k][1] * 256));
+        if (fv_sw) v[k] = wv_vertex(c, (i64)llround(P[k][0] * 256), (i64)llround(P[k][2] * 256), (i64)llround(P[k][1] * 256),
+                                    (int)lrint(fv_sw[k].d[0] * 256), (int)lrint(fv_sw[k].d[2] * 256), (int)lrint(fv_sw[k].d[1] * 256), fv_sw[k].a, fv_sw[k].b);
+        else v[k] = transform_q(c, (i64)llround(P[k][0] * 256), (i64)llround(P[k][2] * 256), (i64)llround(P[k][1] * 256));
         v[k].mw = mw[k];
     }
     cur_land = 1; cur_sea = 0;
@@ -613,6 +617,9 @@ static void fv_run(const camera *c, const cliff_t *C, double sa, double sb, int 
     double fph = fmod(C->x[0] * 1.7 + C->z[0] * 2.3 + sa * 0.9, 6.28318), fan = lava ? 0 : anim_t * 0.22;   /* (lava's sides don't move: John, 2026-11-11, "The waver works for water but not the lava": thick rock, its outline uneven but still) */   /* (its edges' waver: this fall's own, running down it) */
     double mid = (sa + sb) / 2, half = (sb - sa) / 2 * FV_NARROW, prev[FV_NR + 2][3] = { { 0 } }, pwv = 0, thick;
     int ns = (int)ceil(2 * half / 0.4), i, r, pmw[FV_NR + 2] = { 0 }, on;
+    fvsway psw[FV_NR + 2], pbsw[FV_NR + 2];
+    (void)fan;
+    memset(psw, 0, sizeof psw); memset(pbsw, 0, sizeof pbsw);
     if (ns < 4) ns = 4;
     if (half < 0.2) return;
     {   /* the channel's depth: the banks past its ends over the stream at its middle */
@@ -631,8 +638,10 @@ static void fv_run(const camera *c, const cliff_t *C, double sa, double sb, int 
         int mw[FV_NR + 2];
         cl_at(C, mid + e * half, &px, &pz, &nx, &nz);
         ht = cliff_h(px + nx * CL_EPS, pz + nz * CL_EPS, &on);
-        double d0 = lip_reach(C, mid + e * half), bcur[FV_NR + 2][3];
-        int bmw[FV_NR + 2];
+        double d0 = lip_reach(C, mid + e * half), bcur[FV_NR + 2][3], wk = 0;
+        int bmw[FV_NR + 2], wa = 0, wb = 0;
+        fvsway csw[FV_NR + 2], bsw[FV_NR + 2];
+        memset(csw, 0, sizeof csw); memset(bsw, 0, sizeof bsw);
         cur[0][0] = px - nx * (d0 > 0 ? d0 : -CL_EPS) + ox; cur[0][2] = pz - nz * (d0 > 0 ? d0 : -CL_EPS) + oz; cur[0][1] = ht;   /* the top's edge (an overhang: its lip's) */
         mw[0] = lava ? (int)lrint((13 - 5 * (1 - w)) * 256) : (int)lrint(FALL_TOP * 256 * (0.35 + 0.65 * w));
         memcpy(bcur[0], cur[0], sizeof bcur[0]); bmw[0] = lava ? mw[0] - 4 * 256 : mw[0] / 2;
@@ -641,7 +650,10 @@ static void fv_run(const camera *c, const cliff_t *C, double sa, double sb, int 
             {   /* its outline uneven (John, 2026-11-11: "make the fall less straight-sided"): each side in and out down the drop, two
                    waves, its own each side, none at the lip (the notch holds it), running down with the flow; the middle still */
                 double ph = fph + (e < 0 ? 0 : 2.4), k = fmin(1, t * 3) * e * fabs(e) * (lava ? FV_WAVL : FV_WAVW);
-                lat = e * half * lat + k * (sin(7.0 * t + ph - fan) + 0.55 * sin(15.0 * t + 2.3 * ph - 1.7 * fan));
+                /* (water: the row's place is its still one, and it sways by wv_vertex's rule: k cells along the line a unit
+                   of the wave, its phases the row's; lava: where the wave puts it, still) */
+                wk = lava ? 0 : k; wa = (int)lrint((7.0 * t + ph) * (128 / M_PI)) & 255; wb = (int)lrint((15.0 * t + 2.3 * ph) * (128 / M_PI)) & 255;
+                lat = e * half * lat + (lava ? k * (sin(7.0 * t + ph) + 0.55 * sin(15.0 * t + 2.3 * ph)) : 0);
             }
             cl_at(C, mid + lat, &qx, &qz, &qnx, &qnz);
             out = lava ? (opt_fvlava * thick * (0.35 + 0.65 * sqrt(fmin(1, t / 0.25)) + 0.2 * sin(M_PI * t)) + 0.25 * t) * w
@@ -656,6 +668,24 @@ static void fv_run(const camera *c, const cliff_t *C, double sa, double sb, int 
                 hb2 = cliff_h(qx - qnx * ob, qz - qnz * ob, &on);
                 bcur[r + 1][0] = qx - qnx * ob + ox; bcur[r + 1][2] = qz - qnz * ob + oz; bcur[r + 1][1] = ht - (ht - hb2) * t;
             }
+            {   /* its sway: where a unit of the wave would put it, less where it is */
+                fvsway *W = &csw[r + 1], *B = &bsw[r + 1];
+                memset(W, 0, sizeof *W); memset(B, 0, sizeof *B);
+                W->a = B->a = wa; W->b = B->b = wb;
+                if (wk != 0) {
+                    double q2x, q2z, q2nx, q2nz, hf2;
+                    int on2;
+                    cl_at(C, mid + lat + wk, &q2x, &q2z, &q2nx, &q2nz);
+                    hf2 = cliff_h(q2x - q2nx * oo, q2z - q2nz * oo, &on2);
+                    W->d[0] = q2x - q2nx * out + ox - cur[r + 1][0]; W->d[2] = q2z - q2nz * out + oz - cur[r + 1][2]; W->d[1] = ht - (ht - hf2) * t - cur[r + 1][1];
+                    if (d0 > 0) {
+                        double ob = d0 - 0.4 * opt_fvwater * thick * w * fmin(1, t / 0.12), hb3;
+                        if (ob < CL_EPS * 1.5) ob = CL_EPS * 1.5;
+                        hb3 = cliff_h(q2x - q2nx * ob, q2z - q2nz * ob, &on2);
+                        B->d[0] = q2x - q2nx * ob + ox - bcur[r + 1][0]; B->d[2] = q2z - q2nz * ob + oz - bcur[r + 1][2]; B->d[1] = ht - (ht - hb3) * t - bcur[r + 1][1];
+                    }
+                }
+            }
             sh = lava ? 13 + (8 - 13) * t - 5 * (1 - w) : (FALL_TOP + (FALL_FOOT - FALL_TOP) * t) * (0.35 + 0.65 * w);
             mw[r + 1] = (int)lrint((sh < 0 ? 0 : sh) * 256);
             bmw[r + 1] = lava ? (mw[r + 1] > 4 * 256 ? mw[r + 1] - 4 * 256 : 0) : mw[r + 1] / 2;
@@ -667,18 +697,21 @@ static void fv_run(const camera *c, const cliff_t *C, double sa, double sb, int 
                 memcpy(P[0], prev[r], sizeof P[0]); memcpy(P[1], cur[r], sizeof P[0]); memcpy(P[2], cur[r + 1], sizeof P[0]); memcpy(P[3], prev[r + 1], sizeof P[0]);
                 q[0] = pmw[r]; q[1] = mw[r]; q[2] = mw[r + 1]; q[3] = pmw[r + 1];
                 cur_flow = lava ? 3 : (w < 0.9 || pwv < 0.9) ? 1 : 2;   /* (the crest: its front only) */
-                fv_quad(c, P, q, lava ? 13 | 11 << 4 | 8 << 8 : 2 | 12 << 4 | 8 << 8, lava ? 0 : 22, st);
+                { fvsway S4[4]; S4[0] = psw[r]; S4[1] = csw[r]; S4[2] = csw[r + 1]; S4[3] = psw[r + 1]; fv_sw = S4;
+                  fv_quad(c, P, q, lava ? 13 | 11 << 4 | 8 << 8 : 2 | 12 << 4 | 8 << 8, lava ? 0 : 22, st); fv_sw = NULL; }
                 if (d0 > 0 && r) {                         /* (its back: under the lip's edge down) */
                     memcpy(P[0], bprev[r], sizeof P[0]); memcpy(P[1], bcur[r], sizeof P[0]); memcpy(P[2], bcur[r + 1], sizeof P[0]); memcpy(P[3], bprev[r + 1], sizeof P[0]);
                     q[0] = bpmw[r]; q[1] = bmw[r]; q[2] = bmw[r + 1]; q[3] = bpmw[r + 1];
                     cur_flow = lava ? 3 : 1;
-                    fv_quad(c, P, q, lava ? 13 | 11 << 4 | 8 << 8 : 2 | 12 << 4 | 8 << 8, lava ? 0 : 22, st);
+                    { fvsway S4[4]; S4[0] = pbsw[r]; S4[1] = bsw[r]; S4[2] = bsw[r + 1]; S4[3] = pbsw[r + 1]; fv_sw = S4;
+                      fv_quad(c, P, q, lava ? 13 | 11 << 4 | 8 << 8 : 2 | 12 << 4 | 8 << 8, lava ? 0 : 22, st); fv_sw = NULL; }
                 }
             }
             cur_flow = 0;
         }
         memcpy(prev, cur, sizeof prev); memcpy(pmw, mw, sizeof pmw); pwv = w;
         memcpy(bprev, bcur, sizeof bprev); memcpy(bpmw, bmw, sizeof bpmw);
+        memcpy(psw, csw, sizeof psw); memcpy(pbsw, bsw, sizeof pbsw);
     }
 }
 static void cliff_fallvol(const camera *c, stats *st) {
@@ -1772,6 +1805,9 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                                 m = LOWM[own] | LOWM[best] << 4 | 8 << 8;
                             }
                         }
+                        if (t->fl == 7) {                         /* (-tinpack: the scorched fringe as the pack carries it: the crust's share a corner, 16ths x 16) */
+                            a.mw = t->fv[0] * 16; b.mw = t->fv[1] * 16; q.mw = t->fv[2] * 16; m = (m & 15) | 13 << 4 | 8 << 8;
+                        } else
                         if (tin_lfringe() && tin_lvf && A > 2 && A != 11 && A != 13 && !t->sea && !t->fl) {   /* by the lava: scorched (the crust over its own, thinning out) */
                             const tinv *vf[3] = { &B->v[t->a], &B->v[t->b], &B->v[t->c] };
                             int w[3], any = 0;
@@ -1802,7 +1838,7 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                             m = t->m; a.mw = t->fv[0] * 64; b.mw = t->fv[1] * 64; q.mw = t->fv[2] * 64;
                             cur_flow = 5; cur_fsp = nt7 ? (int)lrint(ht7 / nt7) : 255; cur_fdx = (int8_t)(uint8_t)(nf7 ? (int)lrint(hf7 / nf7) : 0); cur_fdy = 0;
                         } else
-                        if (t->fl) {                              /* a fall, its edge, its foot's apron, a rim: the blend's share a corner */
+                        if (t->fl && t->fl != 7) {                /* a fall, its edge, its foot's apron, a rim: the blend's share a corner */
                             int lv = is_lava(t->m & 15) || is_lava((t->m >> 4) & 15);
                             m = t->m; a.mw = t->fv[0] * 256; b.mw = t->fv[1] * 256; q.mw = t->fv[2] * 256;
                             if (t->fl != 5) {                     /* (a rim is still) */
@@ -1866,10 +1902,13 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                 }
             }
         }
+    if (pk_props_on) props_draw(c, st, tx0, tx1, tz0, tz1);   /* -tinpack: the same pieces, baked to triangles by tile */
+    else {
     if (ncliff) cliff_lips(c, st);                       /* the overhangs */
     if (nroof) roofs_draw(c, st);                        /* the roofs: land bridges, tunnels */
     if (ncliff && opt_fallvol) cliff_fallvol(c, st);     /* the falls' volume */
     if (ncliff) cliff_mist(c, st);                       /* the falls' mist, the steam */
+    }
     {   /* (the stats charge each triangle made the grid's vertex fetch, 3 B x 3/4: these have theirs in sram) */
         long n = st->gen - g0;
         st->sram -= 3 * (n / 2 + n / 4);

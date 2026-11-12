@@ -1,18 +1,19 @@
 /* ============================================================
  *  tinpack.c -- the mesh's tiles packed for the cart (included by tin.c; John, 2026-11-12: "build the
- *  compact-format packer in the model"). The world streams from the SD card into the SRAM a tile at a time
- *  (docs/3d-core.md, "The world's data"), so a tile at a level is one blob, whole in itself.
+ *  compact-format packer in the model").
+ *  (docs/3d-core.md, "The world's data"). The world is always resident in PSRAM (John, 2026-11-12: up to 12 MB of
+ *  it the world map's), so a tile at a level is one blob, whole in itself, found through a directory.
  *
  *  -tinpack: every tile is packed and unpacked again in place after the build, so the pictures are the packed
- *  world's; the sizes, what packing changed, and what a streamed window holds and takes are reported.
- *  -tinpackfile F: the world's file too.
+ *  world's; the sizes, what packing changed, and the image's room in the 12 MB are reported.
+ *  -tinpackfile F: the image too (below, "the image").
  *
  *  A blob, a bit stream (LSB first), byte aligned at its end:
  *    1        big (else small: under 64 vertices and triangles, under 16 palette entries, no specials)
  *    6 | 14   nv, the tile's vertices (shared by its triangles)
  *    6 | 14   nt, its triangles
  *    4 | 8    np, its palette's entries
- *    - | 8    ns, its special triangles
+ *    - | 14   ns, its special triangles (a cliff's faces: hundreds in a large tile along a canyon)
  *    4        the vertices carry: G the grass's shade, W the low ground's shares, H the hot share, D the next
  *             level's values (the slide's ends: every level but the last)
  *    1        grouped: its triangles by block (levels 0-1), each block's count and box; else all one group
@@ -31,7 +32,8 @@
  *             than one entry: 1 the entry of the one before (a group's first: entry 0), else 0 and the entry
  *             (the bits np - 1 takes)
  *    special: which triangle (the bits nt takes), fl 3, fv 3 x 8, its corners on a cliff's top side 3
- *  The tile's own least and most heights and its blob's place are the directory's (8 B a tile at a level).
+ *             (fl 7 is the packer's: by the lava, the scorched fringe: fv the crust's share at each corner, x 16)
+ *  The tile's own least and most heights and its blob's place are the directory's (5 B a tile at a level).
  *  -tinbig: the last level's tiles are TIN_TF cells (its x, z and box fields as wide as that takes).
  *  The skirts' segments aren't stored: a triangle's edge with both ends on one side of the tile is one.
  *
@@ -41,14 +43,13 @@
  *  Public domain (CC0). No warranty.
  * ============================================================ */
 static int opt_tinpack = 0;
-static int opt_tinalt;                                   /* (tin.c, below: the reach and the levels by the height) */
-static int tin_reach(double alt);
 static const char *opt_tinpackfile = NULL;
 #define PK_Q 16                                           /* x, z: 16ths of a cell */
-#define PK_DIR 8                                          /* a directory entry, bytes: the place 4, the length 2, hmin, hmax */
-#define PK_SLOT 6                                         /* a resident tile's entry in the SRAM: its place 3, hmin, hmax, its level */
-#define PK_SLOTP 3                                        /* its pines' blob: a place more in the tile's entry (their box is the tile's, a pine taller;
-                                                             their level 2 bits of the tile's level byte). A pass walks the table: shorter is fewer reads */
+#define PK_DIR 5                                          /* a directory entry, bytes: the blob's place 3 (from the image's start), hmin, hmax;
+                                                             its length: to the next entry's place (the blobs lie in the directory's order) */
+#define PK_DIRP 3                                         /* a tile's pines': their place (their box is the tile's, a pine taller) */
+#define PK_ROOM (12L << 20)                               /* the world map's PSRAM */
+#define PK_ROOMMAX (14L << 20)                            /* (John, 2026-11-12: "We can go up to 14 megabytes if necessary") */
 
 typedef struct { uint8_t *p; long n, cap; } pkbuf;        /* n: bits */
 static void pk_put(pkbuf *b, unsigned v, int n) {
@@ -78,6 +79,7 @@ static long pk_chain[2];                                  /* (the triangles give
 static double pk_ex, pk_eh, pk_em;                        /* (what the quantizing moved most: x or z, h, hm) */
 typedef struct { int tri, fl, fv[3], cs; } pks;
 typedef struct { int m, s, sea, dk; } pkp;
+static long pk_fringe;                                    /* (the triangles given the lava's fringe) */
 static long pk_clamped, pk_merged, pk_sect[TIN_L][5];     /* (the sections' bits a level: the head and groups, the palette, the vertices, the triangles, the specials) */
 
 /* tile ti of level L, appended to o: its bytes */
@@ -130,15 +132,28 @@ static long tin_pack_tile(int L, int ti, pkbuf *o) {
                 sp[ns].tri = nt; sp[ns].fl = t->fl & 7; sp[ns].fv[0] = t->fv[0]; sp[ns].fv[1] = t->fv[1]; sp[ns].fv[2] = t->fv[2];
                 sp[ns].cs = (B->v[t->a].cside > 0) | (B->v[t->b].cside > 0) << 1 | (B->v[t->c].cside > 0) << 2;
                 ns++;
+            } else if (tin_lfringe() && tin_lvf && (t->m & 15) > 2 && (t->m & 15) != 11 && (t->m & 15) != 13 && !t->sea) {
+                /* by the lava, scorched (tin_gather's rule, from the field: here once): the crust's share at each corner, as a special,
+                   fl 7, its three bytes the shares x 16 (16ths of 16ths) */
+                const tinv *vf[3] = { &B->v[t->a], &B->v[t->b], &B->v[t->c] };
+                double e0 = hypot(vf[0]->x - vf[1]->x, vf[0]->z - vf[1]->z), e1 = hypot(vf[1]->x - vf[2]->x, vf[1]->z - vf[2]->z), e2 = hypot(vf[2]->x - vf[0]->x, vf[2]->z - vf[0]->z);
+                double el = fmax(e0, fmax(e1, e2)), fk = el > 3 ? 3 / el * 3 / el : 1;
+                int w[3], any = 0, q;
+                for (q = 0; q < 3; q++) {
+                    double f = (tin_bil(tin_lvf, vf[q]->x, vf[q]->z) - 0.04) * 2.2 * fk;
+                    w[q] = (int)lrint((f < 0 ? 0 : f > 0.85 ? 0.85 : f) * 16 * 256);
+                    any |= w[q] > 128;
+                }
+                if (any) { sp[ns].tri = nt; sp[ns].fl = 7; for (q = 0; q < 3; q++) sp[ns].fv[q] = (int)lrint(w[q] / 16.0); sp[ns].cs = 0; ns++; pk_fringe++; }
             }
             nt++;
         }
     }
-    if (nu >= 1 << 14 || nt >= 1 << 14 || ns > 255) { fprintf(stderr, "tinpack: level %d tile %d: %d vertices, %d triangles, %d specials: past the head's fields\n", L, ti, nu, nt, ns); exit(1); }
+    if (nu >= 1 << 14 || nt >= 1 << 14 || ns >= 1 << 14) { fprintf(stderr, "tinpack: level %d tile %d: %d vertices, %d triangles, %d specials: past the head's fields\n", L, ti, nu, nt, ns); exit(1); }
     big = !(nu < 64 && nt < 64 && np < 16 && ns == 0);
     ib = pk_bits(nu > 1 ? nu - 1 : 1); pb = np > 1 ? pk_bits(np - 1) : 0; tb = pk_bits(nt);
     pk_put(o, big, 1);
-    if (big) { pk_put(o, nu, 14); pk_put(o, nt, 14); pk_put(o, np, 8); pk_put(o, ns, 8); }
+    if (big) { pk_put(o, nu, 14); pk_put(o, nt, 14); pk_put(o, np, 8); pk_put(o, ns, 14); }
     else { pk_put(o, nu, 6); pk_put(o, nt, 6); pk_put(o, np, 4); }
     pk_put(o, G | W << 1 | H << 2 | D << 3, 4);
     pk_put(o, grouped, 1);
@@ -243,7 +258,7 @@ static void tin_unpack_tile(const uint8_t *p, int L, int ti, int hmin, int hmax,
     long n = 0;
     tinv *uv; pkv *qv; pkt *tr; pkp pal[256]; int *lm; uint8_t *spf, (*spv)[4];
     int big = (int)pk_get(p, &n, 1);
-    if (big) { nu = (int)pk_get(p, &n, 14); nt = (int)pk_get(p, &n, 14); np = (int)pk_get(p, &n, 8); ns = (int)pk_get(p, &n, 8); }
+    if (big) { nu = (int)pk_get(p, &n, 14); nt = (int)pk_get(p, &n, 14); np = (int)pk_get(p, &n, 8); ns = (int)pk_get(p, &n, 14); }
     else { nu = (int)pk_get(p, &n, 6); nt = (int)pk_get(p, &n, 6); np = (int)pk_get(p, &n, 4); }
     fl = (int)pk_get(p, &n, 4); G = fl & 1; W = fl >> 1 & 1; H = fl >> 2 & 1; D = fl >> 3 & 1;
     grouped = (int)pk_get(p, &n, 1);
@@ -357,9 +372,9 @@ static void pk_key(pkkey *K, const tinblk *B, const tintri *t) {
     memset(K, 0, sizeof *K);
     for (i = 0; i < 3; i++) {
         memcpy(&K->k[i * 4], q[(r + i) % 3], sizeof q[0]);
-        if (t->fl) { K->k[12 + i] = (r + i) % 3 == 0 ? t->fv[0] : (r + i) % 3 == 1 ? t->fv[1] : t->fv[2]; K->k[15 + i] = v[(r + i) % 3]->cside > 0; }
+        if (t->fl && t->fl != 7) { K->k[12 + i] = (r + i) % 3 == 0 ? t->fv[0] : (r + i) % 3 == 1 ? t->fv[1] : t->fv[2]; K->k[15 + i] = v[(r + i) % 3]->cside > 0; }
     }
-    K->k[18] = (t->m & 4095) | t->s << 12 | t->sea << 20; K->k[19] = t->dk | t->fl << 8;
+    K->k[18] = (t->m & 4095) | t->s << 12 | t->sea << 20; K->k[19] = t->dk | (t->fl == 7 ? 0 : t->fl) << 8;   /* (7, the fringe, is the packer's own: the original has none) */
 }
 static void tin_pack_cmp(const tintile *A, const tintile *U, int grouped) {
     static pkkey *ka, *kb; static int cap;
@@ -382,7 +397,7 @@ static void tin_pack_cmp(const tintile *A, const tintile *U, int grouped) {
 }
 
 static int pk_cmpl(const void *a, const void *b) { long x = *(const long *)a, y = *(const long *)b; return x < y ? -1 : x > y; }
-#define PK_TL 3                                           /* the pines' levels: all of a tile's, a quarter, a sixteenth */
+#define PK_TL 1                                           /* the pines' levels: all of a tile's (streamed, there were a quarter and a sixteenth too) */
 #define PK_NL (TIN_L + PK_TL)
 static long *pk_len[PK_NL];                               /* (a blob's bytes: the mesh's levels, then the pines') */
 
@@ -390,15 +405,17 @@ static long *pk_len[PK_NL];                               /* (a blob's bytes: th
    A pine is its cell's: where it stands, how tall, its turn and its rank are the cell's hashes (the core's hash
    unit); what the cart must hold is which cells have one, and a pine's ground (the cell's, 8 bits), its edge (2
    bits: the forest's outermost cells' pines are smaller, the next few keep their trunks farther) and its forest's
-   height (1 bit: two kinds). Thinned with the distance, (PINE_DENSE / r)^2 of them by rank: so three levels a
-   16-cell tile, as the mesh's: every pine (to 2 PINE_DENSE), those of rank under a quarter (to 4 PINE_DENSE),
-   under a sixteenth (past it). A blob (none for a tile without pines):
+   kind (the two pines' heights, or a low wood's little tree: those stand where the wood's field is 0.75 or more
+   at the cell and the one diagonally on, and are drawn near only). Thinned with the distance, (PINE_DENSE / r)^2 of them by rank: the core reads a
+   tile's pines and keeps those whose rank (the cell's hash) is under the density there (John, 2026-11-12: "drop
+   the thin pine levels": resident, the two thinned copies, 0.40 MB with their directory, bought nothing but the
+   reads). A blob (none for a tile without pines):
      9   n, its pines            8   the least ground (or the first pine's)       4   the grounds' bits
-     2   the heights: 0, 1 all the one kind, 2 a bit each   1   the form
+     2   the kinds: 0, 1, 2 all the one (a middling pine, a tall one, a low wood's tree), 3: 2 bits each   1   the form
      1   the grounds: 0 over the least; 1 each from the pine's before it (signed), the less
      form 1: 256 bits, a cell each (rows of 16); form 0: a pine's cell, 8 bits, before its values
      a pine: its ground, its edge 2, its height's bit if they differ
-   Not here yet: the low woods (their cells are the rounded objects', by the cell), and the ground a pine stands on
+   (The low woods' bodies: the domes, below.) Not here: the ground a pine stands on
    at the mesh's other levels (the model takes the drawn mesh's, sliding as it does) */
 typedef struct { int cell, g, e, h; } pkpine;
 static long pk_tpines[PK_TL], pk_tbytes[PK_TL], pk_tblobs[PK_TL], pk_tdif, pk_lowwood;
@@ -412,7 +429,15 @@ static long tin_pack_pines(int lev, int ti, pkbuf *o) {
         for (x = 0; x < TIN_T; x++) {
             int f = CELL(fid, X0 + x, Z0 + z);
             if (!f) continue;
-            if (!FPINE(f)) { if (!lev) pk_lowwood++; continue; }
+            if (!FPINE(f)) {                                 /* a low wood's tree (forest_mesh's rule) */
+                if (lev || CELL(fv, X0 + x, Z0 + z) < 0.75 || CELL(fv, X0 + x + 1, Z0 + z + 1) < 0.75) continue;
+                pk_lowwood++;
+                p[n].cell = z * TIN_T + x; p[n].g = CELL(hgtg, X0 + x, Z0 + z); p[n].e = pk_tedge(X0 + x, Z0 + z); p[n].h = 2;
+                if (p[n].g < gmin) gmin = p[n].g;
+                if (p[n].g > gmax) gmax = p[n].g;
+                hs |= 4; n++;
+                continue;
+            }
             if (pine_rank(X0 + x, Z0 + z) >= lim) continue;
             p[n].cell = z * TIN_T + x; p[n].g = CELL(hgtg, X0 + x, Z0 + z); p[n].e = pk_tedge(X0 + x, Z0 + z); p[n].h = fheight[f] > (fh_small + (int)lrint(26 * 24.0 / HS)) / 2;
             if (p[n].g < gmin) gmin = p[n].g;
@@ -420,7 +445,7 @@ static long tin_pack_pines(int lev, int ti, pkbuf *o) {
             hs |= 1 << p[n].h; n++;
         }
     if (!n) return 0;
-    gb = gmax > gmin ? pk_bits(gmax - gmin) : 0; hm = hs == 3 ? 2 : hs == 2 ? 1 : 0;
+    gb = gmax > gmin ? pk_bits(gmax - gmin) : 0; hm = hs == 1 ? 0 : hs == 2 ? 1 : hs == 4 ? 2 : 3;
     for (i = 1; i < n; i++) if (pk_sbits(p[i].g - p[i - 1].g) > dbits) dbits = pk_sbits(p[i].g - p[i - 1].g);
     dm = dbits < gb;                                     /* (the grounds each from the one before: fewer bits on a slope) */
     if (dm) { gb = dbits; gmin = p[0].g; }
@@ -430,7 +455,7 @@ static long tin_pack_pines(int lev, int ti, pkbuf *o) {
     for (i = 0; i < n; i++) {
         if (!form) pk_put(o, p[i].cell, 8);
         pk_put(o, (unsigned)(dm ? (i ? p[i].g - p[i - 1].g : 0) : p[i].g - gmin), gb); pk_put(o, p[i].e, 2);
-        if (hm == 2) pk_put(o, p[i].h, 1);
+        if (hm == 3) pk_put(o, p[i].h, 2);
     }
     pk_put(o, 0, (int)((8 - (o->n & 7)) & 7));
     {   /* read back: the same pines */
@@ -442,177 +467,438 @@ static long tin_pack_pines(int lev, int ti, pkbuf *o) {
         if (n2 != n || (f2 && k != n)) pk_tdif++;
         else
             for (i = 0; i < n; i++) {
-                int c = f2 ? cells[i] : (int)pk_get(b, &q, 8), g = dm2 ? (gp += pk_sget(b, &q, gb2)) : g0 + (int)pk_get(b, &q, gb2), e = (int)pk_get(b, &q, 2), h = hm2 == 2 ? (int)pk_get(b, &q, 1) : hm2;
+                int c = f2 ? cells[i] : (int)pk_get(b, &q, 8), g = dm2 ? (gp += pk_sget(b, &q, gb2)) : g0 + (int)pk_get(b, &q, gb2), e = (int)pk_get(b, &q, 2), h = hm2 == 3 ? (int)pk_get(b, &q, 2) : hm2;
                 if (c != p[i].cell || g != p[i].g || e != p[i].e || h != p[i].h) pk_tdif++;
             }
     }
     pk_tpines[lev] += n; pk_tblobs[lev]++;
     return (o->n >> 3) - a;
 }
+static pkbuf pk_pines;                                    /* the pines' blobs, tile after tile */
 static void tin_pack_trees(void) {
-    pkbuf o = { NULL, 0, 0 };
-    int lev, i;
+    int i;
     pk_tdif = pk_lowwood = 0;
-    for (lev = 0; lev < PK_TL; lev++) {
-        if (!pk_len[TIN_L + lev]) pk_len[TIN_L + lev] = malloc(sizeof(long) * TIN_NT * TIN_NT);
-        pk_tpines[lev] = pk_tbytes[lev] = pk_tblobs[lev] = 0;
-        for (i = 0; i < TIN_NT * TIN_NT; i++) { long b = nforest ? tin_pack_pines(lev, i, &o) : 0; pk_len[TIN_L + lev][i] = b; pk_tbytes[lev] += b; }
-    }
-    fprintf(stderr, "tinpack: the pines: %ld in %ld tiles, %.2f MB (%.2f B a pine); a quarter of them: %ld, %.2f MB; a sixteenth: %ld, %.2f MB; read back: %ld differ. Not packed: %ld cells of low wood\n",
-            pk_tpines[0], pk_tblobs[0], pk_tbytes[0] / 1e6, pk_tpines[0] ? (double)pk_tbytes[0] / pk_tpines[0] : 0, pk_tpines[1], pk_tbytes[1] / 1e6, pk_tpines[2], pk_tbytes[2] / 1e6, pk_tdif, pk_lowwood);
-    free(o.p);
-}
-/* ---- the window's memory: the blobs in a heap, as the stream's manager would keep them ----
-   Best fit, the free blocks joined again: no moving (a moved blob would be read again from the card). What it
-   needs is how far up the heap ever reaches, more than the bytes held: the gaps a blob left that nothing fits.
-   (Tried: the small blobs, under 160 B, in a heap of their own from the region's other end: worse, 378-391 KB
-   where one heap has 356-392 on the wandering flights) */
-typedef struct { long a, n; int used; } pkblk;
-static pkblk *pk_hb; static int pk_hn, pk_hcap; static long pk_htop, pk_hlive, pk_hlivemax;
-static void pk_heap_reset(void) { pk_hn = 0; pk_htop = 0; pk_hlive = pk_hlivemax = 0; }
-static long pk_alloc(long n) {
-    int i, best = -1;
-    if (pk_hn + 2 > pk_hcap) { pk_hcap = pk_hcap ? pk_hcap * 2 : 8192; pk_hb = realloc(pk_hb, sizeof *pk_hb * pk_hcap); }
-    for (i = 0; i < pk_hn; i++) if (!pk_hb[i].used && pk_hb[i].n >= n && (best < 0 || pk_hb[i].n < pk_hb[best].n)) best = i;
-    pk_hlive += n; if (pk_hlive > pk_hlivemax) pk_hlivemax = pk_hlive;
-    if (best < 0) {                                      /* at the top (the last block, if free, grown) */
-        if (pk_hn && !pk_hb[pk_hn - 1].used) { pk_hb[pk_hn - 1].n = n; pk_hb[pk_hn - 1].used = 1; }
-        else { pk_hb[pk_hn].a = pk_hn ? pk_hb[pk_hn - 1].a + pk_hb[pk_hn - 1].n : 0; pk_hb[pk_hn].n = n; pk_hb[pk_hn].used = 1; pk_hn++; }
-        if (pk_hb[pk_hn - 1].a + n > pk_htop) pk_htop = pk_hb[pk_hn - 1].a + n;
-        return pk_hb[pk_hn - 1].a;
-    }
-    if (pk_hb[best].n > n) {                             /* split */
-        memmove(&pk_hb[best + 2], &pk_hb[best + 1], sizeof *pk_hb * (pk_hn - best - 1)); pk_hn++;
-        pk_hb[best + 1].a = pk_hb[best].a + n; pk_hb[best + 1].n = pk_hb[best].n - n; pk_hb[best + 1].used = 0;
-        pk_hb[best].n = n;
-    }
-    pk_hb[best].used = 1;
-    return pk_hb[best].a;
-}
-static void pk_free(long a) {
-    int lo = 0, hi = pk_hn - 1, i;
-    while (lo < hi) { int m = (lo + hi) / 2; if (pk_hb[m].a < a) lo = m + 1; else hi = m; }
-    i = lo;
-    pk_hb[i].used = 0; pk_hlive -= pk_hb[i].n;
-    if (i + 1 < pk_hn && !pk_hb[i + 1].used) { pk_hb[i].n += pk_hb[i + 1].n; memmove(&pk_hb[i + 1], &pk_hb[i + 2], sizeof *pk_hb * (pk_hn - i - 2)); pk_hn--; }
-    if (i > 0 && !pk_hb[i - 1].used) { pk_hb[i - 1].n += pk_hb[i].n; memmove(&pk_hb[i], &pk_hb[i + 1], sizeof *pk_hb * (pk_hn - i - 1)); pk_hn--; }
-    if (pk_hn && !pk_hb[pk_hn - 1].used) pk_hn--;        /* (the top's free block: the heap ends below it) */
+    free(pk_pines.p); pk_pines.p = NULL; pk_pines.n = pk_pines.cap = 0;
+    if (!pk_len[TIN_L]) pk_len[TIN_L] = malloc(sizeof(long) * TIN_NT * TIN_NT);
+    pk_tpines[0] = pk_tbytes[0] = pk_tblobs[0] = 0;
+    for (i = 0; i < TIN_NT * TIN_NT; i++) { long b = nforest ? tin_pack_pines(0, i, &pk_pines) : 0; pk_len[TIN_L][i] = b; pk_tbytes[0] += b; }
+    fprintf(stderr, "tinpack: the pines: %ld in %ld tiles, %.2f MB (%.2f B a pine); read back: %ld differ; %ld of them the low woods' trees\n",
+            pk_tpines[0], pk_tblobs[0], pk_tbytes[0] / 1e6, pk_tpines[0] ? (double)pk_tbytes[0] / pk_tpines[0] : 0, pk_tdif, pk_lowwood);
 }
 
-/* a flight: nf frames, the camera over (px, pz) cells, alt cells up, each. What is held: a 16-cell tile at a level
-   from marg cells before it is drawn there till marg after (the levels by tin_level's rule: -tinalt, the height in
-   the distance, and the reach by it); -tinbig: a large tile from marg before every tile under it is the last
-   level's, the level before it under it till marg after */
-static void tin_pack_stream(const char *name, int nf, const double *pxs, const double *pzs, const double *alts, int marg) {
-    static int *seen[PK_NL]; static long *adr[PK_NL]; static int *held, *held2;
-    int L, fr, lo[TIN_L], hi[TIN_L], bigf = TIN_TS(TIN_L - 1) / TIN_T, last = TIN_L - 1, nh = 0, farmax = 0;
-    double resmax = 0, tot = 0, sec = 0, secmax = 0, frmax = 0, resL[PK_NL] = { 0 };
-    long cntmax = 0, tblmax = 0;
-    for (L = 0; L < PK_NL; L++) {
-        int i;
-        if (!seen[L]) { seen[L] = malloc(sizeof(int) * TIN_NT * TIN_NT); adr[L] = malloc(sizeof(long) * TIN_NT * TIN_NT); }
-        for (i = 0; i < TIN_NT * TIN_NT; i++) seen[L][i] = -2;
-        if (L < TIN_L) { lo[L] = L ? TIN_R[L - 1] : 0; hi[L] = L < TIN_L - 1 ? TIN_R[L] : 1 << 30; }
+/* ---- the pieces made from a few numbers, baked to triangles (John, 2026-11-12: "continue as proposed") ----
+   The cliffs' overhanging lips, the roofs (land bridges, tunnels), the falls' volume and their mist are made by
+   the model each frame from a line, a width, a height. The core wants triangles: so at the pack each is made
+   once (no camera's culling, the clock at 0) and its triangle() calls are caught with where their corners lie in
+   the world and the state they were drawn in, filed by the 16-cell tile their middle is over. A tile's blob:
+      0  n, its triangles (2)     2  the least and most height, units     4  its box: x0, x1, z0, z1, cells
+                                                                             from the tile's corner (int16 each)
+     12  a triangle, 48 B:
+          0  the ground flag 2, the shadow 2, fine 1, sea 1, land 1, inland water 1     1  the opacity (16 solid)
+          2  its kind (measuring)     3  which piece: 1 a lip, 2 a roof, 3 a fall's volume, 4 mist
+          4  the flow, its speed, its way x, y (the flow patterns' state)     8  m (2)     10  s
+         11  its dither pattern's offset (a curtain off a lip: 6; the mist's steps with the clock instead)
+         12  a corner, 12 B: x, z from the tile's corner, 256ths of a cell (int16); the height x 256 (int24);
+             its opacity; its blend share; its light (-1 none)
+         48  if the piece's byte has $80: the corners sway (wv_vertex, r3d_ref.c: a fall's volume's sides), 8 B each:
+             the sway x, z (256ths of a cell a unit of the wave), its height's (x 256), int16 each; its two phases
+   Drawn (-tinpack: props_draw) by tile, each piece in turn as the model's calls were. The mist's dither pattern
+   steps every second frame, as it did (the piece says so). The fall's volume's sides sway with the clock, by
+   the corners' sways */
+#define PK_PREC 48
+static int pk_props_on = 0, bake_src = 0;
+typedef struct { int src, flags, a, pat, kind, flow, fsp, fdx, fdy, m, s, sway; i64 x[3], z[3], h[3]; int al[3], mw[3], lt[3], dx[3], dz[3], dh[3], wa[3], wb[3]; } bktri;
+#define PK_PLEN(t) (PK_PREC + ((t)->sway ? 24 : 0))
+static bktri *bk; static long nbk, cbk;
+static void bake_tri(const vtx *a, const vtx *b, const vtx *c, int m, int s) {
+    const vtx *v[3] = { a, b, c };
+    bktri *t;
+    int k;
+    if (nbk == cbk) { cbk = cbk ? cbk * 2 : 4096; bk = realloc(bk, sizeof *bk * cbk); }
+    t = &bk[nbk++];
+    t->src = bake_src; t->flags = (cur_terr & 3) | (cur_shadow & 3) << 2 | (cur_fine != 0) << 4 | (cur_sea != 0) << 5 | (cur_land != 0) << 6 | (cur_iw != 0) << 7;
+    t->a = cur_a; t->pat = cur_pat; t->kind = cur_kind; t->flow = cur_flow; t->fsp = cur_fsp; t->fdx = cur_fdx; t->fdy = cur_fdy; t->m = m; t->s = s;
+    t->sway = 0;
+    for (k = 0; k < 3; k++) {
+        t->x[k] = v[k]->wx; t->z[k] = v[k]->wz; t->h[k] = v[k]->wh; t->al[k] = v[k]->al; t->mw[k] = v[k]->mw; t->lt[k] = v[k]->lt;
+        t->dx[k] = v[k]->wdx; t->dz[k] = v[k]->wdz; t->dh[k] = v[k]->wdh; t->wa[k] = v[k]->wa; t->wb[k] = v[k]->wb;
+        if (t->dx[k] | t->dz[k] | t->dh[k]) t->sway = 1;
+        if (t->dx[k] < -32768 || t->dx[k] > 32767 || t->dz[k] < -32768 || t->dz[k] > 32767 || t->dh[k] < -32768 || t->dh[k] > 32767) { fprintf(stderr, "tinpack: a sway past its field\n"); exit(1); }
     }
-    if (!held) { held = malloc(sizeof(int) * PK_NL * TIN_NT * TIN_NT); held2 = malloc(sizeof(int) * PK_NL * TIN_NT * TIN_NT); }
-    pk_heap_reset();
-    for (fr = 0; fr < nf; fr++) {
-        double px = pxs[fr], pz = pzs[fr], al = opt_tinalt ? alts[fr] : 0, res = 0, in = 0, rl[PK_NL] = { 0 };
-        long cnt = 0, tbl = 0;
-        int far_ = tin_reach(alts[fr]), n2 = 0, q;
-        double RA = 2 * pine_dense_at(alts[fr]), RB = 4 * pine_dense_at(alts[fr]);   /* (the pines' levels' reaches: by the height with -tinalt) */
-        int tx0 = (int)floor((px - far_ - marg) / TIN_T) - 1, tx1 = (int)floor((px + far_ + marg) / TIN_T) + 1;
-        int tz0 = (int)floor((pz - far_ - marg) / TIN_T) - 1, tz1 = (int)floor((pz + far_ + marg) / TIN_T) + 1, tx, tz, i, j;
-        if (far_ > farmax) farmax = far_;
-        tx0 = (int)floor((double)tx0 / bigf) * bigf; tz0 = (int)floor((double)tz0 / bigf) * bigf;
-        tx1 = (int)floor((double)tx1 / bigf) * bigf + bigf - 1; tz1 = (int)floor((double)tz1 / bigf) * bigf + bigf - 1;
-#define PK_D(tx, tz, flat) { double d2 = fabs((tz) * TIN_T + TIN_T / 2 - pz); flat = fabs((tx) * TIN_T + TIN_T / 2 - px); if (d2 > flat) flat = d2; }
-#define PK_HOLD(L, ti) { double b = (double)pk_len[L][ti] + ((L) < TIN_L ? PK_SLOT : PK_SLOTP); cnt++; tbl += (L) < TIN_L ? PK_SLOT : PK_SLOTP; res += b; rl[L] += b; \
-                         if (seen[L][ti] != fr - 1) { if (fr) in += b; adr[L][ti] = pk_alloc(pk_len[L][ti]); } \
-                         seen[L][ti] = fr; held2[n2++] = (L) * TIN_NT * TIN_NT + (ti); }
-        for (tz = tz0; tz <= tz1; tz++)
-            for (tx = tx0; tx <= tx1; tx++) {
-                double d, e, bmin = 1e9, bflat = 1e9;
-                PK_D(tx, tz, d);
-                e = sqrt(d * d + al * al);
-                if (bigf > 1) {                          /* its large tile: the nearest of the tiles under it */
-                    int bx = (int)floor((double)tx / bigf) * bigf, bz = (int)floor((double)tz / bigf) * bigf;
-                    for (j = 0; j < bigf; j++)
-                        for (i = 0; i < bigf; i++) { double f; PK_D(bx + i, bz + j, f); if (f < bflat) bflat = f; }
-                    bmin = sqrt(bflat * bflat + al * al);
-                    if (tx == bx && tz == bz && bmin >= TIN_R[last - 1] - marg && bflat < far_ + marg) {
-                        int ti = TIN_TI(last, tx * TIN_T, tz * TIN_T);
-                        PK_HOLD(last, ti);
-                    }
-                }
-                if (d >= far_ + marg) continue;
-                {   /* its pines: every one, a quarter, a sixteenth, by the tile's nearest and farthest cells */
-                    int ti = (tz & (TIN_NT - 1)) * TIN_NT + (tx & (TIN_NT - 1));
-                    double de = hypot(tx * TIN_T + TIN_T / 2 - px, tz * TIN_T + TIN_T / 2 - pz), dn = de - TIN_T * 0.71, df = de + TIN_T * 0.71, pr = PINE_R < far_ ? PINE_R : far_;
-                    if (pk_len[TIN_L][ti] && dn < RA + marg && dn < pr + marg) PK_HOLD(TIN_L, ti);
-                    if (pk_len[TIN_L + 1][ti] && df > RA - marg && dn < RB + marg && dn < pr + marg) PK_HOLD(TIN_L + 1, ti);
-                    if (pk_len[TIN_L + 2][ti] && df > RB - marg && dn < pr + marg) PK_HOLD(TIN_L + 2, ti);
-                }
-                for (L = 0; L < (bigf > 1 ? last : TIN_L); L++) {
-                    int ti = (tz & (TIN_NT - 1)) * TIN_NT + (tx & (TIN_NT - 1));
-                    if (e < lo[L] - marg) continue;
-                    if (bigf > 1 && L == last - 1) { if (bmin >= TIN_R[last - 1] + marg) continue; }
-                    else if (L < TIN_L - 1 && e >= hi[L] + marg) continue;
-                    PK_HOLD(L, ti);
+}
+static pkbuf pk_props;                                    /* the baked pieces' blobs, tile after tile (bytes: n is bits) */
+static long *pk_plen, *pk_poff;
+static void pk_p16(pkbuf *o, long v) { pk_put(o, (unsigned)(v & 0xFFFF), 16); }
+static int pk_g16(const uint8_t *p) { int v = p[0] | p[1] << 8; return v >= 32768 ? v - 65536 : v; }
+static void tin_pack_props(void) {
+    camera cam;
+    stats st;
+    int cull0 = opt_cull, anim0 = anim_t, i, k;
+    long *first, *next, bad = 0, nsrc[5] = { 0 }, tiles = 0;
+    memset(&cam, 0, sizeof cam); memset(&st, 0, sizeof st);
+    cam.x = (i64)(GN / 2) * 256; cam.z = (i64)(GN / 2) * 256;
+    nbk = 0; opt_cull = 0; anim_t = 0; bake_on = 1;
+    bake_src = 1; if (ncliff) cliff_lips(&cam, &st);
+    bake_src = 2; if (nroof) roofs_draw(&cam, &st);
+    bake_src = 3; if (ncliff && opt_fallvol) cliff_fallvol(&cam, &st);
+    bake_src = 4; if (ncliff) cliff_mist(&cam, &st);
+    bake_on = 0; opt_cull = cull0; anim_t = anim0;
+    cur_pat = 0; cur_a = 16;
+    /* by tile: a triangle's middle's */
+    first = malloc(sizeof(long) * TIN_NT * TIN_NT); next = malloc(sizeof(long) * (nbk + 1));
+    for (i = 0; i < TIN_NT * TIN_NT; i++) first[i] = -1;
+    for (i = (int)nbk - 1; i >= 0; i--) {
+        double cx = (bk[i].x[0] + bk[i].x[1] + bk[i].x[2]) / 3.0 / 256, cz = (bk[i].z[0] + bk[i].z[1] + bk[i].z[2]) / 3.0 / 256;
+        int t = ((int)floor(cz / TIN_T) & (TIN_NT - 1)) * TIN_NT + ((int)floor(cx / TIN_T) & (TIN_NT - 1));
+        next[i] = first[t]; first[t] = i;
+        nsrc[bk[i].src]++;
+    }
+    free(pk_props.p); pk_props.p = NULL; pk_props.n = pk_props.cap = 0;
+    if (!pk_plen) { pk_plen = malloc(sizeof(long) * TIN_NT * TIN_NT); pk_poff = malloc(sizeof(long) * TIN_NT * TIN_NT); }
+    for (i = 0; i < TIN_NT * TIN_NT; i++) {
+        long a = pk_props.n >> 3, j, n = 0;
+        int hmin = 255, hmax = 0, x0 = 32767, x1 = -32768, z0 = 32767, z1 = -32768;
+        pk_poff[i] = a; pk_plen[i] = 0;
+        if (first[i] < 0) continue;
+        tiles++;
+        for (j = first[i]; j >= 0; j = next[j]) {
+            const bktri *t = &bk[j];
+            /* (where the tile lies, by this triangle's middle: a piece across the world's seam is given past it) */
+            double cx = (t->x[0] + t->x[1] + t->x[2]) / 3.0 / 256, cz = (t->z[0] + t->z[1] + t->z[2]) / 3.0 / 256;
+            i64 X0 = (i64)floor(cx / TIN_T) * TIN_T * 256, Z0 = (i64)floor(cz / TIN_T) * TIN_T * 256;
+            n++;
+            for (k = 0; k < 3; k++) {
+                i64 rx = t->x[k] - X0, rz = t->z[k] - Z0;
+                int hu = (int)(t->h[k] >> 8), xc0 = (int)floor(rx / 256.0), xc1 = (int)ceil(rx / 256.0), zc0 = (int)floor(rz / 256.0), zc1 = (int)ceil(rz / 256.0);
+                if (rx < -32768 || rx > 32767 || rz < -32768 || rz > 32767 || t->h[k] < -(1 << 23) || t->h[k] >= 1 << 23 || t->lt[k] < -128 || t->lt[k] > 127
+                    || t->al[k] < -32768 || t->al[k] > 32767 || t->mw[k] < -32768 || t->mw[k] > 32767) { fprintf(stderr, "tinpack: a baked piece's corner past its fields\n"); exit(1); }
+                if (hu < hmin) hmin = hu < 0 ? 0 : hu;
+                if (hu + 1 > hmax) hmax = hu + 1 > 255 ? 255 : hu + 1;
+                if (xc0 < x0) x0 = xc0;
+                if (xc1 > x1) x1 = xc1;
+                if (zc0 < z0) z0 = zc0;
+                if (zc1 > z1) z1 = zc1;
+            }
+        }
+        if (n > 65535) { fprintf(stderr, "tinpack: a tile's baked pieces: %ld triangles\n", n); exit(1); }
+        pk_p16(&pk_props, n); pk_put(&pk_props, hmin, 8); pk_put(&pk_props, hmax, 8);
+        pk_p16(&pk_props, x0); pk_p16(&pk_props, x1); pk_p16(&pk_props, z0); pk_p16(&pk_props, z1);
+        for (j = first[i]; j >= 0; j = next[j]) {
+            const bktri *t = &bk[j];
+            double cx = (t->x[0] + t->x[1] + t->x[2]) / 3.0 / 256, cz = (t->z[0] + t->z[1] + t->z[2]) / 3.0 / 256;
+            i64 X0 = (i64)floor(cx / TIN_T) * TIN_T * 256, Z0 = (i64)floor(cz / TIN_T) * TIN_T * 256;
+            pk_put(&pk_props, t->flags, 8); pk_put(&pk_props, t->a, 8); pk_put(&pk_props, t->kind, 8); pk_put(&pk_props, t->src | (t->sway ? 0x80 : 0), 8);
+            pk_put(&pk_props, t->flow, 8); pk_put(&pk_props, t->fsp, 8); pk_put(&pk_props, (unsigned)t->fdx & 255, 8); pk_put(&pk_props, (unsigned)t->fdy & 255, 8);
+            pk_p16(&pk_props, t->m); pk_put(&pk_props, t->s, 8); pk_put(&pk_props, t->pat & 255, 8);
+            for (k = 0; k < 3; k++) {
+                pk_p16(&pk_props, (long)(t->x[k] - X0)); pk_p16(&pk_props, (long)(t->z[k] - Z0)); pk_put(&pk_props, (unsigned)(t->h[k] & 0xFFFFFF), 24);
+                pk_p16(&pk_props, t->al[k]); pk_p16(&pk_props, t->mw[k]); pk_put(&pk_props, (unsigned)t->lt[k] & 255, 8);
+            }
+            if (t->sway)
+                for (k = 0; k < 3; k++) { pk_p16(&pk_props, t->dx[k]); pk_p16(&pk_props, t->dz[k]); pk_p16(&pk_props, t->dh[k]); pk_put(&pk_props, t->wa[k] & 255, 8); pk_put(&pk_props, t->wb[k] & 255, 8); }
+        }
+        pk_plen[i] = (pk_props.n >> 3) - a;
+        {   /* read back: the triangles as caught */
+            const uint8_t *p = pk_props.p + a;
+            long q = 12;
+            if ((p[0] | p[1] << 8) != n) bad++;
+            for (j = first[i]; j >= 0; q += PK_PLEN(&bk[j]), j = next[j]) {
+                const bktri *t = &bk[j];
+                double cx = (t->x[0] + t->x[1] + t->x[2]) / 3.0 / 256, cz = (t->z[0] + t->z[1] + t->z[2]) / 3.0 / 256;
+                i64 X0 = (i64)floor(cx / TIN_T) * TIN_T * 256, Z0 = (i64)floor(cz / TIN_T) * TIN_T * 256;
+                if (p[q] != t->flags || p[q + 1] != t->a || p[q + 3] != (t->src | (t->sway ? 0x80 : 0)) || (p[q + 8] | p[q + 9] << 8) != (t->m & 0xFFFF) || p[q + 10] != t->s || p[q + 11] != (t->pat & 255)) bad++;
+                for (k = 0; k < 3; k++) {
+                    const uint8_t *v = p + q + 12 + 12 * k;
+                    int h = v[4] | v[5] << 8 | v[6] << 16;
+                    if (h >= 1 << 23) h -= 1 << 24;
+                    if (pk_g16(v) != t->x[k] - X0 || pk_g16(v + 2) != t->z[k] - Z0 || h != t->h[k] || pk_g16(v + 7) != t->al[k] || pk_g16(v + 9) != t->mw[k] || (int8_t)v[11] != t->lt[k]) bad++;
+                    if (t->sway) { const uint8_t *w = p + q + PK_PREC + 8 * k; if (pk_g16(w) != t->dx[k] || pk_g16(w + 2) != t->dz[k] || pk_g16(w + 4) != t->dh[k] || w[6] != (t->wa[k] & 255) || w[7] != (t->wb[k] & 255)) bad++; }
                 }
             }
-        for (q = 0; q < nh; q++) {                       /* the ones let go */
-            int LL = held[q] / (TIN_NT * TIN_NT), ti = held[q] % (TIN_NT * TIN_NT);
-            if (seen[LL][ti] != fr) pk_free(adr[LL][ti]);
         }
-        { int *t = held; held = held2; held2 = t; nh = n2; }
-        if (res > resmax) { resmax = res; for (L = 0; L < PK_NL; L++) resL[L] = rl[L]; }
-        if (cnt > cntmax) cntmax = cnt;
-        if (tbl > tblmax) tblmax = tbl;
-        tot += in; sec += in; if (in > frmax) frmax = in;
-        if (fr % 20 == 19) { if (sec > secmax) secmax = sec; sec = 0; }
     }
-    fprintf(stderr, "tinpack: %-30s reach %d: held at most %3.0f KB (levels %.0f %.0f %.0f %.0f, pines %.0f; %ld blobs); the heap reached %3.0f KB + the table %2.0f = %3.0f KB; streamed %.1f KB/s, %.1f the worst second, %.1f the worst frame\n",
-            name, farmax, resmax / 1024, resL[0] / 1024, resL[1] / 1024, resL[2] / 1024, resL[3] / 1024, (resL[TIN_L] + resL[TIN_L + 1] + resL[TIN_L + 2]) / 1024, cntmax, pk_htop / 1024.0, tblmax / 1024.0,
-            (pk_htop + tblmax) / 1024.0, tot / 1024 / (nf / 20.0), secmax / 1024, frmax / 1024);
+    fprintf(stderr, "tinpack: the baked pieces: %ld triangles (lips %ld, roofs %ld, falls' volume %ld, mist %ld) in %ld tiles, %.0f KB; read back: %ld differ\n",
+            nbk, nsrc[1], nsrc[2], nsrc[3], nsrc[4], tiles, (pk_props.n >> 3) / 1024.0, bad);
+    free(first); free(next);
+    pk_props_on = !getenv("PK_LIVEPROPS");              /* (PK_LIVEPROPS: a test, the pieces made each frame as before, to compare) */
 }
-/* a straight flight; a wandering one (the heading drifting, turning back now and then, the height rising and
-   falling between a0 and a1 every per frames): the heap's hard case */
-static void tin_pack_line(const char *name, double x0, double z0, double dx, double dz, int nf, double alt) {
-    double *x = malloc(sizeof(double) * nf * 3), *z = x + nf, *a = z + nf;
-    int i;
-    for (i = 0; i < nf; i++) { x[i] = x0 + dx * i; z[i] = z0 + dz * i; a[i] = alt; }
-    tin_pack_stream(name, nf, x, z, a, TIN_T);
-    free(x);
+/* -tinpack: the baked pieces drawn from their blobs: the tiles the mesh's gather went over, a piece in turn */
+static void props_draw(const camera *c, stats *st, int tx0, int tx1, int tz0, int tz1) {
+    int tx, tz, pass, k, terr0 = cur_terr, sh0 = cur_shadow, fine0 = cur_fine, sea0 = cur_sea, land0 = cur_land, iw0 = cur_iw, a0 = cur_a, kind0 = cur_kind;
+    if (!(pk_props.n >> 3)) return;
+    for (pass = 1; pass <= 4; pass++)
+        for (tz = tz0; tz <= tz1; tz++)
+            for (tx = tx0; tx <= tx1; tx++) {
+                int ti = (tz & (TIN_NT - 1)) * TIN_NT + (tx & (TIN_NT - 1)), n, j;
+                const uint8_t *p;
+                if (!pk_plen[ti]) continue;
+                p = pk_props.p + pk_poff[ti];
+                n = p[0] | p[1] << 8;
+                if (pass == 1) { st->blocks += opt_cull; st->sram += 12 * opt_cull; }
+                if (opt_cull && box_out(c, tx * TIN_T + pk_g16(p + 4), tx * TIN_T + pk_g16(p + 6), tz * TIN_T + pk_g16(p + 8), tz * TIN_T + pk_g16(p + 10), p[2], p[3])) continue;
+                {
+                const uint8_t *r = p + 12;
+                for (j = 0; j < n; j++, r += PK_PREC + (r[3] & 0x80 ? 24 : 0)) {
+                    vtx v[3];
+                    if ((r[3] & 0x7F) != pass) continue;
+                    st->sram += PK_PREC + (r[3] & 0x80 ? 24 : 0);
+                    for (k = 0; k < 3; k++) {
+                        const uint8_t *q = r + 12 + 12 * k, *w = r + PK_PREC + 8 * k;
+                        int h = q[4] | q[5] << 8 | q[6] << 16;
+                        if (h >= 1 << 23) h -= 1 << 24;
+                        if (r[3] & 0x80) v[k] = wv_vertex(c, (i64)tx * TIN_T * 256 + pk_g16(q), (i64)tz * TIN_T * 256 + pk_g16(q + 2), h, pk_g16(w), pk_g16(w + 2), pk_g16(w + 4), w[6], w[7]);
+                        else v[k] = transform_q(c, (i64)tx * TIN_T * 256 + pk_g16(q), (i64)tz * TIN_T * 256 + pk_g16(q + 2), h);
+                        v[k].al = pk_g16(q + 7); v[k].mw = pk_g16(q + 9); v[k].lt = (int8_t)q[11];
+                    }
+                    cur_terr = r[0] & 3; cur_shadow = r[0] >> 2 & 3; cur_fine = r[0] >> 4 & 1; cur_sea = r[0] >> 5 & 1; cur_land = r[0] >> 6 & 1; cur_iw = r[0] >> 7 & 1;
+                    cur_a = r[1]; cur_kind = r[2]; cur_flow = r[4]; cur_fsp = r[5]; cur_fdx = (int8_t)r[6]; cur_fdy = (int8_t)r[7];
+                    cur_pat = pass == 4 ? (anim_t >> 1) & 15 : r[11];
+                    triangle(&v[0], &v[1], &v[2], r[8] | r[9] << 8, r[10], st);
+                }
+                }
+            }
+    cur_terr = terr0; cur_shadow = sh0; cur_fine = fine0; cur_sea = sea0; cur_land = land0; cur_iw = iw0; cur_a = a0; cur_kind = kind0;
+    cur_flow = 0; cur_pat = 0;
 }
-static void tin_pack_wander(const char *name, double x0, double z0, double v, int nf, double a0, double a1, int per, unsigned seed) {
-    double *x = malloc(sizeof(double) * nf * 3), *z = x + nf, *a = z + nf, th = 0.3, px = x0, pz = z0, turn = 0;
-    int i;
-    for (i = 0; i < nf; i++) {
-        seed = seed * 1664525u + 1013904223u;
-        if (i % 100 == 0) turn = ((int)(seed >> 16 & 255) - 128) / 128.0 * 0.03;   /* a new turn rate every 5 s */
-        if (i % 1200 == 600) th += 3.14159;              /* a turn back every minute */
-        th += turn;
-        px += cos(th) * v; pz += sin(th) * v;
-        x[i] = px; z[i] = pz; a[i] = a0 + (a1 - a0) * (0.5 - 0.5 * cos(2 * 3.14159265 * i / per));
+
+/* ---- the low woods' bodies (John, 2026-11-12: "keep both. Some variety is good") ----
+   A wood under 120 cells is a rounded body, its top and its rim's bands, made by the model a cell at a time
+   (fobj_cell) and only near, rising as the camera comes. Resident, they are made once, whole, and drawn at any
+   distance: caught as the other pieces are, but a mesh, not records: 46 K triangles would be 2.2 MB at 48 B. A
+   tile's blob:
+      0  nt, its triangles (2)     2  nv, its vertices (2)     4  np, its states     5  0
+      6  the least and most height, units     8  its box: x0, x1, z0, z1, cells from the tile's corner (int16)
+     16  a state, 8 B: the flags and the opacity (as a baked piece's bytes 0, 1), the pattern, the kind, m (2), s, 0
+         a vertex, 9 B: x, z from the tile's corner, 256ths of a cell (int16); the height x 256 (int24); the
+         blend's share (int16). (A dome's corners are solid, with no light of their own: the pack says if not)
+         a triangle: its three vertices (1 B each if nv <= 256, else 2) and its state (1) */
+static int tin_far;                                       /* (tin.c, below) */
+static pkbuf pk_domes;
+static long *pk_dlen, *pk_doff;
+typedef struct { i64 x, z, h; int mw; } dmv;
+static void tin_pack_domes(void) {
+    camera cam;
+    stats st;
+    int cull0 = opt_cull, i, k, x, z;
+    long *first, *next, bad = 0, tiles = 0, cells = 0, nvall = 0;
+    memset(&cam, 0, sizeof cam); memset(&st, 0, sizeof st);
+    cam.x = (i64)(GN / 2) * 256; cam.z = (i64)(GN / 2) * 256;
+    nbk = 0; opt_cull = 0; bake_on = 1; bake_src = 5;
+    sun_q14(cam.x, fsun);
+    if (nforest)
+        for (z = 0; z < GN; z++)
+            for (x = 0; x < GN; x++) {
+                int f = CELL(fid, x, z), fn = f ? f : fnear(x, z);
+                if (!fn || FPINE(fn)) continue;
+                if (CELL(fv, x, z) < 0.5 && CELL(fv, x + 1, z) < 0.5 && CELL(fv, x, z + 1) < 0.5 && CELL(fv, x + 1, z + 1) < 0.5) continue;
+                cells++;
+                fobj_cell(&cam, x, z, 1.0, &st);
+            }
+    bake_on = 0; opt_cull = cull0; cur_terr = 1; cur_shadow = 0;
+    first = malloc(sizeof(long) * TIN_NT * TIN_NT); next = malloc(sizeof(long) * (nbk + 1));
+    for (i = 0; i < TIN_NT * TIN_NT; i++) first[i] = -1;
+    for (i = (int)nbk - 1; i >= 0; i--) {
+        double cx = (bk[i].x[0] + bk[i].x[1] + bk[i].x[2]) / 3.0 / 256, cz = (bk[i].z[0] + bk[i].z[1] + bk[i].z[2]) / 3.0 / 256;
+        int t = ((int)floor(cz / TIN_T) & (TIN_NT - 1)) * TIN_NT + ((int)floor(cx / TIN_T) & (TIN_NT - 1));
+        next[i] = first[t]; first[t] = i;
+        for (k = 0; k < 3; k++) if (bk[i].al[k] != 4096 || bk[i].lt[k] != -1 || bk[i].flow || bk[i].sway) { fprintf(stderr, "tinpack: a dome's triangle the mesh's blob doesn't carry\n"); exit(1); }
     }
-    tin_pack_stream(name, nf, x, z, a, TIN_T);
-    free(x);
+    free(pk_domes.p); pk_domes.p = NULL; pk_domes.n = pk_domes.cap = 0;
+    if (!pk_dlen) { pk_dlen = malloc(sizeof(long) * TIN_NT * TIN_NT); pk_doff = malloc(sizeof(long) * TIN_NT * TIN_NT); }
+    for (i = 0; i < TIN_NT * TIN_NT; i++) {
+        static dmv *dv; static int *ti3, dcap;
+        long a = pk_domes.n >> 3, j, n = 0;
+        int nv = 0, np = 0, hmin = 255, hmax = 0, x0 = 32767, x1 = -32768, z0 = 32767, z1 = -32768, q;
+        int pal[256][6];
+        pk_doff[i] = a; pk_dlen[i] = 0;
+        if (first[i] < 0) continue;
+        tiles++;
+        for (j = first[i]; j >= 0; j = next[j]) n++;
+        if (n * 3 + 8 > dcap) { dcap = (int)n * 3 + 4096; dv = realloc(dv, sizeof *dv * dcap); ti3 = realloc(ti3, sizeof *ti3 * dcap * 2); }
+        n = 0;
+        for (j = first[i]; j >= 0; j = next[j], n++) {
+            const bktri *t = &bk[j];
+            double cx = (t->x[0] + t->x[1] + t->x[2]) / 3.0 / 256, cz = (t->z[0] + t->z[1] + t->z[2]) / 3.0 / 256;
+            i64 X0 = (i64)floor(cx / TIN_T) * TIN_T * 256, Z0 = (i64)floor(cz / TIN_T) * TIN_T * 256;
+            int key[6] = { t->flags, t->a, t->pat, t->kind, t->m, t->s };
+            for (q = 0; q < np; q++) if (!memcmp(pal[q], key, sizeof key)) break;
+            if (q == np) { if (np == 256) { fprintf(stderr, "tinpack: a tile's domes: past 256 states\n"); exit(1); } memcpy(pal[np++], key, sizeof key); }
+            ti3[n * 4 + 3] = q;
+            for (k = 0; k < 3; k++) {
+                dmv v = { t->x[k] - X0, t->z[k] - Z0, t->h[k], t->mw[k] };
+                int hu = (int)(v.h >> 8), xc0 = (int)floor(v.x / 256.0), xc1 = (int)ceil(v.x / 256.0), zc0 = (int)floor(v.z / 256.0), zc1 = (int)ceil(v.z / 256.0);
+                if (v.x < -32768 || v.x > 32767 || v.z < -32768 || v.z > 32767 || v.h < -(1 << 23) || v.h >= 1 << 23 || v.mw < -32768 || v.mw > 32767) { fprintf(stderr, "tinpack: a dome's corner past its fields\n"); exit(1); }
+                for (q = 0; q < nv; q++) if (dv[q].x == v.x && dv[q].z == v.z && dv[q].h == v.h && dv[q].mw == v.mw) break;
+                if (q == nv) dv[nv++] = v;
+                ti3[n * 4 + k] = q;
+                if (hu < hmin) hmin = hu < 0 ? 0 : hu;
+                if (hu + 1 > hmax) hmax = hu + 1 > 255 ? 255 : hu + 1;
+                if (xc0 < x0) x0 = xc0;
+                if (xc1 > x1) x1 = xc1;
+                if (zc0 < z0) z0 = zc0;
+                if (zc1 > z1) z1 = zc1;
+            }
+        }
+        if (n > 65535 || nv > 65535) { fprintf(stderr, "tinpack: a tile's domes: %ld triangles, %d vertices\n", n, nv); exit(1); }
+        nvall += nv;
+        pk_p16(&pk_domes, n); pk_p16(&pk_domes, nv); pk_put(&pk_domes, np & 255, 8); pk_put(&pk_domes, 0, 8); pk_put(&pk_domes, hmin, 8); pk_put(&pk_domes, hmax, 8);
+        pk_p16(&pk_domes, x0); pk_p16(&pk_domes, x1); pk_p16(&pk_domes, z0); pk_p16(&pk_domes, z1);
+        for (q = 0; q < np; q++) { pk_put(&pk_domes, pal[q][0], 8); pk_put(&pk_domes, pal[q][1], 8); pk_put(&pk_domes, pal[q][2] & 255, 8); pk_put(&pk_domes, pal[q][3], 8); pk_p16(&pk_domes, pal[q][4]); pk_put(&pk_domes, pal[q][5], 8); pk_put(&pk_domes, 0, 8); }
+        for (q = 0; q < nv; q++) { pk_p16(&pk_domes, (long)dv[q].x); pk_p16(&pk_domes, (long)dv[q].z); pk_put(&pk_domes, (unsigned)(dv[q].h & 0xFFFFFF), 24); pk_p16(&pk_domes, dv[q].mw); }
+        for (j = 0; j < n; j++) { for (k = 0; k < 3; k++) pk_put(&pk_domes, ti3[j * 4 + k], nv <= 256 ? 8 : 16); pk_put(&pk_domes, ti3[j * 4 + 3], 8); }
+        pk_dlen[i] = (pk_domes.n >> 3) - a;
+        {   /* read back: the triangles as caught */
+            const uint8_t *p = pk_domes.p + a, *pp = p + 16, *pv = pp + 8 * np, *pt = pv + 9 * nv;
+            int ib = nv <= 256 ? 1 : 2;
+            long jj = 0;
+            for (j = first[i]; j >= 0; j = next[j], jj++) {
+                const bktri *t = &bk[j];
+                double cx = (t->x[0] + t->x[1] + t->x[2]) / 3.0 / 256, cz = (t->z[0] + t->z[1] + t->z[2]) / 3.0 / 256;
+                i64 X0 = (i64)floor(cx / TIN_T) * TIN_T * 256, Z0 = (i64)floor(cz / TIN_T) * TIN_T * 256;
+                const uint8_t *r = pt + jj * (3 * ib + 1), *s8 = pp + 8 * r[3 * ib];
+                if (s8[0] != t->flags || s8[1] != t->a || (s8[4] | s8[5] << 8) != (t->m & 0xFFFF) || s8[6] != t->s) bad++;
+                for (k = 0; k < 3; k++) {
+                    int vi = ib == 1 ? r[k] : r[2 * k] | r[2 * k + 1] << 8, h;
+                    const uint8_t *v = pv + 9 * vi;
+                    h = v[4] | v[5] << 8 | v[6] << 16; if (h >= 1 << 23) h -= 1 << 24;
+                    if (pk_g16(v) != t->x[k] - X0 || pk_g16(v + 2) != t->z[k] - Z0 || h != t->h[k] || pk_g16(v + 7) != t->mw[k]) bad++;
+                }
+            }
+        }
+    }
+    fprintf(stderr, "tinpack: the low woods' bodies: %ld cells' pieces, %ld triangles on %ld vertices in %ld tiles, %.0f KB (%.1f B a triangle); read back: %ld differ\n",
+            cells, nbk, nvall, tiles, (pk_domes.n >> 3) / 1024.0, nbk ? (double)(pk_domes.n >> 3) / nbk : 0, bad);
+    free(first); free(next);
+    pk_domes_on = !getenv("PK_LIVEPROPS");
+}
+/* -tinpack: the low woods' bodies drawn from their blobs, the tiles the mesh's reach covers */
+static void domes_draw(const camera *c, stats *st) {
+    int cx = (int)((ring_on ? ring_x : c->x) >> 8), cz = (int)((ring_on ? ring_z : c->z) >> 8);
+    int tx0 = (int)floor((cx - (double)tin_far) / TIN_T), tx1 = (int)floor((cx + (double)tin_far) / TIN_T);
+    int tz0 = (int)floor((cz - (double)tin_far) / TIN_T), tz1 = (int)floor((cz + (double)tin_far) / TIN_T), tx, tz, k;
+    int terr0 = cur_terr, sh0 = cur_shadow, fine0 = cur_fine, sea0 = cur_sea, land0 = cur_land, iw0 = cur_iw, a0 = cur_a, kind0 = cur_kind, pat0 = cur_pat;
+    static vtx *tv; static int tvcap;
+    if (!(pk_domes.n >> 3)) return;
+    for (tz = tz0; tz <= tz1; tz++)
+        for (tx = tx0; tx <= tx1; tx++) {
+            int ti = (tz & (TIN_NT - 1)) * TIN_NT + (tx & (TIN_NT - 1)), n, nv, np, ib, j;
+            const uint8_t *p, *pp, *pv, *pt;
+            if (!pk_dlen[ti]) continue;
+            p = pk_domes.p + pk_doff[ti];
+            n = p[0] | p[1] << 8; nv = p[2] | p[3] << 8; np = p[4] ? p[4] : 256; ib = nv <= 256 ? 1 : 2;
+            st->blocks += opt_cull; st->sram += 16 * opt_cull;
+            if (opt_cull && box_out(c, tx * TIN_T + pk_g16(p + 8), tx * TIN_T + pk_g16(p + 10), tz * TIN_T + pk_g16(p + 12), tz * TIN_T + pk_g16(p + 14), p[6], p[7])) continue;
+            pp = p + 16; pv = pp + 8 * np; pt = pv + 9 * nv;
+            st->sram += pk_dlen[ti] - 16;
+            if (nv > tvcap) { tvcap = nv + 1024; tv = realloc(tv, sizeof *tv * tvcap); }
+            for (j = 0; j < nv; j++) {
+                const uint8_t *v = pv + 9 * j;
+                int h = v[4] | v[5] << 8 | v[6] << 16;
+                if (h >= 1 << 23) h -= 1 << 24;
+                tv[j] = transform_q(c, (i64)tx * TIN_T * 256 + pk_g16(v), (i64)tz * TIN_T * 256 + pk_g16(v + 2), h);
+                tv[j].mw = pk_g16(v + 7);
+            }
+            for (j = 0; j < n; j++) {
+                const uint8_t *r = pt + (long)j * (3 * ib + 1), *s8 = pp + 8 * r[3 * ib];
+                vtx v[3];
+                for (k = 0; k < 3; k++) v[k] = tv[ib == 1 ? r[k] : r[2 * k] | r[2 * k + 1] << 8];
+                cur_terr = s8[0] & 3; cur_shadow = s8[0] >> 2 & 3; cur_fine = s8[0] >> 4 & 1; cur_sea = s8[0] >> 5 & 1; cur_land = s8[0] >> 6 & 1; cur_iw = s8[0] >> 7 & 1;
+                cur_a = s8[1]; cur_pat = s8[2]; cur_kind = s8[3];
+                triangle(&v[0], &v[1], &v[2], s8[4] | s8[5] << 8, s8[6], st);
+            }
+        }
+    cur_terr = terr0; cur_shadow = sh0; cur_fine = fine0; cur_sea = sea0; cur_land = land0; cur_iw = iw0; cur_a = a0; cur_kind = kind0; cur_pat = pat0;
+}
+
+/* ---- the image: what lies in PSRAM ("R3W2") ----
+     0  "R3W2"      4  the world's cells (2)      6  a tile's cells      7  the levels      8  16ths (PK_Q)
+     9  the last level's tile's cells      10  PK_DIR      11  PK_DIRP      12  the image's bytes (4)
+    16  the walking data's place (4)       20  its bytes (4): the pass map and the boundaries (w3d.c, w3d_pack_walk),
+        after the blobs                    24  0 (8)
+    32  the directory: level 0's tiles (row by row), level 1's ... the last's: 5 B each (the place 3, from the
+        image's start; hmin; hmax); then the pines': 3 B a 16-cell tile (the place) and 3 B, their end; then
+        the baked pieces': the same; then the low woods' bodies': the same
+        the blobs, in the directory's order: a blob's length is to the next entry's place (0: no pines there) */
+#define PK_HEAD 32
+static uint8_t *w3d_pack_walk(long *n);                   /* (w3d.c) */
+static uint8_t *tin_pack_image(const pkbuf *tiles, long **off, uint8_t **hm, long *size) {
+    long ndir = 0, npin = (long)TIN_NT * TIN_NT, base, tb = tiles->n >> 3, pb = pk_pines.n >> 3, qb = pk_props.n >> 3, db = pk_domes.n >> 3, n, at, d, bad = 0, wn = 0, wat;
+    uint8_t *im, *walk = w3d_pack_walk(&wn);
+    int L, i;
+    for (L = 0; L < TIN_L; L++) ndir += (long)TIN_NTS(L) * TIN_NTS(L);
+    base = PK_HEAD + PK_DIR * ndir + 3 * PK_DIRP * (npin + 1);
+    wat = base + tb + pb + qb + db;
+    n = wat + wn;
+    if (wat >= 1L << 24) { fprintf(stderr, "tinpack: an image of %ld B: past the directory's 3 B places\n", n); exit(1); }
+    im = calloc(1, n);
+    memcpy(im, "R3W2", 4);
+    im[4] = (uint8_t)GN; im[5] = (uint8_t)(GN >> 8); im[6] = (uint8_t)TIN_T; im[7] = (uint8_t)TIN_L; im[8] = PK_Q; im[9] = (uint8_t)TIN_TS(TIN_L - 1); im[10] = PK_DIR; im[11] = PK_DIRP;
+    im[12] = (uint8_t)n; im[13] = (uint8_t)(n >> 8); im[14] = (uint8_t)(n >> 16); im[15] = (uint8_t)(n >> 24);
+    im[16] = (uint8_t)wat; im[17] = (uint8_t)(wat >> 8); im[18] = (uint8_t)(wat >> 16); im[19] = (uint8_t)(wat >> 24);
+    im[20] = (uint8_t)wn; im[21] = (uint8_t)(wn >> 8); im[22] = (uint8_t)(wn >> 16); im[23] = (uint8_t)(wn >> 24);
+    if (wn) memcpy(im + wat, walk, wn);
+    d = PK_HEAD;
+    for (L = 0; L < TIN_L; L++)
+        for (i = 0; i < TIN_NTS(L) * TIN_NTS(L); i++, d += PK_DIR) {
+            at = base + off[L][i];
+            im[d] = (uint8_t)at; im[d + 1] = (uint8_t)(at >> 8); im[d + 2] = (uint8_t)(at >> 16); im[d + 3] = hm[L][2 * i]; im[d + 4] = hm[L][2 * i + 1];
+        }
+    at = base + tb;
+    for (i = 0; i < npin; i++, d += PK_DIRP) { im[d] = (uint8_t)at; im[d + 1] = (uint8_t)(at >> 8); im[d + 2] = (uint8_t)(at >> 16); at += pk_len[TIN_L][i]; }
+    im[d] = (uint8_t)at; im[d + 1] = (uint8_t)(at >> 8); im[d + 2] = (uint8_t)(at >> 16); d += PK_DIRP;
+    for (i = 0; i < npin; i++, d += PK_DIRP) { im[d] = (uint8_t)at; im[d + 1] = (uint8_t)(at >> 8); im[d + 2] = (uint8_t)(at >> 16); at += pk_plen[i]; }
+    im[d] = (uint8_t)at; im[d + 1] = (uint8_t)(at >> 8); im[d + 2] = (uint8_t)(at >> 16); d += PK_DIRP;
+    for (i = 0; i < npin; i++, d += PK_DIRP) { im[d] = (uint8_t)at; im[d + 1] = (uint8_t)(at >> 8); im[d + 2] = (uint8_t)(at >> 16); at += pk_dlen[i]; }
+    im[d] = (uint8_t)at; im[d + 1] = (uint8_t)(at >> 8); im[d + 2] = (uint8_t)(at >> 16);
+    memcpy(im + base, tiles->p, tb);
+    if (pb) memcpy(im + base + tb, pk_pines.p, pb);
+    if (qb) memcpy(im + base + tb + pb, pk_props.p, qb);
+    if (db) memcpy(im + base + tb + pb + qb, pk_domes.p, db);
+    {   /* read back through the directory alone: every blob where it says, as long as it says */
+        long e = PK_HEAD, a0, a1, po = 0;
+#define PK_AT3(q) ((long)im[q] | (long)im[(q) + 1] << 8 | (long)im[(q) + 2] << 16)
+        for (L = 0; L < TIN_L; L++)
+            for (i = 0; i < TIN_NTS(L) * TIN_NTS(L); i++, e += PK_DIR) {
+                a0 = PK_AT3(e); a1 = PK_AT3(e + PK_DIR);
+                if (a1 - a0 != pk_len[L][i] || memcmp(im + a0, tiles->p + off[L][i], pk_len[L][i]) || im[e + 3] != hm[L][2 * i] || im[e + 4] != hm[L][2 * i + 1]) bad++;
+            }
+        for (i = 0; i < npin; i++, e += PK_DIRP) {
+            a0 = PK_AT3(e); a1 = PK_AT3(e + PK_DIRP);
+            if (a1 - a0 != pk_len[TIN_L][i] || (pk_len[TIN_L][i] && memcmp(im + a0, pk_pines.p + po, pk_len[TIN_L][i]))) bad++;
+            po += pk_len[TIN_L][i];
+        }
+        if (PK_AT3(e) != base + tb + pb) bad++;
+        e += PK_DIRP;
+        for (i = 0; i < npin; i++, e += PK_DIRP) {
+            a0 = PK_AT3(e); a1 = PK_AT3(e + PK_DIRP);
+            if (a1 - a0 != pk_plen[i] || (pk_plen[i] && memcmp(im + a0, pk_props.p + pk_poff[i], pk_plen[i]))) bad++;
+        }
+        if (PK_AT3(e) != base + tb + pb + qb) bad++;
+        e += PK_DIRP;
+        for (i = 0; i < npin; i++, e += PK_DIRP) {
+            a0 = PK_AT3(e); a1 = PK_AT3(e + PK_DIRP);
+            if (a1 - a0 != pk_dlen[i] || (pk_dlen[i] && memcmp(im + a0, pk_domes.p + pk_doff[i], pk_dlen[i]))) bad++;
+        }
+        if (PK_AT3(e) != wat) bad++;
+        if (wn && memcmp(im + wat, walk, wn)) bad++;
+    }
+    free(walk);
+    fprintf(stderr, "tinpack: the image: %ld B (%.2f MiB): the directory %.2f MB, the tiles %.2f, the pines %.2f, the baked pieces %.2f, the low woods' bodies %.2f, the walking data %.2f; read back through the directory: %ld blobs wrong. Of the world map's 12 MiB: %s%.0f KB (of the 14 it may have: %s%.0f KB)\n",
+            n, n / 1048576.0, (base - PK_HEAD) / 1e6, tb / 1e6, pb / 1e6, qb / 1e6, db / 1e6, wn / 1e6, bad, n <= PK_ROOM ? "room for " : "over by ", (n <= PK_ROOM ? PK_ROOM - n : n - PK_ROOM) / 1024.0, n <= PK_ROOMMAX ? "room for " : "OVER by ", (n <= PK_ROOMMAX ? PK_ROOMMAX - n : n - PK_ROOMMAX) / 1024.0);
+    *size = n;
+    return im;
 }
 
 /* after the build: every tile packed, unpacked in its place, measured */
 static void tin_pack_world(void) {
     int L, i, k;
-    long ndir = 0;
     pkbuf o = { NULL, 0, 0 };
-    long total = 0, *off[TIN_L];
-    uint8_t *hm[TIN_L];
-    char nm[96];
-    memset(pk_sect, 0, sizeof pk_sect); pk_clamped = pk_merged = pk_dif = pk_segdif = 0; pk_ex = pk_eh = pk_em = 0; pk_chain[0] = pk_chain[1] = 0;
+    long total = 0, *off[TIN_L], isize = 0;
+    uint8_t *hm[TIN_L], *im;
+    memset(pk_sect, 0, sizeof pk_sect); pk_clamped = pk_merged = pk_dif = pk_segdif = pk_fringe = 0; pk_ex = pk_eh = pk_em = 0; pk_chain[0] = pk_chain[1] = 0;
     for (L = 0; L < TIN_L; L++) {
         long sum = 0, *srt = malloc(sizeof(long) * TIN_NT * TIN_NT), nv = 0, nt = 0;
         int n = TIN_NTS(L) * TIN_NTS(L);
-        ndir += n;
         if (!pk_len[L]) pk_len[L] = malloc(sizeof(long) * TIN_NT * TIN_NT);
         off[L] = malloc(sizeof(long) * n); hm[L] = malloc(2 * n);
         for (i = 0; i < n; i++) {
@@ -636,49 +922,21 @@ static void tin_pack_world(void) {
         total += sum;
         free(srt);
     }
-    fprintf(stderr, "tinpack: the world %.2f MB in tiles, its directory %.2f MB (%d B a tile at a level)\n", total / 1e6, (double)PK_DIR * ndir / 1e6, PK_DIR);
+    fprintf(stderr, "tinpack: the world %.2f MB in tiles; %ld triangles carry the lava's fringe\n", total / 1e6, pk_fringe);
     fprintf(stderr, "tinpack: packing changed: a corner by at most %.4f cells, %.3f units (the slide's end %.3f); %ld triangles not found as they were, %ld tiles' skirt segments; %ld values clamped, %ld triangles with two corners one point; %.0f%% of the triangles given by one corner\n",
             pk_ex, pk_eh, pk_em, pk_dif, pk_segdif, pk_clamped, pk_merged, 100.0 * pk_chain[1] / (pk_chain[0] + pk_chain[1] + 1e-9));
     tin_pack_trees();
-    if (GN >= 2048) {
-        static const double alts[4] = { 16, 50, 100, 150 };
-        for (k = 0; k < (opt_tinalt ? 4 : 1); k++) {
-            sprintf(nm, "%.0f up, boost east (z 100)", alts[k]);  tin_pack_line(nm, 0, 100, 1.5, 0, GN * 2 / 3, alts[k]);
-            sprintf(nm, "%.0f up, boost east (z 612)", alts[k]);  tin_pack_line(nm, 0, 612, 1.5, 0, GN * 2 / 3, alts[k]);
-            sprintf(nm, "%.0f up, boost diagonal", alts[k]);      tin_pack_line(nm, 0, 0, 1.06, 1.06, (int)(GN / 1.06), alts[k]);
-        }
-        tin_pack_line("16 up, walking east (z 100)", 0, 100, 0.2, 0, 4000, 16);
-        tin_pack_wander("16 up, walking, wandering", 150, -20, 0.2, 12000, 16, 16, 1200, 1);
-        tin_pack_wander("16 up, boost, wandering", 150, -20, 1.5, 12000, 16, 16, 1200, 2);
-        if (opt_tinalt) {
-            tin_pack_wander("16-150 up, boost, wandering", 150, -20, 1.5, 12000, 16, 150, 800, 3);
-            tin_pack_wander("16-150 up, boost, wandering 2", 900, 700, 1.5, 12000, 16, 150, 500, 4);
-            tin_pack_wander("16-60 up, boost, wandering", 150, 100, 1.5, 12000, 16, 60, 300, 5);
-        }
-        if (getenv("PK_AT")) {                           /* (PK_AT=x,z: wandering from there, on foot and at boost: a forest's worst) */
-            double ax = 0, az = 0;
-            sscanf(getenv("PK_AT"), "%lf,%lf", &ax, &az);
-            tin_pack_wander("16 up, walking, from PK_AT", ax, az, 0.2, 12000, 16, 16, 1200, 6);
-            tin_pack_wander("16-60 up, boost, from PK_AT", ax, az, 1.5, 6000, 16, 60, 300, 7);
-        }
-    }
-    if (opt_tinpackfile) {                               /* "R3W1", the world's cells, a tile's, the levels, 16ths, the directory's entry, the last level's tile; the directory; the tiles */
+    tin_pack_props();
+    tin_pack_domes();
+    im = tin_pack_image(&o, off, hm, &isize);
+    if (opt_tinpackfile) {
         FILE *f = fopen(opt_tinpackfile, "wb");
-        long base = 12 + (long)PK_DIR * ndir;
-        uint8_t h[12] = { 'R', '3', 'W', '1', (uint8_t)GN, (uint8_t)(GN >> 8), (uint8_t)TIN_T, (uint8_t)TIN_L, PK_Q, PK_DIR, (uint8_t)TIN_TS(TIN_L - 1), 0 };
         if (!f) { fprintf(stderr, "tinpack: can't write %s\n", opt_tinpackfile); exit(1); }
-        fwrite(h, 1, 12, f);
-        for (L = 0; L < TIN_L; L++)
-            for (i = 0; i < TIN_NTS(L) * TIN_NTS(L); i++) {
-                long a = base + off[L][i];
-                uint8_t d[PK_DIR] = { (uint8_t)a, (uint8_t)(a >> 8), (uint8_t)(a >> 16), (uint8_t)(a >> 24), (uint8_t)pk_len[L][i], (uint8_t)(pk_len[L][i] >> 8), hm[L][2 * i], hm[L][2 * i + 1] };
-                if (pk_len[L][i] > 65535) { fprintf(stderr, "tinpack: a tile of %ld B: past the directory's length\n", pk_len[L][i]); exit(1); }
-                fwrite(d, 1, PK_DIR, f);
-            }
-        fwrite(o.p, 1, o.n >> 3, f);
+        fwrite(im, 1, isize, f);
         fclose(f);
-        fprintf(stderr, "tinpack: %s, %ld B\n", opt_tinpackfile, base + (o.n >> 3));
+        fprintf(stderr, "tinpack: %s, %ld B\n", opt_tinpackfile, isize);
     }
+    free(im);
     for (L = 0; L < TIN_L; L++) { free(off[L]); free(hm[L]); }
     free(o.p);
 }

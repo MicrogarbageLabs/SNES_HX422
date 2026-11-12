@@ -80,6 +80,7 @@ static uint8_t fdist[GN * GN];                           /* steps from it to a c
 static uint16_t fblk4[(GN / 4) * (GN / 4)], fblk8[(GN / 8) * (GN / 8)];   /* the far blocks' forest, 0 none */
 static float fv[GN * GN];                                /* the forest mask blurred (3 x 3, twice): its 0.5 contour is the outline */
 static int opt_canopy = 1, opt_trees = 1, nforest = 0, opt_cellforest = 0;
+static int opt_woodpines = 0;                            /* -woodpines: a wood under 120 cells is pines (the middling kind), as the larger ones */
 #define MAXFOREST (BIGWORLD ? 16384 : 512)
 static int ffloor[MAXFOREST];                            /* its mesh's lid, height units over the ground */
 /* the taller forests are pines (John): no body, each cell a pine on a trunk, its crown raised off
@@ -527,7 +528,7 @@ static void bake(void) {
             /* its height by its size: small woods to the hero's hair (the head pokes out), middling
                ones just over it, big old forests well over (the hero's silhouette shows) */
             fh_small = (int)lrint(13 * 24.0 / HS);       /* (in cells as at HS 24: -tall makes the hills, not the trees, taller) */
-            fheight[nforest] = fsize[nforest] < 120 ? fh_small : (int)lrint((fsize[nforest] < 500 ? 17 : 26) * 24.0 / HS);
+            fheight[nforest] = fsize[nforest] < 120 && !opt_woodpines ? fh_small : (int)lrint((fsize[nforest] < 500 ? 17 : 26) * 24.0 / HS);   /* (-woodpines: the small woods pines too, no rounded body) */
         }
         for (i = 0; i < GN * GN; i++) fdist[i] = (uint8_t)(dist[i] > 255 ? 255 : dist[i]);
         /* each forest's floor, the lid of its mesh over the ground: a low wood at the hero's
@@ -1374,7 +1375,7 @@ static i64 recip30(i64 z) {
     return (10 - k) >= 0 ? (t << (10 - k)) : (t >> (k - 10));
 }
 
-typedef struct { i64 cx, cy, cz; i64 x, y; int iz; int al, mw, lt; } vtx;   /* camera space, then Q4 screen; al: opacity x 256 (4096 solid) */
+typedef struct { i64 cx, cy, cz; i64 x, y; int iz; int al, mw, lt; i64 wx, wz, wh; int wdx, wdz, wdh, wa, wb; } vtx;   /* (wx, wz, wh: where transform_q was given it, for the pack's baked pieces) */   /* camera space, then Q4 screen; al: opacity x 256 (4096 solid) */
 typedef struct {
     i64 x[3], y[3];                     /* Q4 screen */
     int iz0;
@@ -1438,6 +1439,7 @@ static vtx transform_q(const camera *c, i64 xq, i64 zq, i64 h8) {   /* x, z in Q
     v.cy = (dy * cp + z1 * sp) >> 14;
     v.cz = (z1 * cp - dy * sp) >> 14;
     v.x = v.y = 0; v.iz = 0; v.al = 4096; v.mw = 0; v.lt = -1;
+    v.wx = xq; v.wz = zq; v.wh = h8; v.wdx = v.wdz = v.wdh = 0; v.wa = v.wb = 0;
     return v;
 }
 
@@ -1707,6 +1709,20 @@ static void vd_rec(const vtx *const *v, int m, int s) {
     }
 }
 
+/* a wavering vertex (a fall's volume's sides; John, 2026-11-12: "I would prefer dynamic", the baked fall stood
+   still): it lies at its place plus its sway (dx, dz, dh: Q8, a unit of the wave) times
+       S = sin(a - 9 t) + 0.55 sin(b - 15 t)      (a, b: 256ths of a turn, the vertex's own; t: the frame)
+   The same numbers made each frame by the model or read from the pack: the core's rule (two sines of its table
+   and three multiplies a vertex) */
+static int anim_t;
+static vtx wv_vertex(const camera *c, i64 x0, i64 z0, i64 h0, int dx, int dz, int dh, int a8, int b8) {
+    double S = (dx | dz | dh) ? sin((a8 - 9 * anim_t) * (M_PI / 128)) + 0.55 * sin((b8 - 15 * anim_t) * (M_PI / 128)) : 0;
+    vtx v = transform_q(c, x0 + (i64)llround(dx * S), z0 + (i64)llround(dz * S), h0 + (i64)llround(dh * S));
+    v.wx = x0; v.wz = z0; v.wh = h0; v.wdx = dx; v.wdz = dz; v.wdh = dh; v.wa = a8; v.wb = b8;
+    return v;
+}
+static int bake_on = 0;
+static void bake_tri(const vtx *a, const vtx *b, const vtx *c, int m, int s);
 static int stamp_cap = 0, cap_n = 0;                    /* (-treestamp: a tree's triangles caught, not drawn) */
 static vtx cap_v[16][3];
 static uint8_t cap_m[16], cap_s[16];
@@ -1714,6 +1730,7 @@ static void triangle(const vtx *a, const vtx *b, const vtx *c, int m, int s, sta
     const vtx *v[3];
     vtx p[4];
     int i, n = 0, in = 0;
+    if (bake_on) { bake_tri(a, b, c, m, s); return; }    /* (tinpack.c: the pieces baked to triangles, not drawn) */
     if (stamp_cap) {
         if (cap_n < 16) { cap_v[cap_n][0] = *a; cap_v[cap_n][1] = *b; cap_v[cap_n][2] = *c; cap_m[cap_n] = (uint8_t)m; cap_s[cap_n] = (uint8_t)s; cap_n++; }
         return;
@@ -4305,6 +4322,8 @@ static void forest_scan_cost(const camera *c, int cx, int cz, stats *st) {
             st->sram += 64 * 4;
         }
 }
+static int pk_domes_on;                                  /* (tinpack.c: the low woods' bodies drawn from the pack) */
+static void domes_draw(const camera *c, stats *st);
 static void forest_mesh(const camera *c, stats *st) {
     int cx = (int)((ring_on ? ring_x : c->x) >> 8), cz = (int)((ring_on ? ring_z : c->z) >> 8), dx, dz, lv;   /* (on the rings' centre) */
     sun_q14(c->x, fsun);
@@ -4313,6 +4332,7 @@ static void forest_mesh(const camera *c, stats *st) {
     forest_scan_cost(c, cx, cz, st);
     if (opt_clusters) clusters_draw(c, cx, cz, st);
     cur_terr = 1;                                        /* scenery: terrain to the fog and the holes checks */
+    if (pk_domes_on) { domes_draw(c, st); cur_terr = 1; }
     for (dz = -FOREST_LOOP; dz <= FOREST_LOOP; dz++)      /* near: every quad */
         for (dx = -FOREST_LOOP; dx <= FOREST_LOOP; dx++) {
             int x = cx + dx, z = cz + dz, f = CELL(fid, x, z), nbr[4];
@@ -4330,7 +4350,7 @@ static void forest_mesh(const camera *c, stats *st) {
                     int g = CELL(hgtg, x, z), F = f ? ffloor[f] : 26;
                     if (box_out(c, x - 1, x + 2, z - 1, z + 2, g - 8, g + F + 8)) continue;
                 }
-                fobj_cell(c, x, z, lift, st);
+                if (!pk_domes_on) fobj_cell(c, x, z, lift, st);   /* (-tinpack: from the pack, below, whole and at any distance) */
                 if (f && opt_trees && r < TREE_R && CELL(fv, x, z) >= 0.75 && CELL(fv, x + 1, z + 1) >= 0.75) forest_tree(c, x, z, f, r, st);
                 continue;
             }
@@ -7418,7 +7438,9 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-fallvol")) { opt_fallvol = 1; a++; continue; }
         if (!strcmp(argv[a], "-fvdim") && a + 3 < argc) { opt_fvwater = atof(argv[a + 1]); opt_fvreach = atof(argv[a + 2]); opt_fvlava = atof(argv[a + 3]); a += 4; continue; }
         if (!strcmp(argv[a], "-tinbig")) { opt_tinbig = 1; a++; continue; }   /* (-tin: the last level on 64-cell tiles) */
-        if (!strcmp(argv[a], "-tinalt")) { opt_tinalt = 1; a++; continue; }   /* (-tin: the reach and the levels by the camera's height) */
+        if (!strcmp(argv[a], "-tinalt")) { opt_tinalt = 1; a++; continue; }
+        if (!strcmp(argv[a], "-woodpines")) { opt_woodpines = 1; a++; continue; }
+        if (!strcmp(argv[a], "-tinerr") && a + 1 < argc) { sscanf(argv[a + 1], "%lf,%lf,%lf,%lf", &TIN_E[0], &TIN_E[1], &TIN_E[2], &TIN_E[3]); a += 2; continue; }   /* (-tin: the levels' height errors, units: 2,4,8,16; the first look's: 1,2.5,6,14) */   /* (-tin: the reach and the levels by the camera's height) */
         if (!strcmp(argv[a], "-tinpack")) { opt_tinpack = 1; a++; continue; }   /* (-tin: the tiles packed for the cart and unpacked in place: the pictures are the packed world's; its sizes) */
         if (!strcmp(argv[a], "-tinpackfile") && a + 1 < argc) { opt_tinpack = 1; opt_tinpackfile = argv[a + 1]; a += 2; continue; }   /* (and the world's file) */
         if (!strcmp(argv[a], "-tinlowmerge")) { opt_lowmerge = 1; a++; continue; }   /* (-tin: the low ground's borders no edges, the beach's kept) */   /* (-tin: the lava's crust and glow one class, dithered by the vertices) */

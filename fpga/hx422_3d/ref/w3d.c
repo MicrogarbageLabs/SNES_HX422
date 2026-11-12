@@ -193,6 +193,47 @@ static void pass_build(void) {
             pdry[idx] = (uint8_t)(!water && hmax < 170);
         }
 }
+static void w_choose_pass(void);
+static void bound_index(void);
+static float *bseg; static uint8_t *bseg_ow; static int nbseg, *bt_off, *bt_id, nbt_id;
+/* the walking data as the image carries it (tinpack.c: after the blobs), for the core's world engine:
+     0  the pass map's side, blocks (2)      2  a boundary tile's cells      3  0
+     4  the boundaries' segments (4)         8  their tiles' list entries (4)     12  0 (4)
+    16  the pass map, a 2 x 2-cell block 2 B, row by row: the block's height (255 a wall); its flags: $80 walk
+        (gentle, dry, low), $40 land (flat), $20 dry ground under 170 (the walk's rule where boundaries are drawn)
+        then, if there are boundaries: a tile's list's start, 3 B each of (the world / 8)^2 tiles and one more;
+        the lists, 2 B a segment's number; the segments, 8 B: x0, z0, x1, z1 in 16ths of a cell (x0's bit 15: the
+        line is one-way)
+   The zones (a place's ring, written by the game) aren't the image's */
+static uint8_t *w3d_pack_walk(long *n) {
+    long np = (long)PN * PN, nt = (long)(GN / 8) * (GN / 8), sz, at, i;
+    uint8_t *b;
+    w_choose_pass(); pass_build();
+    if (nbound) bound_index(); else nbseg = 0;
+    if (nbseg > 65535) { fprintf(stderr, "walk: %d boundary segments: past the lists' 2 B\n", nbseg); exit(1); }
+    sz = 16 + 2 * np + (nbseg ? 3 * (nt + 1) + 2L * nbt_id + 8L * nbseg : 0);
+    b = calloc(1, sz);
+    b[0] = (uint8_t)PN; b[1] = (uint8_t)(PN >> 8); b[2] = 8;
+    b[4] = (uint8_t)nbseg; b[5] = (uint8_t)(nbseg >> 8);
+    if (nbseg) { b[8] = (uint8_t)nbt_id; b[9] = (uint8_t)(nbt_id >> 8); b[10] = (uint8_t)(nbt_id >> 16); }
+    for (i = 0; i < np; i++) { b[16 + 2 * i] = pblock[i]; b[17 + 2 * i] = (uint8_t)((pflag[i] & 0xC0) | (pdry[i] ? 0x20 : 0)); }
+    at = 16 + 2 * np;
+    if (nbseg) {
+        for (i = 0; i <= nt; i++, at += 3) { b[at] = (uint8_t)bt_off[i]; b[at + 1] = (uint8_t)(bt_off[i] >> 8); b[at + 2] = (uint8_t)(bt_off[i] >> 16); }
+        for (i = 0; i < nbt_id; i++, at += 2) { b[at] = (uint8_t)bt_id[i]; b[at + 1] = (uint8_t)(bt_id[i] >> 8); }
+        for (i = 0; i < nbseg; i++, at += 8) {
+            int k;
+            for (k = 0; k < 4; k++) {
+                int v = (int)lrint(bseg[4 * i + k] * 16) & 0x7FFF;
+                if (k == 0 && bseg_ow[i]) v |= 0x8000;
+                b[at + 2 * k] = (uint8_t)v; b[at + 2 * k + 1] = (uint8_t)(v >> 8);
+            }
+        }
+    }
+    fprintf(stderr, "walk: the pass map %ld blocks, %.2f MB; %d boundary segments in %d lists' entries, %.0f KB\n", np, 2 * np / 1e6, nbseg, nbseg ? nbt_id : 0, (sz - 16 - 2 * np) / 1024.0);
+    *n = sz;
+    return b;
+}
 /* the 2 x 2-cell blocks any part of which is within radius of (x, z) Q8. (It tested the distance from one
    cell's corner, stepping from the centre's cell, not the block: on one side of a place a block 3 cells
    off was judged 4.5 and left out; walking up to a place's walls, 21% of the touches showed no zone.) */
@@ -223,9 +264,8 @@ static wpose wp[64];
  * multiplies. 64 slots x ~12 segments a frame */
 #define BT 8
 #define BNT (GN / BT)
-static float *bseg;                                      /* x0, z0, x1, z1 a segment */
-static uint8_t *bseg_ow;                                 /* its line one-way */
-static int nbseg, cbseg, *bt_off, *bt_id, nbt_id;
+/* (bseg: x0, z0, x1, z1 a segment; bseg_ow: its line one-way: declared above, by the image's walking data) */
+static int cbseg;
 static void bound_index(void) {
     int i, k, pass, tx, tz;
     static int *cnt;

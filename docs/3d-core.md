@@ -2582,8 +2582,87 @@ the colour families and the sky's bodies; the fit 52-53 of 56 M9K.
   height changing 363, 370, 388. (The walk itself is the cost to mind in step 3: ~3,000 entries read each of
   the 12 passes is ~200 KB a frame, as much as the geometry; a tile's bands kept on the chip from the first
   pass, 12 bits a tile, would save eleven of them.)
-- Not carried yet: the lava's scorched fringe (a field), a river's flow, the roofs, the cliffs' lips, the
-  falls' volume and mist, the low woods.
+- **The heap tidied** (measured; not kept in the code, the window retired the same day): while the heap ends more than 4 KB past
+  the bytes in it, the blob at its top is read again from the card into the smallest gap below that holds it
+  and its entry turned to the new place: no blob is ever away. 2 KB a frame at most: 5-9 KB/s more read at
+  boost, under 1 on foot. It takes the height-changing flights' 363, 370, 388 KB to 358, 369, 378: little,
+  because the gaps weren't the most of it: the bytes held were (345-352 KB of the 355).
+- **The reach later** (measured, `-tinreach 40 110` where the rule has 16 and 96; not kept in the code either): the most was held at a mid height,
+  the long reach's far tiles and the low camera's fine ones together. With the reach 256 to 40 cells up and
+  -tinfar's by 110: every flight 201-349 KB (the height-changing ones 344, 345, 349; the densest on foot and
+  low 341-345): inside the 355, 6 KB the least to spare. The pictures at 50, 70 and 90 up, two views each: not
+  a pixel different from the earlier rule's (what the longer reach added there was behind the world's curve).
+- **Back to PSRAM (John, 2026-11-12).** "This is getting convoluted. Let's explore packing the world in psram
+  again", then: bulk loads from the SD card to PSRAM have electrical trouble, so nothing streams: **up to 12 MB
+  of PSRAM is the world map's, always resident; 2 MB the loaded zone; 2 MB the game's logic and fast RAM; the
+  overworld's code runs from work RAM.** The packed 2,048 world is 12.65 MB (12.06 MiB: the tiles 11.17, their
+  directory 0.40, the pines' three levels 0.96 and their directory 0.12), in 256-cell regions 193 KB a region,
+  309 the most. So it is 70 KB over as packed, before the pass map (~0.26 MB), the roofs and the rest: to come
+  off: the pines' two thinned levels (0.40 MB with their directory: the core reads a tile's pines and thins by
+  the rank's hash), the directory's entry 8 -> 6 B (0.13), then the finest level's error if more is wanted.
+  The streamed window's work above (the heap, the table, the tidying, the reach and the pines by the height as
+  memory's rules) is then not needed; the packer, the strips, the pines' blobs and the 64-cell far level are.
+  Open: a core reading PSRAM with a program running from WRAM (interrupts, DMA) has not been on the cart.
+- **The image in PSRAM: "R3W2"** (`tin_pack_image`; `-tinpackfile F` writes it). 16 B of head; the directory: 5 B
+  a tile at a level (its blob's place, 3 B from the image's start; its least and most heights), the levels in
+  turn, then 3 B a 16-cell tile for its pines' place, then the image's end; the blobs in the directory's order,
+  so a blob's length is to the next entry's place. The pines' two thinned levels are gone (John: "sure drop the
+  thinn pine levels"): the core thins a tile's pines by the rank's hash. The packer reads the image back through
+  the directory alone: every blob where it says. The window's simulation (the heap, the flights) is out of
+  tinpack.c (842efc8 has it).
+- **The levels' errors: 2, 4, 8, 16** (`-tinerr`; they were 1, 2.5, 6, 14. John, 2026-11-12: "Could we have a
+  polygon detail reduction farther on the final output? We are using a lot of raw polys for even a playstation
+  era game", then, the three rendered: "error 2 is fine"). Six views, the errors 1 / 2 / 3 (3, 6, 12, 24):
+  the image 11.55 / 9.05 / 8.14 MiB (of the 12: 0.46 / 3.0 / 4.0 MB to spare); level 0's triangles 1,086 K /
+  708 K / 607 K; drawn a frame 4,574-10,139 / 3,895-9,073 / 3,565-8,710; the model's clocks 5-7% and 8-11%
+  fewer. Against error 1, pixels of 46,080: on foot 476-1,099 and 737-1,429; close under the volcano 4,218
+  and 4,437 (the lava stream's outline and glow); 60 and 110 up 1,762-2,100 and 2,223-2,399. With 2 the
+  flights' holes as before (0; the climb's 2).
+- **The walking data in the image** (`w3d_pack_walk`, w3d.c; the image's head is 32 B now, the place and the
+  bytes at 16 and 20): the pass map, 2 B a 2 x 2-cell block as the world engine reads it (the block's height,
+  255 a wall; walk, land, and dry-under-170 for the boundaries' rule), 1,024 x 1,024 blocks: 2.10 MB (the 0.26
+  guessed above was 2 bits a block, not 2 B); then, where boundaries are drawn, their tiles' lists (3 B a
+  tile's start, 2 B an entry) and segments (8 B: the ends in 16ths, a one-way bit). A place's zone ring is the
+  game's, written at run time: not the image's. The 2,048 world with the errors at 2: **11,584,745 B, 11.05
+  MiB, 975 KB of the 12 to spare**; read back, nothing wrong; the pictures as without it.
+- **The pieces made from a few numbers, baked** (John, 2026-11-12: "continue as proposed"; `tin_pack_props`,
+  `props_draw`, tinpack.c has the record). The cliffs' lips, the roofs, the falls' volume and the mist are made
+  once at the pack (no culling, the clock at 0), their triangle() calls caught with their corners' places in
+  the world (transform_q's arguments, kept in the vertex) and the state they were drawn in, filed by the
+  16-cell tile under each one's middle: a blob a tile, 12 B of head (the count, its heights, its box) and 48 B a
+  triangle; a second 3 B directory in the image. `-tinpack` draws them from the blobs, a tile's box tested, a
+  piece in turn. Against the same pieces made each frame (PK_LIVEPROPS, a test), 8 frames each, the records
+  byte for byte: the tunnel and the bridge (612 roof triangles, 29 KB) the same; an overhanging cliff (772
+  lip triangles and the mist, 37 KB) the same; the mist alone the same (its pattern steps with the clock as
+  it did). The fall's volume, baked still at first, stood where the model's wavered (30 pixels a frame, 66 at
+  most); John: "I would prefer dynamic". So the waver is a rule the core can run (`wv_vertex`, r3d_ref.c): a
+  side's corner lies at its still place plus its sway (x, z, height: where a unit of the wave would put it,
+  less where it is) times S = sin(a - 9 t) + 0.55 sin(b - 15 t), a and b the corner's phases in 256ths of a
+  turn, t the frame: two sines of the core's table and three multiplies a corner. The model's own fall is made
+  by the same rule now (it was the wave inside the line's lookup, 0.22 and 0.374 radians a frame: 0-4 pixels
+  of 46,080 from it), and a swaying triangle's record carries the three corners' sways and phases, 24 B more.
+  Baked against made each frame, 16 frames: a fall (240 triangles), a fall off an overhang with its lip (440
+  and 756), the tunnel: the records byte for byte the same. A cliff's faces in a large tile: the head's
+  count of special triangles 8 -> 14 bits (384 in one along the canyon).
+  The image with a cliff, its fall and mist: 11.13 MiB; with the tunnel: 11.17.
+- **The lava's fringe in the pack**: a triangle by the lava (tin_gather's rule, from the field) is a special,
+  fl 7, its three bytes the crust's share at each corner (x 16); the draw takes them from the triangle. 763
+  triangles in this world; the pictures from the pack against from the field: 1-4 pixels of 46,080.
+- **The low woods in the image** (John, 2026-11-12, shown a low wood as it is and as pines: "keep both. Some
+  variety is good"; `-woodpines` stays an option, off).
+  - Their bodies (`tin_pack_domes`, `domes_draw`): made once, whole, caught as the baked pieces are, but kept
+    as a mesh a tile (the states, the vertices once at 9 B, a triangle 4 or 7 B): 6,168 cells' pieces, 45,746
+    triangles on 34,280 vertices in 333 tiles, 597 KB (13.4 B a triangle; 2.2 MB as 48 B records). `-tinpack`
+    draws them from it, at any distance the ground is drawn to: the model made them within 96 cells only,
+    rising over the last 20. Against the model's with its reach let out (`-forestr 2000,1`), three views, one
+    at another hour: the records byte for byte the same.
+  - Their little trees: a third kind in a tile's pines' blob (a middling pine, a tall one, a low wood's tree:
+    2 bits each where a tile has more than one): 1,373 of them.
+  - The image, this world: **12,308,574 B, 11.74 MiB; 268 KB of the 12 to spare.** What could come back if
+    the editor's cliffs and roofs want it: the pass map plain at 2.10 MB, the domes' vertices.
+  - John, 2026-11-12: "We can go up to 14 megabytes if necessary. I can rework memory for some things." So 12
+    stays the aim and 14 MiB the most: 2.3 MB to spare against it (the packer reports both).
+- Not carried: a river's flow (the flow patterns are the first thing dropped, and are).
 
 ### Order of work
 
