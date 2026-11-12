@@ -888,7 +888,7 @@ static void roof_parse(const char *ln) {
  * ground alone (w3d.c). An edits line: b x z x z ... (BOUND_MAXP points at most; a longer line is several, end to
  * end; a loop ends on its first point) */
 #define BOUND_MAXP 128
-typedef struct { int n; float x[BOUND_MAXP], z[BOUND_MAXP]; } bound_t;
+typedef struct { int n, oneway; float x[BOUND_MAXP], z[BOUND_MAXP]; } bound_t;   /* oneway: crossed from its left to its right only (b o x z ...): a ledge to drop off */
 static bound_t *bounds;
 static int nbound, cbound, bound_stale = 1;              /* (bound_stale: the index (w3d.c) to be made again) */
 static bound_t *bound_new(void) {
@@ -901,6 +901,8 @@ static void bound_parse(const char *ln) {
     bound_t *B = bound_new();
     double v[2];
     int used;
+    while (*ln == ' ' || *ln == '\t') ln++;
+    if (*ln == 'o') { B->oneway = 1; ln++; }
     while (B->n < BOUND_MAXP && sscanf(ln, "%lf %lf%n", &v[0], &v[1], &used) == 2) { B->x[B->n] = (float)v[0]; B->z[B->n] = (float)v[1]; B->n++; ln += used; }
     if (B->n < 2) nbound--;
 }

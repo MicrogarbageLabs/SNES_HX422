@@ -224,6 +224,7 @@ static wpose wp[64];
 #define BT 8
 #define BNT (GN / BT)
 static float *bseg;                                      /* x0, z0, x1, z1 a segment */
+static uint8_t *bseg_ow;                                 /* its line one-way */
 static int nbseg, cbseg, *bt_off, *bt_id, nbt_id;
 static void bound_index(void) {
     int i, k, pass, tx, tz;
@@ -231,7 +232,8 @@ static void bound_index(void) {
     nbseg = 0;
     for (i = 0; i < nbound; i++)
         for (k = 0; k + 1 < bounds[i].n; k++) {
-            if (nbseg == cbseg) { cbseg = cbseg ? cbseg * 2 : 4096; bseg = realloc(bseg, sizeof *bseg * 4 * cbseg); }
+            if (nbseg == cbseg) { cbseg = cbseg ? cbseg * 2 : 4096; bseg = realloc(bseg, sizeof *bseg * 4 * cbseg); bseg_ow = realloc(bseg_ow, cbseg); }
+            bseg_ow[nbseg] = (uint8_t)bounds[i].oneway;
             bseg[4 * nbseg] = bounds[i].x[k]; bseg[4 * nbseg + 1] = bounds[i].z[k]; bseg[4 * nbseg + 2] = bounds[i].x[k + 1]; bseg[4 * nbseg + 3] = bounds[i].z[k + 1];
             nbseg++;
         }
@@ -286,7 +288,15 @@ static double bseg_near(double x, double z) {            /* the nearest segment'
     return best;
 }
 static double w_btx, w_btz;                              /* (the segment that refused the last move: its direction) */
-static int w_bhit;
+static int w_bhit, w_bdrop;                              /* (w_bdrop: the move goes over a one-way line its way: the step down's rule is off for it) */
+/* a one-way line (John, 2026-11-11: "commit and add": a ledge you can drop off): from its left (a cliff's top side,
+   walking along it) it is no boundary: come up to it, cross it. From its right it is one. Crossing it its way, the
+   walker may step down any height (a cliff's top: the drop's rule would hold it) */
+static int bseg_left(const float *g, double x, double z) {
+    double ax = g[0], az = g[1];
+    ax += GN * floor((x - ax) / GN + 0.5); az += GN * floor((z - az) / GN + 0.5);
+    return (x - ax) * -(g[3] - g[1]) + (z - az) * (g[2] - g[0]) > 0;
+}
 static int bound_hit(double ox, double oz, double x, double z, double Rr) {
     int tx, tz, k;
     if (bound_stale) bound_index();
@@ -296,7 +306,9 @@ static int bound_hit(double ox, double oz, double x, double z, double Rr) {
             int t = (tz & (BNT - 1)) * BNT + (tx & (BNT - 1));
             for (k = bt_off[t]; k < bt_off[t + 1]; k++) {
                 const float *g = &bseg[4 * bt_id[k]];
-                double ux, uz, d1 = bseg_dist(g, x, z, &ux, &uz);
+                double ux, uz, d1;
+                if (bseg_ow[bt_id[k]] && bseg_left(g, ox, oz)) { if (bseg_cross(g, ox, oz, x, z)) w_bdrop = 1; continue; }
+                d1 = bseg_dist(g, x, z, &ux, &uz);
                 if ((d1 < Rr && d1 < bseg_dist(g, ox, oz, NULL, NULL) - 1e-7) || bseg_cross(g, ox, oz, x, z)) { w_btx = ux; w_btz = uz; w_bhit = 1; return 1; }
             }
         }
@@ -330,7 +342,7 @@ static void bg_dp(const int *px, const int *pz, int a, int b, uint8_t *keep) {  
         if (bi >= 0) { keep[bi] = 1; stk[sp++] = s0; stk[sp++] = bi; stk[sp++] = bi; stk[sp++] = e; }
     }
 }
-static int bound_guess(int x0, int z0, int x1, int z1, int thr) {
+static int bound_guess(int x0, int z0, int x1, int z1, int thr, unsigned mats) {   /* mats: a bit a material refused whatever its slope (12 the snow, 10 and 14 the rocks) */
     static const int DX[4] = { 1, 0, -1, 0 }, DZ[4] = { 0, 1, 0, -1 };
     int w = x1 - x0 + 1, h = z1 - z0 + 1, x, z, i, j, pass, made = 0, cw = w + 1;
     uint8_t *t2;
@@ -344,7 +356,7 @@ static int bound_guess(int x0, int z0, int x1, int z1, int thr) {
         for (x = 0; x < w; x++) {
             int hmax = 0, hmin = 255, wx = x0 + x, wz = z0 + z, water = CELL(hraw, wx, wz) < SEA || vo_lava(wx, wz);
             for (j = 0; j <= 2; j++) for (i = 0; i <= 2; i++) { int hh = CELL(hgtg, wx + i - 1, wz + j - 1 + 0); if (hh > hmax) hmax = hh; if (hh < hmin) hmin = hh; }
-            BGM(x, z) = (uint8_t)(!water && (hmax - hmin > thr || hmax >= 170));
+            BGM(x, z) = (uint8_t)(!water && (hmax - hmin > thr || hmax >= 170 || ((mats >> (CELL(mat, wx, wz) & 15)) & 1)));
         }
     for (pass = 0; pass < 2; pass++) {                    /* the majority, twice */
         for (z = 0; z < h; z++)
@@ -610,6 +622,7 @@ static int move_ok(int s, i64 x, i64 z, i64 h8, int yaw, i64 ox, i64 oz) {
             if (!(nbound ? pdry[PIDX(cx, cz)] : pflag[PIDX(cx, cz)] & PF_WALK) && opt_worldbreak != 1 && !w_on_roof(px[i], pz[i], h8 - ((w->flags & WF_SITS) ? w->y : 0), p->clear)
                 && !w_by_cliff(px[i], pz[i], h8 - ((w->flags & WF_SITS) ? w->y : 0), p->clear)) return 0;
         }
+        w_bdrop = 0;
         if (nbound && opt_worldbreak != 1 && (x != ox || z != oz)) {   /* the boundaries: the walker a circle of its shape's radius */
             double Rr = n ? me[0].hx : 0.3;
             if (bound_hit(ox / 256.0, oz / 256.0, x / 256.0, z / 256.0, Rr < 0.2 ? 0.2 : Rr)) return 0;
@@ -617,7 +630,7 @@ static int move_ok(int s, i64 x, i64 z, i64 h8, int yaw, i64 ox, i64 oz) {
         {
             i64 ref = wref_ok[s] ? wp[s].h8 - ((w->flags & WF_SITS) ? w->y : 0) : W_NOREF, gn = w_ground(x, z, ref, NULL), go = w_ground(ox, oz, ref, NULL);
             if (gn - go > (i64)p->clear * 256 && opt_worldbreak != 1) return 0;   /* the step-up */
-            if (opt_tin && (ncliff || nroof) && go - gn > (i64)(p->clear > W_DROP ? p->clear : W_DROP) * 256 && opt_worldbreak != 1) return 0;   /* the step down: a cliff's top, a deck's side */
+            if (opt_tin && (ncliff || nroof) && !w_bdrop && go - gn > (i64)(p->clear > W_DROP ? p->clear : W_DROP) * 256 && opt_worldbreak != 1) return 0;   /* the step down: a cliff's top, a deck's side */
         }
     } else if (p->mode == WM_FLY) {
         for (i = 0; i < np; i++) {
@@ -969,7 +982,7 @@ static int bound_test(const char *dir) {
     long moved = 0;
     w_reset(); w_choose_pass(); pass_build();
     nbound = 0;
-    made = bound_guess(0, 0, GN - 1, GN - 1, 12);
+    made = bound_guess(0, 0, GN - 1, GN - 1, 12, getenv("BOUNDMATS") ? (unsigned)strtoul(getenv("BOUNDMATS"), NULL, 0) : 0);
     bound_index();
     mask = malloc((size_t)GN * GN); memcpy(mask, bg_m, (size_t)GN * GN);
     for (i = 0; i < BNT * BNT; i++) if (bt_off[i + 1] - bt_off[i] > maxt) maxt = bt_off[i + 1] - bt_off[i];
@@ -1024,6 +1037,29 @@ static int bound_test(const char *dir) {
         }
         snprintf(p, sizeof p, "%s/bounds.ppm", dir);
         if ((o = fopen(p, "wb"))) { fprintf(o, "P6 512 512 255%c", 10); fwrite(img, 1, sizeof img, o); fclose(o); }
+    }
+    {   /* a one-way line across flat ground: a walker goes over it from its left, and is stopped coming back */
+        int x, z, ok1 = 0, ok2 = 0, tries = 0;
+        bound_t *B;
+        wrs = 777;
+        do {                                               /* (20 cells of free ground along +x, clear of every line) */
+            int k;
+            x = wrand(GN); z = wrand(GN);
+            for (k = 0; k <= 20 && !mask[z * GN + ((x + k) & (GN - 1))] && (pflag[PIDX(x + k, z)] & PF_WALK) && bseg_near(x + k + 0.5, z + 0.5) > 4; k++) ;
+            if (k > 20) break;
+        } while (++tries < 200000);
+        B = bound_new(); B->n = 2; B->oneway = 1;
+        B->x[0] = (float)(x + 10); B->z[0] = (float)(z - 6); B->x[1] = (float)(x + 10); B->z[1] = (float)(z + 6);   /* (heading +z: its left is -x) */
+        bound_index();
+        memset(wlive, 0, sizeof wlive);
+        wlive[0] = (wsprite){ (int32_t)((x + 2.5) * 256), (int32_t)((z + 0.5) * 256), 0, 0, 0, 0, 16, 1, WF_SHOWN | WF_SITS | WF_MOVES, 0, 0, 0, 0, 0, 20, 0, 1, 0, 0 };
+        for (f = 0; f < 200; f++) w_step();
+        ok1 = wlive[0].x > (x + 12) * 256;
+        wlive[0].yaw = 512;                                /* back the way it came */
+        for (f = 0; f < 400; f++) w_step();
+        ok2 = wlive[0].x > (x + 10) * 256;
+        printf("boundtest: a one-way line: over it from its left %s, back over it %s: %s\n", ok1 ? "yes" : "NO", ok2 ? "stopped" : "NOT STOPPED", ok1 && ok2 ? "PASS" : "FAIL");
+        if (!(ok1 && ok2)) fails++;
     }
     free(mask);
     return fails ? 1 : 0;

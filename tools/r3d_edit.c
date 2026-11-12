@@ -606,7 +606,7 @@ static void save(void) {
     }
     for (i = 0; i < nbound; i++) {                     /* the boundaries: b x z x z ... */
         int k;
-        fprintf(f, "b");
+        fprintf(f, bounds[i].oneway ? "b o" : "b");
         for (k = 0; k < bounds[i].n; k++) fprintf(f, " %.2f %.2f", bounds[i].x[k], bounds[i].z[k]);
         fprintf(f, "%c", 10);
         n++;
@@ -718,6 +718,7 @@ static int cliff_nearest(double *gxo, double *gzo);
 static int roof_nearest(void);
 /* boundary mode (4): the line being drawn, a point being dragged, the guess's reach and slope */
 static int ed_bln, ed_bdrag, ed_bdl, ed_bdp, ed_brad = 128, ed_bthr = 12;
+static unsigned ed_bmats;                              /* the guess: these materials refused whatever their slope (a bit each) */
 static float ed_blx[BOUND_MAXP], ed_blz[BOUND_MAXP], ed_bdx, ed_bdz;
 static int bound_line_near(int *seg, double *dist);
 static void compose(void) {
@@ -849,7 +850,7 @@ static void compose(void) {
         for (i2 = 0; i2 <= nbound; i2++) {
             static float xs[BOUND_MAXP + 1], zs[BOUND_MAXP + 1];
             int n = i2 < nbound ? bounds[i2].n : ed_bln;
-            uint32_t col = i2 == nbound || i2 == near_l ? 0xFFFF40 : 0xFF40FF;
+            uint32_t col = i2 == nbound || i2 == near_l ? 0xFFFF40 : i2 < nbound && bounds[i2].oneway ? 0xFFA040 : 0xFF40FF;   /* (a one-way line orange, ticks toward the side it lets through to) */
             if (!n) continue;
             memcpy(xs, i2 < nbound ? bounds[i2].x : ed_blx, sizeof(float) * n); memcpy(zs, i2 < nbound ? bounds[i2].z : ed_blz, sizeof(float) * n);
             if (i2 < nbound && fabs(wnear(xs[0], ccx) - ccx) > 240 + 130 && fabs(wnear(zs[0], ccz) - ccz) > 240 + 130) continue;
@@ -869,6 +870,16 @@ static void compose(void) {
                     sx = (int)(v.x * K / 16); sy = (int)(v.y * K / 16);
                     put(sx, sy, col); put(sx + 1, sy, col); put(sx, sy + 1, col); put(sx + 1, sy + 1, col);
                 }
+                if (i2 < nbound && bounds[i2].oneway && l > 1e-6)   /* (its ticks: to its right, the way over it) */
+                    for (q = 1; q <= 4; q++) {
+                        double x = ax + dx / 2 + dz / l * q * 0.3, z = az + dz / 2 - dx / l * q * 0.3;
+                        vtx v = transform_q(&ed_cam, (i64)llround(x * 256), (i64)llround(z * 256), (i64)llround((tin_h(x, z) + 0.5) * 256));
+                        int sx, sy;
+                        if (v.cz < ZNEAR) continue;
+                        project(&v);
+                        sx = (int)(v.x * K / 16); sy = (int)(v.y * K / 16);
+                        put(sx, sy, col); put(sx + 1, sy, col); put(sx, sy + 1, col); put(sx + 1, sy + 1, col);
+                    }
             }
             for (k2 = 0; k2 < (i2 == nbound ? ed_bln : n) && (i2 == nbound || i2 == near_l); k2++) {
                 vtx v = transform_q(&ed_cam, (i64)llround(wnear(xs[k2], ccx) * 256), (i64)llround(wnear(zs[k2], ccz) * 256), (i64)llround((tin_h(xs[k2], zs[k2]) + 0.5) * 256));
@@ -1295,6 +1306,8 @@ static void trench_cliffs(void) {
  *      the box are made again, the rest kept.
  *   click: a point of a new line; Enter ends it; on its first point: a loop; Backspace a point back; Esc drops it.
  *   drag a point (of the line by the mouse); I: a point in at the mouse; X: the point out; Del: the line out.
+ *   O: the line by the mouse one-way (crossed from its left to its right: its ticks' side) or not; P: turned round.
+ *   1-9, 0: that material refused by the guess whatever its slope (the snow, the rocks), or by its slope again.
  * A long outline is several lines end to end (BOUND_MAXP points each): a dragged end takes the next line's with
  * it. Not in the undo ---- */
 static int bound_line_near(int *seg, double *dist) {     /* the line within 3 cells of the mouse (its segment), or -1 */
@@ -1375,7 +1388,7 @@ static void bound_guess_here(void) {
         if (!mouse_ground(&gx, &gz)) { snprintf(ed_msg, sizeof ed_msg, "the guess: the mouse on the ground first (its box is round it)"); return; }
         x0 = (int)floor(gx) - ed_brad; z0 = (int)floor(gz) - ed_brad; x1 = (int)floor(gx) + ed_brad; z1 = (int)floor(gz) + ed_brad;
     }
-    made = bound_guess(x0, z0, x1, z1, ed_bthr);
+    made = bound_guess(x0, z0, x1, z1, ed_bthr, ed_bmats);
     bound_index();
     bound_changed();
     snprintf(ed_msg, sizeof ed_msg, "the guess, %s, slope %d: %d lines made (%d before, %d now; %d segments)", ed_brad >= 2048 ? "the whole world" : "the box round the mouse", ed_bthr, made, was, nbound, nbseg);
@@ -1386,6 +1399,24 @@ static int bound_key(WPARAM wp) {                         /* a key in boundary m
     else if (wp == VK_BACK) { if (ed_bln) ed_bln--; }
     else if (wp == VK_ESCAPE) { ed_bln = 0; snprintf(ed_msg, sizeof ed_msg, "boundary dropped"); }
     else if (wp == 'N') bound_guess_here();
+    else if (wp >= '0' && wp <= '9' && !(GetAsyncKeyState(VK_SHIFT) & 0x8000)) {   /* a material refused by the guess whatever its slope, or not */
+        int mi = wp == '0' ? 9 : (int)wp - '1', m = MATS[mi].m & 15;
+        if (m <= 2) { snprintf(ed_msg, sizeof ed_msg, "water is the pass map's (no walker goes on it)"); return 1; }
+        ed_bmats ^= 1u << m;
+        snprintf(ed_msg, sizeof ed_msg, "the guess: %s %s (N guesses again)", mat_name(mi), (ed_bmats >> m) & 1 ? "is off limits whatever its slope" : "by its slope, as the rest");
+    }
+    else if (wp == 'O' || wp == 'P') {                   /* the line by the mouse: one-way or not; turned round (its left the other side) */
+        i = bound_line_near(NULL, NULL);
+        if (i < 0) { snprintf(ed_msg, sizeof ed_msg, "%c: the mouse by a boundary", (char)wp); return 1; }
+        if (wp == 'O') bounds[i].oneway ^= 1;
+        else for (k = 0; k < bounds[i].n / 2; k++) {
+            float tx = bounds[i].x[k], tz = bounds[i].z[k];
+            bounds[i].x[k] = bounds[i].x[bounds[i].n - 1 - k]; bounds[i].z[k] = bounds[i].z[bounds[i].n - 1 - k];
+            bounds[i].x[bounds[i].n - 1 - k] = tx; bounds[i].z[bounds[i].n - 1 - k] = tz;
+        }
+        bound_changed();
+        snprintf(ed_msg, sizeof ed_msg, "boundary %d: %s", i + 1, wp == 'P' ? "turned round" : bounds[i].oneway ? "one-way: over it toward its ticks only (a ledge to drop off)" : "two-sided");
+    }
     else if (wp == VK_OEM_4) { ed_brad = ed_brad > 32 ? ed_brad / 2 : 32; snprintf(ed_msg, sizeof ed_msg, "the guess's box: %d cells each way", ed_brad); }
     else if (wp == VK_OEM_6) { ed_brad = ed_brad < 2048 ? ed_brad * 2 : 2048; if (ed_brad >= 2048) snprintf(ed_msg, sizeof ed_msg, "the guess: the whole world"); else snprintf(ed_msg, sizeof ed_msg, "the guess's box: %d cells each way", ed_brad); }
     else if (wp == VK_OEM_MINUS) { ed_bthr = ed_bthr > 4 ? ed_bthr - 2 : 4; snprintf(ed_msg, sizeof ed_msg, "the guess's slope: %d units over a cell's 3 x 3 vertices (lower: more refused)", ed_bthr); }
@@ -1712,7 +1743,8 @@ static void panel(HDC dc) {
         FillRect(dc, &sw, br);
         DeleteObject(br);
         if (i == ed_mat) { HBRUSH w = CreateSolidBrush(RGB(255, 255, 255)); FrameRect(dc, &sw, w); DeleteObject(w); }
-        if (i < 10) snprintf(b, sizeof b, "%d  %s%s", (i + 1) % 10, mat_name(i), i == ed_mat ? "   <" : "");
+        if (i < 10 && ed_mode == 4) snprintf(b, sizeof b, "%d  %s%s", (i + 1) % 10, mat_name(i), (ed_bmats >> (MATS[i].m & 15)) & 1 ? "   off limits" : "");
+        else if (i < 10) snprintf(b, sizeof b, "%d  %s%s", (i + 1) % 10, mat_name(i), i == ed_mat ? "   <" : "");
         else snprintf(b, sizeof b, "Shift+%d  %s%s", i - 9, mat_name(i), i == ed_mat ? "   <" : "");
         TextOutA(dc, VW + 38, y, b, (int)strlen(b));
         y += 17;
@@ -1723,6 +1755,7 @@ static void panel(HDC dc) {
         LINE("N: guess them from the slope   click: a point   Enter: ends the line");
         LINE("on its first point: a loop   Backspace: a point back   Esc: drop it");
         LINE("drag a point: move it   I: a point in   X: the point out   Del: the line");
+        LINE("O: one-way (over it toward its ticks)   P: turn it round   1-9, 0: a material off limits");
     }
     else if (ed_mode == 3) {
         LINE("click: a point   Enter: ends it, raised by its height   on its first point: a loop");
@@ -1938,6 +1971,7 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         else if (wp >= '1' && wp <= '7' && ed_mode == 2) ed_sc = (int)wp - '1';
         else if (wp == 'L' && ed_mode == 2) { ed_trfill = (ed_trfill + 1) % 5; snprintf(ed_msg, sizeof ed_msg, "the trench's bed: %s", TRFILL[ed_trfill]); }
         else if (wp == 'P' && ed_mode == 2) { ed_trshape = (ed_trshape + 1) % 4; snprintf(ed_msg, sizeof ed_msg, "the trench's shape: %s", TRSHAPE[ed_trshape]); }
+        else if (ed_mode == 4 && !key(VK_CONTROL) && bound_key(wp)) ;
         else if (wp >= '1' && wp <= '6' && key(VK_SHIFT) && ed_mode != 2) { ed_mat = 10 + (int)wp - '1'; if (ed_mode == 3) cliff_set(0, MATS[ed_mat].m == LAVA_M ? 13 : MATS[ed_mat].m); }   /* (Shift: the second set) */
         else if (wp >= '0' && wp <= '9' && !key(VK_SHIFT)) { ed_mat = wp == '0' ? 9 : (int)wp - '1'; if (ed_mode == 3) cliff_set(0, MATS[ed_mat].m); }   /* (cliff mode: the cliff by the mouse's material) */
         else if (wp == VK_TAB) {                 /* (a mode's selection not left tinted in the next; the squares: no triangle mode) */
@@ -1946,7 +1980,6 @@ static LRESULT CALLBACK wproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             ed_cln = 0; ed_dragging = 0;
             ed_sculpting = 0; nsel_v = nsel_t = 0;
         }
-        else if (ed_mode == 4 && !key(VK_CONTROL) && bound_key(wp)) ;
         else if (wp == 'M') ed_automat ^= 1;
         else if (wp == VK_OEM_MINUS && ed_mode != 3) { ed_str /= 1.5; if (ed_str < 0.1) ed_str = 0.1; }
         else if (wp == VK_OEM_PLUS && ed_mode != 3) { ed_str *= 1.5; if (ed_str > 8) ed_str = 8; }

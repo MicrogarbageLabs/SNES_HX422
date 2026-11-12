@@ -1921,8 +1921,16 @@ water?"):**
     move reads the lists of the tiles its circle touches (4 at most): a segment 6 multiplies and compares on the
     core's multiplier; 64 slots x ~12 segments a frame at the worst. The slide is one more try. With boundaries
     the cart's pass map carries WALK as dry ground (the packer's job).
-  - Not done: one-way lines (a ledge to drop off); the guess by material (keep off the snow whatever its slope);
-    the emulator's world has none (no world file); the undo.
+  - One-way lines (John, 2026-11-11: "commit and add"): `b o x z ...`. From its left (a cliff's top side, walking
+    along it) it is no boundary; from its right it is one. Crossing it its way the walker may step down any
+    height (the drop's rule would hold it at a cliff's top): a ledge to drop off. The editor: O on the line by
+    the mouse (orange, ticks toward the side it lets through to), P turns it round. A long outline's pieces are
+    set one by one. The test: a walker over one from its left, stopped coming back: passes.
+  - The guess by material: 1-9, 0 in boundary mode mark a material off limits whatever its slope (the panel says
+    so); N guesses again. The generator's world: the rocks (10, 14) off limits: 174 lines, 7,570 segments (61 KB),
+    a tile's list 11 at most; the snow (12) alone changes nothing: its 99,960 cells are all refused already (170
+    or higher, or steep). Seen in the editor's window: the rocks marked, the guess, a line made one-way.
+  - Not done: the emulator's world has none (no world file); the undo; a one-way line's drop is at once (no fall).
 - A fall with volume (-fallvol, a prototype; John, 2026-11-11: "give the lava and water some volume down the flow
   ... a trenched (but not beach showing) water so when it falls it falls with volume"). cliff_fallvol (tin.c): a
   sheet standing off the face over the painted fall: a cap from the top's edge over the lip, 3 rows down. Water is
