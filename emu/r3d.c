@@ -384,7 +384,18 @@ static void deliver(void) {
                 d_on = 0;
                 return;
             }
-            for (uint32_t b = 0; b < R3B_REC; b++) sr[(at + b) & 0x7FFFF] = rb[b];
+            if (sr[sa + 2] == 'F') {                     /* the colour families (R3F2): the record with their 4 bytes */
+                static uint8_t fb[R3B_FREC];
+                r3b_pack_fam(rb, fb);
+                for (uint32_t b = 0; b < R3B_FREC; b++) sr[(at + b) & 0x7FFFF] = fb[b];
+                if (getenv("HX422_R3DSHOT") && d_written < 2) {   /* (a test: the first two records as delivered, to that folder) */
+                    char p[600];
+                    FILE *o;
+                    snprintf(p, sizeof p, "%s/scene%u.frec", getenv("HX422_R3DSHOT"), (unsigned)d_written);
+                    if ((o = fopen(p, "wb"))) { fwrite(fb, 1, R3B_FREC, o); fclose(o); }
+                }
+            } else
+                for (uint32_t b = 0; b < R3B_REC; b++) sr[(at + b) & 0x7FFFF] = rb[b];
         } else {
             static uint8_t rb[38400];
             if (d_written >= d_nring && (uint16_t)(d_written - d_used) >= LIVE_AHEAD) return;

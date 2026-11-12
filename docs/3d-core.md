@@ -2390,6 +2390,9 @@ cliffs, the falls, the roofs, the far trees), on the cart. If it doesn't fit: th
 frame rate last. The route, each step run on the cart:
 1. The current look in the back end (the raster, the resolve, the encode), on a fixed scene.
 2. The world's data on the cart: a packer from the editor's world, the ARM streaming it from the SD card.
+   (John, 2026-11-12: PSRAM for the whole world was looked at and dropped: the 2,048 world's mesh is ~21 MB in
+   plain records, and a core reading PSRAM needs the 65816 wholly off it. It stays the SD card's stream into the
+   SRAM, "to keep world size uninhibited".)
 3. The front end in the core: a frame's triangles from that data (mesh tiles, cliffs, roofs, trees, clouds).
 4. The world engine (the walk, the boundaries, the camera) behind the registers the emulator has.
 
@@ -2397,7 +2400,8 @@ Where it stood: the core's back end and its setup (steps 3a, 3b) are the 2026-11
 the colour families and the sky's bodies; the fit 52-53 of 56 M9K.
 
 **Step 1a, the specification (2026-11-11).** `emu/r3d_back.h` renders the colour families:
-- The scene: R3T2, the .tri with 2,304 B of the frame's tables after its header (`r3d_ref -fam -skydith -nodusk
+- The scene: R3T2, the .tri with the frame's tables after its header (2,304 B then; 2,624 B from step 1b, laid
+  out as the core indexes them) (`r3d_ref -fam -skydith -nodusk
   -skytab -noflowpat -nosky -tridump`): a material's family, plain and flat (-flatground's land); its shade in
   16ths by its light (0-48), plain and flat (the night's rule and the gray mountains folded in); the waters' half
   shades; the families' dark colours (-skybg2's gray in red's slot); -farclean's distance; the sky's tables.
@@ -2420,6 +2424,112 @@ the colour families and the sky's bodies; the fit 52-53 of 56 M9K.
 - Not in it yet: the sky's bodies (the sun, the moon, the stars), the far trees' and the clouds' stamps and the
   trunks' columns (the flights above draw them as triangles), the sprite layer and the hero's silhouette, the
   setup's scene (.vtx) for the families.
+
+**Step 1b, the core (2026-11-12).** `hx_3d_rast.v` draws the families; the fit closes; C7 shows still scenes.
+- **The scene the core takes: R3F2** (and R3F1, its calls unnumbered: `r3d_ref -fam ... -tridump`'s .vtx): R3V2
+  with the frame's tables after its header, 2,624 B, laid out as the core indexes them (no multiply, one lookup
+  each): BG1's two colours (dark shades, bright shades) by variant and material, 32; the waters' half shades; the
+  flat variant's materials; far snow's 1/z (a compare, where step 1a had a product); the sky's column offsets, 120,
+  and its level in 16ths by row, 320 (the shade's lookup folded in); the shade in 16ths by variant, material and
+  light, 2 x 16 x 64. The setup is the old one (the engine's program is unchanged, 422 words) but for a sliver.
+- **Bands of 16 lines, twelve.** The pixel's state is 15 bits where the two dithered levels were 10, and the
+  tables want 4 blocks: 32-line bands would have been 41 blocks for the raster where 53 of 56 were used. At 16
+  lines: Z 8, the state 8, the encoded band 3, the tables 4. A call's bands: bits 0-7 in its byte 0, 8-11 in
+  byte 7's low half (the kind, for measuring, moved to the high half). The geometry comes twelve times a frame.
+- **A sliver's blend plane** (step 1a's rule, now one the core can do): no plane, the first corner's share,
+  when a slope's numerator and 1/D are 46 bits or more together (the slope may be past 2^31: it is within a
+  quarter of that or over). By the factors' lengths, so the multiplier keeps its 32 result bits: the first try
+  looked at the whole 68-bit product and missed timing by 1.06 ns. The model, the specification, the engine's
+  twin and the raster (R_PLN) have the same rule.
+- **The resolve at the encode**, a pixel a clock, three clocks deep: the state and the column's sky offset; then
+  the sky's level (row + offset) or the material's colours and its shade by its light (a shadow's cut first:
+  4 + 6/16 of the rest); then BG1's colour and BG3's shade, by the 4 x 4 (fine, the sky) or to a half shade, a
+  checkerboard. Material 15 and an empty pixel are the sky.
+- **The record is the families' player's** (`r3b_pack_fam`, 34,820 B): 4 bytes after V2's runs, COLDATA's three
+  writes and the brightness from CGRAM's words 126 and 127, the shared tiles and CGRAM after them. The core
+  writes them itself; the emulator's scene path does the same.
+- **Checked.** The six flights of step 1a again, 40 frames each, now three ways: the .tri against the record;
+  the .vtx (R3F1) set up by the specification, its triangles the model's one for one, rendered with the band
+  bits and without; the same through the engine's twin (`r3d_geocheck`, R3F2): all pass. Planted faults 1-6
+  each fail on a flight that has what they break (the casters' need the circling flight, the cut's blend the
+  canyon); 7, the guard band, is the random scenes' (`r3d_vtxgen ... fam`: random tables, snow, far snow on).
+  The RTL's bench (`tb/hx_3d_rast_tb.v`: the real arbiter, the mixer and the mover competing): two random
+  scenes of 2,000 calls and two of the canyon flight's frames, an even and an odd, each record byte for byte:
+  PASS. The canyon's frames (3,252 and 3,092 calls) take 27.7 and 26.4 ms at the cart's bus timing (+cart).
+  (iverilog runs it at ~10,000 clocks a second: ten minutes a frame; `+trace` shows where the core is.)
+- **The fit** (seed 3): 13,793 LE (90%), 44 of 56 M9K, 40 multiplier elements, +0.133 ns at 96 MHz. Before
+  (the same day, the old look): 13,052 LE (85%), 53 M9K, +0.055 ns. Memory is no longer the limit (12 blocks
+  free: the stamps' and the sky bodies' room); logic is, at 90%.
+- **On the cart: C7** (`snes/c7_look`, `hx422_c7.sfc`): six still scenes of the 2,048 world as the emulator
+  draws it (`tools/r3d-look.ps1` makes `r3dlook0-5.vf2` and each one's picture, checking each against the
+  model): the lake and the volcano by day, the volcano at midnight, the canyon's tunnel, the river's fall over
+  the cliff, the volcano from above, the plain. A / RIGHT the next, LEFT the one before, START the counters and
+  the render times. A scene must fit the bus above the ring, 243,712 B: 91-137 KB these; the circling flight's
+  frames (315 KB) and the forest's (386 KB, its trees as triangles) don't, until the stamps. In the emulator the
+  ROM's first record is the model's byte for byte (`HX422_R3DSHOT`: `scene0.frec`).
+- Not in it yet, as step 1a: the sky's bodies, the stamps and the trunks' columns, the sprite layer and the
+  silhouette, flow patterns.
+
+**Step 2, the world's data: measured, and the packer (2026-11-12).** Where the world lives was looked at first.
+- **PSRAM, dropped.** A core's read is the mover's: a 16-bit word in 8 clocks (83 ns), 24 MB/s, any address; the
+  core's SRAM path is ~9 clocks a byte. But the 65816 must be wholly off PSRAM meanwhile (cycle stealing killed
+  the CPU three ways, bringup.md T6), and the 2,048 world doesn't fit comfortably, 4,096 not at all. John: the
+  SD card, "to keep world size uninhibited".
+- **The SRAM's room.** The 3D core's mixer is the lite one: no one-shots (the sound records at $7E000 unused),
+  and the overworld has no voice line (John: a chibi map, as FF7's and FF8's). The music's head and ring, 80 KB
+  each, the frame ring to $44200; the world has $44800 up: 243,712 B (238 KB). And the head goes (John: "I'm
+  fine for limited overworld audio. The 2d core will retain more"): 325,632 B (318 KB) for the world, once the
+  music's ring and the frame ring sit below it. And the ring shorter (John: it was sized for three streams
+  at once; the stalls planned for are 100 ms, "maybe 250 ms"): 44 KB (255 ms of 44.1 kHz stereo) where it was
+  80, the world's room 364,032 B (355 KB). Its cover then: a 100 ms stall, a refill's fifth (50 ms) and
+  whatever of the world's read is ahead of it on the card, so the world is read in small pieces (8 KB: ~10
+  ms). Not measured on the cart.
+- **The packer: `-tinpack`, `-tinpackfile F`** (`fpga/hx422_3d/ref/tinpack.c`, its head has the format). A tile
+  at a level is one blob, a bit stream: its vertices once (x, z in whole cells, 5 bits each, or 16ths of a
+  cell, 9; the height in quarters over the tile's least, in the bits the tile's range takes; the slide's end
+  as a difference, in the bits the tile's largest takes; the grass's shade, the low ground's two shares and the
+  hot share, 4 bits each, their slides' ends as differences, only in a tile that has them), a palette of its triangles' materials and lights,
+  its triangles (three indices and a palette entry, as many bits as the tile's counts take; by block with each
+  block's box at levels 0-1), the falls' and cliff faces' triangles' extras. The skirts' segments aren't stored
+  (an edge along the tile's side). The file: "R3W1", a directory (8 B a tile at a level: its place, length,
+  least and most height), the blobs. `-tinpack` unpacks every tile in place, so the pictures are the packed
+  world's.
+- **Checked.** Unpacked against the original, every tile: the triangles' values and the segments' counts the
+  same; a corner moved at most 0.03 cells, 0.125 units. Five 8-frame flights (the circling one, the tunnel,
+  the cliff and its fall, 110 cells up, the forest's walk), packed against not: 63-213 pixels of 46,080 change
+  a frame on average, the worst frame 459; holes the same (0; the tunnel's 46 both ways).
+- **The sizes, real** (the 2,048 world, 16-cell tiles): 7.84, 3.19, 1.28, 0.60 MB the levels, 12.9 MB; 7.2-8.4 B
+  a triangle all told (the vertices nearly half; a triangle ~23 bits). A level-0 tile: mean 478 B, 99% under
+  1,308, the most 2,313. (The first format, every field at its full width: 14.5 MB; the widths by the tile
+  took 11% off, the records byte for byte the same.) The estimate before it was 12 MB.
+- **A streamed window** (a tile held from 16 cells before it is drawn at a level; 6 B a held tile for its
+  entry; six flights): at boost (30 cells a second) 35-49 KB/s, the worst second 94 KB (the FMV's stream is
+  ~700). Held at most: reach 256, 215-279 KB; reach 512, 359-426 KB; 100 cells up with no level 0 (not the
+  model's rule yet), 147-169 and 291-308 KB. Against 318: all but walking at reach 512.
+- **64-cell tiles** (`-DTIN_T=64 -DTIN_MAXP=16384`, a measurement's build, the first format): the far level
+  halves (0.35 MB where it was 0.71; 109 KB held at reach 512 where the 16-cell tiles' was 181), its picture from 110 up 3-5% of pixels off; the fine
+  levels grow (a window rounds out to whole tiles). So: 16-cell tiles near, 64 far.
+- **The two rules in the model** (John, 2026-11-12: "put the two rules into the model"; both off by default,
+  the records then byte for byte as before):
+  - `-tinbig`: the last level on 64-cell tiles (TIN_TF; its blocks 32 cells). A large tile is drawn when every
+    16-cell tile under it is the last level's by its distance; till then those are drawn at the level before
+    it, slid all the way (on the last level's surface already: no step at the switch). A large tile's skirt
+    segment looks at the 16-cell tile across it. An edit makes the large tiles over it again and re-aims the
+    level before them. The level: 31 K vertices and 48 K triangles (97 K and 75 K on 16-cell tiles); packed
+    0.32 MB (0.60). The pictures: walking and the circling flight the same pixel for pixel; 110 up, 92 pixels
+    of 46,080; holes as before. And fewer far triangles: the frames 16-25% shorter in the model's clocks (the
+    circling flight 26.2 -> 21.8 ms).
+  - `-tinalt`: the reach and the levels by the camera's height over the ground. The reach 256 to 16 cells up,
+    -tinfar's by 96 (the world's fall with it); a tile's level and a vertex's slide by the distance with the
+    height in it, so 100 up nothing is the finest level's. Walking: 21-72 pixels a frame off. 110 up: 5% (the
+    near ground a level coarser: the lava's stream loses its glow's dither lower down, the sand's edges move);
+    a climb from 16 to 140: 4 frames of 40 with a hole where 2 had one. The frames shorter again (110 up 20.3
+    -> 13.1 ms with both).
+  - Held then (`-tinbig -tinalt -tinpack`, the same flights, 16-cell margin): walking 225-291 KB; 50 up
+    (reach 364) 254-320; 100 up (reach 512) 254-289; 150 up 189-222. Against the 355 KB: all fit, the least
+    spare 35 KB (50 up, the densest row). Streamed at boost 11-37 KB/s, the worst second 74 KB.
+- Not carried yet: the lava's scorched fringe (a field), a river's flow, the roofs, the cliffs' lips, the
+  falls' volume and mist, the trees.
 
 ### Order of work
 

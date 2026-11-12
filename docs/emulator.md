@@ -25,7 +25,7 @@ Environment, for the bsnes chip:
 | `HX422_WAV=<file>` | the DAC's output, every frame, as a 46,875 Hz WAV |
 | `HX422_TRACE=<file>` | the first 400 bus accesses and ticks, and the log |
 | `HX422_DISABLE=1` | load the ROM as an ordinary cart |
-| `HX422_R3DSHOT=<folder>` | the 3D core: every 20th frame's picture (`eNNNNN.png`) and its camera (`cam.txt`) to that folder |
+| `HX422_R3DSHOT=<folder>` | the 3D core: every 20th frame's picture (`eNNNNN.png`) and its camera (`cam.txt`) to that folder; a still scene (C7): its first two records as delivered (`scene0.frec`, `scene1.frec`) |
 | `HX422_R3DGRID=1` | the 3D world as before the triangle mesh (the grid's rings), to compare |
 
 ## The 3D demo (snes/r3d_game)

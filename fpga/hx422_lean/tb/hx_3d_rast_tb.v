@@ -1,19 +1,20 @@
 `timescale 1 ns / 1 ns
-// hx_3d_rast_tb.v -- the 3D core's renderer, steps 3a and 3b: hx_3d_rast.v renders four scenes of
-// camera-space triangles (R3V1) from the second bus, through the real arbiter (hx_sram2.v) into a
-// timed SRAM with the mixer and the mover competing, and each record must be the expected one byte
+// hx_3d_rast_tb.v -- the 3D core's renderer, steps 3a and 3b, the colour families: hx_3d_rast.v renders
+// four scenes of camera-space triangles (R3F2) from the second bus, through the real arbiter (hx_sram2.v)
+// into a timed SRAM with the mixer and the mover competing, and each record must be the expected one byte
 // for byte (the slot's tail past the record untouched): two of the model's frames, an even then an
-// odd one (r3d_ref -tridump's .vtx and .prec), then two random scenes (r3d_vtxgen: the clip, the
-// guard band, slivers, the planes; the specification's records).
-//   files, in the working folder: s0.vtx s0.prec (an even frame), s1.vtx s1.prec (an odd one), e.g.
-//     r3d_ref -tridump -vtxlean -nosky -sun -forestpath -sprites -clouds fly d 40; copy d/f010.* and d/f011.*
-//   r0.vtx r0.prec, r1.vtx r1.prec: r3d_vtxgen 1 2000 0 r0; r3d_vtxgen 2 2000 1 r1
+// odd one (r3d_ref -fam -tridump's .vtx and .prec), then two random scenes (r3d_vtxgen ... fam: the clip,
+// the guard band, slivers, the planes, far snow, random tables; the specification's records).
+//   files, in the working folder: s0.vf2 s0.frec (an even frame), s1.vf2 s1.frec (an odd one): from a flight's
+//     fNNN.vtx and .prec (docs/3d-core.md has the flight's options) by r3d_geocheck -v2 a.vtx s0.vf2 and
+//     r3d_geocheck -pack a.prec s0.frec (the record as the families' player takes it)
+//   r0, r1 the same from r3d_vtxgen 1 2000 0 r0 fam; r3d_vtxgen 2 2000 1 r1 fam
 //   iverilog -g2012 -o hx_3d_rast_sim hx_3d_rast_tb.v ../hx_3d_rast.v ../hx_sram2.v sram_model.v
-//   vvp -n hx_3d_rast_sim [+cart] [+nomask] [+only=N] [+rand]     (from the folder with hx_3d_rtab.hex too)
+//   vvp -n hx_3d_rast_sim [+cart] [+nomask] [+only=N] [+rand] [+trace]     (from the folder with hx_3d_rtab.hex too)
 // The scene at $00000, the ring one slot at $48000; the mover works at $60000 (writing back what's
 // there), away from both.
 module hx_3d_rast_tb;
-  localparam RING = 24'h048000, SLOT = 38400, REC = 34816;
+  localparam RING = 24'h048000, SLOT = 38400, REC = 34820;
   reg         clk = 0;
   always #5 clk = ~clk;
 
@@ -122,19 +123,25 @@ module hx_3d_rast_tb;
     end
   endtask
 
+  // +trace: where the core is, every 200,000 clocks (a hang shows)
+  initial if ($test$plusargs("trace")) forever begin
+    repeat (200000) @(posedge clk);
+    $display("    . state %0d band %0d call %0d raster %0d drain %0d fetch %0d written %0d", dut.st, dut.j, dut.ti, dut.rs, dut.ds, dut.pst, written);
+  end
+
   initial begin
     for (i = RING; i < RING + SLOT + 64; i = i + 1) mem.mem[i] = 8'hA5;
     if ($test$plusargs("cart")) begin cart = 1'b1; bus.r_len = 4'd6; $display("  +cart: access length 6 (the model's shortest; the cart runs 5), light traffic"); end
     if ($test$plusargs("nomask")) begin nomask = 1'b1; $display("  +nomask: the band bytes ignored"); end
     if ($value$plusargs("only=%d", only)) $display("  +only=%0d: the first %0d frames", only, only);
     if ($test$plusargs("rand")) begin                 // +rand: the random scenes alone (quicker)
-      frame(0, "r0.vt2", "r0.prec", "random 0");
-      frame(1, "r1.vt2", "r1.prec", "random 1");
+      frame(0, "r0.vf2", "r0.frec", "random 0");
+      frame(1, "r1.vf2", "r1.frec", "random 1");
     end else begin
-      frame(0, "s0.vt2", "s0.prec", "frame 0");
-      if (only < 0 || only > 1) frame(1, "s1.vt2", "s1.prec", "frame 1");
-      if (only < 0 || only > 2) frame(2, "r0.vt2", "r0.prec", "random 0");
-      if (only < 0 || only > 3) frame(3, "r1.vt2", "r1.prec", "random 1");
+      frame(0, "s0.vf2", "s0.frec", "frame 0");
+      if (only < 0 || only > 1) frame(1, "s1.vf2", "s1.frec", "frame 1");
+      if (only < 0 || only > 2) frame(2, "r0.vf2", "r0.frec", "random 0");
+      if (only < 0 || only > 3) frame(3, "r1.vf2", "r1.frec", "random 1");
     end
     $display("hx_3d_rast: %0d checks, %0d failed: %0s", checks, fails, fails ? "FAIL" : "PASS");
     $finish;

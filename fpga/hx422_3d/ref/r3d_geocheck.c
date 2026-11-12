@@ -5,7 +5,9 @@
  *   r3d_geocheck -hex <folder>      write hx_3d_geo_uc.hex (the microcode), hx_3d_geo_rt.hex (recip30's
  *                                   table) and hx_3d_geo_rf.hex (the
  *                                   register file's first contents) for hx_3d_geo.v
- *   r3d_geocheck -v2 a.vtx b.vt2    convert an R3V1 scene to R3V2 (numbered corners: what the core reads)
+ *   r3d_geocheck -v2 a.vtx b.vt2    convert an R3V1 scene to R3V2 (numbered corners: what the core reads); an R3F1
+ *                                   (the colour families) to R3F2
+ *   r3d_geocheck -pack a.prec a.frec  a record as the families' player takes it (what the core writes)
  * Each R3V1 scene is converted to R3V2 (r3v_to_v2) and run as the core runs it: the reader's cache of
  * projected corners carried from call to call. Every call, with the band all the screen, must hand the
  * raster exactly the triangles r3v_tris sets up from the R3V1 call, in order; the scene rendered
@@ -45,14 +47,14 @@ static int scene(const char *vp, const char *pp) {
     uint32_t nv, np, n2, i, k;
     uint8_t *sc = slurp(vp, &nv), *pr = slurp(pp, &np), *v2;
     int nd, ns, bad = 0, mask;
-    if (!sc || !pr || np != R3B_REC || nv < R3B_HDR || memcmp(sc, "R3V1", 4)) { fprintf(stderr, "%s: missing or not a scene\n", vp); exit(2); }
+    if (!sc || !pr || np != R3B_REC || nv < R3B_HDR || (memcmp(sc, "R3V1", 4) && memcmp(sc, "R3F1", 4))) { fprintf(stderr, "%s: missing or not a scene\n", vp); exit(2); }
     if (r3v_to_v2(sc, nv, &v2, &n2)) { fprintf(stderr, "%s: no R3V2 (past 65,535 vertices?)\n", vp); exit(2); }
     nd = sc[4] | sc[5] << 8; ns = sc[6] | sc[7] << 8;
     g_init(&m);
     g_load_frame(&m, sc[12] | sc[13] << 8, sc[10] | sc[11] << 8);
     g_load_band(&m, 0, 191);
     for (i = 0; i < (uint32_t)(nd + ns); i++) {
-        const uint8_t *r = sc + R3B_HDR + i * R3V_REC;
+        const uint8_t *r = sc + r3v_base(sc) + i * R3V_REC;
         r3b_tri want[2];
         pieces got;
         int n = r3v_tris(r, sc[10] | sc[11] << 8, sc[12] | sc[13] << 8, want);
@@ -121,6 +123,17 @@ int main(int argc, char **argv) {
         o = fopen(argv[3], "wb"); if (!o) { fprintf(stderr, "can't write %s\n", argv[3]); return 2; }
         fwrite(v2, 1, n2, o); fclose(o);
         printf("r3d_geocheck: %s, %u B -> %s, %u B (%u vertices)\n", argv[2], nv, argv[3], n2, r3v2_nv(v2));
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "-pack")) {        /* a record as the families' player takes it (the core writes that) */
+        static uint8_t out[R3B_FREC];
+        uint32_t np;
+        uint8_t *pr = slurp(argv[2], &np);
+        FILE *o;
+        if (!pr || np != R3B_REC) { fprintf(stderr, "%s: not a record\n", argv[2]); return 2; }
+        r3b_pack_fam(pr, out);
+        o = fopen(argv[3], "wb"); if (!o) { fprintf(stderr, "can't write %s\n", argv[3]); return 2; }
+        fwrite(out, 1, sizeof out, o); fclose(o);
         return 0;
     }
     if (argc == 4 && !strcmp(argv[1], "-s")) bad = scene(argv[2], argv[3]);

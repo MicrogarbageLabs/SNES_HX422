@@ -65,25 +65,26 @@ int main(int argc, char **argv) {
         }
         if (vmode) {
             int nd = sc[4] | sc[5] << 8, nst = sc[6] | sc[7] << 8, vd, vs, i, got = 0, wrong = -1, mask;
+            uint32_t thdr = R3B_HDR + (sc[3] == '2' ? R3F_LEN : 0);   /* (R3T2: past the tables) */
             snprintf(p, sizeof p, "%s/f%03d.vtx", argv[1], f); vx = slurp(p, &nv);
-            if (!vx || nv < R3B_HDR || memcmp(vx, "R3V1", 4)) { fprintf(stderr, "f%03d: no .vtx\n", f); return 2; }
+            if (!vx || nv < R3B_HDR || (memcmp(vx, "R3V1", 4) && memcmp(vx, "R3F1", 4))) { fprintf(stderr, "f%03d: no .vtx\n", f); return 2; }
             vd = vx[4] | vx[5] << 8; vs = vx[6] | vx[7] << 8;
             /* the setup: the pieces, in order, are the model's set-up triangles */
             r3v_n_clip = r3v_n_clipw = r3v_n_guard = r3v_n_back = 0;
             for (i = 0; i < vd + vs; i++) {
                 r3b_tri t[2];
                 uint8_t b[R3B_TRI];
-                int k, m = r3v_tris(vx + R3B_HDR + (uint32_t)i * R3V_REC, vx[10] | vx[11] << 8, vx[12] | vx[13] << 8, t);
+                int k, m = r3v_tris(vx + r3v_base(vx) + (uint32_t)i * R3V_REC, vx[10] | vx[11] << 8, vx[12] | vx[13] << 8, t);
                 for (k = 0; k < m; k++, got++) {
                     r3b_put(&t[k], b);
                     if (got >= nd + nst || (i < vd) != (got < nd)) { if (wrong < 0) wrong = got; continue; }
-                    if (wrong < 0 && memcmp(b, sc + R3B_HDR + (uint32_t)got * R3B_TRI, R3B_TRI)) {
+                    if (wrong < 0 && memcmp(b, sc + thdr + (uint32_t)got * R3B_TRI, R3B_TRI)) {
                         int q;
                         wrong = got;
                         printf("f%03d: call %d's piece %d (triangle %d) isn't the model's:\n  got ", f, i, k, got);
                         for (q = 0; q < R3B_TRI; q++) printf("%02x", b[q]);
                         printf("\n  want ");
-                        for (q = 0; q < R3B_TRI; q++) printf("%02x", sc[R3B_HDR + (uint32_t)got * R3B_TRI + q]);
+                        for (q = 0; q < R3B_TRI; q++) printf("%02x", sc[thdr + (uint32_t)got * R3B_TRI + q]);
                         printf("\n");
                     }
                 }

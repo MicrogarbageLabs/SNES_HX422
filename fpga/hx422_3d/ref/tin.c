@@ -34,10 +34,24 @@
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
+#ifndef TIN_T                                            /* (-DTIN_T=64 -DTIN_MAXP=16384: a measurement's build, larger tiles) */
 #define TIN_T 16                                         /* a tile's side, cells */
+#endif
 #define TIN_L 4                                          /* its levels */
 #define TIN_NT (GN / TIN_T)
+/* -tinbig: the last level on larger tiles (TIN_TF cells): its size is mostly its tiles' edges' points (97 K vertices
+   for 75 K triangles on 16-cell tiles), and it is most of what a streamed window holds at a long reach */
+#define TIN_TF 64
+#define TIN_TMAX (TIN_TF > TIN_T ? TIN_TF : TIN_T)
+static int opt_tinbig = 0;
+#define TIN_TS(L) (opt_tinbig && (L) == TIN_L - 1 && TIN_TF > TIN_T && GN >= 4 * TIN_TF ? TIN_TF : TIN_T)   /* a level's tile, cells */
+#define TIN_NTS(L) (GN / TIN_TS(L))
+#define TIN_TI(L, x, z) ((((int)floor((z) / (double)TIN_TS(L))) & (TIN_NTS(L) - 1)) * TIN_NTS(L) + (((int)floor((x) / (double)TIN_TS(L))) & (TIN_NTS(L) - 1)))   /* the tile of level L over cell (x, z) */
+static int tin_ts = TIN_T;                               /* (the side of the tile being made) */
+static int tin_up(int L, int i) { return TIN_TI(L + 1, (i % TIN_NTS(L)) * TIN_TS(L), (i / TIN_NTS(L)) * TIN_TS(L)); }   /* the next level's tile over tile i */
+#ifndef TIN_MAXP
 #define TIN_MAXP 2048                                    /* a tile's points at most */
+#endif
 static int opt_tin = 0;
 /* -tinfar R: the mesh out to R cells (256: the rings' reach), the world's fall from R - 64 (John, 2026-11-11: "The
    draw distance is too short": on foot the world is 4 x flatter (k / 4), its horizon ~200 cells off for the ground
@@ -153,6 +167,9 @@ static double tin_gsh(double x, double z) {              /* the field at a point
 #define CL_ROWMAX 24
 static uint8_t cl_tn[TIN_NT * TIN_NT];
 static uint8_t cl_tl[TIN_NT * TIN_NT][CL_TMAX];
+#define CL_TMAXF 48                                      /* (a large tile's, -tinbig) */
+static uint8_t cl_tnf[(GN / TIN_TMAX) * (GN / TIN_TMAX) + 1];
+static uint8_t cl_tlf[(GN / TIN_TMAX) * (GN / TIN_TMAX) + 1][CL_TMAXF];
 #define TLS __thread                                     /* (the emulator: the world's step and the renderer are two threads; these are each call's own results) */
 static TLS int cl_last;                                  /* (the cliff cliff_near found) */
 /* the world wraps: a cliff's line taken where it lies nearest ref (a cliff by the seam, or one drawn past it, its
@@ -174,7 +191,7 @@ static int cl_rows(const cliff_t *C, int L, double *off) {
 }
 static void cliff_tiles(void) {                          /* each tile's cliffs (the ones within CL_NEAR + 1 + half its slope of it) */
     int i, k, tx, tz;
-    memset(cl_tn, 0, sizeof cl_tn);
+    memset(cl_tn, 0, sizeof cl_tn); memset(cl_tnf, 0, sizeof cl_tnf);
     for (i = 0; i < ncliff; i++) {
         double x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9, m = CL_NEAR + 1 + cliffs[i].slope / 2;
         for (k = 0; k < cliffs[i].n; k++) {
@@ -188,7 +205,17 @@ static void cliff_tiles(void) {                          /* each tile's cliffs (
                 int t = (tz & (TIN_NT - 1)) * TIN_NT + (tx & (TIN_NT - 1));
                 if (cl_tn[t] < CL_TMAX) cl_tl[t][cl_tn[t]++] = (uint8_t)i;
             }
+        for (tz = (int)floor((z0 - m) / TIN_TMAX); tz <= (int)floor((z1 + m) / TIN_TMAX); tz++)
+            for (tx = (int)floor((x0 - m) / TIN_TMAX); tx <= (int)floor((x1 + m) / TIN_TMAX); tx++) {
+                int nf = GN / TIN_TMAX, t = (tz & (nf - 1)) * nf + (tx & (nf - 1));
+                if (cl_tnf[t] < CL_TMAXF) cl_tlf[t][cl_tnf[t]++] = (uint8_t)i;
+            }
     }
+}
+/* the cliffs of the tile being made over (x, z) */
+static int cl_get(double x, double z, const uint8_t **l) {
+    if (tin_ts == TIN_T) { int t = ((int)floor(z / TIN_T) & (TIN_NT - 1)) * TIN_NT + ((int)floor(x / TIN_T) & (TIN_NT - 1)); *l = cl_tl[t]; return cl_tn[t]; }
+    else { int nf = GN / TIN_TMAX, t = ((int)floor(z / TIN_TMAX) & (nf - 1)) * nf + ((int)floor(x / TIN_TMAX) & (nf - 1)); *l = cl_tlf[t]; return cl_tnf[t]; }
 }
 /* a closed cliff (a loop: a mesa, a pit; John, 2026-11-11: "do 5 and 7"): its last point its first. No ends: no
    "past its ends", no taper of its lip, its last joint as any other */
@@ -293,14 +320,14 @@ static double tin_fall_cov(double x, double z, double nx, double nz, int *fk) {
 /* the rows along the cliffs inside a tile (level L), as tp points */
 static int tp_put(double x, double z);
 static void cliff_pairs(int L, int X0, int Z0) {
-    int t = ((Z0 / TIN_T) & (TIN_NT - 1)) * TIN_NT + ((X0 / TIN_T) & (TIN_NT - 1)), q, k;
+    const uint8_t *cll; int cln = cl_get(X0 + 0.5, Z0 + 0.5, &cll), q, k;
     double lo = 0.05;
-    for (q = 0; q < cl_tn[t]; q++) {
-        const cliff_t *C = &cliffs[cl_tl[t][q]];
+    for (q = 0; q < cln; q++) {
+        const cliff_t *C = &cliffs[cll[q]];
         double off[CL_ROWMAX], sp = cl_sp(C, L);
         int nr = cl_rows(C, L, off);
         for (k = 0; k + 1 < C->n; k++) {
-            double ax = wnear(C->x[k], X0 + TIN_T / 2), az = wnear(C->z[k], Z0 + TIN_T / 2), dx = C->x[k + 1] - C->x[k], dz = C->z[k + 1] - C->z[k], l = sqrt(dx * dx + dz * dz), u, nx, nz;
+            double ax = wnear(C->x[k], X0 + tin_ts / 2), az = wnear(C->z[k], Z0 + tin_ts / 2), dx = C->x[k + 1] - C->x[k], dz = C->z[k + 1] - C->z[k], l = sqrt(dx * dx + dz * dz), u, nx, nz;
             int n, i, r;
             if (l < 1e-9) continue;
             nx = -dz / l; nz = dx / l;
@@ -312,7 +339,7 @@ static void cliff_pairs(int L, int X0, int Z0) {
                 px = ax + u * dx; pz = az + u * dz;
                 for (r = 0; r < nr; r++) {
                     double qx = px + nx * off[r], qz = pz + nz * off[r];
-                    if (qx <= X0 + lo || qx >= X0 + TIN_T - lo || qz <= Z0 + lo || qz >= Z0 + TIN_T - lo) continue;   /* (inside it; the edges have their own) */
+                    if (qx <= X0 + lo || qx >= X0 + tin_ts - lo || qz <= Z0 + lo || qz >= Z0 + tin_ts - lo) continue;   /* (inside it; the edges have their own) */
                     tp_put(qx, qz);
                 }
                 if (L <= 1 && C->slope <= 0) {   /* a fall's foot: points out into its pool (the apron's round, whatever the pool's mesh); an overhang's: round its landing */
@@ -321,7 +348,7 @@ static void cliff_pairs(int L, int X0, int Z0) {
                         for (r = (C->over > 0 ? -2 : 1); r <= 3; r++) {
                             double ao = APRON_C(C) + APRON_R(C) * r / 3 + 0.05, qx = px - nx * ao, qz = pz - nz * ao;
                             if (ao < 0.3) continue;
-                            if (qx <= X0 + lo || qx >= X0 + TIN_T - lo || qz <= Z0 + lo || qz >= Z0 + TIN_T - lo) continue;
+                            if (qx <= X0 + lo || qx >= X0 + tin_ts - lo || qz <= Z0 + lo || qz >= Z0 + tin_ts - lo) continue;
                             tp_put(qx, qz);
                         }
                 }
@@ -332,14 +359,14 @@ static void cliff_pairs(int L, int X0, int Z0) {
 /* the cliffs crossing an edge (from (x0, z0) along (dx, dz), TIN_T cells): a row's point each, along it. The same
    for both tiles that share it (a cliff crossing it is in both their lists: either's will do) */
 static int cliff_edge(int L, int x0, int z0, int dx, int dz, double *pt) {
-    double mx = x0 + dx * TIN_T / 2.0 + dz * 0.5, mz = z0 + dz * TIN_T / 2.0 + dx * 0.5;
-    int t = ((int)floor(mz / TIN_T) & (TIN_NT - 1)) * TIN_NT + ((int)floor(mx / TIN_T) & (TIN_NT - 1)), q, k, np = 0;
-    for (q = 0; q < cl_tn[t]; q++) {
-        const cliff_t *C = &cliffs[cl_tl[t][q]];
+    double mx = x0 + dx * tin_ts / 2.0 + dz * 0.5, mz = z0 + dz * tin_ts / 2.0 + dx * 0.5;
+    const uint8_t *cll; int cln = cl_get(mx, mz, &cll), q, k, np = 0;
+    for (q = 0; q < cln; q++) {
+        const cliff_t *C = &cliffs[cll[q]];
         double off[CL_ROWMAX];
         int nr = cl_rows(C, L, off), r;
         for (k = 0; k + 1 < C->n; k++) {
-            double ax = wnear(C->x[k], x0 + dx * TIN_T / 2.0), az = wnear(C->z[k], z0 + dz * TIN_T / 2.0), sx = C->x[k + 1] - C->x[k], sz = C->z[k + 1] - C->z[k];
+            double ax = wnear(C->x[k], x0 + dx * tin_ts / 2.0), az = wnear(C->z[k], z0 + dz * tin_ts / 2.0), sx = C->x[k + 1] - C->x[k], sz = C->z[k + 1] - C->z[k];
             double den = sx * dz - sz * dx, u, v, sn;
             if (fabs(den) < 1e-12) continue;
             /* the edge (x0, z0) + v (dx, dz), v 0..TIN_T; the segment a + u s, u 0..1 */
@@ -350,7 +377,7 @@ static int cliff_edge(int L, int x0, int z0, int dx, int dz, double *pt) {
             if (sn < 0.2) sn = 0.2;
             for (r = 0; r < nr && np < 48; r++) {        /* (the offsets symmetric: either way along the edge) */
                 double w = v + off[r] / sn;
-                if (w > 0.05 && w < TIN_T - 0.05) pt[np++] = w;
+                if (w > 0.05 && w < tin_ts - 0.05) pt[np++] = w;
             }
         }
     }
@@ -835,8 +862,8 @@ static void roof_points(int L, int X0, int Z0) {
         int ns = roof_stations(Rf, S, ROOF_MAXS);
         for (j = 0; j < ns; j += step)
             for (e = -2; e <= 2; e++) {
-                double qx = wnear(S[j].x + S[j].nx * e * 0.3 * Rf->half, X0 + TIN_T / 2), qz = wnear(S[j].z + S[j].nz * e * 0.3 * Rf->half, Z0 + TIN_T / 2);
-                if (qx <= X0 + lo || qx >= X0 + TIN_T - lo || qz <= Z0 + lo || qz >= Z0 + TIN_T - lo) continue;
+                double qx = wnear(S[j].x + S[j].nx * e * 0.3 * Rf->half, X0 + tin_ts / 2), qz = wnear(S[j].z + S[j].nz * e * 0.3 * Rf->half, Z0 + tin_ts / 2);
+                if (qx <= X0 + lo || qx >= X0 + tin_ts - lo || qz <= Z0 + lo || qz >= Z0 + tin_ts - lo) continue;
                 if (cliff_excl(qx, qz)) continue;
                 tp_put(qx, qz);
             }
@@ -972,8 +999,8 @@ static void tin_lblur(int x0, int z0, int x1, int z1) {
 static void fringe_points(int L, int X0, int Z0) {       /* the lava's fringe: a point each second cell of its band (level 0), each fourth (1) */
     int x, z, step = L == 0 ? 1 : 2;
     if (L > 1 || !tin_lvf) return;
-    for (z = Z0 + 1; z < Z0 + TIN_T - 1; z += step)
-        for (x = X0 + 1; x < X0 + TIN_T - 1; x += step) {
+    for (z = Z0 + 1; z < Z0 + tin_ts - 1; z += step)
+        for (x = X0 + 1; x < X0 + tin_ts - 1; x += step) {
             double f = CELL(tin_lvf, x, z);
             int k = CELL(ncl[0], x, z);
             if (f < 0.03 || f > 0.7 || k == 11 || k == 13 || ((x / step + z / step) & 1)) continue;
@@ -1162,8 +1189,8 @@ static hent hp_pop(void) {
 
 /* ---- an edge's points: the same for the two tiles that share it ---- */
 static int tin_edge(int L, int x0, int z0, int dx, int dz, double *pt) {   /* pt: positions along (cells from x0, z0) */
-    int s = 1 << L, n = TIN_T / s, keep[TIN_T + 1], i, k, np = 0, changed = 1;
-    double h[TIN_T + 1];
+    int s = 1 << L, n = tin_ts / s, keep[TIN_TMAX + 1], i, k, np = 0, changed = 1;
+    double h[TIN_TMAX + 1];
     for (i = 0; i <= n; i++) { h[i] = CELL(hgt, x0 + dx * i * s, z0 + dz * i * s); keep[i] = i == 0 || i == n; }
     while (changed) {                                    /* 1D: the worst point in, until none misses by more than the error */
         int best = -1, a = 0, b;
@@ -1241,7 +1268,7 @@ static void tin_worst(int L, int X0, int Z0, int k) {
     for (gz = (int)ceil((z0 - Z0) / s) * s + Z0; gz <= z1; gz += s)
         for (gx = (int)ceil((x0 - X0) / s) * s + X0; gx <= x1; gx += s) {
             double w0, w1, w2, hh, err;
-            if (gx <= X0 || gx >= X0 + TIN_T || gz <= Z0 || gz >= Z0 + TIN_T) continue;
+            if (gx <= X0 || gx >= X0 + tin_ts || gz <= Z0 || gz >= Z0 + tin_ts) continue;
             w0 = ((b->z - c->z) * (gx - c->x) + (c->x - b->x) * (gz - c->z)) / D;
             w1 = ((c->z - a->z) * (gx - c->x) + (a->x - c->x) * (gz - c->z)) / D;
             w2 = 1 - w0 - w1;
@@ -1264,22 +1291,22 @@ static void tin_worst(int L, int X0, int Z0, int k) {
 
 /* ---- a tile's level ---- */
 static void tin_tile(int L, int tx, int tz) {
-    int s = 1 << L, X0 = tx * TIN_T, Z0 = tz * TIN_T, i, j, k, e;
-    double pt[2 * TIN_T + 72];
-    tintile *T = &tin[L][tz * TIN_NT + tx];
+    int s = 1 << L, X0 = tx * (tin_ts = TIN_TS(L)), Z0 = tz * tin_ts, i, j, k, e;
+    double pt[2 * TIN_TMAX + 72];
+    tintile *T = &tin[L][tz * TIN_NTS(L) + tx];
     ntp = 0; ndt = 0; nhp = 0; eh_clear();
     {   /* the square: two triangles */
-        int a = tp_add(X0, Z0, 0), b = tp_add(X0 + TIN_T, Z0, 0), c = tp_add(X0 + TIN_T, Z0 + TIN_T, 0), d = tp_add(X0, Z0 + TIN_T, 0);
+        int a = tp_add(X0, Z0, 0), b = tp_add(X0 + tin_ts, Z0, 0), c = tp_add(X0 + tin_ts, Z0 + tin_ts, 0), d = tp_add(X0, Z0 + tin_ts, 0);
         dt_add(a, b, c); dt_add(a, c, d);
     }
     /* the edges' points (south, north: along x; west, east: along z) */
     for (e = 0; e < 4; e++) {
-        int ex = e < 2 ? X0 : (e == 2 ? X0 : X0 + TIN_T), ez = e < 2 ? (e == 0 ? Z0 : Z0 + TIN_T) : Z0, dx = e < 2, dz = e >= 2, n = tin_edge(L, ex, ez, dx, dz, pt);
+        int ex = e < 2 ? X0 : (e == 2 ? X0 : X0 + tin_ts), ez = e < 2 ? (e == 0 ? Z0 : Z0 + tin_ts) : Z0, dx = e < 2, dz = e >= 2, n = tin_edge(L, ex, ez, dx, dz, pt);
         for (k = 0; k < n; k++) tp_put(ex + dx * pt[k], ez + dz * pt[k]);
     }
     /* the borders inside: crossings on the level's grid lines */
-    for (j = s; j < TIN_T; j += s)
-        for (i = 0; i < TIN_T; i += s) {
+    for (j = s; j < tin_ts; j += s)
+        for (i = 0; i < tin_ts; i += s) {
             double t = tin_cross(X0 + i, Z0 + j, X0 + i + s, Z0 + j);
             if (t > 0.02 && t < 0.98 && !cliff_excl(X0 + i + t * s, Z0 + j)) tp_put(X0 + i + t * s, Z0 + j);
             t = tin_cross(X0 + j, Z0 + i, X0 + j, Z0 + i + s);
@@ -1312,7 +1339,7 @@ static void tin_tile(int L, int tx, int tz) {
         T->hmin = 255; T->hmax = 0;
         for (k = 0; k < ndt; k++) {
             double cx = (tp[dt[k].a].x + tp[dt[k].b].x + tp[dt[k].c].x) / 3 - X0, cz = (tp[dt[k].a].z + tp[dt[k].b].z + tp[dt[k].c].z) / 3 - Z0;
-            int bx = (int)(cx / TIN_B), bz = (int)(cz / TIN_B);
+            int bx = (int)(cx / (tin_ts / TIN_NB)), bz = (int)(cz / (tin_ts / TIN_NB));
             bx = bx < 0 ? 0 : bx >= TIN_NB ? TIN_NB - 1 : bx; bz = bz < 0 ? 0 : bz >= TIN_NB ? TIN_NB - 1 : bz;
             bk[k] = bz * TIN_NB + bx;
         }
@@ -1427,9 +1454,9 @@ static void tin_tile(int L, int tx, int tz) {
                 const tinv *a = &tp[e[q][0]], *b = &tp[e[q][1]];
                 int side = -1, cls, m;
                 if (a->z == Z0 && b->z == Z0) side = 0;
-                else if (a->z == Z0 + TIN_T && b->z == Z0 + TIN_T) side = 1;
+                else if (a->z == Z0 + tin_ts && b->z == Z0 + tin_ts) side = 1;
                 else if (a->x == X0 && b->x == X0) side = 2;
-                else if (a->x == X0 + TIN_T && b->x == X0 + TIN_T) side = 3;
+                else if (a->x == X0 + tin_ts && b->x == X0 + tin_ts) side = 3;
                 if (side < 0) continue;
                 if (ns == cap) { cap *= 2; T->seg = realloc(T->seg, sizeof *T->seg * cap); }
                 m = tin_label(&tp[dt[k].a], &tp[dt[k].b], &tp[dt[k].c], &cls);
@@ -1440,7 +1467,7 @@ static void tin_tile(int L, int tx, int tz) {
         }
         T->nseg = ns;
     }
-    tin_nv[L] += ntp; tin_ntri[L] += ndt;
+    tin_nv[L] += ntp; tin_ntri[L] += ndt; tin_ts = TIN_T;
 }
 /* the next level's surface at (x, z) in a tile (its triangles, all its blocks), or -1 */
 static double tin_gat, tin_sat, tin_fat, tin_hat;                          /* (tin_surf's: the grass shade and the sand share there too) */
@@ -1489,7 +1516,7 @@ static long tin_miss;
 static void tin_target_tile(int L, int i) {
     int bi, k;
     tintile *T = &tin[L][i];
-    const tintile *U = &tin[L + 1][i];
+    const tintile *U = &tin[L + 1][tin_up(L, i)];
     for (bi = 0; bi < TIN_NB * TIN_NB; bi++) {
         tinblk *B = &T->b[bi];
         for (k = 0; k < B->nv; k++) {
@@ -1532,7 +1559,7 @@ static void tin_targets(void) {
     int L, i;
     tin_miss = 0;
     for (L = 0; L < TIN_L - 1; L++)
-        for (i = 0; i < TIN_NT * TIN_NT; i++) tin_target_tile(L, i);
+        for (i = 0; i < TIN_NTS(L) * TIN_NTS(L); i++) tin_target_tile(L, i);
     if (tin_miss) fprintf(stderr, "tin: %ld vertices without the next level under them\n", tin_miss);
 }
 /* ---- the terrain editor's: the tiles round an edit made again ----
@@ -1559,20 +1586,36 @@ static void tin_rebuild(int x0, int z0, int x1, int z1) {
     if (tin_lmerge()) tin_hblur(tx0 * TIN_T - 1, tz0 * TIN_T - 1, (tx1 + 1) * TIN_T + 1, (tz1 + 1) * TIN_T + 1);
     if (tin_lfringe()) tin_lblur(tx0 * TIN_T - 3, tz0 * TIN_T - 3, (tx1 + 1) * TIN_T + 3, (tz1 + 1) * TIN_T + 3);
     if (opt_lowmerge) tin_shorefill(tx0 * TIN_T - 3, tz0 * TIN_T - 3, (tx1 + 1) * TIN_T + 3, (tz1 + 1) * TIN_T + 3);
-    for (L = 0; L < TIN_L; L++)
-        for (tz = tz0; tz <= tz1; tz++)
-            for (tx = tx0; tx <= tx1; tx++) {
-                int ux = tx & (TIN_NT - 1), uz = tz & (TIN_NT - 1);
-                tin_free(&tin[L][uz * TIN_NT + ux]);
+    for (L = 0; L < TIN_L; L++) {
+        int f = TIN_TS(L) / TIN_T, n = TIN_NTS(L);       /* (-tinbig's last level: the large tiles over these) */
+        int ax0 = (int)floor((double)tx0 / f), ax1 = (int)floor((double)tx1 / f), az0 = (int)floor((double)tz0 / f), az1 = (int)floor((double)tz1 / f);
+        if (ax1 - ax0 >= n) { ax0 = 0; ax1 = n - 1; }
+        if (az1 - az0 >= n) { az0 = 0; az1 = n - 1; }
+        for (tz = az0; tz <= az1; tz++)
+            for (tx = ax0; tx <= ax1; tx++) {
+                int ux = tx & (n - 1), uz = tz & (n - 1);
+                tin_free(&tin[L][uz * n + ux]);
                 tin_tile(L, ux, uz);
             }
+        if (L == TIN_L - 1) {
+            for (tz = az0; tz <= az1; tz++)
+                for (tx = ax0; tx <= ax1; tx++) tin_last_tile((tz & (n - 1)) * n + (tx & (n - 1)));
+            if (f > 1) {                                 /* the level before it: every tile under a large one made again slides to it */
+                int bx0 = ax0 * f, bx1 = ax1 * f + f - 1, bz0 = az0 * f, bz1 = az1 * f + f - 1;
+                if (bx1 - bx0 >= TIN_NT) { bx0 = 0; bx1 = TIN_NT - 1; }
+                if (bz1 - bz0 >= TIN_NT) { bz0 = 0; bz1 = TIN_NT - 1; }
+                for (tz = bz0; tz <= bz1; tz++)
+                    for (tx = bx0; tx <= bx1; tx++) tin_target_tile(L - 1, (tz & (TIN_NT - 1)) * TIN_NT + (tx & (TIN_NT - 1)));
+            }
+        }
+    }
     for (tz = tz0; tz <= tz1; tz++)
         for (tx = tx0; tx <= tx1; tx++) {
             int i = (tz & (TIN_NT - 1)) * TIN_NT + (tx & (TIN_NT - 1));
             for (L = 0; L < TIN_L - 1; L++) tin_target_tile(L, i);
-            tin_last_tile(i);
         }
 }
+#include "tinpack.c"   /* -tinpack: the tiles packed for the cart */
 static void tin_build(void) {
     int L, tx, tz;
     cliff_tiles();
@@ -1583,33 +1626,61 @@ static void tin_build(void) {
     if (opt_lowmerge) tin_shorefill(0, 0, GN - 1, GN - 1);
     for (L = 0; L < TIN_L; L++) {
         tin_nv[L] = tin_ntri[L] = tin_nvb[L] = 0;
-        for (tz = 0; tz < TIN_NT; tz++)
-            for (tx = 0; tx < TIN_NT; tx++) tin_tile(L, tx, tz);
+        for (tz = 0; tz < TIN_NTS(L); tz++)
+            for (tx = 0; tx < TIN_NTS(L); tx++) tin_tile(L, tx, tz);
         fprintf(stderr, "tin: level %d (error %.2f): %ld vertices (%ld stored by block), %ld triangles (the grid's level %d: %ld)\n", L, TIN_E[L],
                 tin_nv[L], tin_nvb[L], tin_ntri[L], L, (long)(GN >> L) * (GN >> L) * 2);
     }
     {   /* (the last level: no next) */
         int i;
-        for (i = 0; i < TIN_NT * TIN_NT; i++) tin_last_tile(i);
+        for (i = 0; i < TIN_NTS(TIN_L - 1) * TIN_NTS(TIN_L - 1); i++) tin_last_tile(i);
     }
     tin_targets();
+    if (opt_tinpack) tin_pack_world();
     tin_built = 1;
 }
 
 /* ---- drawn: each tile at its level ---- */
 static long tin_drawn_tiles[TIN_L], tin_skirts;
 static double tin_ux, tin_uz;                           /* the hero (the rings' centre, unsnapped), cells */
-static int tin_level(int tx, int tz, int cx, int cz) {
-    double d = fabs(tx * TIN_T + TIN_T / 2 - tin_ux), dz = fabs(tz * TIN_T + TIN_T / 2 - tin_uz);
+/* -tinalt: the reach and the levels by the camera's height (John, 2026-11-12: "put the two rules into the model").
+   Walking, the world's curve hides the ground past ~250 cells (reach 256 and 512: the same picture, 0-2 pixels);
+   110 cells up 7% of the picture is past 256. And from high up nothing is near: the levels go by the distance
+   with the height in it, so the finest isn't drawn (or held) there. The reach: 256 to 16 cells up, -tinfar's by 96 */
+static int opt_tinalt = 0;
+static double tin_alt;                                   /* the camera over the ground, cells (-tinalt; else 0) */
+static int tin_far = 256;                                /* this frame's reach */
+static int tin_reach(double alt) {
+    double r = 256 + (alt - 16) * (opt_tinfar - 256) / 80.0;
+    return !opt_tinalt ? opt_tinfar : r < 256 ? 256 : r > opt_tinfar ? opt_tinfar : (int)r;
+}
+static double tin_d(double x, double z) {
+    double d = fmax(fabs(x - tin_ux), fabs(z - tin_uz));
+    return tin_alt > 0 ? sqrt(d * d + tin_alt * tin_alt) : d;
+}
+static int tin_level(int tx, int tz, int cx, int cz) {  /* a 16-cell tile's level by its distance */
+    double d = tin_d(tx * TIN_T + TIN_T / 2, tz * TIN_T + TIN_T / 2);
     int L;
     (void)cx; (void)cz;
-    if (dz > d) d = dz;
     for (L = 0; L < TIN_L - 1 && d >= TIN_R[L]; L++) ;
     return L;
 }
+/* -tinbig: a large tile is drawn (the last level) when every 16-cell tile under it is that far; till then those are
+   drawn at the level before it, slid all the way: on the last level's surface already */
+static int tin_bigfar(int tx, int tz) {
+    int f = TIN_TS(TIN_L - 1) / TIN_T, bx = (int)floor((double)tx / f) * f, bz = (int)floor((double)tz / f) * f, i, j;
+    for (j = 0; j < f; j++)
+        for (i = 0; i < f; i++) if (tin_level(bx + i, bz + j, 0, 0) < TIN_L - 1) return 0;
+    return 1;
+}
+static int tin_dlevel(int tx, int tz) {                 /* the level a 16-cell tile's ground is drawn at */
+    int L = tin_level(tx, tz, 0, 0);
+    if (TIN_TS(TIN_L - 1) == TIN_T) return L;
+    return tin_bigfar(tx, tz) ? TIN_L - 1 : L > TIN_L - 2 ? TIN_L - 2 : L;
+}
 /* a vertex's slide (0..1: x, z where it lies in the world) and its height in it */
 static double tin_k(int L, double x, double z) {
-    double d = fmax(fabs(x - tin_ux), fabs(z - tin_uz)), k;
+    double d = tin_d(x, z), k;
     if (!opt_tinmorph || L >= TIN_L - 1) return 0;
     k = (d - (TIN_R[L] - TIN_T / 2 - TIN_W[L])) / TIN_W[L];
     return k < 0 ? 0 : k > 1 ? 1 : k;
@@ -1620,20 +1691,29 @@ static int opt_tindither = 0;   /* (-tindither: the corners' dither to the next 
                                    41 -> 55 at the shore), the changes more: off) */
 static int tin_fam(int m) { return m == 5 || m == 6 ? 4 : m == 8 ? 7 : m; }   /* (the grass's shades one, the forest floor's one) */
 static void tin_gather(const camera *c, stats *st, int cx, int cz) {
-    int tx0 = (int)floor((cx - (double)opt_tinfar - TIN_T) / TIN_T), tx1 = (int)floor((cx + (double)opt_tinfar + TIN_T) / TIN_T);
-    int tz0 = (int)floor((cz - (double)opt_tinfar) / TIN_T), tz1 = (int)floor((cz + (double)opt_tinfar) / TIN_T), tx, tz, k;
+    int tx0 = (int)floor((cx - (double)tin_far - TIN_T) / TIN_T), tx1 = (int)floor((cx + (double)tin_far + TIN_T) / TIN_T);
+    int tz0 = (int)floor((cz - (double)tin_far) / TIN_T), tz1 = (int)floor((cz + (double)tin_far) / TIN_T), tx, tz, k;
+    int bigf = TIN_TS(TIN_L - 1) / TIN_T;                /* (-tinbig: 16-cell tiles a large one's side) */
     static vtx tv[TIN_MAXP + 8];
     static double kv[TIN_MAXP + 8];
     long g0 = st->gen;
     tin_ux = (ring_on ? ring_x : c->x) / 256.0; tin_uz = (ring_on ? ring_z : c->z) / 256.0;
+    if (bigf > 1) {                                      /* (whole large tiles: one is drawn from its first 16-cell tile) */
+        tx0 = (int)floor((double)tx0 / bigf) * bigf; tx1 = (int)floor((double)tx1 / bigf) * bigf + bigf - 1;
+        tz0 = (int)floor((double)tz0 / bigf) * bigf; tz1 = (int)floor((double)tz1 / bigf) * bigf + bigf - 1;
+    }
     for (tz = tz0; tz <= tz1; tz++)
         for (tx = tx0; tx <= tx1; tx++) {
-            int X0 = tx * TIN_T, Z0 = tz * TIN_T, L, d;
+            int X0 = tx * TIN_T, Z0 = tz * TIN_T, L, d, ts = TIN_T;
             const tintile *T;
             L = tin_level(tx, tz, cx, cz); (void)d;
-            T = &tin[L][(tz & (TIN_NT - 1)) * TIN_NT + (tx & (TIN_NT - 1))];
+            if (bigf > 1) {
+                if (tin_bigfar(tx, tz)) { if ((tx & (bigf - 1)) || (tz & (bigf - 1))) continue; L = TIN_L - 1; ts = TIN_TF; }
+                else if (L > TIN_L - 2) L = TIN_L - 2;
+            }
+            T = &tin[L][TIN_TI(L, X0, Z0)];
             st->blocks += opt_cull; st->sram += 2 * opt_cull;
-            if (opt_cull && box_out(c, X0, X0 + TIN_T, Z0, Z0 + TIN_T, T->hmin, T->hmax)) { st->bculled++; continue; }
+            if (opt_cull && box_out(c, X0, X0 + ts, Z0, Z0 + ts, T->hmin, T->hmax)) { st->bculled++; continue; }
             tin_drawn_tiles[L]++;
             {
                 double ox = (tx - (tx & (TIN_NT - 1))) * TIN_T, oz = (tz - (tz & (TIN_NT - 1))) * TIN_T;   /* (where the tile lies in the wrapping world) */
@@ -1754,13 +1834,18 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
                     }
                 }
                 {   /* the skirts: down from a side whose neighbour is at another level, both ways (seen from either) */
-                    int nl[4] = { tin_level(tx, tz - 1, cx, cz), tin_level(tx, tz + 1, cx, cz), tin_level(tx - 1, tz, cx, cz), tin_level(tx + 1, tz, cx, cz) };
+                    int nl[4] = { tin_dlevel(tx, tz - 1), tin_dlevel(tx, tz + 1), tin_dlevel(tx - 1, tz), tin_dlevel(tx + 1, tz) };
                     double drop = (opt_tinmorph ? 0 : TIN_E[L]) + TIN_E[L < TIN_L - 1 ? L + 1 : L] + 1;   /* (slid: the edges meet but for the rounding, a pixel or two deep far off) */
                     for (k = 0; k < T->nseg; k++) {
                         const tinseg *g = &T->seg[k];
                         vtx a, b, a2, b2, p, q, r;
                         double ha, hb;
-                        if ((opt_tinmorph ? nl[g->side] >= L : nl[g->side] == L) || !opt_tinskirt) continue;   /* (slid: the coarser tile's only) */
+                        int nls = nl[g->side];
+                        if (ts > TIN_T) {                /* (a large tile: the 16-cell tile across this segment) */
+                            int nx = (int)floor(((g->a.x + g->b.x) / 2 + ox) / TIN_T), nz = (int)floor(((g->a.z + g->b.z) / 2 + oz) / TIN_T);
+                            nls = g->side == 0 ? tin_dlevel(nx, tz - 1) : g->side == 1 ? tin_dlevel(nx, tz + bigf) : g->side == 2 ? tin_dlevel(tx - 1, nz) : tin_dlevel(tx + bigf, nz);
+                        }
+                        if ((opt_tinmorph ? nls >= L : nls == L) || !opt_tinskirt) continue;   /* (slid: the coarser tile's only) */
                         ha = tin_slid(L, g->a.x + ox, g->a.z + oz, g->a.h, g->a.hm); hb = tin_slid(L, g->b.x + ox, g->b.z + oz, g->b.h, g->b.hm);
                         st->sram += 7;                   /* (a segment: two vertices' indices, its material and light) */
                         a = transform_q(c, (i64)llround((g->a.x + ox) * 256), (i64)llround((g->a.z + oz) * 256), (i64)llround(ha * 256));

@@ -509,7 +509,7 @@ static void g_load_call(g_mach *m, const uint8_t *sc, const uint8_t *c) {
         base = own ? P0 + 6 * k : G_CACHE + 6 * e[k];
         if (!own && m->tag[e[k]] == ix) { hit = 1; front = m->tfront[e[k]]; m->hits++; }
         else {
-            const uint8_t *v = sc + R3B_HDR + R3V2_VTX * (uint32_t)ix;
+            const uint8_t *v = sc + r3v_base(sc) + R3V2_VTX * (uint32_t)ix;
             m->rf[base] = r3b_s(v, 3); m->rf[base + 1] = r3b_s(v + 3, 3); m->rf[base + 2] = r3b_s(v + 6, 3);
             front = m->rf[base + 2] >= R3V_ZNEAR;
             if (!own) { m->tag[e[k]] = ix; m->tfront[e[k]] = (uint8_t)front; m->misses++; } else m->privs++;
@@ -539,11 +539,14 @@ static int64_t g_dprod(int64_t a1, int64_t b1, int64_t a2, int64_t b2) {   /* a1
 static int64_t g_slope(int64_t n, int64_t rd) {                          /* (n x rD) >> 14 */
     return g_s48((int64_t)(((__int128)g_sx(n, 40) * g_sx(rd, 28)) >> 14));
 }
-static void g_planes(const int64_t x[3], const int64_t y[3], const int64_t v[3], int64_t rd, int64_t *a16, int64_t *b16) {
+/* (1 if a slope may be past the raster's 32 bits: its numerator and rD of 46 bits or more together) */
+static int g_planes(const int64_t x[3], const int64_t y[3], const int64_t v[3], int64_t rd, int64_t *a16, int64_t *b16) {
     int64_t dx1 = g_s48(x[1] - x[0]), dy1 = g_s48(y[1] - y[0]), dx2 = g_s48(x[2] - x[0]), dy2 = g_s48(y[2] - y[0]);
     int64_t dv1 = g_s48(v[1] - v[0]), dv2 = g_s48(v[2] - v[0]);
-    *a16 = g_sx(g_slope(g_dprod(dy2, dv1, dy1, dv2), rd), 32);
-    *b16 = g_sx(g_slope(g_dprod(dx1, dv2, dx2, dv1), rd), 32);
+    int64_t na = g_dprod(dy2, dv1, dy1, dv2), nb = g_dprod(dx1, dv2, dx2, dv1);
+    *a16 = g_sx(g_slope(na, rd), 32);
+    *b16 = g_sx(g_slope(nb, rd), 32);
+    return r3b_bitlen(g_sx(na, 40)) + r3b_bitlen(g_sx(rd, 28)) >= 46 || r3b_bitlen(g_sx(nb, 40)) + r3b_bitlen(g_sx(rd, 28)) >= 46;
 }
 
 /* the raster's registers as a set-up triangle (their widths) */
@@ -557,12 +560,18 @@ static void g_tri(const g_mach *m, r3b_tri *t) {
     w[0] = g_sx(o[O_MW0], 16); w[1] = g_sx(o[O_MW1], 16); w[2] = g_sx(o[O_MW2], 16);
     t->iz0 = (int)z[0];
     g_planes(t->x, t->y, z, rd, &t->a16, &t->b16);
+    int over;
     t->mw0 = (int)w[0];
-    g_planes(t->x, t->y, w, rd, &t->ma16, &t->mb16);
+    over = g_planes(t->x, t->y, w, rd, &t->ma16, &t->mb16);
     t->s = (int)(o[O_S] & 255); t->m = (int)(o[O_MM2] & 15); t->m2 = (int)((o[O_MM2] >> 4) & 15); t->f = (int)(o[O_F] & 255);
     t->a = (int)(o[O_A] & 255); t->pat = (int)(o[O_PAT] & 255);
     t->terr = (int)(o[O_FLAGS] & 3); t->shadow = (int)((o[O_FLAGS] >> 2) & 3); t->fine = (int)((o[O_FLAGS] >> 4) & 1);
     t->mwplane = (int)((o[O_FLAGS] >> 5) & 1); t->aplane = (int)(o[O_AP] & 1);
+    if (t->mwplane && over) {                            /* a sliver's blend plane past 32 bits: no plane, the first corner's share (the raster: R_PLN) */
+        t->mwplane = 0; t->ma16 = t->mb16 = 0;
+        t->f = w[0] < 0 ? 0 : w[0] > 15 * 256 ? 15 : (int)((w[0] + 128) >> 8);
+        t->mw0 = 0;
+    }
 }
 
 /* an R3V2 scene rendered with the engine in front of the back end (r3b_render_x's twin) */
@@ -575,29 +584,33 @@ static void g_rast_draw(const g_mach *m, void *ctx) {
 }
 static long g_render(const uint8_t *sc, uint32_t len, uint8_t *rec, int par, int nomask) {
     static g_mach m;
-    int nd, ns, parity, j, band, i;
+    int nd, ns, parity, j, band, i, fam, nb;
     long cyc = 0;
-    if (len < R3B_HDR || memcmp(sc, "R3V2", 4)) return -1;
+    if (len < R3B_HDR || (memcmp(sc, "R3V2", 4) && memcmp(sc, "R3F2", 4))) return -1;
+    fam = sc[2] == 'F';
     nd = sc[4] | sc[5] << 8; ns = sc[6] | sc[7] << 8; parity = par < 0 ? sc[8] & 1 : par & 1;
-    if (len < R3B_HDR + R3V2_VTX * r3v2_nv(sc) + (uint32_t)(nd + ns) * R3V2_REC) return -1;
+    if (len < r3v_base(sc) + R3V2_VTX * r3v2_nv(sc) + (uint32_t)(nd + ns) * R3V2_REC) return -1;
+    r3b_farclean = fam ? sc[R3B_HDR + R3F_FAR] | sc[R3B_HDR + R3F_FAR + 1] << 8 : 0;
+    r3b_bh = fam ? 16 : R3B_BAND; nb = R3B_H / r3b_bh;
     g_init(&m);
     g_load_frame(&m, sc[12] | sc[13] << 8, sc[10] | sc[11] << 8);
-    for (j = 0; j < 6; j++) {
+    for (j = 0; j < nb; j++) {
         g_rctx c;
-        band = parity ? (j + 1) % 6 : j;
-        c.y0 = band * R3B_BAND;
-        g_load_band(&m, c.y0, c.y0 + 31);
+        band = parity ? (j + nb / 6) % nb : j;
+        c.y0 = band * r3b_bh;
+        g_load_band(&m, c.y0, c.y0 + r3b_bh - 1);
         r3b_clear();
         for (i = 0; i < nd + ns; i++) {
             const uint8_t *r = r3v2_call(sc, (uint32_t)i);
-            if (!nomask && !((r[0] >> band) & 1)) continue;
+            if (!nomask && !r3v_inband(sc, r, band)) continue;
             c.caster = i >= nd;
             g_load_call(&m, sc, r);
             m.cycles = 0;
             g_run(&m, g_rast_draw, &c);
             cyc += m.cycles;
         }
-        r3b_encode(sc + 16, parity, band, rec);
+        if (fam) r3b_encode_fam(sc + R3B_HDR, parity, band, rec);
+        else r3b_encode(sc + 16, parity, band, rec);
     }
     memcpy(rec + 34560, sc + 256, 256);
     return cyc;

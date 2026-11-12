@@ -1550,10 +1550,16 @@ static void bin_add(int b, int t) {
     bin[b][nbin[b]++] = t;
 }
 
+static int bitlen64(i64 n) {                             /* the bits of n's size (a negative's: of its complement) */
+    int k = 0;
+    if (n < 0) n = ~n;
+    while (n) { k++; n >>= 1; }
+    return k;
+}
 static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, stats *st) {   /* projected */
     tri *t;
     i64 D, mnx, mxx, mny, mxy, na, nb, rD;
-    int haze, tx, ty, i = 0;
+    int haze, tx, ty, i = 0, slv = -1;
     D = (v1->x - v0->x) * (v2->y - v0->y) - (v2->x - v0->x) * (v1->y - v0->y);
     if (D < 16) { st->back++; return; }                       /* facing away, or a sliver */
     mnx = v0->x; if (v1->x < mnx) mnx = v1->x; if (v2->x < mnx) mnx = v2->x;
@@ -1597,11 +1603,13 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
         i64 qb = (i64)(v2->mw - v0->mw) * (v1->x - v0->x) - (i64)(v1->mw - v0->mw) * (v2->x - v0->x);
         t->ma16 = (qa * rD) >> 14; t->mb16 = (qb * rD) >> 14;
         /* (a sliver's blend plane can be steeper than the core's 32-bit fields (found by -tridump walking into a forest
-           on the mesh: mb16 2.2e9): it is then no plane, the three corners' mean share its one) */
-        if (t->ma16 >= ((i64)1 << 31) || t->ma16 < -((i64)1 << 31) || t->mb16 >= ((i64)1 << 31) || t->mb16 < -((i64)1 << 31)) {
-            int sh = (v0->mw + v1->mw + v2->mw) / 3;
+           on the mesh: mb16 2.2e9): it is then no plane, the first corner's share its one. The test is by the
+           factors' lengths, which the core has without the whole product: a slope's numerator and 1/D of 46 bits
+           or more together (a slope that may be past 2^31: within a quarter of it or over) */
+        if (bitlen64(qa) + bitlen64(rD) >= 46 || bitlen64(qb) + bitlen64(rD) >= 46) {
+            int sh = v0->mw;
             t->mwplane = 0; t->ma16 = t->mb16 = 0;
-            t->f = (uint8_t)(sh < 0 ? 0 : sh > 15 * 256 ? 15 : (sh + 128) >> 8);
+            slv = sh < 0 ? 0 : sh > 15 * 256 ? 15 : (sh + 128) >> 8;
         }
     }
     t->gplane = opt_gouraud && v0->lt >= 0 && v1->lt >= 0 && v2->lt >= 0;
@@ -1626,7 +1634,7 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
        sixteenth, a gradient */
     t->fine = (uint8_t)(cur_fine || (opt_flatground && (cur_terr == 1 || cur_terr == 3) && !cur_sea));
     t->m2 = (uint8_t)((m >> 4) & 15);
-    t->f = (uint8_t)(m >> 8);
+    t->f = (uint8_t)(slv >= 0 ? slv : m >> 8);
     if (opt_merge && !(opt_graymtn && cur_land)) {       /* BG1 has no town red: a BG1 mesh's 14 is dirt */
         if (t->m == 14) t->m = 9;
         if (t->m2 == 14) t->m2 = 9;
@@ -1669,6 +1677,7 @@ static void setup(const vtx *v0, const vtx *v1, const vtx *v2, int m, int s, sta
 /* -tridump's .vtx (step 3b): each triangle() call while vd_on, as the core's setup takes it (tridump has
    the format); vd_rec fills one, vd_band ORs in the bands the set-up pieces touch */
 #define VTX_B 41
+static int opt_fam;                                      /* (defined with the families) */
 static int vd_on = 0, vd_n = 0, vd_cap = 0;
 static uint8_t *vd_buf;
 static void vd_put(uint8_t *p, int64_t v, int n) { int i; for (i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i)); }
@@ -1687,7 +1696,7 @@ static void vd_rec(const vtx *const *v, int m, int s) {
     if (opt_merge && !(opt_graymtn && cur_land)) { if (mm == 14) mm = 9; if (m2 == 14) m2 = 9; }
     b[1] = (uint8_t)(cur_terr | cur_shadow << 2 | (cur_fine || flat) << 4 | mwp << 5 | flat << 6);
     b[2] = (uint8_t)(mm | m2 << 4); b[3] = (uint8_t)(m >> 8); b[4] = (uint8_t)s; b[5] = (uint8_t)cur_a; b[6] = (uint8_t)cur_pat;
-    b[7] = (uint8_t)cur_kind;                            /* (measuring only) */
+    b[7] = (uint8_t)(opt_fam ? cur_kind << 4 : cur_kind);   /* (measuring only; the families: the high half, bands 8-11 below) */
     for (k = 0; k < 3; k++) {
         int w = mwp ? v[k]->mw : v[k]->al;
         if (!vd_fits(v[k]->cx, 24) || !vd_fits(v[k]->cy, 24) || !vd_fits(v[k]->cz, 24) || !vd_fits(w, 16)) {
@@ -1722,7 +1731,8 @@ static void triangle(const vtx *a, const vtx *b, const vtx *c, int m, int s, sta
         st->gen--;
         for (i = t0; i < ntri; i++) {
             int y;
-            for (y = tris[i].py0 >> 5; y <= tris[i].py1 >> 5; y++) r[0] |= (uint8_t)(1 << y);
+            if (opt_fam) { for (y = tris[i].py0 >> 4; y <= tris[i].py1 >> 4; y++) { if (y < 8) r[0] |= (uint8_t)(1 << y); else r[7] |= (uint8_t)(1 << (y - 8)); } }
+            else for (y = tris[i].py0 >> 5; y <= tris[i].py1 >> 5; y++) r[0] |= (uint8_t)(1 << y);
         }
         return;
     }
@@ -4668,8 +4678,8 @@ static double tree_hl(int L, int x, int z) {
     double h;
     if (!tree_hc[L]) { tree_hc[L] = malloc(sizeof(int16_t) * (size_t)GN * GN); memset(tree_hc[L], 0xFF, sizeof(int16_t) * (size_t)GN * GN); }
     if (tree_hc[L][id] != -1) return tree_hc[L][id] / 16.0;
-    tx = (x & (GN - 1)) / TIN_T; tz = (z & (GN - 1)) / TIN_T;
-    h = tin_surf(&tin[L][tz * TIN_NT + tx], (x & (GN - 1)) + 0.5, (z & (GN - 1)) + 0.5);
+    (void)tx; (void)tz;
+    h = tin_surf(&tin[L][TIN_TI(L, x & (GN - 1), z & (GN - 1))], (x & (GN - 1)) + 0.5, (z & (GN - 1)) + 0.5);
     tree_hc[L][id] = (int16_t)(h < 0 ? -2 : lrint(h * 16));
     return tree_hc[L][id] / 16.0;
 }
@@ -4679,7 +4689,7 @@ static int tree_ground(int x, int z, int g, double r) {
     int L;
     static int dbg = -1;
     if (!opt_tin || !tin_built) return g;
-    L = tin_level((int)floor(px / TIN_T), (int)floor(pz / TIN_T), 0, 0);
+    L = tin_dlevel((int)floor(px / TIN_T), (int)floor(pz / TIN_T));
     h = tree_hl(L, x, z);
     if (h < 0) return g;
     if (L < TIN_L - 1) {
@@ -4694,6 +4704,12 @@ static void gather(const camera *c, stats *st) {
     int cx = (int)(((ring_on ? ring_x : c->x) >> 8) & ~(i64)3) + opt_snap, cz = (int)(((ring_on ? ring_z : c->z) >> 8) & ~(i64)3) + opt_snap;
     int r, x, z;
     cam_zq = c->z;
+    if (opt_tin) {                                         /* -tinalt: this frame's reach, and the world's fall with it */
+        tin_alt = opt_tinalt ? (double)(c->y - rground8(c->x, c->z) * HS / 256) / 256 : 0;
+        if (tin_alt < 0) tin_alt = 0;
+        tin_far = tin_reach(tin_alt);
+        if (opt_tinalt) FALL_R0 = tin_far - 64;
+    }
     sky_camv = *c; sky_cam_ok = 1;                         /* (the sky's bodies are drawn with the sky, after the raster) */
     sky_dip_set(c);
     set_palette(c->x);
@@ -6597,6 +6613,34 @@ static void stats_add(stats *a, const stats *b) {
    the core must draw the same with it ignored. -vtxlean leaves out the calls with none. */
 static int opt_tridump = 0, opt_vtxlean = 0;
 #define TRI_B 48
+/* the families' tables a frame (R3T2, R3F1: after the 512 B header, 2,624 B; emu/r3d_back.h's R3F_*), laid out as
+   the core indexes them:
+     0   by variant (0 plain, 1 flat: -flatground's land) x 16 + material: BG1's colour for the dark shades (0-3:
+         2 x the family, but -skybg2's gray in red's slot) in the low half, for the bright (2 x the family + 1) in the high
+     32  the two waters' shade in half steps (materials 1, 2); 34 u16: the materials that take the flat variant
+     36  u16 far snow (-farclean K): a pixel whose 1/z is this or less (65535 / K; 0 off) takes its triangle's larger
+         share, no dither
+     112 sky_off, 120; 256 the dithered sky's level in 16ths by sky_row's row, 320
+     576 the shade in 16ths (0-127) by variant x 1024 + material x 64 + light (0-48) */
+#define FAMTAB_B 2624
+static void famtab_make(uint8_t *fb2) {
+    int v2, m2, s2, fam2, mask = 0, far;
+    memset(fb2, 0, FAMTAB_B);
+    for (v2 = 0; v2 < 2; v2++)
+        for (m2 = 0; m2 < 16; m2++) {
+            int dark;
+            for (s2 = 0; s2 < 49; s2++) fb2[576 + ((v2 * 16 + m2) << 6) + s2] = (uint8_t)fam_v4m(m2, s2, v2, &fam2);
+            dark = opt_skybg2 && fam2 == FA_GRAY ? 2 : opt_skybg2 && fam2 == FA_RED ? 2 * FA_ORANGE : 2 * fam2;   /* (-skybg2: gray's dark in red's slot) */
+            fb2[v2 * 16 + m2] = (uint8_t)(dark | (2 * fam2 + 1) << 4);
+        }
+    for (m2 = 1; m2 <= 2; m2++) { int h = 2 * FAM_MAT[m2].lo - ((256 - day_k) * 4 + 128) / 256; fb2[32 + m2 - 1] = (uint8_t)(h < 0 ? 0 : h); }
+    for (m2 = 0; m2 < 16; m2++) if (fam_flat_ok(m2)) mask |= 1 << m2;
+    fb2[34] = (uint8_t)mask; fb2[35] = (uint8_t)(mask >> 8);
+    far = (opt_skybd || opt_skyld) && opt_farclean > 0 ? 65535 / opt_farclean : 0;   /* (1/z x K < 65536) */
+    fb2[36] = (uint8_t)far; fb2[37] = (uint8_t)(far >> 8);
+    memcpy(fb2 + 112, sky_off, 120);
+    for (s2 = 0; s2 < 320; s2++) fb2[256 + s2] = fam_dithU[sky_row[s2] > 48 ? 48 : sky_row[s2]];
+}
 static void put_le(uint8_t *p, i64 v, int n) { int i; for (i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i)); }
 static int fits(i64 v, int bits) { return v >= -((i64)1 << (bits - 1)) && v < ((i64)1 << (bits - 1)); }
 /* a screen tile's bytes in a player record: BG1 (32 B) and BG3 (16 B) */
@@ -6639,11 +6683,11 @@ static void tridump(const camera *c, int parity, const char *prefix) {
     vd_n = 0; vd_on = 1;
     gather(c, &st);
     vd_on = 0;
-    if (!opt_fam) {
+    {
     /* the .vtx: the same header (R3V1, haze_k at 10, f16 at 12), the triangle() calls, those that
-       draw first */
+       draw first. The families: R3F1, the tables after the header, the bands 16 lines (bytes 0 and 7) */
     memset(hd, 0, sizeof hd);
-    memcpy(hd, "R3V1", 4);
+    memcpy(hd, opt_fam ? "R3F1" : "R3V1", 4);
     hd[8] = (uint8_t)parity;
     put_le(hd + 10, haze_k, 2); put_le(hd + 12, (i64)opt_focal * 16, 2);
     for (y = 0; y < SH; y++) { int s = sky_shade(y); hd[16 + y] = (uint8_t)(s > 47 ? 47 : s); }
@@ -6652,11 +6696,12 @@ static void tridump(const camera *c, int parity, const char *prefix) {
     f = fopen(path, "wb");
     if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
     fwrite(hd, 1, sizeof hd, f);
+    if (opt_fam) { uint8_t fb2[FAMTAB_B]; famtab_make(fb2); fwrite(fb2, 1, sizeof fb2, f); }
     for (pass = 0; pass < 2; pass++)
         for (i = 0; i < vd_n; i++) {
             const uint8_t *r = vd_buf + (size_t)i * VTX_B;
             if (!((r[1] >> 2) & 3) != !pass) continue;
-            if (opt_vtxlean && !r[0]) continue;
+            if (opt_vtxlean && !r[0] && !(opt_fam && (r[7] & 15))) continue;
             fwrite(r, 1, VTX_B, f);
             n[pass]++;
         }
@@ -6664,7 +6709,7 @@ static void tridump(const camera *c, int parity, const char *prefix) {
     put_le(hd + 4, n[0], 2); put_le(hd + 6, n[1], 2);
     fwrite(hd + 4, 1, 4, f);
     fclose(f);
-    }                                                    /* (the families: the .tri alone for now; the setup's .vtx to come) */
+    }
     n[0] = n[1] = 0;
     memset(hd, 0, sizeof hd);
     memcpy(hd, opt_fam ? "R3T2" : "R3T1", 4);
@@ -6676,25 +6721,8 @@ static void tridump(const camera *c, int parity, const char *prefix) {
     if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
     fwrite(hd, 1, sizeof hd, f);
     if (opt_fam) {
-        /* R3T2: after the 512 B header, 2,304 B, the families' tables this frame (the core's resolve at the encode):
-             0 the family (0-7) by variant (0 plain, 1 flat: -flatground's land) and material, 2 x 16
-             32 the two waters' shade in half steps (materials 1, 2); 34 u16: the materials that take the flat variant
-             36 u16 -farclean's K (0 off): a triangle with snow (12) past it (its 1/z x K < 65536) takes its larger share, no dither
-             40 a family's BG1 colour for its dark shades (0-3), 8 (2 x the family, but -skybg2's)
-             48 the dithered sky: its level in 16ths by its shade, 49; 112 sky_off, 120; 256 sky_row, 320
-             576 the shade in 16ths (0-127) by variant, material and light (0-48), 2 x 16 x 49 */
-        static uint8_t fb2[2304];
-        int v2, m2, s2, fam2, mask = 0;
-        memset(fb2, 0, sizeof fb2);
-        for (v2 = 0; v2 < 2; v2++)
-            for (m2 = 0; m2 < 16; m2++)
-                for (s2 = 0; s2 < 49; s2++) { fb2[576 + (v2 * 16 + m2) * 49 + s2] = (uint8_t)fam_v4m(m2, s2, v2, &fam2); fb2[v2 * 16 + m2] = (uint8_t)fam2; }
-        for (m2 = 1; m2 <= 2; m2++) { int h = 2 * FAM_MAT[m2].lo - ((256 - day_k) * 4 + 128) / 256; fb2[32 + m2 - 1] = (uint8_t)(h < 0 ? 0 : h); }
-        for (m2 = 0; m2 < 16; m2++) if (fam_flat_ok(m2)) mask |= 1 << m2;
-        put_le(fb2 + 34, mask, 2);
-        put_le(fb2 + 36, (opt_skybd || opt_skyld) ? opt_farclean : 0, 2);   /* (far snow, no dither: its distance's rule) */
-        for (m2 = 0; m2 < 8; m2++) fb2[40 + m2] = (uint8_t)(opt_skybg2 && m2 == FA_GRAY ? 2 : opt_skybg2 && m2 == FA_RED ? 2 * FA_ORANGE : 2 * m2);   /* (-skybg2: gray's dark in red's slot) */
-        memcpy(fb2 + 48, fam_dithU, 49); memcpy(fb2 + 112, sky_off, 120); memcpy(fb2 + 256, sky_row, 320);
+        uint8_t fb2[FAMTAB_B];
+        famtab_make(fb2);
         fwrite(fb2, 1, sizeof fb2, f);
     }
     for (pass = 0; pass < 2; pass++)
@@ -7379,6 +7407,10 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-skytab")) { opt_skytab = 1; a++; continue; }   /* (the mesh: the ground by the lava scorched, a dither thinning out) */
         if (!strcmp(argv[a], "-fallvol")) { opt_fallvol = 1; a++; continue; }
         if (!strcmp(argv[a], "-fvdim") && a + 3 < argc) { opt_fvwater = atof(argv[a + 1]); opt_fvreach = atof(argv[a + 2]); opt_fvlava = atof(argv[a + 3]); a += 4; continue; }
+        if (!strcmp(argv[a], "-tinbig")) { opt_tinbig = 1; a++; continue; }   /* (-tin: the last level on 64-cell tiles) */
+        if (!strcmp(argv[a], "-tinalt")) { opt_tinalt = 1; a++; continue; }   /* (-tin: the reach and the levels by the camera's height) */
+        if (!strcmp(argv[a], "-tinpack")) { opt_tinpack = 1; a++; continue; }   /* (-tin: the tiles packed for the cart and unpacked in place: the pictures are the packed world's; its sizes) */
+        if (!strcmp(argv[a], "-tinpackfile") && a + 1 < argc) { opt_tinpack = 1; opt_tinpackfile = argv[a + 1]; a += 2; continue; }   /* (and the world's file) */
         if (!strcmp(argv[a], "-tinlowmerge")) { opt_lowmerge = 1; a++; continue; }   /* (-tin: the low ground's borders no edges, the beach's kept) */   /* (-tin: the lava's crust and glow one class, dithered by the vertices) */
         if (!strcmp(argv[a], "-cliff") && a + 1 < argc) { opt_cliffadd = argv[a + 1]; a += 2; continue; }   /* (a cliff: "0 x z x z ...", the edits line's) */
         if (!strcmp(argv[a], "-cliffraise") && a + 2 < argc) { opt_cliffraise = atof(argv[a + 1]); opt_cliffw = atof(argv[a + 2]); a += 3; continue; }   /* (testing: its left side's cells up D, over W cells) */
