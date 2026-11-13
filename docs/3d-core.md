@@ -3350,6 +3350,43 @@ against the model drawing from the pack. So the model's draw from the pack runs 
     ~11 ms of the PSRAM's bus) beside it; with a block's facing known beforehand and the bypass ~36 to 40
     (estimates). Next: the tree's nodes in the image (the packer), the walk's own steps (down the tree, the
     map) as the engine's program, and the fields' handling measured.
+  - **The tree in the image (2026-11-13; committed before it: 908851b, ab13a3b, b896ea6).** `tinpack.c`
+    writes the tiles' tree after the walking data (the header's 24: its place, 28: its bytes; nothing before
+    it moves, and an image without one still opens): a node is 2 x 2 of the next size down, from a 16-cell
+    tile to the whole world, size 0's nodes row by row, then size 1's ...; 4 B a node: the lowest and the
+    highest height of what is drawn from its tiles whatever the level (the ground at every level, a large
+    tile's for each tile under it; the baked pieces' box; the low wood's body's), what it holds (pines,
+    pieces, a body), how far a piece's or a body's box stands past its tile's square. The pines' span is
+    not in it: the ground's, 24 under to the tallest tip over, which is the frame's to add. The 2048 world:
+    87,380 B (the image 12.17 MiB: 177 KB over the 12 it was meant for, as it was 90 KB over before; 1.87 MB
+    inside the 14 it may have).
+    `r3f_vismap` now walks that: from the nodes of 16 tiles a side that touch the frame's reach, down;
+    a leaf a 16-cell tile, or a large tile drawn whole; under a node wholly on the screen no sphere. The
+    spans are looser than the frame's own (every level's heights, world-aligned squares) and the walk is
+    shorter. `r3d_treecheck` on the new image, the four flights: the tree's calls are the list's own, in
+    its order, and what it leaves out draws nothing; the fault fails; `r3d_frontcheck` and `r3d_ge2sph`
+    (0 differ) as before. A frame, the stored tree's walk (the tree worked each frame, above; the boxes'):
+
+    | | spheres | nodes read | boxes | directory | fields | points | calls |
+    |---|---|---|---|---|---|---|---|
+    | the forest's walk | 468 (1,121) | 468 | 302 (260; 12,404) | 1,287 | 375,973 (370,692; 314,446) | 19,938 (19,528; 18,017) | 21,251 (20,954; 19,458) |
+    | circling | 478 (1,350) | 478 | 511 | 1,434 | 337,814 | 16,122 | 18,428 (18,219; 15,812) |
+    | from 60 up | 456 (1,335) | 456 | 212 | 1,476 | 397,871 | 17,998 | 20,742 (20,383; 18,388) |
+    | the climb | 492 (1,294) | 492 | 134 | 1,183 | 297,178 | 8,583 | 10,612 (10,392; 8,490) |
+
+    The walk is then ~1.3 ms of the forest's frame (the spheres 0.6 at 128 clocks, the boxes 0.6, the
+    directory 0.1), 1.9 KB of nodes read; the frame **about 42 to 46 ms** by the same sums.
+  - **More levers (John, 2026-11-13: "are there any more levers we can pull to optimize?")**, estimates
+    unless said: (1) the first pass by programs of its own, which only say whether a thing draws and in
+    which rows (a stamp ~30 clocks for 61 to 76, a ground call ~33 for 53 to 62): ~6 ms, microcode alone;
+    (2) the fields taken by the reader's own logic, and the image's positions apart from its materials (the
+    first pass reads positions): ~5 to 7 ms, the reader's logic and the format; (3) a block's facing known
+    beforehand: ~4 to 5 ms; (4) the engine's bypass: 2.5 ms measured; (5) one picture for a 2 x 2 group of
+    the 1 and 2 pixel crowns: ~2.5 ms, a change of look far off; (6) a node's bound tighter than a sphere:
+    ~1 to 2 ms; (7) what is hidden behind a ridge or nearer trees not drawn: not measured, wants the
+    drawing front to back, which changes how a tie in depth goes; (8) the front end and the engine as two
+    processors side by side, the frame the larger half and not the sum: the logic isn't there unless the
+    calls' reader's going frees it. (1) to (4) together perhaps 30 to 35 ms, for they overlap.
 - **A second geometry engine?** (John, 2026-11-12: "If we have the LE's to support it, could we add a redundant
   geometry engine to the fpga to help speed things up?") The fit's own count: the engine is 2,189 LE, 6 M9K,
   12 multiplier elements; the core has 1,615 LE, 12 M9K and 72 multiplier elements free. So the blocks and the

@@ -904,21 +904,84 @@ static void domes_draw(const camera *c, stats *st) {
      0  "R3W2"      4  the world's cells (2)      6  a tile's cells      7  the levels      8  16ths (PK_Q)
      9  the last level's tile's cells      10  PK_DIR      11  PK_DIRP      12  the image's bytes (4)
     16  the walking data's place (4)       20  its bytes (4): the pass map and the boundaries (w3d.c, w3d_pack_walk),
-        after the blobs                    24  0 (8)
+        after the blobs                    24  the tiles' tree's place (4)         28  its bytes (4): after the walking data
     32  the directory: level 0's tiles (row by row), level 1's ... the last's: 5 B each (the place 3, from the
         image's start; hmin; hmax); then the pines': 3 B a 16-cell tile (the place) and 3 B, their end; then
         the baked pieces': the same; then the low woods' bodies': the same
-        the blobs, in the directory's order: a blob's length is to the next entry's place (0: no pines there) */
+        the blobs, in the directory's order: a blob's length is to the next entry's place (0: no pines there)
+    the tiles' tree (the front end's walk: emu/r3d_front.h, r3f_vismap): a node is 2 x 2 of the next size down,
+        from a 16-cell tile (size 0) to the whole world; size 0's nodes row by row, then size 1's ... 4 B a node:
+        the lowest and the highest height of what is drawn from its tiles whatever the level (the ground at every
+        level, a large tile's for each tile under it; the baked pieces' box; the low wood's body's; not the pines:
+        their span is the ground's, 24 under to the tallest tip over, the frame's to add), what it holds (1 pines,
+        2 baked pieces, 4 a body), and how far a piece's or a body's box stands past its tile's square, cells */
 #define PK_HEAD 32
+static int pk_s16(const uint8_t *q) { int v = q[0] | q[1] << 8; return v >= 32768 ? v - 65536 : v; }
+/* the tree's nodes (4 B each, size 0 first): from the levels' heights and the pieces' and the bodies' blobs */
+static uint8_t *tin_pack_tree(uint8_t **hm, long *bytes) {
+    int nt = TIN_NT, k, x, z, L, K = 0;
+    long tot = 0, at = 0, below;
+    uint8_t *t;
+    while ((nt >> K) > 1) K++;
+    if ((1 << K) != nt) { fprintf(stderr, "tinpack: %d tiles a side: the tree wants a power of two\n", nt); exit(1); }
+    for (k = 0; k <= K; k++) tot += 4L * (nt >> k) * (nt >> k);
+    t = calloc(1, tot);
+    for (z = 0; z < nt; z++)
+        for (x = 0; x < nt; x++) {
+            int i = z * nt + x, lo = 255, hi = 0, fl = 0, rc = 0, q;
+            uint8_t *nd = t + 4L * i;
+            for (L = 0; L < TIN_L; L++) {
+                int f = TIN_TS(L) / TIN_T, ti = (z / f) * TIN_NTS(L) + x / f;
+                if (hm[L][2 * ti] < lo) lo = hm[L][2 * ti];
+                if (hm[L][2 * ti + 1] > hi) hi = hm[L][2 * ti + 1];
+            }
+            if (pk_len[TIN_L][i]) fl |= 1;
+            for (q = 0; q < 2; q++) {                      /* the pieces' box, the body's: its heights; past the square */
+                const uint8_t *b = q ? (pk_dlen[i] ? pk_domes.p + pk_doff[i] : NULL) : (pk_plen[i] ? pk_props.p + pk_poff[i] : NULL);
+                int h0, h1, x0, x1, z0, z1, o;
+                if (!b) continue;
+                h0 = b[q ? 6 : 2]; h1 = b[q ? 7 : 3];
+                x0 = pk_s16(b + (q ? 8 : 4)); x1 = pk_s16(b + (q ? 10 : 6)); z0 = pk_s16(b + (q ? 12 : 8)); z1 = pk_s16(b + (q ? 14 : 10));
+                if (h0 < lo) lo = h0;
+                if (h1 > hi) hi = h1;
+                o = -x0; if (x1 - TIN_T > o) o = x1 - TIN_T; if (-z0 > o) o = -z0; if (z1 - TIN_T > o) o = z1 - TIN_T;
+                if (o > rc) rc = o;
+                fl |= q ? 4 : 2;
+            }
+            if (rc > 255) { fprintf(stderr, "tinpack: a piece or a body %d cells past its tile: over the tree's 255\n", rc); exit(1); }
+            nd[0] = (uint8_t)lo; nd[1] = (uint8_t)hi; nd[2] = (uint8_t)fl; nd[3] = (uint8_t)rc;
+        }
+    below = 0; at = 4L * nt * nt;
+    for (k = 1; k <= K; k++) {
+        int n = nt >> k, nb = nt >> (k - 1);
+        for (z = 0; z < n; z++)
+            for (x = 0; x < n; x++) {
+                uint8_t *nd = t + at + 4L * (z * n + x);
+                int c;
+                nd[0] = 255;
+                for (c = 0; c < 4; c++) {
+                    const uint8_t *ch = t + below + 4L * ((2 * z + (c >> 1)) * nb + 2 * x + (c & 1));
+                    if (ch[0] < nd[0]) nd[0] = ch[0];
+                    if (ch[1] > nd[1]) nd[1] = ch[1];
+                    nd[2] |= ch[2];
+                    if (ch[3] > nd[3]) nd[3] = ch[3];
+                }
+            }
+        below = at; at += 4L * n * n;
+    }
+    *bytes = tot;
+    return t;
+}
 static uint8_t *w3d_pack_walk(long *n);                   /* (w3d.c) */
 static uint8_t *tin_pack_image(const pkbuf *tiles, long **off, uint8_t **hm, long *size) {
-    long ndir = 0, npin = (long)TIN_NT * TIN_NT, base, tb = tiles->n >> 3, pb = pk_pines.n >> 3, qb = pk_props.n >> 3, db = pk_domes.n >> 3, n, at, d, bad = 0, wn = 0, wat;
-    uint8_t *im, *walk = w3d_pack_walk(&wn);
+    long ndir = 0, npin = (long)TIN_NT * TIN_NT, base, tb = tiles->n >> 3, pb = pk_pines.n >> 3, qb = pk_props.n >> 3, db = pk_domes.n >> 3, n, at, d, bad = 0, wn = 0, wat, tn = 0, tat;
+    uint8_t *im, *walk = w3d_pack_walk(&wn), *tree = tin_pack_tree(hm, &tn);
     int L, i;
     for (L = 0; L < TIN_L; L++) ndir += (long)TIN_NTS(L) * TIN_NTS(L);
     base = PK_HEAD + PK_DIR * ndir + 3 * PK_DIRP * (npin + 1);
     wat = base + tb + pb + qb + db;
-    n = wat + wn;
+    tat = wat + wn;
+    n = tat + tn;
     if (wat >= 1L << 24) { fprintf(stderr, "tinpack: an image of %ld B: past the directory's 3 B places\n", n); exit(1); }
     im = calloc(1, n);
     memcpy(im, "R3W2", 4);
@@ -927,6 +990,9 @@ static uint8_t *tin_pack_image(const pkbuf *tiles, long **off, uint8_t **hm, lon
     im[16] = (uint8_t)wat; im[17] = (uint8_t)(wat >> 8); im[18] = (uint8_t)(wat >> 16); im[19] = (uint8_t)(wat >> 24);
     im[20] = (uint8_t)wn; im[21] = (uint8_t)(wn >> 8); im[22] = (uint8_t)(wn >> 16); im[23] = (uint8_t)(wn >> 24);
     if (wn) memcpy(im + wat, walk, wn);
+    im[24] = (uint8_t)tat; im[25] = (uint8_t)(tat >> 8); im[26] = (uint8_t)(tat >> 16); im[27] = (uint8_t)(tat >> 24);
+    im[28] = (uint8_t)tn; im[29] = (uint8_t)(tn >> 8); im[30] = (uint8_t)(tn >> 16); im[31] = (uint8_t)(tn >> 24);
+    memcpy(im + tat, tree, tn);
     d = PK_HEAD;
     for (L = 0; L < TIN_L; L++)
         for (i = 0; i < TIN_NTS(L) * TIN_NTS(L); i++, d += PK_DIR) {
@@ -971,10 +1037,11 @@ static uint8_t *tin_pack_image(const pkbuf *tiles, long **off, uint8_t **hm, lon
         }
         if (PK_AT3(e) != wat) bad++;
         if (wn && memcmp(im + wat, walk, wn)) bad++;
+        if (memcmp(im + tat, tree, tn)) bad++;
     }
-    free(walk);
-    fprintf(stderr, "tinpack: the image: %ld B (%.2f MiB): the directory %.2f MB, the tiles %.2f, the pines %.2f, the baked pieces %.2f, the low woods' bodies %.2f, the walking data %.2f; read back through the directory: %ld blobs wrong. Of the world map's 12 MiB: %s%.0f KB (of the 14 it may have: %s%.0f KB)\n",
-            n, n / 1048576.0, (base - PK_HEAD) / 1e6, tb / 1e6, pb / 1e6, qb / 1e6, db / 1e6, wn / 1e6, bad, n <= PK_ROOM ? "room for " : "over by ", (n <= PK_ROOM ? PK_ROOM - n : n - PK_ROOM) / 1024.0, n <= PK_ROOMMAX ? "room for " : "OVER by ", (n <= PK_ROOMMAX ? PK_ROOMMAX - n : n - PK_ROOMMAX) / 1024.0);
+    free(walk); free(tree);
+    fprintf(stderr, "tinpack: the image: %ld B (%.2f MiB): the directory %.2f MB, the tiles %.2f, the pines %.2f, the baked pieces %.2f, the low woods' bodies %.2f, the walking data %.2f, the tiles' tree %.3f; read back through the directory: %ld blobs wrong. Of the world map's 12 MiB: %s%.0f KB (of the 14 it may have: %s%.0f KB)\n",
+            n, n / 1048576.0, (base - PK_HEAD) / 1e6, tb / 1e6, pb / 1e6, qb / 1e6, db / 1e6, wn / 1e6, tn / 1e6, bad, n <= PK_ROOM ? "room for " : "over by ", (n <= PK_ROOM ? PK_ROOM - n : n - PK_ROOM) / 1024.0, n <= PK_ROOMMAX ? "room for " : "OVER by ", (n <= PK_ROOMMAX ? PK_ROOMMAX - n : n - PK_ROOMMAX) / 1024.0);
     *size = n;
     return im;
 }
