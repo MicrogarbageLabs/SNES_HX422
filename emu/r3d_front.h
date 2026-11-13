@@ -228,6 +228,10 @@ static int r3f_kq(const r3f_frame *F, const r3f_lev *V, int L, int64_t x8, int64
 
 /* ---- into camera space (the model's transform_q) ---- */
 static int16_t r3f_sin[1024];
+static void r3f_sin_init(void) {                         /* the table, once (whoever walks first) */
+    int i;
+    if (!r3f_sin[256]) for (i = 0; i < 1024; i++) r3f_sin[i] = (int16_t)lrint(sin(i * 2 * 3.14159265358979323846 / 1024) * 16384);
+}
 static int r3f_sinq(int i, int f64) { int a = r3f_sin[i & 1023], b = r3f_sin[(i + 1) & 1023]; return a + (((b - a) * f64) >> 6); }
 typedef struct { int64_t cx, cy, cz; int kq, mw; } r3f_v;
 static void r3f_xform(const r3f_frame *F, int64_t xq, int64_t zq, int64_t h8, r3f_v *v) {
@@ -367,6 +371,7 @@ static void r3f_vismap(const r3f_world *w, r3f_frame *F) {
     int bx0 = r3f_fdiv(cx - F->far_, T), bx1 = r3f_fdiv(cx + F->far_, T), bz0 = r3f_fdiv(cz - F->far_, T), bz1 = r3f_fdiv(cz + F->far_, T);   /* the bodies' (r3f_domes) */
     int gw, gh;
     uint8_t *m;
+    r3f_sin_init();
     r3f_levels(F, T, &V);
     if (bigf > 1) {                                       /* the ground's (r3f_ground): whole large tiles */
         tx0 = r3f_fdiv(tx0, bigf) * bigf; tx1 = r3f_fdiv(tx1, bigf) * bigf + bigf - 1;
@@ -869,9 +874,9 @@ static void r3f_pines(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, 
 /* a frame's ground, its baked pieces, its low woods' bodies, its pines: every tile in reach, as the model walks them */
 static void r3f_ground(const r3f_world *w, const r3f_frame *F, r3f_out *o) {
     r3f_lev V;
-    int T = w->t, bigf = w->tf / w->t, tx, tz, i;
+    int T = w->t, bigf = w->tf / w->t, tx, tz;
     int tx0 = r3f_fdiv(F->gx - F->far_ - T, T), tx1 = r3f_fdiv(F->gx + F->far_ + T, T), tz0 = r3f_fdiv(F->gz - F->far_, T), tz1 = r3f_fdiv(F->gz + F->far_, T);
-    if (!r3f_sin[256]) for (i = 0; i < 1024; i++) r3f_sin[i] = (int16_t)lrint(sin(i * 2 * 3.14159265358979323846 / 1024) * 16384);
+    r3f_sin_init();
     r3f_levels(F, T, &V);
     if (bigf > 1) {                                      /* whole large tiles */
         tx0 = r3f_fdiv(tx0, bigf) * bigf; tx1 = r3f_fdiv(tx1, bigf) * bigf + bigf - 1;

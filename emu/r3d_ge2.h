@@ -316,6 +316,7 @@ typedef struct { int op, am, aa, bm, ba, sh, rnd, pa, cl, dm, da, of, of2, cond,
 static e_ins e_code[1024];
 static int e_n = -1, e_entry, e_entry_st;
 static int e_start = -1;                             /* (measuring: run from this word, not from a call's or a stamp's entry) */
+static int e_extra[8], e_nextra;                     /* (measuring: more entries the pads' flow starts from, beside e_start) */
 static double e_pcc[1024], e_pcv[1024];              /* (measuring) each word's clocks and executions */
 
 static int e_label(const char *n) {
@@ -508,6 +509,7 @@ static int e_pad_program(void) {
         memset(in, 0, sizeof in);
         in[e_entry].valid = 1; in[e_entry_st].valid = 1;
         if (e_start >= 0) in[e_start].valid = 1;
+        { int q; for (q = 0; q < e_nextra; q++) in[e_extra[q]].valid = 1; }
         if (++rounds > 400) { fprintf(stderr, "r3d_ge2: the pads don't settle\n"); exit(2); }
         do {
             ch = 0;

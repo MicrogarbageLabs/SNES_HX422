@@ -3387,6 +3387,56 @@ against the model drawing from the pack. So the model's draw from the pack runs 
     drawing front to back, which changes how a tie in depth goes; (8) the front end and the engine as two
     processors side by side, the frame the larger half and not the sum: the logic isn't there unless the
     calls' reader's going frees it. (1) to (4) together perhaps 30 to 35 ms, for they overlap.
+  - **The first pass by programs of its own, measured (John: "do the lean first-pass programs"; the tree's
+    work before it committed, c31e87c).** `fpga/hx422_3d/ref/r3d_ge2lean.c`: two programs for the second
+    engine, 96 words behind the core's (a call's 58, a stamp's 38): each the engine's own less what only
+    the raster wants (its fields, the planes, the lights and the haze, the texel steps, the trunk's
+    columns), the facing test first, the band's two row tests left to the pixel bounds; the answer is that
+    it draws (a word written, its rows in two) or the program just ends; a call with a corner behind the
+    near plane goes to the engine's own slow path. Run beside the full programs on every call a frame's
+    walk as a tree makes (the stored tree's image), the whole screen as the band: **the same answer each
+    call, draws or not and the same first and last row, on the four flights** (0 differ; the lists' entries
+    are the rows' own bands, 12,862 a frame on the forest's walk). A frame's first pass, the full programs
+    / the lean:
+
+    | | calls | the full programs | the lean |
+    |---|---|---|---|
+    | the forest's walk | 21,252 | 15.0 ms | **12.0** |
+    | circling | 18,428 | 12.9 | 10.4 |
+    | from 60 up | 20,742 | 14.2 | 11.3 |
+    | the climb | 10,611 | 7.2 | 5.8 |
+
+    A ground call 60 to 64 clocks -> 50 to 51, a stamp 68 to 76 -> 54 to 59, a tree's triangle 94 -> 62.
+    **About 3 ms, half the 6 estimated**: a call's time is not its instructions (about 29 of the ground's
+    50 clocks, 33 of a stamp's 58) but its waits one behind another: a missed corner's reciprocal and two
+    products, then D's six products, then the branch, then the end. The engine sits idle in four clocks of
+    ten. So the lever left in the first pass (and the second, which is made the same way) is **two calls
+    at a time**, each one's steps in the other's waits, as the transform's three points are: perhaps 40%
+    off both passes, ~9 ms (an estimate); it wants a second set of the call's registers and indexes in the
+    engine and a program store of 1,024 words.
+    (Found on the way: `r3f_ground_tree`'s map was made before the sine table on a run's first frame, so
+    that frame's map let every tile through: more calls, nothing lost. The table is made by whoever walks
+    first now.) **The forest's frame with the lean first pass: about 42 ms** (the first pass 12.0 and the
+    second 11.2 measured, the points 9.3 to 10.3, the walk 1.3, the fields ~7.8 an estimate).
+  - **John's question the same day: no mixer in the 3D core (a plain PCM stream's player in its place), and
+    a second engine in the room?** Checked against the last fit (seed 2) and the RTL, nothing fitted: the
+    logic free 1,035 to 1,126 LE; `hx_mix` 2,321 LE and **4 M9K** (its voices' RAM 2, its program 1, a
+    table 1); an engine 2,473 to 2,509 LE and 10 M9K (its program 3, the register file's two copies 3 and
+    3, the reciprocal's table 1); **the DAC runs at 46.875 kHz** (96 MHz / 2,048), not 44.1: a plain player
+    takes a stream made at that rate, or wants a rate converter; there is no stream player to measure (the
+    stream voices are the mixer's own; `hx_fstream` is the FMV's port, 295 LE and 2 M9K); the pattern
+    generator `hx_3d_gen` is 342 LE; the calls' reader's cache (`tagr`, `to`, `ts`, `tv`) 5 M9K. A second
+    engine sharing the first's program and table by the blocks' second ports wants 6 M9K: 2 free + the
+    mixer's 4, with none over for the front end's own (the tiles' map, a larger program). Recommended: not
+    now: one engine fits on these estimates, the front end's own logic isn't sized yet, and the chip would
+    stand at 95 to 97%; room first from what the overworld doesn't use (the FMV's port, the pattern
+    generator: John's to say) and from the calls' reader when the front end takes its place; a trial fit
+    when the front end's logic exists; the mixer kept as the reserve.
+    **Corrected the same day** (John: "We don't do fmv in the 3d core. We can get rid of that"): the FMV's
+    port can't go. It is how every 3D frame reaches the SNES (decision 8, "Deliver", above: the core writes
+    its records into the ring and the FMV player takes them from `hx_fstream`'s port by DMA and the siphon:
+    `hx_fmv_start_core(..., HX_3D_RENDER)`); it was wrong to list it as room. Nothing removed. What is left
+    of that list is the pattern generator alone (342 LE, no M9K; the C4 bring-up ROM uses it).
 - **A second geometry engine?** (John, 2026-11-12: "If we have the LE's to support it, could we add a redundant
   geometry engine to the fpga to help speed things up?") The fit's own count: the engine is 2,189 LE, 6 M9K,
   12 multiplier elements; the core has 1,615 LE, 12 M9K and 72 multiplier elements free. So the blocks and the
