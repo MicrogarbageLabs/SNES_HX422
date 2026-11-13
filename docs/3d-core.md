@@ -2886,8 +2886,24 @@ against the model drawing from the pack. So the model's draw from the pack runs 
       The trees' triangles are 0-3 ms. What the stamps' records cost is not known until the engine has their
       program: at 150 clocks each 3-24 ms, so a forest is 40-55 ms with them and the ground is now the larger
       part (97 clocks a call-band, one call in ten drawn).
-    - Not yet: the back end's draw in emu/r3d_back.h and the engine's program (r3d_geo.h), the masters as a
-      table for both, the core.
+    - **The scaled stamp in the back end's specification** (2026-11-12; `r3v_stamp`, `r3b_stamp_draw`,
+      emu/r3d_back.h; the masters as a table both read, `emu/r3d_masters.h`, made by `r3d_ref -treescale D
+      -masterdump`).
+      - The back end's rule made one an engine can run (`stamp_rec`'s head): no division. One reciprocal of
+        the crown's depth gives the pixels a cell and the depth; the rows and columns by a master's constant
+        (its size over 4096 x 24, 24 bits); its place by the tip projected and two more constants; a pixel's
+        texel by a step from the reciprocal unit (the master's size x recip30 of the stamp's). The record
+        carries the crown's height in 256ths of a cell (the back end has no height unit) and its bands. Against
+        the prototype John passed: 431-527 pixels of 46,080 a frame; against the triangles as before (4,325).
+      - A tie in depth goes to whichever came first in the calls' order, a stamp or a triangle (the core draws
+        as they come): the model, which draws a tile's triangles and then its stamps, now gives a tie to a
+        stamp made before the triangle there.
+      - `-tridump`'s .vtx carries the stamps' records among the calls. `r3d_backcheck -v`: the forest's walk
+        (6 frames, 50,656 records), circling (6; 32,529), from 60 up at dusk (3; 21,057): each frame's record
+        byte for byte, with its band bytes and with them ignored. Faults 1 (a tie to the later) and 8 (a stamp
+        a row too high) fail.
+    - Not yet: the engine's program for a stamp's record (r3d_geo.h: what it costs), the raster's draw in the
+      core, the masters in block RAM.
 - **A second geometry engine?** (John, 2026-11-12: "If we have the LE's to support it, could we add a redundant
   geometry engine to the fpga to help speed things up?") The fit's own count: the engine is 2,189 LE, 6 M9K,
   12 multiplier elements; the core has 1,615 LE, 12 M9K and 72 multiplier elements free. So the blocks and the

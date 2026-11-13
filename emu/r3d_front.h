@@ -678,7 +678,7 @@ static void r3f_pines(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, 
                         b = o->p + (size_t)o->n++ * R3F_CALL;
                         memset(b, 0, R3F_CALL);
                         b[1] = 0x80; b[2] = (uint8_t)((sec & 3) * 5 + ei); b[3] = (uint8_t)((sec >> 2) | (base > g + 1 ? 4 : 0));
-                        b[4] = (uint8_t)(tip - base > 255 ? 255 : tip - base); b[5] = (uint8_t)w8; b[6] = (uint8_t)(w8 >> 8);
+                        b[4] = (uint8_t)((tip - base) * F->hs); b[5] = (uint8_t)((tip - base) * F->hs >> 8); b[6] = (uint8_t)w8; b[40] = (uint8_t)(w8 >> 8);
                         b[7] = (uint8_t)((F->sw & R3F_FAM) ? F->kpine << 4 : F->kpine);
                         for (k = 0; k < 3; k++) { r3f_put(b + 8 + 11 * k, p3[k].cx, 3); r3f_put(b + 11 + 11 * k, p3[k].cy, 3); r3f_put(b + 14 + 11 * k, p3[k].cz, 3); }
                         b[17] = (uint8_t)l4[0]; b[18] = (uint8_t)l4[1]; b[28] = (uint8_t)l4[2]; b[29] = (uint8_t)l4[3]; b[39] = (uint8_t)(R3F_BRK == 9 ? 0 : lt);

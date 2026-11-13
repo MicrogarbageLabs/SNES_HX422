@@ -510,6 +510,76 @@ static int r3v_to_v2(const uint8_t *sc, uint32_t len, uint8_t **out, uint32_t *o
     return 0;
 }
 
+/* ---- a scaled stamp (a far pine: r3d_ref -treescale; fpga/hx422_3d/ref/r3d_ref.c, pine_scaled, has the record
+   and the rule): a record of a call's size with bit 7 of its flags, in the calls' order. Set up (r3v_stamp, the
+   engine's part: no division, the reciprocal unit and the master's constants) and drawn into the band
+   (r3b_stamp_draw, the raster's): a rectangle of the master's texels, one depth, strictly nearer wins as a
+   triangle's pixel does; a texel is a crown's face (its light the record's, by the quarter turn) or clear, and
+   under the crown's lower half its trunk's columns ---- */
+#include "r3d_masters.h"
+typedef struct { int m, q, px0, py0, dw, dh, iz, tx0, tx1, ty1; int64_t su, sv; int l[5]; } r3b_stamp;
+static int r3v_stamp(const uint8_t *r, int haze_k, int f16, r3b_stamp *s) {   /* 0: nothing to draw */
+    r3v_v p[3];
+    int k, m = r[2], ht8 = r[4] | r[5] << 8, w8 = r[6] | r[40] << 8, hz;
+    int64_t ccz, rr, ppc, dh, dw;
+    for (k = 0; k < 3; k++) { p[k].cx = r3b_s(r + 8 + 11 * k, 3); p[k].cy = r3b_s(r + 11 + 11 * k, 3); p[k].cz = r3b_s(r + 14 + 11 * k, 3); }
+    if (m >= R3M_N) return 0;
+    ccz = (p[0].cz + p[1].cz) >> 1;
+    rr = r3v_recip30(ccz);
+    ppc = (256 * (int64_t)f16 * rr) >> 30;
+    dh = ((int64_t)R3M_KH[m] * ht8 * ppc + (1 << 23)) >> 24;
+    dw = ((int64_t)R3M_KW[m] * w8 * ppc + (1 << 23)) >> 24;
+    if (dh < 1 || dw < 1) return 0;
+    if (dh > 255) dh = 255;
+    if (dw > 255) dw = 255;
+    r3v_project(&p[0], f16);
+    s->m = m; s->q = r[3] & 3; s->dh = (int)dh; s->dw = (int)dw;
+    s->px0 = (int)(p[0].x >> 4) - (int)((dw * R3M_ACQ[m] + 32768) >> 16);
+    s->py0 = (int)((p[0].y + 8) >> 4) - (int)((dh * R3M_TRQ[m]) >> 16) - (r3b_break == 8);
+    s->su = (R3M_W[m] * r3v_recip30(dw)) >> 14; s->sv = (R3M_ROWS[m] * r3v_recip30(dh)) >> 14;
+    rr >>= 6;
+    s->iz = (int)(rr < 1 ? 1 : rr > 65535 ? 65535 : rr);
+    hz = (int)(((((int64_t)(3 * ccz)) >> 8) * haze_k) >> 8);
+    s->l[0] = r[17]; s->l[1] = r[18]; s->l[2] = r[28]; s->l[3] = r[29]; s->l[4] = r[39];
+    for (k = 0; k < 5; k++) { s->l[k] += hz; if (s->l[k] > 48) s->l[k] = 48; }
+    s->tx0 = 1; s->tx1 = 0; s->ty1 = 0;
+    if ((r[3] & 4) && dh >= 5 && p[2].cz >= R3V_ZNEAR) {
+        int64_t hw = (48 * (int64_t)f16 * r3v_recip30(p[2].cz)) >> 30;
+        r3v_project(&p[2], f16);
+        s->tx0 = (int)((p[2].x - hw + 8) >> 4); s->tx1 = (int)((p[2].x + hw - 8) >> 4);
+        if (s->tx1 < s->tx0) s->tx0 = s->tx1 = (int)(p[2].x >> 4);
+        s->ty1 = (int)((p[2].y - 8) >> 4);
+    }
+    return 1;
+}
+static void r3b_stamp_draw(const r3b_stamp *s, int y0) {
+    int h = s->dh + (s->tx1 >= s->tx0 && s->ty1 > s->py0 + s->dh - 1 ? s->ty1 - (s->py0 + s->dh - 1) : 0);
+    int ya = s->py0 > y0 ? s->py0 : y0, yb = s->py0 + h - 1 < y0 + r3b_bh - 1 ? s->py0 + h - 1 : y0 + r3b_bh - 1;
+    int xa = s->px0 > 0 ? s->px0 : 0, xb = s->px0 + s->dw - 1 < R3B_W - 1 ? s->px0 + s->dw - 1 : R3B_W - 1, x, y;
+    const uint8_t *px = R3M_PX + R3M_OFF[s->m];
+    for (y = ya; y <= yb; y++)
+        for (x = xa; x <= xb; x++) {
+            int r = y - y0, p = 0, lt, sh;
+            if (y - s->py0 < s->dh) {
+                int tu = (int)(((x - s->px0) * s->su) >> 16), tv = (int)(((y - s->py0) * s->sv) >> 16);
+                if (tu > R3M_W[s->m] - 1) tu = R3M_W[s->m] - 1;
+                if (tv > R3M_ROWS[s->m] - 1) tv = R3M_ROWS[s->m] - 1;
+                p = px[tv * R3M_W[s->m] + tu];
+            }
+            if (!p && x >= s->tx0 && x <= s->tx1 && y <= s->ty1 && y >= s->py0 + s->dh / 2) p = 5;   /* the trunk, where the crown's clear */
+            if (!p) continue;
+            if (r3b_break == 1 ? s->iz < r3b_Z[r][x] : s->iz <= r3b_Z[r][x]) continue;
+            r3b_Z[r][x] = (uint16_t)s->iz;
+            lt = p == 5 ? s->l[4] : s->l[(p - 1 + s->q) & 3];
+            r3b_M[r][x] = (uint8_t)(p == 5 ? 9 : 7);
+            r3b_LL[r][x] = (uint8_t)r3b_level(lt, x, y, 0);
+            sh = lt > R3B_AMB ? R3B_AMB + ((lt - R3B_AMB) * 6 >> 4) : lt;
+            r3b_LS[r][x] = (uint8_t)r3b_level(sh, x, y, 0);
+            r3b_T1[r][x] = 0;
+            r3b_S[r][x] = (uint8_t)lt; r3b_TW[r][x] = 2; r3b_FN[r][x] = 0;
+        }
+}
+
 /* the scene (len bytes) into rec (R3B_REC) in parity par's layout (-1: the scene's own; the core
    draws a static scene in the layout of the frame it's on); 0, or -1 if it isn't a scene. An R3V1 or
    R3V2 scene's band bytes skip the calls outside a band unless nomask (the picture must be the same) */
@@ -545,6 +615,11 @@ static int r3b_render_x(const uint8_t *sc, uint32_t len, uint8_t *rec, int par, 
                 int k, n;
                 if (v == 2) { r3v2_expand(sc, r3v2_call(sc, (uint32_t)i), ex); r = ex; }
                 if (!nomask && !r3v_inband(sc, r, band)) continue;
+                if (r[1] & 0x80) {                       /* a scaled stamp's record */
+                    r3b_stamp s;
+                    if (i < nd && r3v_stamp(r, sc[10] | sc[11] << 8, sc[12] | sc[13] << 8, &s)) r3b_stamp_draw(&s, band * r3b_bh);
+                    continue;
+                }
                 n = r3v_tris(r, sc[10] | sc[11] << 8, sc[12] | sc[13] << 8, t);
                 for (k = 0; k < n; k++) r3b_draw(&t[k], i >= nd, band * r3b_bh);
             }
