@@ -2805,6 +2805,44 @@ against the model drawing from the pack. So the model's draw from the pack runs 
     clock's 5 clocks a byte (PSRAM: 4).
   - Not yet: the stamps in the specification (a call's record, the back end's draw, the front end's rule), the
     core's.
+  - Parked there (John, 2026-11-12: "park the stamps and continue with the psram reader"): the forests fit
+    without them.
+- **Step 3b's first part: the world reader** (2026-11-12; `hx_3d_wrd.v`, its bench `tb/hx_3d_wrd_tb.v`). The
+  image in PSRAM as the front end reads it: a place sought (any byte), then fields of 1-16 bits taken in turn,
+  the low bit first (r3f_get), or on to the next whole byte. The PSRAM side is the mover's (a word an access
+  in the MCU's free cycles; the SD DMA's seizure read again). It holds four bytes and a word read ahead and
+  reads on while there is room.
+  - The bench (a PSRAM whose word is X until its address has stood 7 clocks; the slot coming and going, the
+    SD DMA seizing the bus): four seeds of 200,000 fields, ~4,700 seeks and ~7,800 steps to a byte each: every
+    field the memory's. A bit read wrong for a while (+break): 21 fields fail. The bus always its own (+free):
+    1.77 bits a clock, a word in 9 clocks: 21 MB/s, so a forest frame's 440 KB is 20.7 ms of reading.
+  - Alone it is 258 LE, 84 registers, no block (Quartus' synthesis; the core has 1,615 LE free). Not in
+    main.v yet: it has no client until the front end's machine reads tiles with it.
+- **Measured before the front end's machine: what the specification's calls cost the engine as built**
+  (2026-11-12; `r3d_frontcost`: each band's calls from the .fin through the engine's simulator on the core's
+  program, the 64-entry cache; the raster and the front end's own work not in it). ms a frame of the 50:
+
+  | Flight | call-bands | to the raster | the engine | the trees' | the rest |
+  |---|---|---|---|---|---|
+  | the forest's walk | 136,037 | 27,645 | 176.0 | 154.0 | 22.1 |
+  | circling | 105,664 | 19,646 | 132.8 (worst 152.3) | 104.8 | 28.0 |
+  | over the forest from 60 up | 106,278 | 20,740 | 135.9 | 107.9 | 28.0 |
+  | the climb (-tinalt) | 38,255 | 5,877 | 43.8 (worst 50.6) | 20.3 | 23.6 |
+  | the cliff and its fall | 82,372 | 14,945 | 100.5 | 68.8 | 31.7 |
+
+  110-124 clocks a call-band, and four calls in five never reach the raster (facing away, or not in the band
+  the tile's box put them in): a call refused costs the engine nearly what a drawn one does. **The model's
+  clock (35-45 ms for these forests) is not the engine's**: it counts 16 clocks a drawn triangle. So as built
+  the trees are three to seven frames' worth, and the ground alone is half a frame before anything reads it.
+- **And what the specification's walk does twelve times a frame** (`r3d_frontcheck`'s counts, the forest's
+  walk): 333,732 directory entries looked up (each band walks every tile in reach, four parts, the pieces
+  four passes), 69,211 boxes tested (eight points each), 826,563 fields read (363 KB) and 135 KB whole,
+  249,776 points transformed. The directory's seeks alone are more than a frame. The walk and its boxes must
+  be once a frame (a tile's bands kept on the chip), not once a band.
+- **What follows** (to settle with John before the machine is built): the trees can't be 4-12 calls each a
+  band: a tree refused or placed once (its own rows from one point, its faces' facing from its turn, no box
+  of eight points), the far ones stamps (parked above: now needed); the ground's calls refused by the band
+  before the engine (a vertex's row kept, or blocks' boxes), and each vertex transformed once a frame.
 - **A second geometry engine?** (John, 2026-11-12: "If we have the LE's to support it, could we add a redundant
   geometry engine to the fpga to help speed things up?") The fit's own count: the engine is 2,189 LE, 6 M9K,
   12 multiplier elements; the core has 1,615 LE, 12 M9K and 72 multiplier elements free. So the blocks and the

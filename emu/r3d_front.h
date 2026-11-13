@@ -141,9 +141,13 @@ static uint32_t r3f_u24(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | 
 
 /* ---- bits, LSB first ---- */
 typedef struct { const uint8_t *p; uint32_t n; } r3f_bits;
+/* (measuring, for the core's design: what a pass reads and works: fields and their bits, bytes read whole, directory
+   entries, boxes tested, points transformed) */
+static struct { long fields, bits, bytes, dir, box, xf; } r3f_n;
 static unsigned r3f_get(r3f_bits *b, int k) {
     unsigned v = 0;
     int i;
+    r3f_n.fields++; r3f_n.bits += k;
     for (i = 0; i < k; i++, b->n++) v |= (unsigned)(b->p[b->n >> 3] >> (b->n & 7) & 1) << i;
     return v;
 }
@@ -208,6 +212,7 @@ static int r3f_sinq(int i, int f64) { int a = r3f_sin[i & 1023], b = r3f_sin[(i 
 typedef struct { int64_t cx, cy, cz; int kq, mw; } r3f_v;
 static void r3f_xform(const r3f_frame *F, int64_t xq, int64_t zq, int64_t h8, r3f_v *v) {
     int64_t dx = xq - F->cx, dz = zq - F->cz, dy = ((h8 * F->hs) >> 8) - F->cy, d2 = dx * dx + dz * dz;
+    r3f_n.xf++;
     int64_t sy = r3f_sinq(F->yaw, F->yf), cy = r3f_sinq(F->yaw + 256, F->yf), sp = r3f_sinq(F->pitch, F->pf), cp = r3f_sinq(F->pitch + 256, F->pf);
     int64_t t = d2 - (int64_t)F->fall_r0 * F->fall_r0 * 65536, drop = (d2 * F->curv) >> 24, x1, z1;
     if (t > 0) drop += (t * F->fall) >> 24;
@@ -222,6 +227,7 @@ static void r3f_xform(const r3f_frame *F, int64_t xq, int64_t zq, int64_t h8, r3
    at the nearest's) into camera space; out if all eight are behind the near plane, or past one side, or above
    the band's first row, or below its last. 240 x 192: 121 and 97 a pixel past the half sizes ---- */
 static int r3f_box_out(const r3f_frame *F, int X0, int X1, int Z0, int Z1, int lo, int hi) {
+    r3f_n.box++;
     int64_t dx0 = (int64_t)X0 * 256 - F->cx, dx1 = (int64_t)X1 * 256 - F->cx, dz0 = (int64_t)Z0 * 256 - F->cz, dz1 = (int64_t)Z1 * 256 - F->cz;
     int64_t nx = dx0 > 0 ? dx0 : dx1 < 0 ? dx1 : 0, nz = dz0 > 0 ? dz0 : dz1 < 0 ? dz1 : 0;
     int64_t fx = -dx0 > dx1 ? dx0 : dx1, fz = -dz0 > dz1 ? dz0 : dz1;
@@ -319,7 +325,7 @@ static int r3f_tile(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, in
     int ts = L == R3F_NL - 1 ? w->tf : w->t, nts = w->gn / ts, f = ts / w->t;
     int ti = (r3f_fdiv(tz, f) & (nts - 1)) * nts + (r3f_fdiv(tx, f) & (nts - 1));
     const uint8_t *de = w->im + w->dir[L] + 5u * (uint32_t)ti;
-    r3f_bits B = { w->im + r3f_u24(de), 0 };
+    r3f_bits B = { w->im + r3f_u24(de), (r3f_n.dir++, 0) };
     int big, nu, nt, np, ns = 0, fl, G, Wf, H, D, grouped, hlo, hb, db = 0, sb = 0, cb = r3f_nbits(ts * 16), bb = r3f_nbits(ts), ib, pb, tb;
     int bnt[4] = { 0, 0, 0, 0 }, box[4][6], gout[4] = { 0, 0, 0, 0 }, i, k, q, g, gend, bigf = w->tf / w->t;
     int X0c = r3f_fdiv(tx, f) * ts, Z0c = r3f_fdiv(tz, f) * ts;   /* the tile's corner, cells */
@@ -466,7 +472,9 @@ static void r3f_pieces(const r3f_world *w, const r3f_frame *F, int tx0, int tx1,
                 uint32_t at = r3f_u24(de), end = r3f_u24(de + 3);
                 const uint8_t *p = w->im + at, *r;
                 int n, j;
+                r3f_n.dir++;
                 if (end == at) continue;
+                r3f_n.bytes += 12;
                 if (F->cull && r3f_box_out(F, tx * w->t + r3f_s16(p + 4), tx * w->t + r3f_s16(p + 6), tz * w->t + r3f_s16(p + 8), tz * w->t + r3f_s16(p + 10), p[2], p[3])) continue;
                 n = p[0] | p[1] << 8;
                 for (j = 0, r = p + 12; j < n; j++, r += 48 + (r[3] & 0x80 ? 24 : 0)) {
@@ -474,7 +482,9 @@ static void r3f_pieces(const r3f_world *w, const r3f_frame *F, int tx0, int tx1,
                     const r3f_v *v3[3] = { &v[0], &v[1], &v[2] };
                     int mw[3], al[3];
                     r3f_st S;
+                    r3f_n.bytes += 4;
                     if ((r[3] & 0x7F) != pass) continue;
+                    r3f_n.bytes += 44 + (r[3] & 0x80 ? 24 : 0);
                     for (k = 0; k < 3; k++) {
                         const uint8_t *q = r + 12 + 12 * k, *sw = r + 48 + 8 * k;
                         int64_t x8 = (int64_t)tx * w->t * 256 + r3f_s16(q), z8 = (int64_t)tz * w->t * 256 + r3f_s16(q + 2), h8 = r3f_s24(q + 4);
@@ -504,10 +514,13 @@ static void r3f_domes(const r3f_world *w, const r3f_frame *F, r3f_out *o) {
             uint32_t at = r3f_u24(de), end = r3f_u24(de + 3);
             const uint8_t *p = w->im + at, *pp, *pvx, *pt;
             int n, nv, np, ib, j;
+            r3f_n.dir++;
             if (end == at) continue;
+            r3f_n.bytes += 16;
             if (F->cull && r3f_box_out(F, tx * T + r3f_s16(p + 8), tx * T + r3f_s16(p + 10), tz * T + r3f_s16(p + 12), tz * T + r3f_s16(p + 14), p[6], p[7])) continue;
             n = p[0] | p[1] << 8; nv = p[2] | p[3] << 8; np = p[4] ? p[4] : 256; ib = nv <= 256 ? 1 : 2;
             pp = p + 16; pvx = pp + 8 * np; pt = pvx + 9 * nv;
+            r3f_n.bytes += 8 * np + 9 * nv + n * (3 * ib + 1);
             if (nv > tvcap) { tvcap = nv + 1024; tv = (r3f_v *)realloc(tv, sizeof *tv * tvcap); }
             for (j = 0; j < nv; j++) {
                 const uint8_t *q = pvx + 9 * j;
@@ -565,6 +578,7 @@ static void r3f_pines(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, 
             const uint8_t *de = w->im + w->dpine + 3u * (uint32_t)ti, *d0 = w->im + w->dir[0] + 5u * (uint32_t)ti, *grid;
             uint32_t at = r3f_u24(de), end = r3f_u24(de + 3);
             r3f_bits B = { w->im + at, 0 };
+            r3f_n.dir++;
             if (end == at) continue;
             {   /* the tile's nearest cell within the pines' reach; its box: level 0's heights 24 under to the tallest tip over */
                 int64_t ddx = cx < tx * T ? tx * T - cx : cx > tx * T + T - 1 ? cx - (tx * T + T - 1) : 0, ddz = cz < tz * T ? tz * T - cz : cz > tz * T + T - 1 ? cz - (tz * T + T - 1) : 0;

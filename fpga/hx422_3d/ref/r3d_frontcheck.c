@@ -35,7 +35,8 @@ int main(int argc, char **argv) {
     uint8_t *wb, *fb;
     r3f_world W;
     int n, f, bad = 0;
-    long calls = 0, all = 0, culled = 0;
+    long calls = 0, all = 0, culled = 0, r3f_tgrid = 0, r3f_grid_bytes = 0;
+    double tot[6] = { 0, 0, 0, 0, 0, 0 };
     if (argc < 4) { fprintf(stderr, "r3d_frontcheck <world.r3w> <dir> N [-break K]\n"); return 2; }
     if (argc >= 6 && !strcmp(argv[4], "-break")) brk = atoi(argv[5]);
     wb = slurp(argv[1], &wl);
@@ -56,7 +57,10 @@ int main(int argc, char **argv) {
             int nb = (int)r3f_le(fb + 168, 4), b;
             for (b = -1; b < nb; b++) {
                 if (b >= 0) { F.cull = 1; F.y0 = b * 16 - (brk == 7 ? 4 : 0); F.y1 = b * 16 + 16; want = (int)r3f_le(cnt + 4 * b, 4); o.n = 0; }
+                if (b == 0) memset(&r3f_n, 0, sizeof r3f_n), r3f_tgrid = 0;
+                if (b >= 0) r3f_tgrid += r3f_grid_bytes;
                 r3f_ground(&W, &F, &o);
+                if (b == nb - 1) { tot[0] += r3f_n.fields; tot[1] += r3f_n.bits; tot[2] += r3f_n.bytes; tot[3] += r3f_n.dir; tot[4] += r3f_n.box; tot[5] += r3f_n.xf; }
                 calls += o.n;
                 if (b >= 0) culled += o.n; else all += o.n;
                 if ((int)o.n != want) { printf("f%03d band %d: %u calls, the model's %d\n", f, b, o.n, want); bad++; }
@@ -79,5 +83,8 @@ int main(int argc, char **argv) {
         free(o.p); free(fb);
     }
     printf("r3d_frontcheck: %d frames, %ld calls (a frame's %ld with every tile in reach; its 12 bands' %ld together): %s\n", n, calls, all / (n ? n : 1), culled / (n ? n : 1), bad ? "FAIL" : "the front end's calls are the model's");
+    if (n) printf("  a frame's 12 bands together, each walking every tile in reach: %.0f directory entries, %.0f boxes tested, %.0f fields (%.0f KB), %.0f KB read whole, %.0f points transformed, %ld calls\n",
+                  tot[3] / n, tot[4] / n, tot[0] / n, tot[1] / n / 8192, tot[2] / n / 1024, tot[5] / n, culled / n);
+    (void)r3f_tgrid; (void)r3f_grid_bytes;
     return bad != 0;
 }
