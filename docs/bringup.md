@@ -1861,3 +1861,49 @@ sums 64 KB chunks.
 What that means for a 2D core and a 3D core: about half a second at a zone change, with the
 second bus's data (meshes, records, delay lines) still there. The mixer stops for the swap and
 starts empty, so a game fades the music out and back in around it.
+
+## Running W2, the card loading into PSRAM under a program in work RAM (the game's core, 0.38+)
+
+The question behind it (John, 2026-11-13): streaming from the card into PSRAM with the screen on
+once made the backdrop flash, blue as he remembers it; can it be tried again with the program in
+work RAM and the screen active? Two things were known. The blue was most likely the release stub's
+own "parked" colour (above, "Running T2": dark blue while the 65816 waits in WRAM for the ARM),
+which flashed on every load with the screen up until it was made opt-in on 2026-10-22
+(`hx_rel_show`). And the cart has shown the parked load (T2, every game since) and a program in
+work RAM running frames while a core *reads* PSRAM (W1, docs/3d-core.md); never frames running from
+work RAM while the card's DMA *writes* PSRAM.
+
+W2 is that, with no change to the core, the firmware or `hx_load`: its routine takes the stub's
+place in work RAM (`snes/w2_load/extra.asm`). It keeps the stub's handshake (BUSY, wait for DONE,
+ROM reads back, return), and between BUSY and DONE it runs frames as W1's loop did: it waits for
+the vblank's handler (the core's block RAM), waits out the pads' auto-read, reads the pad, writes
+the PPU (the backdrop, black again: nothing to see) and counts the frame. Then 64 loads of 960 KB
+from `w2data.bin` into PSRAM at `$D0:0000`, each from another place in the file (4 KB further, 16
+places in turn, so each load must really write), each checked in part by the 65816 once it is back
+in ROM (every 16th page of 256 bytes), the last one whole. Nothing is printed while it runs: the
+screen should stay exactly as it is, and anything that flashes is the answer.
+
+Build: `.\snes\build-rom.ps1 -Project w2_load` makes `hx422_w2.sfc` and `w2data.bin` (1,044,480
+bytes: byte *p* is `(p + 3 * (p >> 8) + 5 * (p >> 16) + $5B) & $FF`). Copy both into the same
+folder on the card and run the ROM. START ends it after the load under way.
+
+Rows, once it is done: LOADS (the loads made, `0040`, and those the ARM failed, `0000`), FRAMES
+(the frames run from work RAM inside the loads), TIME (the core's clock over the loads in tenths
+of a second, then the frames' own: OK if they agree, so no frame was lost), PARTS (the bytes wrong
+in the checks after each load: `0000`), WHOLE (the bytes wrong in the last load, all 960 KB:
+`0000`). The same numbers go to the card as `w2res.bin`. Pass: the screen stays still throughout,
+the text comes back, every row OK, ALL OK. A red backdrop, frozen: the bus never came back after a
+load.
+
+In the emulator (2026-11-13): 64 loads, none failed, 2,560 frames run from work RAM inside them
+(40 a load), 42.3 s by the core's clock against the frames' 42.5, PARTS 0, WHOLE 0, ALL OK, and no
+warning of a PSRAM read during a release (the emulator reads garbage there, as the cart would). A
+planted fault (one byte of `w2data.bin` changed, at `$10005`) is caught: PARTS `0040` (once a
+load), WHOLE `0001`, FAIL. It has no electrical truth to tell: the cart's run is the test.
+
+**Passed on the cart 2026-11-13** (John: "ALL ok on w1 and w2 are good"; he ran W1 again too): the
+card's DMA can write PSRAM while a program runs frames from work RAM with the screen on.
+
+What it does not show: a core of ours writing PSRAM (no core has a PSRAM write port; the mover
+only reads it), and a load while the 3D core reads the world (the card's DMA seizes the bus, so
+the core's reader waits for it).
