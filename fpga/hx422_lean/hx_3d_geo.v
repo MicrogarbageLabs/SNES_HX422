@@ -4,7 +4,7 @@
 //  a microcoded accumulator machine that runs the front end (a triangle()
 //  call's near-plane clip, projection and setup) for hx_3d_rast.v. The
 //  instruction set, the program and a simulator that is the specification
-//  are emu/r3d_geo.h; r3d_geocheck -hex writes hx_3d_geo_uc.hex (512 x 36,
+//  are emu/r3d_geo.h; r3d_geocheck -hex writes hx_3d_geo_uc.hex (1,024 x 36,
 //  the microcode) and hx_3d_geo_rf.hex (512 x 48, the register file's
 //  constants).
 //
@@ -32,6 +32,7 @@
 module hx_3d_geo (
   input             clk,
   input             start,             // run the program from its entry (idle only)
+  input       [9:0] entry,             //   (held a clock or more before start: 0 a call's, a scaled stamp's record's its own)
   output reg        busy = 1'b0,
   input             ext_we,            // the caller's RF writes (idle only)
   input       [8:0] ext_wa,
@@ -45,21 +46,20 @@ module hx_3d_geo (
   localparam OP_NOP = 5'd0, OP_LD = 5'd1, OP_ADD = 5'd2, OP_SUB = 5'd3, OP_RSB = 5'd4, OP_MIN = 5'd5, OP_MAX = 5'd6,
              OP_MUL = 5'd7, OP_RCP = 5'd8, OP_J = 5'd9, OP_CALL = 5'd10, OP_RET = 5'd11, OP_OUT = 5'd12,
              OP_OUTA = 5'd13, OP_RAST = 5'd14, OP_DONE = 5'd15, OP_SETX = 5'd16, OP_INCQ = 5'd17, OP_LDX = 5'd18, OP_MSU = 5'd19;
-  localparam [8:0] ENTRY = 9'd0;
 
   // ---- the microcode and the register file ----
-  reg  [35:0] urom [0:511];
+  reg  [35:0] urom [0:1023];
   initial $readmemh("hx_3d_geo_uc.hex", urom);
   reg  [47:0] rf [0:511];             // 0-127 the program's, 128-511 the cache of projected corners
   initial $readmemh("hx_3d_geo_rf.hex", rf);
 
-  wire  [8:0] pa;                        // the address fetched this clock
-  reg   [8:0] pc_d = ENTRY;              // D: uw, the microcode RAM's word
+  wire  [9:0] pa;                        // the address fetched this clock
+  reg   [9:0] pc_d = 10'd0;              // D: uw, the microcode RAM's word
   reg  [35:0] uw = 36'd0;
   always @(posedge clk) uw <= urom[pa];
   reg         vD = 1'b0, vR = 1'b0, vE = 1'b0;
   reg  [35:0] ur = 36'd0, ue = 36'd0;    // R's, E's
-  reg   [8:0] pc_r = 9'd0, pc_e = 9'd0;
+  reg   [9:0] pc_r = 10'd0, pc_e = 10'd0;
   reg         rfirst = 1'b0;             // R's first clock: its operand is the RF's output
 
   // D: the operand's address
@@ -185,7 +185,7 @@ module hx_3d_geo (
   wire commit = vE && adv;
 
   // jumps
-  reg  [8:0] link = 9'd0;
+  reg  [9:0] link = 10'd0;
   wire       take =
     (e_imm[11:9] == 3'd0) ? 1'b1 :
     (e_imm[11:9] == 3'd1) ? acc[47] :
@@ -194,12 +194,12 @@ module hx_3d_geo (
     (e_imm[11:9] == 3'd4) ? acc != 48'sd0 :
     (e_imm[11:9] == 3'd5) ? acc[e_sa[5:0]] : !acc[e_sa[5:0]];
   wire redir = commit && ((e_op == OP_J && take) || e_op == OP_CALL || e_op == OP_RET);
-  wire [8:0] tgt = (e_op == OP_RET) ? link : e_imm[8:0];
+  wire [9:0] tgt = (e_op == OP_RET) ? link : {e_da[0], e_imm[8:0]};   // (a target's tenth bit: da's first; a jump doesn't write)
   wire done_now = commit && e_op == OP_DONE;
 
   // (a continuous assignment: an always @* wouldn't run until an input changed, and busy holds
   // still at 0 until the first start)
-  assign pa = (!busy || done_now) ? ENTRY : !adv ? pc_d : redir ? tgt : pc_d + 9'd1;
+  assign pa = (!busy || done_now) ? entry : !adv ? pc_d : redir ? tgt : pc_d + 10'd1;
 
   // E's result and its RF write
   wire is_alu = e_op == OP_ADD || e_op == OP_SUB || e_op == OP_RSB || e_op == OP_MIN || e_op == OP_MAX;
@@ -224,7 +224,7 @@ module hx_3d_geo (
     if (e_rast && !rast_go && !rast_done && busy) rast_go <= 1'b1;
 
     if (!busy) begin
-      vD <= 1'b0; vR <= 1'b0; vE <= 1'b0; pc_d <= ENTRY; rdone <= 1'b0;
+      vD <= 1'b0; vR <= 1'b0; vE <= 1'b0; pc_d <= entry; rdone <= 1'b0;
       if (start) begin busy <= 1'b1; vD <= 1'b1; end
     end else begin
       // R stalled: hold its operand
@@ -238,7 +238,7 @@ module hx_3d_geo (
             OP_MUL: begin mA <= acc[39:0]; mB <= S[27:0]; mc <= 3'd4; iv0 <= 1'b1; end
             OP_MSU: begin mA <= acc[39:0]; mB <= S[27:0]; mc <= 3'd5; iv0 <= 1'b1; ms0 <= 1'b1; end
             OP_RCP: begin acc <= {17'd0, rr}; rdone <= 1'b0; end
-            OP_CALL: link <= pc_e + 9'd1;
+            OP_CALL: link <= pc_e + 10'd1;
             OP_OUT:  begin out_we <= 1'b1; out_f <= e_imm[4:0]; out_d <= S48; end
             OP_OUTA: begin out_we <= 1'b1; out_f <= e_imm[4:0]; out_d <= acc; end
             OP_SETX: case (e_imm[10:9])
@@ -260,7 +260,7 @@ module hx_3d_geo (
         else begin
           ue <= ur; pc_e <= pc_r; vE <= vR; opq <= rfirst ? q : r_hold;
           ur <= uw; pc_r <= pc_d; vR <= vD; rfirst <= 1'b1;
-          vD <= 1'b1; pc_d <= pc_d + 9'd1;
+          vD <= 1'b1; pc_d <= pc_d + 10'd1;
         end
       end
     end

@@ -27,6 +27,9 @@ param(
     [switch] $BringUp,                 # lean: the bring-up tools: second-bus self-test, SD instruments, checksum, clock test (off by default, rev 0.54)
     [switch] $Core3D,                  # lean: the 3D core (docs/3d-core.md): no actor engine, the 3D windows (hx_3d_if.v)
                                        #   -> build\sd\hx422\fpga_hx422_3d.bi3, beside the games that swap it in (hx_core_swap)
+    [switch] $Ge2,                     # with -Core3D: the second geometry engine (hx_3d_ge2.v) in the first's place, a trial: its own
+                                       #   work folder, and build\cores\fpga_hx422_3d_ge2_trial.bi3 (the 3D core in build\sd is left as it
+                                       #   is; to try it on the cart, put it on the card as hx422\fpga_hx422_3d.bi3)
     [int] $Seed = 0,                   # a fitter seed for this build only (0: main.qsf's); when timing misses by a hair
     [string] $QuartusBin = "C:\altera_lite\25.1std\quartus\bin64"
 )
@@ -56,7 +59,11 @@ if ($Core3D) {
     if ($Core -ne "lean") { throw "-Core3D is a build of the lean core" }
     $work = Join-Path $repo "build\fpga\lean3d"           # its own database: no churn against the 2D core's
     $bi3  = Join-Path $repo "build\sd\hx422\fpga_hx422_3d.bi3"
-}
+    if ($Ge2) {
+        $work = Join-Path $repo "build\fpga\lean3d_ge2"
+        $bi3  = Join-Path $repo "build\cores\fpga_hx422_3d_ge2_trial.bi3"
+    }
+} elseif ($Ge2) { throw "-Ge2 goes with -Core3D" }
 $quartus = Join-Path $QuartusBin "quartus_sh.exe"
 if (-not (Test-Path $quartus)) { throw "Quartus not found at $quartus (pass -QuartusBin)" }
 if (-not (Test-Path (Join-Path $src "main.qsf"))) { throw "no main.qsf in $src (submodule checked out?)" }
@@ -90,6 +97,11 @@ if ($Core -eq "lean") {
     if ($Core3D) {
         Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_CORE3D=<None>"'
         Step "the 3D core: the 3D windows in the actor engine's place"
+    }
+    if ($Ge2) {
+        Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_GE2=<None>"'
+        Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_FILE hx_3d_ge2.v'
+        Step "trial: the second geometry engine in the first's place (-> build\cores, not build\sd)"
     }
     if ($SortModes) {
         Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_AE_MODES=<None>"'

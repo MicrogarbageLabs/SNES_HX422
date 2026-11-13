@@ -4,9 +4,11 @@
  *   r3d_geocheck -s a.vtx a.prec    one scene (r3d_vtxgen's)
  *   r3d_geocheck -hex <folder>      write hx_3d_geo_uc.hex (the microcode), hx_3d_geo_rt.hex (recip30's
  *                                   table) and hx_3d_geo_rf.hex (the
- *                                   register file's first contents) for hx_3d_geo.v
+ *                                   register file's first contents) for hx_3d_geo.v; hx_3d_masters.hex and
+ *                                   hx_3d_stamp.vh (the scaled stamps' masters) for hx_3d_rast.v
  *   r3d_geocheck -v2 a.vtx b.vt2    convert an R3V1 scene to R3V2 (numbered corners: what the core reads); an R3F1
  *                                   (the colour families) to R3F2
+ *   r3d_geocheck -cut a.vtx K b.vtx b.prec   every Kth call of a scene, and its record by the specification
  *   r3d_geocheck -pack a.prec a.frec  a record as the families' player takes it (what the core writes)
  * Each R3V1 scene is converted to R3V2 (r3v_to_v2) and run as the core runs it: the reader's cache of
  * projected corners carried from call to call. Every call, with the band all the screen, must hand the
@@ -133,6 +135,33 @@ int main(int argc, char **argv) {
         o = fopen(p, "w"); if (!o) { fprintf(stderr, "can't write %s\n", p); return 2; }
         for (i = 0; i < 512; i++) fprintf(o, "%03x\n", (1u << 20) / (512u + (unsigned)i));
         fclose(o);
+        /* the scaled stamps': the masters' pixels (16,384 x 3 bits) and, for hx_3d_rast.v, the program's entry and
+           the masters' constants */
+        if (sizeof R3M_PX > 16384) { fprintf(stderr, "the masters are past 16,384 pixels\n"); return 2; }
+        snprintf(p, sizeof p, "%s/hx_3d_masters.hex", argv[2]);
+        o = fopen(p, "w"); if (!o) { fprintf(stderr, "can't write %s\n", p); return 2; }
+        for (i = 0; i < 16384; i++) fprintf(o, "%x\n", i < (int)sizeof R3M_PX ? R3M_PX[i] : 0);
+        fclose(o);
+        snprintf(p, sizeof p, "%s/hx_3d_stamp.vh", argv[2]);
+        o = fopen(p, "w"); if (!o) { fprintf(stderr, "can't write %s\n", p); return 2; }
+        fprintf(o, "// hx_3d_stamp.vh -- made by r3d_geocheck -hex (emu/r3d_geo.h, emu/r3d_masters.h): the scaled stamp's\n"
+                   "// program's entry and its masters' constants (k: 0 KH, 1 KW, 2 ACQ, 3 the width, 4 the rows), their\n"
+                   "// pixels' offsets. Included inside hx_3d_rast.v.\n");
+        fprintf(o, "localparam [9:0] G_ENTRY_ST = 10'd%d;\n", g_entry_st);
+        fprintf(o, "function [14:0] st_k(input [4:0] m, input [2:0] k);\n  case ({m, k})\n");
+        for (i = 0; i < R3M_N; i++) {
+            long v[5] = { R3M_KH[i], R3M_KW[i], R3M_ACQ[i], R3M_W[i], R3M_ROWS[i] };
+            int k;
+            for (k = 0; k < 5; k++) {
+                if (v[k] < 0 || v[k] > 32767) { fprintf(stderr, "master %d's constant %d is past 15 bits\n", i, k); return 2; }
+                fprintf(o, "    8'd%d: st_k = 15'd%ld;\n", i * 8 + k, v[k]);
+            }
+        }
+        fprintf(o, "    default: st_k = 15'd0;\n  endcase\nendfunction\n");
+        fprintf(o, "function [13:0] st_off(input [4:0] m);\n  case (m)\n");
+        for (i = 0; i < R3M_N; i++) fprintf(o, "    5'd%d: st_off = 14'd%d;\n", i, R3M_OFF[i]);
+        fprintf(o, "    default: st_off = 14'd0;\n  endcase\nendfunction\n");
+        fclose(o);
         printf("r3d_geocheck: %d words of microcode (entry %d), the register file and recip30's table written to %s\n",
                g_ncode, g_entry, argv[2]);
         return 0;
@@ -145,6 +174,28 @@ int main(int argc, char **argv) {
         o = fopen(argv[3], "wb"); if (!o) { fprintf(stderr, "can't write %s\n", argv[3]); return 2; }
         fwrite(v2, 1, n2, o); fclose(o);
         printf("r3d_geocheck: %s, %u B -> %s, %u B (%u vertices)\n", argv[2], nv, argv[3], n2, r3v2_nv(v2));
+        return 0;
+    }
+    if (argc == 6 && !strcmp(argv[1], "-cut")) {         /* every Kth call of a scene (a bench's memory is small), and its record by the specification */
+        static uint8_t rec[R3B_REC];
+        uint32_t nv, i, hb, nd, ns, od = 0, os = 0;
+        uint8_t *sc = slurp(argv[2], &nv), *o;
+        int k = atoi(argv[3]);
+        FILE *f2;
+        if (!sc || nv < R3B_HDR || (memcmp(sc, "R3V1", 4) && memcmp(sc, "R3F1", 4)) || k < 1) { fprintf(stderr, "%s: not an R3V1 scene\n", argv[2]); return 2; }
+        hb = r3v_base(sc); nd = sc[4] | sc[5] << 8; ns = sc[6] | sc[7] << 8;
+        o = (uint8_t *)malloc(nv);
+        memcpy(o, sc, hb);
+        for (i = 0; i < nd + ns; i++)
+            if (i % (uint32_t)k == 0) { memcpy(o + hb + (od + os) * R3V_REC, sc + hb + i * R3V_REC, R3V_REC); if (i < nd) od++; else os++; }
+        o[4] = (uint8_t)od; o[5] = (uint8_t)(od >> 8); o[6] = (uint8_t)os; o[7] = (uint8_t)(os >> 8);
+        nv = hb + (od + os) * R3V_REC;
+        if (r3b_render(o, nv, rec, -1) < 0) { fprintf(stderr, "the cut scene doesn't render\n"); return 2; }
+        f2 = fopen(argv[4], "wb"); if (!f2) return 2;
+        fwrite(o, 1, nv, f2); fclose(f2);
+        f2 = fopen(argv[5], "wb"); if (!f2) return 2;
+        fwrite(rec, 1, sizeof rec, f2); fclose(f2);
+        printf("r3d_geocheck: every %d of %s: %u calls that draw, %u casters\n", k, argv[2], od, os);
         return 0;
     }
     if (argc == 4 && !strcmp(argv[1], "-pack")) {        /* a record as the families' player takes it (the core writes that) */

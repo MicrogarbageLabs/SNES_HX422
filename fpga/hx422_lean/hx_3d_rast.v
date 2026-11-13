@@ -58,6 +58,17 @@
 //  (by row + offset) or the material's colours and its shade by its light;
 //  then BG1's colour and BG3's shade, dithered.
 //
+//  A scaled stamp's record (a far pine: emu/r3d_back.h r3v_stamp, r3b_stamp_draw; a call's size, bit 7 of
+//  its flags): its bytes one by one and its three points into the call's own slots, its master's five
+//  constants from the table (hx_3d_stamp.vh), the engine started at the stamp's program. Handed over (bit 7
+//  of the flags out): its box, its corner, the texel steps, its depth, rows, lights and haze, its trunk's
+//  columns and last row, in the triangle's registers. The raster: the two starts (the box's corner from the
+//  stamp's, x the steps) on the setup's multiplier (steps 6 and 7 as they are: the steps in a16 and b16,
+//  the corner in vx0, vy0), then a pixel a clock, a row's first after a clock for its texels' row: the
+//  master's texel (hx_3d_masters.hex, 16,384 x 3: read a clock ahead of the pixel), clear, a crown's face
+//  (its light by the quarter) or under the crown's lower half the trunk's columns; the haze added; the Z
+//  test and the write as a triangle's.
+//
 //  Public domain (CC0). No warranty.
 // ============================================================
 module hx_3d_rast (
@@ -85,14 +96,16 @@ module hx_3d_rast (
   localparam [12:0] TABN = 13'd2624;    // the frame's tables (R3F_LEN)
   // the engine's registers the reader writes (emu/r3d_geo.h)
   localparam [8:0] R_F16 = 9'd19, R_HAZEK = 9'd20, R_Y0 = 9'd21, R_Y31 = 9'd22, R_FLAGS = 9'd23, R_W0 = 9'd29,
-                   R_B0 = 9'd40, R_P0 = 9'd45, R_CACHE = 9'd128;
+                   R_B0 = 9'd40, R_P0 = 9'd45, R_CACHE = 9'd128,
+                   R_SS = 9'd26, R_AA = 9'd27, R_SKH = 9'd63, R_F16X = 9'd103, R_YLO = 9'd105, R_YHI = 9'd111;
+`include "hx_3d_stamp.vh"
 
   // ---- states ----
   localparam S_IDLE = 5'd0, S_HDR = 5'd1, S_BAND = 5'd2, S_TAB = 5'd3, S_CLR = 5'd4, S_TRI = 5'd5,
              S_MASK = 5'd6, S_REST = 5'd7, S_SET = 5'd8, S_RAST = 5'd9, S_DRAIN = 5'd10, S_ENC = 5'd11,
              S_ENCRD = 5'd12, S_ENCWR = 5'd13, S_CG = 5'd14, S_DONE = 5'd15, S_BUS = 5'd16,
              S_GEO = 5'd17, S_NEXT = 5'd18, S_GWAIT = 5'd19, S_HDRW = 5'd20, S_BANDW = 5'd21,
-             S_CRN0 = 5'd22, S_CRN1 = 5'd23, S_VF = 5'd24, S_CW = 5'd25, S_FB = 5'd26;
+             S_CRN0 = 5'd22, S_CRN1 = 5'd23, S_VF = 5'd24, S_CW = 5'd25, S_FB = 5'd26, S_SV0 = 5'd27, S_STK = 5'd28;
   reg  [4:0] st = S_IDLE, ret = S_IDLE;
   reg  [7:0] rd = 8'd0;                 // the last byte read
   reg        clean = 1'b0;              // the band's RAMs are 0 (the encoder clears each pixel it reads)
@@ -108,7 +121,8 @@ module hx_3d_rast (
   wire [18:0] vtab = scene + 19'd3136;   // the vertices (past the header and the tables), 9 B each
   reg  [18:0] cbase = 19'd0;            // the calls (after the vertices)
   reg  [3:0] j = 4'd0;                  // the band in order
-  wire [3:0] band = par ? (j >= 4'd10 ? j - 4'd10 : j + 4'd2) : j;
+  reg  [3:0] band = 4'd0;               // (registered: a clock behind j, which S_BAND waits out)
+  always @(posedge clk) band <= par ? (j >= 4'd10 ? j - 4'd10 : j + 4'd2) : j;
   wire [7:0] y0 = {band, 4'd0};
   reg [12:0] cnt = 13'd0;               // a byte, pixel or clear counter
   // the frame's tables: the shade by {variant, material, light}; the sky's level by row (0-319) and the
@@ -146,8 +160,17 @@ module hx_3d_rast (
   wire        g_busy, o_we, g_rgo;
   wire  [4:0] o_f;
   wire [47:0] o_d;
-  hx_3d_geo geo (.clk(clk), .start(g_start), .busy(g_busy), .ext_we(x_we), .ext_wa(x_wa), .ext_wd(x_wd),
+  reg         stq = 1'b0;               // the call is a scaled stamp's record
+  reg   [4:0] stm = 5'd0;               //   its master
+`ifdef HX_GE2
+  // (a trial fit only: the second engine, emu/r3d_ge2.h, in the first's place: build-fpga -Core3D -Ge2. Not a core to run)
+  `include "hx_3d_ge2.vh"
+  hx_3d_ge2 geo (.clk(clk), .start(g_start), .entry(stq ? G2_ENTRY_ST : G2_ENTRY), .busy(g_busy), .ext_we(x_we), .ext_wa(x_wa), .ext_wd(x_wd),
     .out_we(o_we), .out_f(o_f), .out_d(o_d), .rast_go(g_rgo), .rast_done(g_rdone));
+`else
+  hx_3d_geo geo (.clk(clk), .start(g_start), .entry(stq ? G_ENTRY_ST : 10'd0), .busy(g_busy), .ext_we(x_we), .ext_wa(x_wa), .ext_wd(x_wd),
+    .out_we(o_we), .out_f(o_f), .out_d(o_d), .rast_go(g_rgo), .rast_done(g_rdone));
+`endif
 
   // the call's bytes into the engine's registers: 1-6 FLAGS..PAT (7 the kind: none), 8-13 the corners'
   // vertex numbers, 14-19 their w into W0 + 3 k. Then each corner k: the cache's tag (its number mod
@@ -229,8 +252,9 @@ module hx_3d_rast (
       default: ;
     endcase
   // the raster's own states (it runs alongside the reader and the engine): the planes, the setup, the pixels, the drain
-  localparam R_IDLE = 3'd0, R_SET = 3'd1, R_RAST = 3'd2, R_DRAIN = 3'd3, R_PLN = 3'd4;
-  reg  [2:0] rs = R_IDLE;
+  localparam R_IDLE = 4'd0, R_SET = 4'd1, R_RAST = 4'd2, R_DRAIN = 4'd3, R_PLN = 4'd4,
+             R_SSET = 4'd5, R_SROW = 4'd6, R_SR = 4'd7, R_SFL = 4'd8, R_SFL2 = 4'd9;   // (a scaled stamp's: its starts, a row's texels, its pixels, the last one's way to stage 1)
+  reg  [3:0] rs = R_IDLE;
 
   wire [7:0] ya = (py0 > y0) ? py0 : y0;
   wire [7:0] yb = (py1 < y0 + 8'd15) ? py1 : y0 + 8'd15;
@@ -262,9 +286,12 @@ module hx_3d_rast (
   reg  signed [56:0] p_hold = 57'sd0;
 
   // the running sums: the edge functions, Z (iz0 folded in, Q16), the blend or opacity plane
-  reg signed [53:0] E0, E1, E2, R0, R1, R2;    // at (x, y), at (px0, y)
+  // (their widths, 2026-11-13: a corner is within the guard band, +-2^18 16ths, so an edge's difference is under
+  // 2^19 + 1 and a pixel's distance from a corner under 2^18.02: an edge function under 2^38.1, 42 bits; a plane's
+  // slope is 32 bits, so its value at a pixel is under 2^51, 54 bits. They were 54 and 60)
+  reg signed [41:0] E0, E1, E2, R0, R1, R2;    // at (x, y), at (px0, y)
   reg signed [28:0] EX0, EX1, EX2, EY0, EY1, EY2;
-  reg signed [59:0] S, RS, W, RW;
+  reg signed [53:0] S, RS, W, RW;
   reg signed [35:0] SX, SY, WX, WY;
   reg tl0, tl1, tl2;
   reg [7:0] x = 8'd0, y = 8'd0;
@@ -360,14 +387,14 @@ module hx_3d_rast (
   end
 
   // ---- stage 1, from the sums at (x, y) ----
-  wire in0 = ~E0[53] & ((E0 != 54'sd0) | tl0);
-  wire in1 = ~E1[53] & ((E1 != 54'sd0) | tl1);
-  wire in2 = ~E2[53] & ((E2 != 54'sd0) | tl2);
+  wire in0 = ~E0[41] & ((E0 != 42'sd0) | tl0);
+  wire in1 = ~E1[41] & ((E1 != 42'sd0) | tl1);
+  wire in2 = ~E2[41] & ((E2 != 42'sd0) | tl2);
   wire ins = in0 & in1 & in2;              // (inside: a SystemVerilog word)
   wire [3:0] dth_p = b2t(x[0] ^ t_pat[2], y[0] ^ ~t_pat[0]);   // DTH(x + (pat >> 2), y + 3 pat + 1)
   wire [3:0] dth = b2t(x[0], y[0]);
-  wire signed [43:0] izu = S[59:16];
-  wire signed [43:0] wv = W[59:16];
+  wire signed [43:0] izu = {{6{S[53]}}, S[53:16]};
+  wire signed [43:0] wv = {{6{W[53]}}, W[53:16]};
   wire see = (t_a < 8'd16) && (t_a <= {4'd0, dth_p});
   wire acut = t_ap && (wv <= $signed({32'd0, dth_p, 8'd128}));
   wire [15:0] izc = (izu < 44'sd1) ? 16'd1 : (izu > 44'sd65535) ? 16'd65535 : izu[15:0];
@@ -380,7 +407,44 @@ module hx_3d_rast (
   wire signed [45:0] hi = izw + (izw >>> 4) + 46'sd2;
   wire signed [45:0] lo = izw - (izw >>> 3) - 46'sd2;
   wire [3:0] rrow = y[3:0];             // (y - y0: y0 a multiple of 16)
-  wire       rastclk = (rs == R_RAST);
+
+  // ---- a scaled stamp's pixels. The current's registers: its box px0..py1, 16 x its corner + 8 in vx0, vy0, the
+  // texel steps in a16 (across) and b16 (down), its depth iz0, its rows iz1, its lights mw0-2, t_s and the
+  // trunk's t_a, the haze t_pat, its quarter t_f, its master {t_m2, t_m}, the trunk's columns vx1..vx2 and
+  // last row vy1. (xr, yr) runs two clocks ahead of (x, y): its texel is read for it (the ROM's two registers) ----
+  reg  [21:0] sU = 22'd0, sU0 = 22'd0, sV = 22'd0;   // the texel's place, 6.16: at xr; at the row's first; the row's
+                                        //   (a box's pixel is within the stamp: under 64 texels; past the crown's rows sV isn't used)
+  reg  [13:0] srb = 14'd0;              // the row's texels
+  reg   [7:0] xr = 8'd0, yr = 8'd0;
+  reg  [17:0] sdy = 18'd0;              // yr - the stamp's first row
+  reg   [7:0] x1 = 8'd0, y1 = 8'd0;     // (the clock between)
+  reg         v1 = 1'b0, si1 = 1'b0, tk1 = 1'b0;
+  reg         sx_v = 1'b0, sx_in = 1'b0, sx_tk = 1'b0;   // (x, y) is a stamp's pixel; in the crown's rows; in the trunk's rows and columns
+  wire  [4:0] s_m = {t_m2[0], t_m};
+  // (the master's constants a register on: the master is the current's from its handover, set-up clocks before a
+  // texel is read; from the table straight to the ROM's address was the core's longest path)
+  reg   [4:0] s_w1 = 5'd0, s_r1 = 5'd0, s_mw = 5'd0;
+  reg  [13:0] s_off = 14'd0;
+  always @(posedge clk) begin
+    s_mw <= st_k(s_m, 3'd3); s_w1 <= st_k(s_m, 3'd3) - 5'd1; s_r1 <= st_k(s_m, 3'd4) - 5'd1; s_off <= st_off(s_m);
+  end
+  wire  [4:0] s_tu = (sU[21:16] > {1'b0, s_w1}) ? s_w1 : sU[20:16];
+  wire  [4:0] s_tv = (sV[21:16] > {1'b0, s_r1}) ? s_r1 : sV[20:16];
+  wire  [9:0] s_tvw = s_tv * s_mw;
+  (* ramstyle = "M9K" *) reg [2:0] mrom [0:16383];
+  initial $readmemh("hx_3d_masters.hex", mrom);
+  reg   [2:0] mq0 = 3'd0, mq = 3'd0;
+  reg   [1:0] mli = 2'd0;               // the texel's light: its face less 1, plus the stamp's quarter (the
+                                        //   quarter is the current's from its handover: worked beside the ROM's
+                                        //   second register, off the pixel's path)
+  always @(posedge clk) begin mq0 <= mrom[srb + {9'd0, s_tu}]; mq <= mq0; mli <= mq0[1:0] - 2'd1 + t_f[1:0]; end
+  wire  [2:0] s_tex = sx_in ? mq : 3'd0;
+  wire        s_trk = (s_tex == 3'd0) && sx_tk;
+  wire  [1:0] s_li = mli;               // (read only for a face: s_tex != 0, so mq is the texel)
+  wire  [5:0] s_l = s_trk ? t_a[5:0] : (s_li == 2'd0) ? mw0[5:0] : (s_li == 2'd1) ? mw1[5:0] : (s_li == 2'd2) ? mw2[5:0] : t_s[5:0];
+  wire  [6:0] s_lh = {1'b0, s_l} + {1'b0, t_pat[5:0]};
+  wire  [5:0] s_lt = (s_lh > 7'd48) ? 6'd48 : s_lh[5:0];
+  wire       rastclk = (rs == R_RAST) | sx_v;
 
   // stage 1's registers
   reg        s1_v = 1'b0, s1_b = 1'b0, s1_cr = 1'b0;
@@ -524,16 +588,25 @@ module hx_3d_rast (
   always @(posedge clk) begin
     zwe <= 1'b0; cwe <= 1'b0;
     x_we <= 1'b0; g_start <= 1'b0; g_rdone <= 1'b0; tag_we <= 1'b0; ebwe <= 1'b0;
+    v1 <= 1'b0; sx_v <= v1;                              // a stamp's pixel on its way to (x, y)
+    if (v1) begin x <= x1; y <= y1; sx_in <= si1; sx_tk <= tk1; end
     tv_we <= 1'b0; ts_we <= 1'b0; to_we <= 1'b0;
     // the encoder's pixel, a clock after its state arrived
     p1_sky <= e_sky; p1_fine <= cq[2]; p1_mk <= cq[0]; p1_m <= e_m; p1_x <= ex_rd[1:0]; p1_y <= ey_rd[1:0];
-    // stage 2: the band's RAMs answered for the pixel stage 1 registered
+    // stage 2: the band's RAMs answered for the pixel stage 1 registered. (What would be written is set for
+    // every pixel and the tests give the two enables alone: Z's answer through its test to the address's and
+    // the data's enables was the core's longest path. Nothing reads them but a write. The state's data by
+    // two ifs, not one ?: (the same logic; Quartus made that form 350 LE larger: it gave up the registers'
+    // own load inputs on ~170 of the raster's.)
+    if (s1_v) begin waddr <= s1_a; zwd <= s1_iz; end
+    if (s1_v && !s1_b) cwd <= s1_c;
+    if (s1_v && s1_b) cwd <= cq | {13'd0, s1_sh};
     if (s1_v && !s1_b && s1_iz > zq) begin
-      zwe <= 1'b1; cwe <= 1'b1; waddr <= s1_a; zwd <= s1_iz; cwd <= s1_c;
+      zwe <= 1'b1; cwe <= 1'b1;
     end
     if (s1_v && s1_b && zq != 16'd0 && !(s1_cr && cq[4:3] != 2'd1)   // (a crease marks plain ground only)
         && $signed({30'd0, zq}) <= s1_hi && $signed({30'd0, zq}) >= s1_lo) begin
-      cwe <= 1'b1; waddr <= s1_a; cwd <= cq | {13'd0, s1_sh};
+      cwe <= 1'b1;
     end
     s1_v <= 1'b0;
     if (st != S_IDLE) tclk <= tclk + 26'd1;
@@ -582,10 +655,19 @@ module hx_3d_rast (
         end
         if (cnt == TABN) st <= S_BAND;
         else begin cnt <= cnt + 13'd1; bus_rd(scene + 19'd512 + {6'd0, cnt}, S_TAB); end
+        if (cnt == 13'd0) rf_wr(R_F16X, {24'd0, f16, 8'd0});                 // (256 f16: a scaled stamp's)
       end
 
-      S_BAND: begin cnt <= 13'd0; rf_wr(R_Y0, {40'd0, y0}); st <= S_BANDW; end
-      S_BANDW: begin rf_wr(R_Y31, {40'd0, y0 + 8'd15}); st <= S_CLR; end
+      S_BAND: begin cnt <= 13'd0; wq <= 2'd0; st <= S_BANDW; end
+      S_BANDW: begin                                     // its rows; and in 16ths, for a triangle's bounds
+        wq <= wq + 2'd1;
+        case (wq)
+          2'd0: rf_wr(R_Y0, {40'd0, y0});
+          2'd1: rf_wr(R_Y31, {40'd0, y0 + 8'd15});
+          2'd2: rf_wr(R_YLO, {36'd0, y0, 4'd8});          // 16 Y0 + 8
+          default: begin rf_wr(R_YHI, {36'd0, y0 + 8'd15, 4'd9}); st <= S_CLR; end   // 16 Y31 + 9
+        endcase
+      end
       S_CLR: begin                                       // the cache's tags empty; the band's RAMs to 0 unless the
         if (!clean) begin                                //   encoder left them so (it clears what it reads)
           zwe <= 1'b1; cwe <= 1'b1; waddr <= cnt[11:0]; zwd <= 16'd0; cwd <= 15'd0;
@@ -601,19 +683,46 @@ module hx_3d_rast (
           if (rs == R_IDLE && ds == D_IDLE) begin eidx <= 9'd0; tr <= 1'b0; tc <= 5'd0; rr8 <= 3'd0; st <= S_ENC; end
         end
       S_REST: begin                                      // its byte cnt (1-19), a clock each
-        if (cnt <= 13'd6) rf_wr(R_FLAGS + {2'd0, cnt[6:0]} - 9'd1, {40'd0, pb});
+        if (cnt == 13'd1) stq <= pb[7];
+        if (cnt == 13'd2) stm <= pb[4:0];
         case (cnt[4:0])
           5'd8:  ix0[7:0] <= pb;  5'd9:  ix0[15:8] <= pb;
           5'd10: ix1[7:0] <= pb;  5'd11: ix1[15:8] <= pb;
           5'd12: ix2[7:0] <= pb;  5'd13: ix2[15:8] <= pb;
-          5'd14, 5'd16, 5'd18: asm_[7:0] <= pb;          // a w's low byte
-          5'd15: rf_wr(R_W0,        {{32{pb[7]}}, pb, asm_[7:0]});
-          5'd17: rf_wr(R_W0 + 9'd3, {{32{pb[7]}}, pb, asm_[7:0]});
-          5'd19: rf_wr(R_W0 + 9'd6, {{32{pb[7]}}, pb, asm_[7:0]});
           default: ;
         endcase
-        if (cnt == 13'd19) begin pvalid <= 1'b0; ck <= 2'd0; st <= S_CRN0; end   // (the prefetcher goes on)
+        if ((cnt == 13'd1) ? pb[7] : stq) case (cnt[4:0])   // a scaled stamp's record: its bytes one by one
+          5'd1, 5'd2, 5'd3: rf_wr(R_FLAGS + {2'd0, cnt[6:0]} - 9'd1, {40'd0, pb});
+          5'd4, 5'd6: asm_[7:0] <= pb;                   // the crown's height's low byte; its half width's
+          5'd5:  rf_wr(R_SS, {32'd0, pb, asm_[7:0]});
+          5'd14: rf_wr(R_W0,        {40'd0, pb});        // its lights
+          5'd15: rf_wr(R_W0 + 9'd1, {40'd0, pb});
+          5'd16: rf_wr(R_W0 + 9'd3, {40'd0, pb});
+          5'd17: rf_wr(R_W0 + 9'd4, {40'd0, pb});
+          5'd18: rf_wr(R_W0 + 9'd6, {40'd0, pb});
+          5'd19: rf_wr(R_AA, {32'd0, pb, asm_[7:0]});
+          default: ;
+        endcase else begin
+          if (cnt <= 13'd6) rf_wr(R_FLAGS + {2'd0, cnt[6:0]} - 9'd1, {40'd0, pb});
+          case (cnt[4:0])
+            5'd14, 5'd16, 5'd18: asm_[7:0] <= pb;        // a w's low byte
+            5'd15: rf_wr(R_W0,        {{32{pb[7]}}, pb, asm_[7:0]});
+            5'd17: rf_wr(R_W0 + 9'd3, {{32{pb[7]}}, pb, asm_[7:0]});
+            5'd19: rf_wr(R_W0 + 9'd6, {{32{pb[7]}}, pb, asm_[7:0]});
+            default: ;
+          endcase
+        end
+        if (cnt == 13'd19) begin pvalid <= 1'b0; ck <= 2'd0; st <= stq ? S_SV0 : S_CRN0; end   // (the prefetcher goes on)
         else cnt <= cnt + 13'd1;
+      end
+      S_SV0: begin                                       // a stamp's point ck: its vertex into the call's own slot, no tag
+        cb <= R_P0 + {4'd0, ck, 2'd0} + {5'd0, ck, 1'b0}; c_own <= 1'b1;
+        vb <= 4'd0; va <= vtab + {c_ix, 3'd0} + {3'd0, c_ix};
+        bus_rd(vtab + {c_ix, 3'd0} + {3'd0, c_ix}, S_VF);
+      end
+      S_STK: begin                                       // its master's constants
+        rf_wr(R_SKH + {6'd0, cnt[2:0]}, {33'd0, st_k(stm, cnt[2:0])});
+        if (cnt[2:0] == 3'd4) st <= S_GEO; else cnt <= cnt + 13'd1;
       end
       S_CRN0: st <= S_CRN1;                              // corner ck: its tag (read at c_e)
       S_CRN1: begin                                      // a hit, or its vertex read
@@ -632,7 +741,10 @@ module hx_3d_rast (
           4'd8: rf_wr(cb + 9'd2, {{24{asm_n[23]}}, asm_n});
           default: ;
         endcase
-        if (vb == 4'd8) begin
+        if (vb == 4'd8 && stq) begin                     // a stamp's point: the next, or its constants
+          if (ck == 2'd2) begin cnt <= 13'd0; st <= S_STK; end
+          else begin ck <= ck + 2'd1; st <= S_SV0; end
+        end else if (vb == 4'd8) begin
           c_front <= front_n;
           if (!c_own) begin tag_we <= 1'b1; tag_wa <= c_e; tag_wd <= {1'b1, front_n, c_ix}; end
           wq <= 2'd0; st <= S_CW;
@@ -661,6 +773,11 @@ module hx_3d_rast (
             t_terr <= n_fl[1:0]; t_shadow <= n_fl[3:2]; t_fine <= n_fl[4]; t_mwp <= n_fl[5]; t_ap <= n_ap;
             r_pb <= passb;
             pk <= 4'd0; rs <= R_PLN; g_rdone <= 1'b1;
+            if (n_fl[7]) begin                           // a scaled stamp: 16 x its corner + 8, the steps, its starts
+              vx0 <= {n_vx0[19:0], 4'd8}; vy0 <= {n_vy0[19:0], 4'd8};
+              a16 <= {{8{n_vy2[23]}}, n_vy2}; b16 <= {{4{n_rd[27]}}, n_rd};
+              sk <= 4'd6; rs <= R_SSET;
+            end
           end
         end else if (!g_busy && !g_start) st <= S_NEXT;
       S_NEXT: st <= S_TRI;
@@ -816,8 +933,38 @@ module hx_3d_rast (
       end
       R_DRAIN: rs <= R_IDLE;                             // (stage 2 lands this clock)
 
+      R_SSET: begin                                      // a stamp's starts: steps 6 and 7's products (in pr three on), 16ths
+        sk <= sk + 4'd1;
+        if (sk == 4'd9) sU0 <= pr[25:4];                 // the step across x (px0 - its first column)
+        if (sk == 4'd10) begin
+          sV <= pr[25:4];                                // the step down x (ya - its first row)
+          xr <= px0; yr <= ya; sdy <= {10'd0, ya} - vy0[21:4];
+          rs <= R_SROW;
+        end
+      end
+      R_SROW: begin sU <= sU0; srb <= s_off + {4'd0, s_tvw}; rs <= R_SR; end   // the row's texels
+      R_SR: begin                                        // (xr, yr): its texel read; (x, y) two clocks on
+        x1 <= xr; y1 <= yr; v1 <= 1'b1;
+        si1 <= (sdy < {10'd0, iz1[7:0]});
+        tk1 <= (sdy >= {11'd0, iz1[7:1]}) && ($signed({16'd0, xr}) >= vx1) && ($signed({16'd0, xr}) <= vx2)
+               && ($signed({16'd0, yr}) <= vy1);
+        if (xr == px1) begin
+          if (yr == yb) rs <= R_SFL;
+          else begin yr <= yr + 8'd1; xr <= px0; sV <= sV + b16[21:0]; sdy <= sdy + 18'd1; rs <= R_SROW; end
+        end else begin xr <= xr + 8'd1; sU <= sU + a16[21:0]; end
+      end
+      R_SFL: rs <= R_SFL2;                               // (the last pixel to (x, y)
+      R_SFL2: rs <= R_DRAIN;                             //  and its stage 1)
+
       default: ;
     endcase
+    if (sx_v) begin                                      // a stamp's pixel, stage 1: a face, the trunk, or clear
+      s1_v  <= (s_tex != 3'd0) | s_trk;
+      s1_b  <= 1'b0; s1_cr <= 1'b0; s1_sh <= 2'd0;
+      s1_a  <= {rrow, x};
+      s1_iz <= iz0;
+      s1_c  <= {s_trk ? 4'd9 : 4'd7, s_lt, 2'd2, 1'b0, 2'b00};
+    end
 
     // ---- the drainer: a band's buffered rows into the slot, 6 bytes each, through the shared port ----
     if (!on) begin ds <= D_IDLE; d_req <= 1'b0; end
