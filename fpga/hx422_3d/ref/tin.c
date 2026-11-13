@@ -2008,7 +2008,7 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
       reach, the low woods', their trees', the trunks' at a wood's edge and inside, the trunk's band's half, all
       in 16ths of a cell (8 x 4)   232 the kinds' heights (3 x 4)   244 a low wood's floor   248 a trunk's faces'
       lights (4)   252 a crown's (kind, turn, face: 96)   348 the kinds the calls are made in: a pine's crown, a
-      trunk, a low wood's tree (3)   351 0 ... 512
+      trunk, a low wood's tree (3)   352 -treescale's distance, 16ths of a cell (0: none)   356 0 ... 512
    After those calls: a count for each band (4 each), then each band's calls: the same three parts with the
    culling on, the band's rows the pass's (a tile's box, a block's, a piece's blob's, a body's blob's) */
 static int opt_frontdump = 0;
@@ -2052,6 +2052,7 @@ static void tin_front_dump(const camera *c, const char *prefix) {
             for (a2 = 0; a2 < 4; a2++) hd[248 + a2] = (uint8_t)pinep.lt[a2];
             for (a2 = 0; a2 < 3; a2++) for (b2 = 0; b2 < 8; b2++) for (c2 = 0; c2 < 4; c2++) hd[252 + a2 * 32 + b2 * 4 + c2] = (uint8_t)pinep.lc[a2][b2][c2];
             hd[348] = K_PINE; hd[349] = K_TRUNK; hd[350] = K_BROAD;
+            vd_put(hd + 352, pinep.SC16, 4);
         }
         cur_terr = 1; cur_kind = K_GROUND; cur_shadow = 0; cur_fine = 0; cur_a = 16; cur_pat = 0;
     }

@@ -522,6 +522,7 @@ static int pk_pines_read(const uint8_t *b, pkpine *p) {
    in its cells' order (the model's own walk is the cells' rows across the whole reach: the same trees) */
 typedef struct {                                          /* a frame's numbers for the pines (r3d_ref.c: pine_frame) */
     int R16, LOOP16, D16, FR16, TREE16, TRE16, TRI16, HB16, H[3], FFL, lt[4], lc[3][8][4];
+    int SC16;                                             /* -treescale: the pines past this are scaled stamps, 16ths of a cell (0: none) */
     int ST16, SB16;                                       /* the stamps' distance and its band, 16ths of a cell (0: none) */
     i64 KD, RK, RD;
 } pinep_t;

@@ -2843,6 +2843,51 @@ against the model drawing from the pack. So the model's draw from the pack runs 
   band: a tree refused or placed once (its own rows from one point, its faces' facing from its turn, no box
   of eight points), the far ones stamps (parked above: now needed); the ground's calls refused by the band
   before the engine (a vertex's row kept, or blocks' boxes), and each vertex transformed once a frame.
+- **The trees as one scaled stamp each (`-treescale D`, a prototype in the model; John, 2026-11-12: "Could it
+  be possible to cache and resize 3d rendered trees for stamping?").** Not rendered and cached on the chip
+  (the shape is fixed; a bake each frame cost more than it saved, above): masters made once, a crown of
+  height 1 and half width 0.375 at 32 pixels a cell, 4 turns in a quarter x 5 views down (4, 14, 32, 55, 80
+  degrees): 20 masters, 10,548 B at 4 bits (the steep views are the big ones; about 10 M9K of the 12 free: to
+  be cut, by 3 bits a pixel, fewer steep views or 24 pixels a cell). A pine past D cells is its master
+  stretched across by its own half width and down by its crown's height at its depth, each pixel the texel
+  under it; a pixel is a face, the lights the tree's own (as the stamps'); its trunk a column. Over 96 pixels
+  tall it stays triangles. (`pine_scaled`; the turn it is seen at is an arctangent in the prototype.)
+  - Against the pines as triangles, D 6 / D 12, changed pixels of 46,080 a frame: the forest's walk 4,084 /
+    2,800, circling 4,115 / 2,805 (worst 10,613 / 7,782), from 60 up 1,826; holes 0
+    (build3d_pines_triangles_vs_scaled.png). Near trunks are blocky columns; far crowns read the same.
+  - What it leaves the engine: the forest's walk 106 K triangles a frame -> 27 K (5.6 K drawn) and 10.6 K
+    scaled stamps (9.6 K tile entries, 257 K pixels drawn over, which the raster has the time for). The
+    stamps' own cost in the engine isn't built or measured: at ~150 clocks each (a point up the tree
+    transformed, three projected, a set-up) 16.5 ms, where the trees' triangles were 154.
+  - John, shown it: "lgtm". **Then, the same day: the scaled stamp as a record, in the specification.**
+    - The masters at 24 pixels a cell: 6,174 B (32: 10,548), and no further from the triangles (the forest's
+      walk 4,212 changed pixels against 4,084).
+    - The rule in two parts (`pine_scaled`, `stamp_rec`, r3d_ref.c, whose head has both): the front end's,
+      whole numbers (triangles still if a point is behind the near plane or the crown stands over 64 pixels:
+      a product compared, no division; the view down by four compares; the turn it is seen at by a rotation,
+      its signs and two compares, where the prototype had an arctangent: 0-4 pixels of a frame differ), which
+      makes a record of a call's size (bit 7 of its flags: the master, the quarter, the crown's height and
+      half width, three points up the tree in camera space, five lights); and the back end's (the points
+      projected, its rows and columns from its depth, its place, the haze, the trunk's columns).
+    - `r3f_pines` makes the same records (the .fin's 352: the distance); `r3d_frontcheck`, five flights with
+      -treescale 6: 3.97 M calls and records, all of a frame and each band, the same; faults 8 and 9 (a
+      scaled stamp's trunk's light) caught.
+    - **The engine as built on what is left** (`r3d_frontcost`; a stamp's record counted, not run: the
+      engine has no program for it), ms a frame of the 50:
+
+      | Flight | call-bands | the engine | stamps' records (each band its tile reaches) |
+      |---|---|---|---|
+      | the forest's walk | 24,718 (were 136,037) | 25.1 (was 176.0) | 15,646 |
+      | circling | 28,212 | 28.2 (worst 32.0) | 10,741 |
+      | from 60 up | 27,082 | 28.0 | 12,489 |
+      | the climb | 23,084 | 23.6 (worst 29.1) | 2,193 |
+      | the cliff and its fall | 30,908 | 31.7 | 7,711 |
+
+      The trees' triangles are 0-3 ms. What the stamps' records cost is not known until the engine has their
+      program: at 150 clocks each 3-24 ms, so a forest is 40-55 ms with them and the ground is now the larger
+      part (97 clocks a call-band, one call in ten drawn).
+    - Not yet: the back end's draw in emu/r3d_back.h and the engine's program (r3d_geo.h), the masters as a
+      table for both, the core.
 - **A second geometry engine?** (John, 2026-11-12: "If we have the LE's to support it, could we add a redundant
   geometry engine to the fpga to help speed things up?") The fit's own count: the engine is 2,189 LE, 6 M9K,
   12 multiplier elements; the core has 1,615 LE, 12 M9K and 72 multiplier elements free. So the blocks and the

@@ -41,8 +41,11 @@
  *      levels), each tree made from its cell's hashes and its distance: the
  *      fade, the thinning, its trunk and its crown (r3d_ref.c: pine_q).
  *
- *  Not here yet: the far pines as stamps, the flow patterns' state (the
- *  cart has none).
+ *    - a pine past the frame's distance as one scaled stamp: a record of
+ *      a call's size (bit 7 of its flags) for the back end to place and
+ *      draw (r3d_ref.c: pine_scaled has the record and the rule).
+ *
+ *  Not here yet: the flow patterns' state (the cart has none).
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -70,6 +73,7 @@ typedef struct {
     int R[R3F_NL - 1], W[R3F_NL - 1], drop8[R3F_NL];
     int npiece, ndome, t;                                 /* the model's calls after the ground's; the frame's number */
     int focal, znear;
+    int SC16;                                             /* the pines past this (16ths of a cell) are scaled stamps: a record each (0: none) */
     int npine, seed, R16, LOOP16, D16, FR16, TREE16, TRE16, TRI16, HB16, H[3], FFL, lt[4], lc[3][8][4], kpine, ktrunk, kbroad;   /* the pines' (the .fin's 192 on) */
     int cull, y0, y1;                                     /* the culling on: the band's rows y0..y1 (the caller's, not the .fin's) */
 } r3f_frame;
@@ -115,6 +119,7 @@ static int r3f_frame_read(const uint8_t *h, r3f_frame *F) {
     for (i = 0; i < 4; i++) F->lt[i] = h[248 + i];
     for (i = 0; i < 96; i++) F->lc[i / 32][i / 4 % 8][i % 4] = h[252 + i];
     F->kpine = h[348]; F->ktrunk = h[349]; F->kbroad = h[350];
+    F->SC16 = (int)r3f_le(h + 352, 4);
     F->cull = 0; F->y0 = 0; F->y1 = 192;
     return (int)r3f_le(h + 4, 4);
 }
@@ -646,6 +651,40 @@ static void r3f_pines(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, 
                     int m8 = (w8 * 362) >> 8;
                     if (F->cull && r3f_box_out(F, (int)((ox8 - m8) >> 8), (int)((ox8 + m8 + 255) >> 8), (int)((oz8 - m8) >> 8), (int)((oz8 + m8 + 255) >> 8), pine ? foot : base, tip)) continue;
                 }
+                turn = (int)(r3f_hash2(F, x * 53 + 7, z * 71 + 3) & 7);
+                loff = OFF8[(r3f_hash2(F, x * 29 + 11, z * 37 + 5) >> 4) & 7];
+                if (pine && F->SC16 && r16 > F->SC16) {  /* far: a scaled stamp's record, if it can be one */
+                    static const int OX[4] = { 0, 1, 0, -1 }, OZ[4] = { -1, 0, 1, 0 }, TE[4] = { 162, 434, 972, 2472 };
+                    r3f_v p3[3];
+                    int64_t ex = F->cx - ox8, ez = F->cz - oz8, ccy, ccz, dy, z1, u, wv, au, aw;
+                    int64_t sp = r3f_sinq(F->pitch, F->pf), cp = r3f_sinq(F->pitch + 256, F->pf);
+                    int ei, lt = 0, sec, Bt = (turn * 32 - 32) & 1023, l4[4];
+                    r3f_xform(F, ox8, oz8, (int64_t)tip * 256, &p3[0]); r3f_xform(F, ox8, oz8, (int64_t)base * 256, &p3[1]); r3f_xform(F, ox8, oz8, (int64_t)foot * 256, &p3[2]);
+                    ccy = (p3[0].cy + p3[1].cy) >> 1; ccz = (p3[0].cz + p3[1].cz) >> 1;
+                    if (p3[0].cz >= F->znear && p3[1].cz >= F->znear && !((int64_t)(tip - base) * F->hs * F->focal > 64 * ccz)) {
+                        uint8_t *b;
+                        dy = (ccy * cp - ccz * sp) >> 14; z1 = (ccy * sp + ccz * cp) >> 14;
+                        for (ei = 0; ei < 4 && -dy * 1024 >= z1 * TE[ei]; ei++) ;
+                        u = ex * r3f_sin[(Bt + 256) & 1023] + ez * r3f_sin[Bt]; wv = ez * r3f_sin[(Bt + 256) & 1023] - ex * r3f_sin[Bt];
+                        au = u < 0 ? -u : u; aw = wv < 0 ? -wv : wv;
+                        if (u > 0 && wv >= 0) sec = 0; else if (u <= 0 && wv > 0) { sec = 4; au = wv; aw = -u; } else if (u < 0 && wv <= 0) sec = 8; else { sec = 12; au = -wv; aw = u; }
+                        sec += aw * 1024 < au * 424 ? 0 : aw < au ? 1 : au * 1024 > aw * 424 ? 2 : 3;
+                        for (k = 0; k < 4; k++) {
+                            l4[k] = F->lc[kind][turn][k] + loff;
+                            l4[k] = l4[k] < 0 ? 0 : l4[k] > 48 ? 48 : l4[k];
+                            if (OX[k] * ex + OZ[k] * ez > 0 && F->lt[k] > lt) lt = F->lt[k];
+                        }
+                        if (o->n == o->cap) { o->cap = o->cap ? o->cap * 2 : 8192; o->p = (uint8_t *)realloc(o->p, (size_t)o->cap * R3F_CALL); }
+                        b = o->p + (size_t)o->n++ * R3F_CALL;
+                        memset(b, 0, R3F_CALL);
+                        b[1] = 0x80; b[2] = (uint8_t)((sec & 3) * 5 + ei); b[3] = (uint8_t)((sec >> 2) | (base > g + 1 ? 4 : 0));
+                        b[4] = (uint8_t)(tip - base > 255 ? 255 : tip - base); b[5] = (uint8_t)w8; b[6] = (uint8_t)(w8 >> 8);
+                        b[7] = (uint8_t)((F->sw & R3F_FAM) ? F->kpine << 4 : F->kpine);
+                        for (k = 0; k < 3; k++) { r3f_put(b + 8 + 11 * k, p3[k].cx, 3); r3f_put(b + 11 + 11 * k, p3[k].cy, 3); r3f_put(b + 14 + 11 * k, p3[k].cz, 3); }
+                        b[17] = (uint8_t)l4[0]; b[18] = (uint8_t)l4[1]; b[28] = (uint8_t)l4[2]; b[29] = (uint8_t)l4[3]; b[39] = (uint8_t)(R3F_BRK == 9 ? 0 : lt);
+                        continue;
+                    }
+                }
                 if (pine && base > g + 1)                /* the trunk */
                     for (k = 0; k < 4; k++) {
                         int k2 = (k + 1) & 3;
@@ -654,8 +693,6 @@ static void r3f_pines(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, 
                         r3f_pine_face(F, o, a, b, b1, SX[k] + SX[k2], SZ[k] + SZ[k2], F->lt[k]);
                         r3f_pine_face(F, o, a, b1, a1, SX[k] + SX[k2], SZ[k] + SZ[k2], F->lt[k]);
                     }
-                turn = (int)(r3f_hash2(F, x * 53 + 7, z * 71 + 3) & 7);
-                loff = OFF8[(r3f_hash2(F, x * 29 + 11, z * 37 + 5) >> 4) & 7];
                 cs = r3f_sin[turn * 32 + 256]; sn = r3f_sin[turn * 32];
                 for (k = 0; k < 4; k++)
                     r3f_xform(F, ox8 + (((int64_t)(SX[k] * cs - SZ[k] * sn) * w8) >> 14), oz8 + (((int64_t)(SX[k] * sn + SZ[k] * cs) * w8) >> 14), (int64_t)base * 256, &vb[k]);
