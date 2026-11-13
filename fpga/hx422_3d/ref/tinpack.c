@@ -522,6 +522,7 @@ static int pk_pines_read(const uint8_t *b, pkpine *p) {
    in its cells' order (the model's own walk is the cells' rows across the whole reach: the same trees) */
 typedef struct {                                          /* a frame's numbers for the pines (r3d_ref.c: pine_frame) */
     int R16, LOOP16, D16, FR16, TREE16, TRE16, TRI16, HB16, H[3], FFL, lt[4], lc[3][8][4];
+    int ST16, SB16;                                       /* the stamps' distance and its band, 16ths of a cell (0: none) */
     i64 KD, RK, RD;
 } pinep_t;
 static pinep_t pinep;
@@ -531,7 +532,7 @@ static void pines_draw(const camera *c, stats *st) {
     int cx = (int)((ring_on ? ring_x : c->x) >> 8), cz = (int)((ring_on ? ring_z : c->z) >> 8), R = FOREST_LOOP;
     int tx0 = (int)floor((cx - (double)R) / TIN_T), tx1 = (int)floor((cx + (double)R) / TIN_T), tz0 = (int)floor((cz - (double)R) / TIN_T), tz1 = (int)floor((cz + (double)R) / TIN_T), tx, tz, i;
     pkpine p[TIN_T * TIN_T];
-    int whole = !(opt_treestamp > 0) && !opt_trunkcol && !opt_pinesquare && !getenv("PK_FLOATPINES");   /* (the stamps, the columns: the model's own generator still) */
+    int whole = !opt_trunkcol && !opt_pinesquare && !getenv("PK_FLOATPINES");   /* (the columns: the model's own generator still) */
     if (!(pk_pines.n >> 3)) return;
     if (whole) pine_frame();
     for (tz = tz0; tz <= tz1; tz++)

@@ -2787,6 +2787,24 @@ against the model drawing from the pack. So the model's draw from the pack runs 
     142-146 K of a frame's 186-208 K calls with every tile in reach; the 12 bands together 76-137 K where the
     ground, the pieces and the bodies were 21-33 K. As triangles the pines are four times the rest: the far
     ones as stamps, next.
+- **The far pines as stamps, in whole numbers** (2026-11-12; `pine_stamp`, r3d_ref.c, whose head has the rule;
+  -treestamp D with -tinpack). The prototype caught a tree's triangles and measured them; the rule the core
+  can run takes three points up the tree's middle (its tip, its crown's foot, its trunk's foot) into camera
+  space and onto the screen: the crown's height in pixels (1-16, else triangles), the width's stamp by the
+  half width over the height (three compares), the view down by the ray's fall over its run, the quarter turn
+  by a quadrant, the lights from the pines' tables with the haze, the trunk's columns from its foot. The set
+  is scaled by the tip to the crown's foot (106 stamps, 4,199 B at 4 bits; 16-42 of them used in a flight).
+  - Against the pines as triangles (D 32; changed pixels of 46,080 a frame): the forest's walk 972, circling
+    847 (worst 2,240), from 60 up 1,746; holes 0 (build3d_pines_triangles_vs_stamps.png). A far wood's
+    edge loses its line of trunks (a crown under 5 pixels has none).
+  - **The model's clock was counting a scan the pack has no use for** (256 B for every 8-cell block of forest
+    in sight, the cells the model's own generator reads): 30 ms of a forest's frame. Without it, the pines as
+    triangles / as stamps past 32 / past 20, ms a frame of the 50: walking 44.9 / 39.1 / 38.2, circling 40.5
+    (worst 45.1) / 35.5 (40.4) / 34.7 (38.4), from 60 up 43.8 / 36.9 / 36.9. A frame's triangles 106 K ->
+    44 K (drawn 33.5 K -> 12.8 K), 9.3 K stamps. What is left is the reading: 430-450 KB a frame, 22 ms at the
+    clock's 5 clocks a byte (PSRAM: 4).
+  - Not yet: the stamps in the specification (a call's record, the back end's draw, the front end's rule), the
+    core's.
 - **A second geometry engine?** (John, 2026-11-12: "If we have the LE's to support it, could we add a redundant
   geometry engine to the fpga to help speed things up?") The fit's own count: the engine is 2,189 LE, 6 M9K,
   12 multiplier elements; the core has 1,615 LE, 12 M9K and 72 multiplier elements free. So the blocks and the
