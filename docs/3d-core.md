@@ -2941,8 +2941,415 @@ against the model drawing from the pack. So the model's draw from the pack runs 
         2-4 ms, not more: what is left is paid before a call's rows are known. The reader could load the
         three indexes and one all-hit flag itself (about 11 clocks a call, 3 ms). The larger part is the
         geometry coming once a band: a stamp's record runs in 1.9 bands for the 1.3 it is drawn in.
-    - Not yet: the raster's draw in the core (and its haze adder), the masters in block RAM (6 M9K) and their
-      constants' table, the reader's part and the engine's wider store in the RTL.
+    - **The scaled stamp in the core** (2026-11-13; hx_3d_rast.v, hx_3d_geo.v; `r3d_geocheck -hex` now also
+      writes hx_3d_masters.hex, the masters' pixels, 16,384 x 3 bits, and hx_3d_stamp.vh, the program's
+      entry and the masters' constants and offsets).
+      - The engine: 1,024 words, the entry the caller's (0, or the stamp's). The reader: 256 x f16 with the
+        frame's, the band's rows in 16ths with the band's; a record with bit 7: its bytes one by one, its
+        three points into the call's own slots (no tags), its master's five constants, the engine started
+        at "stamp".
+      - The raster: a stamp handed over takes no new multiplier: the setup's steps 6 and 7 (a plane's slope
+        x the box's corner less the first corner's) give the two texel starts with the steps in a16 and
+        b16 and 16 x the stamp's corner + 8 in vx0, vy0. Then a pixel a clock, a row's first after one
+        more; the texel read two clocks ahead of its pixel (the ROM's two registers; one missed 96 MHz by
+        1.6 ns); the haze's adder; stage 2 as a triangle's.
+      - tb/hx_3d_rast_tb.v: the four scenes it had, as before; and every third call of two forest frames
+        (`r3d_geocheck -cut`: a whole one is 738 KB, the bench's memory 295; 7,144 and 6,389 calls that
+        draw, a third of them stamps' records), an even and an odd: each record byte for byte. A fault
+        planted (the quarter left out of a face's light): 3,042 bytes differ.
+      - The fit (-Core3D): 14,541 LE of 15,408 (94%; it was 90%), 52 of 56 M9K, 41 of 112 multiplier
+        elements. Timing at 96 MHz: main.qsf's seed (2) misses by 0.23 ns, seed 3 by 0.75, **seed 5 makes
+        it by 0.04** (`build-fpga.ps1 -Core3D -Seed 5`; main.qsf's own seed is the 2D core's too and is
+        as it was). What misses is in the engine's accumulator, which this didn't touch: the fit is full.
+        Not on the cart yet.
+      - **The raster's sums narrowed** (the same day; no output changes: the bench's six scenes as before): an
+        edge function 42 bits for 54, a plane's value 54 for 60 (a corner is within the guard band, a
+        slope is 32 bits). 14,366 LE (93%); seed 5 makes timing by 0.13 ns, seed 3 by 0.12, seed 2 still
+        misses by 0.22.
+      - **What the front end's machine has to fit in: about 1,040 LE and 4 M9K.** Its work a frame with the
+        stamps on (`r3d_frontcheck`, the 12 bands together): the forest's walk 334 K directory entries,
+        69 K boxes, 823 K fields (361 KB) and 135 KB whole (about 4 M bits: 24 ms of the reader alone at
+        1.77 bits a clock), 71 K points transformed, 40 K calls; circling 346 K, 58 K, 856 K, 57 K points;
+        the climb 232 K, 41 K, 641 K, 22 K. As a program on the geometry engine (an estimate, not run:
+        50 clocks a point, 4 a field, 6 an entry, 60 a box) about 135 ms on top of the engine's 40: 5 or 6
+        frames a second. As its own hardware at 20: the logic isn't there.
+- **Once a frame, not once a band: measured (2026-11-13, branch `3d-gp`).** John, on hearing the chip is 93%
+  full and the front end as a program on the engine would be 5 or 6 frames a second: "Could we branch and work
+  through a more efficient ground-up gp architecture? Ignore the world format we have now." Measured first, on
+  the flights above (`fpga/hx422_3d/ref/r3d_gpstat.c`, new: the .fin's calls through the engine's simulator,
+  a call told from its copy in another band by its record):
+  - **A picture is about 10,000 things.** The forest's walk, a frame: the engine is given 40,559 call-bands;
+    the distinct calls among them 19,457 (ground and the rest 10,368, the trees' triangles 660, stamps 8,429);
+    the distinct calls that reach the raster 10,123 (1,712, 308, 8,103), each in 1.14 to 1.28 bands (the trees'
+    triangles 1.8). Circling 7,309 reach it, from 60 up 9,284, the climb 3,414. So the engine's time goes to
+    finding them and to the bands: of the ground's 22,594 call-bands 1,958 are drawn.
+  - **Each candidate once.** Every distinct call let through, run once with the whole screen as one band, the
+    engine as built: the forest's walk 25.2 ms a frame against 42.6 band by band (the ground 11.1 for 1,712
+    drawn, the stamps 13.1), circling 20.1 against 38.4, from 60 up 23.5 against 39.0, the climb 10.5 against
+    19.8. That needs what was set up kept for the bands.
+  - **Kept as records, the buses can't carry it.** Screen-space records by band would be ~200 KB a frame (an
+    estimate: a stamp ~12 B, a triangle ~36). The core's SRAM path is ~9 clocks a byte (10.7 MB/s; the 16 MB/s
+    I had quoted to John is the burst port's, never built): 200 KB written, 200 read and the 35 KB record are
+    41 ms of the 50, 27 with the burst port, and the SRAM has 238 KB free. No core writes PSRAM (the mover
+    reads it), so lists there want a new port. (John asked whether PSRAM's first access is slow: no, a word in
+    8 or 9 clocks at any address, a seek about one access more.)
+  - **Kept as pointers, the lists fit.** A list by band of what draws there, each entry naming the thing in the
+    world: the worst frame of these flights 12,919 entries, 38 KB at 3 B an entry (fewer bytes grouped by
+    chunk), of the 238 KB free; written, read and the record ~111 KB a frame, ~10 ms of the SRAM's bus as built.
+  - **But on the engine as built the pointers buy nothing.** Pass 1 (what draws, and in which bands) costs
+    between 19.5 ms (every candidate at a rejected call's mean clocks) and 25.2 (each run in full); pass 2
+    (what draws, run in each of its bands) 21.2: 40.7 to 46.4 ms against today's 42.6 (circling 32.4-35.6,
+    from 60 up 33.9-40.4, the climb 14.5-17.0), the engine alone, because a thing that draws is worked twice;
+    the stamps are 26 to 30 ms of it at ~149 clocks each. So the pointer scheme rests on a faster processor.
+  - **The shape proposed to John (not yet agreed):** one walk a frame over a tree of boxes; lists of pointers
+    by band in the SRAM; a world format for that walk (small chunks with their own boxes, coordinates local to
+    the chunk, whole bytes, a tree one word; a plain byte layout of today's mesh ~10.0 MB against 8.56 packed);
+    and a narrow processor in the engine's place (18-bit lanes where the chip's multipliers take one clock,
+    three side by side; 71 of 112 multiplier elements are free). The raster, the band buffers, the pixel's
+    format and the model as the specification stay. Open with John: narrower sums change some pixels (he
+    would approve the look again). To be proven in the model and the simulator before any RTL, a trial fit
+    early.
+  - **W2** (bringup.md, "Running W2"): the card loading into PSRAM under a program in work RAM with the screen
+    on passed on the cart the same day; the blue flashes John remembered were most likely the release stub's
+    parked colour, opt-in since 2026-10-22.
+  - **The lists fit as pointers; John: "continue with the narrower processor".** Then the engine's program was
+    counted: a scaled stamp is ~150 of its instructions for ~149 clocks, a triangle's setup 117 with 3 products
+    and one reciprocal. The time is the instructions' count on a machine that gives one result a clock through
+    one accumulator (a load before most steps, a store after), not the multiplier's wait and not the numbers'
+    width. And the rules' numbers are not narrow: recip30 has 12 significant bits, but a projection's product
+    is 24 x 36 bits and D 21 x 21. So the faster engine keeps the rules, the register file, the reader and the
+    raster's fields, **the same triangles and stamps bit for bit**, and changes the instruction set: no look
+    to approve again, and the specification and its checks stand.
+  - **The second engine, measured** (`emu/r3d_ge2.h`: its instruction set, a simulator, the program for a call
+    with its corners in front and for a scaled stamp; `fpga/hx422_3d/ref/r3d_ge2cost.c` runs it beside the
+    engine as built on every call-band of a flight and compares what reaches the raster, field for field as
+    the raster's registers hold it). No accumulator: `D = clamp((A op B) >> sh)` on two RF words; a product
+    with its shift, a half to round, a projection's constant (1920 + p, 1536 - p) and a clamp in one
+    instruction, written to the RF when it lands (several in flight; MSU and MAD chain onto the sum, so D is
+    its six products with no differences to wait for); compare and branch in one; two of the raster's fields
+    an OUT; any result may also go to a field. Its clocks are a model until there is RTL: a result readable 5
+    clocks after an ALU instruction's issue, 8 a product's, 9 a chained one's, 7 a reciprocal's (a two-stage
+    ALU, the engine's multiplier and reciprocal behind a shift-and-clamp stage, no bypass), a taken branch 3
+    more, one result landing a clock; the simulator counts the clocks a real program's NOPs would take.
+    On the four flights (15 frames, every call-band): **the same triangles and stamps, 0 differ**; a planted
+    fault (a clamp one short) fails. A frame's engine time, band by band as today:
+
+    | | forest's walk | circling | from 60 up | climb | |
+    |---|---|---|---|---|---|
+    | the engine as built | 42.6 ms | 38.4 | 39.0 | 19.8 | |
+    | the second engine | 21.2 | 18.9 | 19.2 | 9.6 | 2.0x |
+    | with one bypass (3, 6, 7, 5; a branch 2) | 18.9 | 16.9 | 17.3 | 8.6 | 2.3x |
+    | two instructions a clock (an estimate: the same program paired) | 17.7 | 15.9 | 16.0 | 8.2 | 2.4x |
+    | two a clock and the bypass | 14.4 | 13.2 | 13.2 | 6.9 | 2.9x |
+
+    A stamp's call-band 124 -> 62 clocks, the ground's 83 -> 41. It is mostly issue-bound (waits for an operand
+    ~12% of the clocks), so the next factor is a second instruction a clock, not shorter latencies. Not the 3 to
+    4 times guessed for John before it was measured. Not in it yet: a call with a corner behind the near plane
+    (63 a frame circling, none on the other flights: the engine's own program runs those here), the transform
+    and the walk, any RTL. A stamp's tip nearer than ZNEAR isn't its program's (the front end makes none).
+    Next: a trial fit of its datapath (logic and 96 MHz) before more program.
+  - **Its RTL, fitted and run (2026-11-13).** `fpga/hx422_lean/hx_3d_ge2.v`: F, D (the two RF addresses), R,
+    E1 (the ALU's sum, difference, min, max; a branch's condition; the multiplier's and the reciprocal's
+    operands), E2 (the ALU's shift and clamp), W; the engine's own multiplier and reciprocal, a product's
+    shift-and-round stage and its constant-and-clamp stage behind them; the register file twice (A's and
+    B's copies); one RF write a clock, one field a clock (the raster's port as it is). A taken branch drops
+    the three behind it. RAST and DONE hold the front until everything issued has landed. With the RTL the
+    simulator's clocks became the pipeline's, to the clock: a result readable 5 (ALU), 9 (MUL), 10 (MSU, MAD),
+    7 (RCP) instructions on, a taken branch 3 more, no MUL the clock after an MSU or MAD, OUT2's fields a
+    clock apart. **The waits are fixed in the program**: each word's pad (`e_pad_program`: by the program's
+    flow, the worst over the ways to it of what is still in flight; 91 clocks on 31 of the 161 words, 8 the
+    most) rides in the word's wait field, the word holding in D that long with its RF words read again each
+    clock. `r3d_ge2cost -real` runs it so and allows no wait past a pad: the four flights again, **0
+    call-bands differ**, and the frame's engine time by the real program:
+
+    | | forest's walk | circling | from 60 up | climb | |
+    |---|---|---|---|---|---|
+    | the engine as built | 42.6 ms | 38.4 | 39.0 | 19.8 | |
+    | the second engine (its RTL's clocks) | 23.6 | 21.1 | 21.5 | 10.8 | 1.8x |
+
+    (The table above it was the first model's: a product a clock sooner, two fields a clock.) **Bench**
+    (`tb/hx_3d_ge2_tb.v`; `r3d_ge2cost <dir> 1 -vec` writes a frame's calls as the reader's RF writes, each
+    RAST's fields, each call's clocks and the RF at the end): the forest's first frame, 39,717 calls, 12,751
+    RASTs, 2,220,201 clocks: **0 fields differ, 0 calls' clocks, 0 RF words: PASS**; a mutant (a clamp one
+    short in the RTL) fails. **Fit**, standalone (the same wrapper round each, seed 1, 96 MHz):
+
+    | | logic elements | M9K | multiplier elements | slack at 96 MHz |
+    |---|---|---|---|---|
+    | the engine as built | 2,236 | 8 | 12 | -0.53 ns (91.4 MHz) |
+    | the second engine | 2,845 | 11 | 12 | +1.09 ns (107.2 MHz) |
+
+    its tightest path the ALU's first stage, not an accumulator's loop. And in the core (a trial only:
+    `build-fpga -Core3D -Ge2` puts it in the first's place in its own work folder; its program has no path
+    yet for a corner behind the near plane, so it is not a core to run): **14,281 to 14,315 LE (93%; the core
+    as built 14,366), the engine 2,465 of them (the first: 2,189), 54 of 56 M9K, 41 multiplier elements**.
+    Timing: seed 3 meets 96 MHz (+0.105 ns), seed 5 misses by 0.27 ns on the raster's stamp path (`t_m`,
+    the master's number, into the masters ROM's address), not on the engine. (Two things found on the way
+    and mended, the bench passing again after: an enable in front of the RF's read, to hold a word's operands
+    behind a RAST, put the RAM's read into the comparator's path (-1.0 ns on one seed): the read is plain
+    again and the rule is the program's, the word after a RAST reads no RF word, the assembler checking it;
+    and a branch's target waited for its condition: only the redirect does now.) So in the core it costs no
+    logic to speak of and two M9K, and the engine is no longer what the timing hangs on; the raster's
+    stamp address is, and wants a register.
+  - **The whole program (2026-11-13): a corner behind the near plane too.** The engine's slow path in the
+    second's instructions (353 words of the 512; the waits 214 clocks on 65 words, 8 the most): the polygon
+    in front built in the Q slots (a corner in front, projected in place if the cache missed it; an edge
+    across the plane cut at ZNEAR, `cut`, a subroutine), then one triangle or two through `setup` (the same
+    words as the fast path's, as a macro: its ends DONE there, RET here). New for it: CALL and RET (one link;
+    in the pads' flow a return may be to any call's next word), INCQ, SETX, and **SYNC**, the assembler's
+    mark that the next word waits until everything issued has landed: where an index is re-aimed the pads'
+    flow can't tell what word it names now (it tells words apart by mode and number), so those places wait
+    for all of it (`cut`'s first word, the polygon's corners read back, each `setup`). `-real` remains the
+    check on that: it follows the real addresses and fails on any wait past a pad. Run so: the four flights
+    again 0 call-bands differ, every call the second engine's (circling: 63 a frame cut; the times above
+    unchanged); **500,000 random calls** (`r3d_ge2cost -rand K SEED`: corners about and behind the near
+    plane, off the guard band, shared corners for the cache, random w and flags; a quarter scaled stamps),
+    193,000 of them cut: **0 differ**; a planted fault fails. **Bench, the RTL against it**: the forest's
+    frame (39,717 calls, 2,220,201 clocks), the circling's (43,483 calls, 105 cut, 2,203,394 clocks) and
+    20,000 random calls (7,677 cut, 5,582 RASTs, 3,506,141 clocks): 0 fields, 0 calls' clocks, 0 RF words
+    differ, each: PASS.
+  - **The raster's stamp path registered, and the core fitted again.** The master's constants (its width,
+    its last column and row, its texels' offset) now sit in registers from the handover (set-up clocks
+    before a texel is read), not read from the table on the way to the ROM's address. With that and the
+    whole program, `build-fpga -Core3D -Ge2`: 14,338 to 14,385 LE (93%), the engine 2,485 to 2,511, 54 of
+    56 M9K; **seed 3 meets 96 MHz (+0.129 ns)**; seed 5 misses by 0.32 (the raster's Z RAM into `waddr`
+    and `cwd`), seed 2 by 0.12 (the DAC's interpolator, then the Z RAM). On none of the three is the engine
+    among the paths that miss (its first is +0.24, the ALU's shift and clamp). The core as built: seed 5
+    +0.127, seed 3 +0.116, seed 2 -0.223: no worse to close, and what it hangs on is now the raster's pixel
+    path and the DAC, not the geometry.
+  - **The raster's own bench with the second engine in the first's place** (`tb/hx_3d_rast_tb.v`, compiled
+    with `-DHX_GE2` and `hx_3d_ge2.v`; the scenes it had: two forest frames and two random scenes, and every
+    third call of two forest frames with their stamps): **each record byte for byte**, 139,428 and 69,714
+    checks, under the bench's heavy traffic and at the cart's settings (+cart); the first engine after the
+    raster's changes the same. A frame's time at +cart, the first engine / the second: 27.7 / 25.7 ms and
+    26.4 / 24.5 (the forest frames), 46.9 / 43.3 and 38.6 / 35.7 (with the stamps), the random scenes 6.0
+    and 6.3 both. **So through the call harness the second engine is 7 to 8% of a frame, not 1.8 times**:
+    those frames are the harness's reader (a call's and a missed vertex's bytes from the SRAM at ~9 clocks
+    each, the list's band bytes once a band), and the engine works in its shadow. The 1.8 is the engine's own
+    time, which is what a front end on the chip would be waiting on.
+  - **The raster's two longest paths shortened, at no logic.** (1) Stage 2: the Z RAM's answer went through
+    the depth test into the enables of the write address and the datas (12 + 16 + 15 registers): now what
+    would be written is set for every pixel stage 1 passed and the tests give the two write enables alone
+    (nothing reads those registers but a write, and every write sets them with its enable). (2) A stamp's
+    pixel: the texel's light (its face less 1, plus the stamp's quarter) is worked beside the masters ROM's
+    second register, not after it (the quarter is the current's from its handover). Both output-neutral by
+    construction, and the bench above was run again on them as they now stand: both engines at +cart (all
+    six scenes) and the second under the heavy traffic too, each record byte for byte, the frames' clocks
+    as before. **A Quartus lesson:** written as one `?:` the
+    state's data cost 350 LE (95% full): synthesis gave up the registers' own load inputs on ~170 of the
+    raster's registers (687 -> 519 using synchronous load) and built multiplexers in LUTs; as two `if`s the
+    same logic is 70 LE under what it was (743 using it). Nine wordings were synthesized to find that
+    (16,844 to 17,467 LE before fitting, for one function): at this fullness an edit's cost has to be read
+    from `quartus_map`, not from the edit. **Fitted so (`build-fpga -Core3D -Ge2`): all three seeds meet
+    96 MHz**: seed 3 +0.135 ns, seed 5 +0.118, seed 2 +0.141 (it had never met it), at 14,282 to 14,373 LE
+    (93%), the engine 2,473 to 2,509 of them, 54 of 56 M9K. `build\cores\fpga_hx422_3d_ge2_trial.bi3` is
+    seed 2's: a core that could go on the cart in the 3D core's place (as `hx422\fpga_hx422_3d.bi3` on the
+    card); not tried there, and neither are the scaled stamps it carries.
+  - **The front end's walk, once a frame** (`fpga/hx422_3d/ref/r3d_frontonce.c`: the specification's own
+    counters, the whole screen given as one band). The forest's walk, a frame:
+
+    | | directory entries | boxes | fields | whole bytes | points | calls |
+    |---|---|---|---|---|---|---|
+    | the 12 bands, as the specification walks today | 333,732 | 68,945 | 824,703 (362 KB) | 135 KB | 71,414 | 40,559 |
+    | the whole screen as one band | 27,811 | 12,404 | 314,446 (137 KB) | 64 KB | 34,875 | 19,458 |
+    | (no culling at all) | 27,811 | 0 | 1,286,810 (567 KB) | 242 KB | 206,380 | 115,176 |
+
+    Circling 28,796 / 9,330 / 272,779 / 54 KB / 24,424 / 15,812; from 60 up 28,796 / 10,844 / 326,666 /
+    83 KB / 29,751 / 18,388; the climb 19,310 / 4,972 / 229,164 / 23 KB / 9,580 / 8,490. Once a frame the
+    walk is a twelfth of the directory, under a fifth of the boxes, 38% of the fields and half the points.
+    The directory is flat (every tile in reach looked up, four parts each): a tree of boxes would look up
+    far fewer than 27,811.
+  - **Two passes on the second engine** (`r3d_gpstat` now runs both engines on the same calls, the second's
+    waits fixed in its program). The forest's walk: band by band as today 23.6 ms; lists of pointers, pass 1
+    (every candidate once: what draws, and in which bands) 11.5 to 14.0 ms and pass 2 (what draws, in each of
+    its bands) 11.2: 22.8 to 25.2. Circling 18.2 to 19.7 against 21.1, from 60 up 19.3 to 22.2 against 21.5,
+    the climb 8.4 to 9.8 against 10.8. **The pointers save the engine nothing on the second engine either:
+    what they save is the front end's eleven repeated walks** (the table above). A stamp is 73 to 79 clocks a
+    call-band drawn and 51 to 70 refused; a ground call 101 to 104 drawn, 53 to 56 refused.
+  - **Why a ground call isn't drawn** (`r3d_gpstat`, by the specification's rule that refuses it). The
+    forest's walk, of 10,368 distinct ground calls the boxes let through: 1,712 set up; **7,279 facing
+    away**; 514 slivers; 559 with no pixel's centre inside; 305 off the screen. Circling 2,168 / 6,858 / 400
+    / 425 / 315 (16 at the near plane); from 60 up 2,589 / 6,306 / 947 / 998 / 529; the climb 2,158 / 3,681 /
+    528 / 448 / 212. A low camera sees the far side of every rise and the world's curve edge on: two ground
+    calls in three are refused by the facing test, which needs their corners projected. Finer boxes can't
+    refuse those; a block's facing known beforehand (its normals' spread against the view) could, before a
+    corner is transformed.
+  - **The transform as the second engine's program** (`fpga/hx422_3d/ref/r3d_ge2xf.c`: `r3f_xform`, a point
+    into camera space with the curve and the fall, three points a pass, their steps laid between each
+    other's waits; the words sit behind the core's program by `E_PROG_EXTRA` and are in no .hex). A point is
+    19 instructions, 13 of them products (the fall's `if` is a clamp at 0). The cameras of the forest's walk
+    and the climb, 240,000 random points to the reach and past it: **0 differ from the specification's cx,
+    cy, cz**; **81 clocks a pass of three, 27 a point** (57 words, 14 clocks of waits, the last results'
+    landing: a longer run of points would be ~24 each). The estimate had been 22.
+  - **A box's test, counted (not run).** The specification's `r3f_box_out` (eight corners into camera space,
+    five sides) as the second engine's instructions, the shared terms taken once (a corner's x and z from
+    four products and four shifted sums, not eight products; a side's "all eight" as a running minimum):
+    68 products, ~110 sums, minima and maxima, 5 branches: **~185 instructions a box**, and no early way out
+    worth having (every side wants all eight depths). 12,404 boxes a frame are ~24 ms. The 60 clocks a box
+    assumed before (the 135 ms estimate above) was a guess three times too low.
+  - **Where that leaves a frame** (the forest's walk, the worst of the flights; the engine's passes and the
+    transform measured, the box counted, the rest **estimates** until it too is run on the simulator): the
+    engine's two passes 22.8 to 25.2 ms; the points, once a frame and again for what draws, ~48,000 at 24
+    to 27 clocks: 12 to 13.5 ms; the boxes as specified ~24 ms; the directory's 27,811 entries ~3 ms; the
+    fields' handling ~6.5 ms: **about 70 ms of the 50 as the format is**, with the reading (~200 KB once
+    and ~100 KB again: ~15 ms of the PSRAM's bus) beside it. **The second engine and one walk a frame are
+    not enough by themselves: the walk has to change too.** What moves it, in order of size: (1) the walk: a
+    tree of boxes (a few thousand nodes looked at, not 27,811 entries) and a bound cheap to test (a node's
+    sphere: its centre transformed, a radius against four sides, ~45 instructions; the culling need only be
+    safe, the records stay the same): ~24 + 3 ms -> ~3 to 6. A prototype of its top (`r3d_walktree`, the
+    ground's tiles, the whole screen): of 4,624 tiles in reach the boxes pass 750; the tree tests 1,317
+    nodes and passes 856 tiles (1.14 of the boxes'; with the radius by sums, no root, 1,517 and 956), no
+    tile a box passes refused (circling 1,644 nodes, 1,067 tiles for the boxes' 871; from 60 up 1,685,
+    1,124 for 912; the climb 1,553, 1,010 for 802). So the tiles' level is ~1,500 nodes at ~60
+    instructions, ~1 ms, and the box itself on the tiles it passes (~1.6 ms) gives the boxes' own set
+    back; the bounds inside a tile (its blocks, pieces, bodies, pines) are not prototyped: the rest of the
+    estimate; (2) a block's facing known beforehand, which two ground calls in three would fall to before
+    a corner is transformed: ~4 to 5 ms; (3) a bypass in the engine: on the real program (`r3d_ge2cost
+    -real -bypass`: results readable two clocks sooner, a branch one cheaper; 0 differ) the forest's walk
+    is 21.3 ms band by band for 23.6, 2.0 times the first engine for 1.8: ~2.5 ms, not the 2.3 times of
+    the first model (the program is issue-bound: the waits are 19% of its clocks and a bypass takes a
+    quarter of them); (4) fewer or cheaper far trees (the stamps are 14 to 15 ms of the engine's two passes
+    and 5 of the points'; John's to say). With (1) alone ~44 to 51 ms; with (1) to (3) ~37 to 45
+    (estimates): inside the 50, with little to spare, before (4). Next: the walk and
+    a tile's decode on a tree-shaped image as the second engine's programs on the simulator, so these are
+    counts too, before any of it is RTL.
+  - **John, 2026-11-13: "Cheaper far trees are fine. Are we bringing the tree stamps back in for that?"**
+    The scaled stamps a frame draws, by their crown's height on the screen (the specification's `r3v_stamp`
+    on each distinct record): the forest's walk 8,103, of them 59% 4 pixels or under, 84% 8 or under, 98%
+    12 or under, 878 with a trunk (a crown under 5 has none); from 60 up 6,695: 71% 4 or under, 97% 8 or
+    under; circling 5,132: 56% and 83%. For those a scaled stamp's set-up is mostly spent on nothing: three
+    points transformed, two reciprocals more for the texel steps, the trunk's point. **Proposed (not built):
+    the small ones as fixed pictures inside the scaled stamp's path**: crowns of 1 to 8 pixels drawn
+    beforehand (the trunk in the picture, as the parked `-treestamp` set's) as masters more in the masters
+    ROM's spare texels (12,337 of 16,384 used; 20 of the 32 master numbers), drawn by the raster as it
+    draws a stamp now, a texel a pixel: no block RAM, no raster hardware; a short program of the engine's
+    for them (the tip alone projected, no steps to work out) and the front end's rule choosing by the
+    crown's height. An estimate until it is on the simulator: ~120 clocks a small tree saved over the two
+    passes, 6 ms of the forest's frame for 4 pixels and under, 8.5 for 8 and under. Other pixels than
+    today's for trees that size: John's to pass by the pictures. The parked set whole (106 stamps, ~4 M9K
+    at 3 bits) has no room beside the masters (54 of 56 M9K used) and isn't needed: past 8 pixels the
+    scaled stamp stays.
+  - **John, the same day: bigger stamps in the SRAM of scaled 2 x 2 tree groups, or four positions from one
+    transform?** Answered from what is measured (nothing built): (a) not from the SRAM: the raster draws a
+    stamp at a texel a clock from the ROM, and the core's SRAM path is a byte in ~9 clocks, shared with the
+    lists and the record; and a group's picture turns with the view as one tree's doesn't (the trees move
+    against each other), so it wants many views of many groups, and a stamp has one depth. (b) Four
+    positions from one transform is easy but small: the transform is about a quarter of a small tree's
+    cost, and the curve has to be each tree's own (by the frame's constants, 300 cells out a tree a cell
+    farther sits ~0.9 of a cell lower): ~2.4 ms (an estimate); each tree's set-up, the larger part, stays.
+    (c) Where a group as one stamp does fit: crowns of 1 and 2 pixels (29% of the forest's walk's trees,
+    38% from 60 up), where a 2 x 2 group is a blob of 4 to 6 pixels whose arrangement can't be read: a few
+    group pictures in the same spare texels, one stamp for four trees, ~2.5 ms more (an estimate); a block
+    of cells short of four trees falls back to single ones. A second step after the small single pictures:
+    the same mechanism.
+  - **The small-tree prototype, in the model (John: "yes, start on the small-tree prototype").** `r3d_ref
+    -treescale 6 -treesmall N` (`pine_small`, `small_make`, r3d_ref.c; off by default, and with it off the
+    model's pictures are the earlier model's, 15 frames, 0 pixels): a pine whose stamp would stand N rows or
+    under is a picture made beforehand, drawn a texel a pixel. Its rule, whole numbers: the tip alone into
+    camera space; the crown's middle from it and the crown's height (straight down d is the tilt's cosine of
+    d lower and its sine deeper: ccy = cy - (ht cp) >> 15, ccz = cz + (ht sp) >> 15); the view, the turn and
+    the quarter as `pine_scaled`'s; its rows, columns and place by its own master's constants as
+    `stamp_rec`'s, so its box is the scaled stamp's; the picture the view's at that size (one turn's master
+    for the four, the second: at these sizes they can't be told apart), each pixel the texel a scaled stamp
+    reads there; the trunk's columns and foot from the tip. The set, 5 views x rows x columns to 6, 6, 6, 7,
+    8, 9, 11, 13: rows 4 and under 1,190 texels, 6 and under 3,440 (the masters ROM has 4,047 spare), 8
+    and under 9,390 (no room without classes of width).
+    Changed pixels of 46,080 a frame against today's scaled stamps, N = 4 / 6 / 8, and (against the pines
+    as triangles; today's):
+
+    | | against today's | against the triangles |
+    |---|---|---|
+    | the forest's walk | 100 / 204 / 395 | 4,359 / 4,385 / 4,437 (4,325) |
+    | circling | 19 / 88 / 216 | 4,373 / 4,383 / 4,422 (4,363) |
+    | from 60 up | 434 / 684 / 996 | 2,010 / 2,064 / 2,142 (1,885) |
+
+    (`build\small_trees\*.png`: today's beside 6 and 8 rows, each flight, with the part that differs most at
+    12x.) Tried on the way: the picture brought down by its texels' shares, centred (322 / 520 / 1,023
+    against today's on the forest's walk: the crown's lowest point misses the trunk's column by half a
+    pixel); the first turn's master's constants for every turn (trees a fifth narrower: gaps in the
+    skyline).
+  - **What it showed: the saving is not in the pictures.** A small picture spares a stamp its two texel
+    steps (two reciprocals and two products of the ~76 clocks of its set-up) and costs its own address.
+    The 6 to 8.5 ms credited to it above was two of a stamp's three points not being transformed, and that
+    needs no picture and is every far tree's: **`-treetip`**: `pine_scaled`'s second and third points from
+    its tip (cy - (d cp) >> 14, cz + (d sp) >> 14 for the crown's foot and the trunk's), the record, the
+    engine's program and the raster as they are. Changed pixels against today's: **the forest's walk 2 a
+    frame (worst 5), circling 11 (worst 48), from 60 up 0.** A stamp is then one transform (27 clocks) and
+    four products where it was three transforms: ~48 clocks a stamp a pass, ~9 ms of the forest's frame in
+    two passes (8,429 + 10,348 stamp passes) against three points each time. (The frame's table above had
+    counted pass 2's stamps at one point each, which they are only with this: against that table it is
+    pass 1's ~3.5 ms: 37 to 45 becomes ~33 to 41.) **Proposed to John: `-treetip` as the rule (the front
+    end's alone: `r3f_pines` to follow); the small pictures shelved**, worth building only to carry the
+    2 x 2 groups of the 1 and 2 pixel crowns.
+  - **One point a tree is the rule (John, 2026-11-13: "ok do the one-point per tree rule").** The model's
+    `pine_scaled` (its head has the rule; `-treethree` gives the three transforms back, for comparing) and
+    the specification's front end (`r3f_pines`, emu/r3d_front.h): the tip into camera space; the crown's
+    foot and the trunk's from it, cx the tip's, cy - (d cp) >> 14, cz + (d sp) >> 14, d the height less x
+    the height unit. The record, the back end, the engine's programs and the raster are untouched. Checked
+    on flights made again with it: `r3d_frontcheck`, the forest's walk, circling, from 60 up and the climb
+    (2.17 M calls and records, all of a frame and each band): the front end's calls are the model's, and
+    its planted faults fail, a new one among them (10: the trunk's foot a 256th of a cell too deep);
+    `r3d_backcheck -v` and `r3d_geocheck` on the three flights (104,242 stamps' records): each frame's
+    record byte for byte, PASS; `r3d_ge2cost -real`: 0 call-bands differ, the engines' times as they were
+    (the same calls: 23.6 ms for 42.6 on the forest's walk). The pictures against the three-point rule's:
+    2 pixels a frame the forest's walk, 11 circling, 0 from 60 up, as the trial's. **The points
+    transformed a frame**: the 12 bands together 40,063 (were 71,414), circling 33,227 (54,709), from 60 up
+    33,349 (58,327), the climb 17,226 (22,144); the whole screen as one band 18,017 (were 34,875), 13,319,
+    15,713, 6,656.
+  - **The walk as a tree, in the specification (John, 2026-11-13: "yes, go on to the tree-shaped walk").**
+    First, where the whole screen's 12,404 boxes are asked (the forest's walk): a tree's own 8,999, the
+    pines' tiles 1,534, the ground's tiles 1,369, its blocks 381, the low woods' bodies 121. So three
+    quarters are a box a tree, and a tree that will be a stamp needs none: off the screen its own set-up
+    refuses it for less than a box's ~185 instructions.
+    `r3f_ground_tree` (emu/r3d_front.h; the bands' walk with boxes is as it was, and `r3d_frontcheck` still
+    holds it to the model): **one walk a frame down a tree of tiles** (a node: 2 x 2 of the next size down,
+    its tiles' squares and heights together; a tile as what is drawn from it: the ground's at its level, a
+    large tile whole, its pines' span to the tallest tip with a crown's reach past the square, its baked
+    pieces' box, its low wood's body's), **a sphere a node** (`r3f_sphere`: the box's own span up and down,
+    the curve's drop at its farthest and nearest points; twice its middle into camera space; twice its
+    radius with no root; against each side and the near plane: all of it past, off; none of it past any,
+    wholly on; else across the edge; under a node wholly on the screen nothing is tested; everything twice
+    over and the constants for shifts of 16, since the engine has no shift by one or fifteen), leaving **a
+    map of the tiles' states** (2 bits a 16-cell tile, and whether it has pieces or a body). The parts then
+    walk in the order they did (the ground's tiles, the pieces, the bodies, the pines: so a tie in depth
+    goes the way it did), reading the map where they asked a tile's box and before they look at a
+    directory; a block's box, the pieces' and a body's only in a tile across the screen's edge; a tree's
+    only if it is one of triangles there (a near one, or one that can't be a stamp: behind the camera when
+    circling: without it 3,000 calls more).
+    **Checked** (`fpga/hx422_3d/ref/r3d_treecheck.c`, on the .fin of flights made with the one-point rule):
+    the tree's calls must be some of the frame's own list (every tile in reach: the list `r3d_frontcheck`
+    holds), the same bytes in the same order, and every call it leaves out, run through the second
+    engine's simulator with the whole screen as its band, must not reach the raster. The forest's walk,
+    circling, from 60 up, the climb (15 frames, 1.39 M calls left out): **none drawn**; the calls that reach
+    the raster 10,124, 7,310, 9,284, 3,414 a frame, the lists' own. A fault planted (a sphere's radius less
+    a quarter of its side's part) fails on the forest's walk. (Two others, the low side's drop taken at the
+    nearest point and the crowns' reach left out, lose nothing on these flights: those margins rest on the
+    rule's argument, the sphere holding the box that holds what is drawn, not on the check.)
+    A frame's walk, the tree's / the boxes' (the whole screen as one band):
+
+    | | spheres | boxes | directory entries | fields | points | calls |
+    |---|---|---|---|---|---|---|
+    | the forest's walk | 1,121 | 260 / 12,404 | 1,277 / 27,811 | 370,692 (160 KB) / 314,446 | 19,528 / 18,017 | 20,954 / 19,458 |
+    | circling | 1,350 | 482 / 9,330 | 1,410 / 28,796 | 333,025 (147 KB) / 272,779 | 15,852 / 13,319 | 18,219 / 15,812 |
+    | from 60 up | 1,335 | 186 / 10,844 | 1,446 / 28,796 | 392,157 (167 KB) / 326,666 | 17,552 / 15,713 | 20,383 / 18,388 |
+    | the climb | 1,294 | 112 / 4,972 | 1,154 / 19,310 | 289,279 (128 KB) / 229,164 | 8,354 / 6,656 | 10,392 / 8,490 |
+
+    The tiles looked at (the forest's walk): 3,760 off the screen, 619 across its edge, 245 wholly on it.
+    The sphere is looser than the box, so 8 to 22% more calls, 8 to 26% more points and 18 to 26% more fields come
+    through, for a twentieth to a fiftieth of the boxes and a twentieth of the directory. The tree's nodes' spans are
+    worked here from the tiles' own entries each frame (~6,300 looked up): **a tree-shaped image would hold
+    them** (the packer's part: not built).
+    **The sphere as the second engine's program** (`fpga/hx422_3d/ref/r3d_ge2sph.c`: `r3f_sphere`'s steps,
+    89 words behind the core's program, in no .hex; run on every sphere each frame's walk tests, tapped
+    from `r3f_vismap`): the four flights, 19,065 spheres: **0 differ from the specification's states**;
+    **129 clocks a sphere** (40 of them the waits fixed in its words; ~90 had been counted), 1.5 to 1.8 ms
+    a frame.
+    **The forest's frame with it** (the engine's passes, the transform and the sphere measured, a box
+    counted, the fields' handling an estimate): the walk ~2.1 ms (was ~27: the spheres 1.5, the 260 boxes
+    left 0.5, the directory 0.1); the engine's two passes 23.6 to 26.3 (the calls 8% more); the points 9.2
+    to 10.2 (one a tree); the fields ~7.7: **about 43 to 47 ms of the 50**, the reading (~225 KB a frame,
+    ~11 ms of the PSRAM's bus) beside it; with a block's facing known beforehand and the bypass ~36 to 40
+    (estimates). Next: the tree's nodes in the image (the packer), the walk's own steps (down the tree, the
+    map) as the engine's program, and the fields' handling measured.
 - **A second geometry engine?** (John, 2026-11-12: "If we have the LE's to support it, could we add a redundant
   geometry engine to the fpga to help speed things up?") The fit's own count: the engine is 2,189 LE, 6 M9K,
   12 multiplier elements; the core has 1,615 LE, 12 M9K and 72 multiplier elements free. So the blocks and the

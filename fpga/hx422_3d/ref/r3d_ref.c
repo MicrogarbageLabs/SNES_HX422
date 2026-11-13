@@ -3689,7 +3689,7 @@ static int opt_stamprot = 1, opt_stampelev = 2;
 static double ST_A[ST_NA] = { 0.22, 0.30, 0.42, 0.62 };   /* the crown's half width over its height (cells) */
 static const int ST_AH[ST_NA] = { ST_H, ST_H, 12, 9 };   /* the tallest of each width (the wide ones: far, thinned pines, small) */
 static double ST_E[ST_NE] = { 4, 14, 32 };          /* the views down, degrees (the bins' middles: < 8, 8-20, > 20) */
-typedef struct { int w, ac, used, rows, tiprow, kh, kw, acq, trq; uint8_t *px; } stamp_t;   /* (kh, kw, acq, trq: a master's constants, stamp_rec) */   /* rows: its own (h, or with stamp_tc a few more: the crown's foot's near side) */
+typedef struct { int w, ac, used, rows, tiprow, kh, kw, acq, trq, sm; uint8_t *px; } stamp_t;   /* (sm: a small picture, -treesmall) */   /* (kh, kw, acq, trq: a master's constants, stamp_rec) */   /* rows: its own (h, or with stamp_tc a few more: the crown's foot's near side) */
 /* -treescale D (a prototype; John, 2026-11-12: "cache and resize 3d rendered trees for stamping"): a pine past D
    cells is one master stamp scaled to it: SM_NR turns in a quarter x SM_NE views down, each a crown of height 1
    and half width SM_A0 at SM_SC pixels a cell (24: 6,174 B; 32 was 10,548 and no nearer the triangles); a tree's stamp stretched across and down by its own width and
@@ -3703,6 +3703,57 @@ static double opt_treescale = 0;
 static const char *opt_masterdump;
 static const double SM_E[SM_NE] = { 4, 14, 32, 55, 80 };
 static stamp_t smaster[SM_NR][SM_NE];
+/* -treesmall N (a prototype, with -treescale; John, 2026-11-13: "Cheaper far trees are fine"): a pine whose
+   picture would stand N rows or under on the screen is no master scaled but a small picture made beforehand,
+   drawn a texel a pixel (pine_small has the rule). The set: for each view down, one turn's master (SMALL_TURN:
+   the second, 22.5 degrees, a middle width; the four turns in a quarter can't be told apart so small), each
+   size rows x columns up to SMALL_W[rows] columns: the master brought down to it. A pixel is the texel a
+   scaled stamp of that size reads there (stamp_rec's steps: the picture is that stamp's own pixels, and sits
+   where it would). R3D_SMALLCOV c (a trial): the texels about it, half a pixel each way, say whether it is
+   clear: under c of them showing a face, clear; else that texel's face, or where it is clear the face most of
+   them show */
+#define SMALL_TURN 1
+#define SMALL_H 8
+static int opt_treesmall = 0, small_made;
+static int opt_treetip = 1;   /* a scaled stamp's second and third points from its tip (pine_scaled: the rule since 2026-11-13); -treethree: each transformed, as before */
+static const int SMALL_W[SMALL_H + 1] = { 0, 6, 6, 6, 7, 8, 9, 11, 13 };   /* the widest kept, by its rows (a wider one stays a scaled stamp) */
+static stamp_t small_set[SM_NE][SMALL_H + 1][16];
+static long small_texels, small_n, small_trees, small_hist[SMALL_H + 1];
+static double small_cov = 0;
+static void small_make(void) {
+    int e, h, w, X, Y, u, v, k;
+    if (getenv("R3D_SMALLCOV")) small_cov = atof(getenv("R3D_SMALLCOV"));
+    for (e = 0; e < SM_NE; e++) {
+        const stamp_t *M = &smaster[SMALL_TURN][e];
+        for (h = 1; h <= SMALL_H; h++)
+            for (w = 1; w <= SMALL_W[h]; w++) {
+                stamp_t *S = &small_set[e][h][w];
+                S->w = w; S->rows = h; S->sm = 1; S->px = calloc((size_t)w * h, 1);
+                for (Y = 0; Y < h; Y++)
+                    for (X = 0; X < w; X++) {
+                        i64 su = (M->w * recip30(w)) >> 14, sv = (M->rows * recip30(h)) >> 14;
+                        int tu = (int)((X * su) >> 16), tv = (int)((Y * sv) >> 16);      /* a scaled stamp's texel here */
+                        double u0 = (X - 0.5) * M->w / w, u1 = (X + 0.5) * M->w / w, v0 = (Y - 0.5) * M->rows / h, v1 = (Y + 0.5) * M->rows / h;
+                        double f[6] = { 0, 0, 0, 0, 0, 0 }, cov = 0, best = 0;
+                        if (tu > M->w - 1) tu = M->w - 1;
+                        if (tv > M->rows - 1) tv = M->rows - 1;
+                        k = M->px[tv * M->w + tu];
+                        if (small_cov <= 0) { S->px[Y * w + X] = (uint8_t)k; continue; }
+                        for (v = (int)floor(v0 < 0 ? 0 : v0); v < M->rows && v < v1; v++)   /* the texels about it, each by its share */
+                            for (u = (int)floor(u0 < 0 ? 0 : u0); u < M->w && u < u1; u++) {
+                                double a = ((u + 1 < u1 ? u + 1 : u1) - (u > u0 ? u : u0)) * ((v + 1 < v1 ? v + 1 : v1) - (v > v0 ? v : v0));
+                                f[M->px[v * M->w + u]] += a;
+                            }
+                        S->px[Y * w + X] = (uint8_t)k;
+                        for (k = 1; k < 5; k++) { cov += f[k]; if (f[k] > best) { best = f[k]; if (!M->px[tv * M->w + tu]) S->px[Y * w + X] = (uint8_t)k; } }
+                        if (cov < small_cov * (u1 - u0) * (v1 - v0)) S->px[Y * w + X] = 0;
+                    }
+                small_n++; small_texels += w * h;
+            }
+    }
+    small_made = 1;
+    fprintf(stderr, "treesmall: %ld pictures (%d views down x rows 1-%d x their columns), %ld texels; in use: rows %d and under\n", small_n, SM_NE, SMALL_H, small_texels, opt_treesmall);
+}
 static int sm_made, stamp_fix, sm_sc = SM_SC;                            /* (stamp_fix: stamp_make at SM_SC pixels a cell, whatever its rows) */
 static long sm_bytes;
 static int stamp_tc;                                      /* the set scaled by the tip to the crown's foot's middle (the whole-number pines': pine_stamp) */       /* w x h; ac the tip's column; px 0 clear, 1-4 a crown face (+1), 5 the trunk */
@@ -3827,6 +3878,7 @@ static void stamps_begin(void) {
         }
         fprintf(stderr, "treescale: %d masters (%d turns x %d views down), %ld bytes at 4 bits a pixel\n", SM_NR * SM_NE, SM_NR, SM_NE, sm_bytes);
     }
+    if (opt_treescale > 0 && opt_treesmall > 0 && !small_made) small_make();
     nsinst = 0;
     for (i = 0; i < RTX * RTY; i++) nsbin[i] = 0;
 }
@@ -4957,7 +5009,13 @@ static int pine_stamp(const camera *c, i64 ox8, i64 oz8, int tip, int base, int 
 }
 /* -treescale: a pine as a master stamp scaled, in two parts: the front end's (pine_scaled: which master, the
    quarter it is seen from, its lights, three points up its middle in camera space: a record of the calls' size)
-   and the back end's (stamp_rec: the record onto the screen). The record, 41 B (a call's with bit 7 of its flags):
+   and the back end's (stamp_rec: the record onto the screen). One point a tree is transformed, its tip (John,
+   2026-11-13: "ok do the one-point per tree rule"): the crown's foot and the trunk's are straight under it, and
+   a point d lower (256ths of a cell: its height less x the height unit) is the tilt's cosine of d lower in
+   camera space and its sine deeper: cx the tip's, cy - (d cp) >> 14, cz + (d sp) >> 14 (the curve's drop is the
+   tip's own: the same place on the ground). Against each transformed (-treethree) a coordinate is at most one
+   256th of a cell off: 2 pixels of a frame the forest's walk, 11 circling, none from 60 up.
+   The record, 41 B (a call's with bit 7 of its flags):
      [0] its bands (and [7]'s low half), as a call's  [1] 0x80  [2] the master (turn x SM_NE + view)  [3] the
      quarter, bit 2 it has a trunk  [4] the crown's height, 256ths of a cell (2)  [6] its half width, 256ths of a
      cell (the high byte at [40])  [7] its kind (the high half)
@@ -5033,7 +5091,12 @@ static int pine_scaled(const camera *c, i64 ox8, i64 oz8, int tip, int base, int
     int ei, k, lt = 0, sec, B = (turn * 32 - 32) & 1023, l[4];
     uint8_t rec[VTX_B];
     (void)st;
-    v[0] = transform_q(c, ox8, oz8, (i64)tip * 256); v[1] = transform_q(c, ox8, oz8, (i64)base * 256); v[2] = transform_q(c, ox8, oz8, (i64)foot * 256);
+    v[0] = transform_q(c, ox8, oz8, (i64)tip * 256);
+    if (opt_treetip) {                                    /* the crown's foot and the trunk's from the tip (the rule, above) */
+        i64 db = (i64)(tip - base) * HS, df = (i64)(tip - foot) * HS;
+        v[1] = v[0]; v[1].cy = v[0].cy - ((db * cp) >> 14); v[1].cz = v[0].cz + ((db * sp) >> 14);
+        v[2] = v[0]; v[2].cy = v[0].cy - ((df * cp) >> 14); v[2].cz = v[0].cz + ((df * sp) >> 14);
+    } else { v[1] = transform_q(c, ox8, oz8, (i64)base * 256); v[2] = transform_q(c, ox8, oz8, (i64)foot * 256); }
     if (v[0].cz < ZNEAR || v[1].cz < ZNEAR) return 0;
     ccy = (v[0].cy + v[1].cy) >> 1; ccz = (v[0].cz + v[1].cz) >> 1;
     if ((i64)(tip - base) * HS * opt_focal > SM_MAXPX * ccz) return 0;
@@ -5060,6 +5123,74 @@ static int pine_scaled(const camera *c, i64 ox8, i64 oz8, int tip, int base, int
         memcpy(vd_buf + (size_t)vd_n++ * VTX_B, rec, VTX_B);
         if (vd_on) stamp_rec(vd_buf + (size_t)(vd_n - 1) * VTX_B);   /* (-tridump: its bands) */
     } else stamp_rec(rec);
+    return 1;
+}
+/* -treesmall: a small pine, whole numbers, from its tip alone (one point into camera space, where a scaled
+   stamp takes three):
+     the crown's middle from the tip and the crown's height ht (256ths of a cell): a point straight down is the
+       tilt's cosine of that lower and its sine deeper, so ccy = the tip's cy - (ht x cp) >> 15, ccz = its cz +
+       (ht x sp) >> 15 (pine_scaled's mean of the tip and the crown's foot, without the foot's point); behind
+       the near plane there, or the crown's foot (ccz as far again): not small
+     the view down by that point's ray, the turn and the quarter it is seen at (pine_scaled's rules): its
+       constants its own master's, as a scaled stamp's (so its size and its place are that stamp's)
+     r = recip30(ccz); ppc, its rows dh and columns dw as stamp_rec's: nothing under one of either; over N rows,
+       or wider than the set keeps for its rows: not small (0: a scaled stamp, or triangles)
+     the picture: the view's (whatever the turn), dh x dw; its place as stamp_rec's (the tip projected: its column less (dw x ACQ +
+       2^15) >> 16, its row less (dh x TRQ) >> 16); its depth r >> 6; the quarter and the lights as
+       pine_scaled's, the haze at ccz
+     its trunk (a crown of 5 rows or more, a pine with one): the columns within 48/256 of a cell of the tip's
+       column, (3 ppc) >> 4 sixteenths (the tip's own if none), down to its foot's row: the tip's less the fall
+       of the tree's height there, (((tip - foot) x cp) >> 14) x ppc >> 8 sixteenths
+   Drawn a texel a pixel (the raster's stamp path at a step of one), a tie in depth as a scaled stamp's */
+static int pine_small(const camera *c, i64 ox8, i64 oz8, int tip, int base, int foot, int trunk, int w8, int kind, int turn, int loff) {
+    static const int OX[4] = { 0, 1, 0, -1 }, OZ[4] = { -1, 0, 1, 0 }, TE[4] = { 162, 434, 972, 2472 };
+    vtx vt = transform_q(c, ox8, oz8, (i64)tip * 256);
+    i64 ex = c->x - ox8, ez = c->z - oz8, dy, z1, u, w, au, aw, r, ppc, dh, dw, ccy, ccz;
+    i64 sp = sinq(c->pitch, cam_pf), cp = sinq(c->pitch + 256, cam_pf);
+    int ei, k, lt = 0, q, sec, B = (turn * 32 - 32) & 1023, hz, ht8 = (tip - base) * HS;
+    const stamp_t *M, *S;
+    sinst_t *in;
+    if (front_cap || vd_on) return 0;                     /* (the dumps are the specification's: it has no small picture yet) */
+    ccy = vt.cy - ((ht8 * cp) >> 15); ccz = vt.cz + ((ht8 * sp) >> 15);
+    if (vt.cz < ZNEAR || ccz < ZNEAR || 2 * ccz - vt.cz < ZNEAR) return 0;
+    dy = (ccy * cp - ccz * sp) >> 14; z1 = (ccy * sp + ccz * cp) >> 14;
+    for (ei = 0; ei < SM_NE - 1 && -dy * 1024 >= z1 * TE[ei]; ei++) ;
+    u = ex * SIN[(B + 256) & 1023] + ez * SIN[B]; w = ez * SIN[(B + 256) & 1023] - ex * SIN[B];
+    au = u < 0 ? -u : u; aw = w < 0 ? -w : w;
+    if (u > 0 && w >= 0) sec = 0; else if (u <= 0 && w > 0) { sec = 4; au = w; aw = -u; } else if (u < 0 && w <= 0) sec = 8; else { sec = 12; au = -w; aw = u; }
+    sec += aw * 1024 < au * 424 ? 0 : aw < au ? 1 : au * 1024 > aw * 424 ? 2 : 3;
+    M = &smaster[sec & 3][ei]; q = sec >> 2;
+    r = recip30(ccz);
+    ppc = (256 * (i64)opt_focal * 16 * r) >> 30;
+    dh = ((i64)M->kh * ht8 * ppc + (1 << 23)) >> 24;
+    dw = ((i64)M->kw * w8 * ppc + (1 << 23)) >> 24;
+    if (dh > opt_treesmall || dh > SMALL_H || (dh >= 1 && dw > SMALL_W[dh])) return 0;
+    if (dh < 1 || dw < 1) return 1;
+    S = &small_set[ei][dh][dw];
+    project(&vt);
+    if (nsinst == csinst) { csinst = csinst ? csinst * 2 : 4096; sinst = realloc(sinst, sizeof *sinst * csinst); }
+    in = &sinst[nsinst++];
+    in->S = S; in->h = (int)dh; in->dw = 0; in->q = q; in->seq = ntri; in->su = in->sv = 0;
+    in->px0 = (int)(vt.x >> 4) - (int)((dw * M->acq + 32768) >> 16); in->py0 = (int)((vt.y + 8) >> 4) - (int)((dh * M->trq) >> 16);
+    r >>= 6;
+    in->iz = (int)(r < 1 ? 1 : r > 65535 ? 65535 : r);
+    hz = (int)(((((i64)(3 * ccz)) >> 8) * haze_k) >> 8);
+    in->l[0] = 0;
+    for (k = 0; k < 4; k++) {
+        int l = pinep.lc[kind][turn][k] + loff;
+        l = (l < 0 ? 0 : l > 48 ? 48 : l) + hz;
+        in->l[1 + k] = (uint8_t)(l > 48 ? 48 : l);
+        if (OX[k] * ex + OZ[k] * ez > 0 && pinep.lt[k] > lt) lt = pinep.lt[k];
+    }
+    in->l[5] = (uint8_t)(lt + hz > 48 ? 48 : lt + hz);
+    in->tx0 = 1; in->tx1 = 0; in->ty1 = 0;
+    if (trunk && dh >= ST_TRUNKH) {
+        i64 hw = (3 * ppc) >> 4, fy = vt.y + (((((i64)(tip - foot) * HS * cp) >> 14) * ppc) >> 8);
+        in->tx0 = (int)((vt.x - hw + 8) >> 4); in->tx1 = (int)((vt.x + hw - 8) >> 4);
+        if (in->tx1 < in->tx0) in->tx0 = in->tx1 = (int)(vt.x >> 4);
+        in->ty1 = (int)((fy - 8) >> 4);
+    }
+    small_trees++; small_hist[dh]++;
     return 1;
 }
 static void pine_q(const camera *c, int x, int z, int kind, int edge, i64 dx, i64 dz, stats *st) {
@@ -5108,6 +5239,8 @@ static void pine_q(const camera *c, int x, int z, int kind, int edge, i64 dx, i6
     }
     turn = (int)(hash2(x * 53 + 7, z * 71 + 3) & 7);
     loff = OFF8[(hash2(x * 29 + 11, z * 37 + 5) >> 4) & 7];
+    if (pine && P->SC16 && r16 > P->SC16 && opt_treesmall > 0
+        && pine_small(c, ox8, oz8, tip, base, foot, base > g + 1, w8, kind, turn, loff)) return;
     if (pine && P->SC16 && r16 > P->SC16
         && pine_scaled(c, ox8, oz8, tip, base, foot, base > g + 1, w8, kind, turn, loff, st)) return;
     if (pine && P->ST16 && r16 > P->ST16 + (((int)(hash2(x * 89 + 5, z * 97 + 3) & 1023) - 512) * P->SB16 >> 10)   /* far: a stamp */
@@ -6674,7 +6807,7 @@ static void raster(stats *st) {
                             st->tested++; st->sptest++; tile_tested[b]++;
                             if (!p) continue;
                             st->inside++;
-                            if (I->iz < *z || (I->iz == *z && !(I->dw && fb_tid[y][x] >= I->seq))) continue;   /* (a tie: to a scaled stamp made before the triangle there) */
+                            if (I->iz < *z || (I->iz == *z && !((I->dw || S->sm) && fb_tid[y][x] >= I->seq))) continue;   /* (a tie: to a scaled stamp made before the triangle there) */
                             *z = (uint16_t)I->iz;
                             fb_tid[y][x] = -1;
                             fb_far[y][x] = 0;
@@ -7563,6 +7696,9 @@ static void report(const char *what, const stats *s) {
     }
     if (opt_treestamp > 0)
         printf("  stamps: %ld pines as stamps, %ld bin entries, %ld pixels drawn over; the set %ld stamps (%ld bytes; used so far %ld, %ld bytes)\n", s->stamps, s->sbins, s->sptest, s->smade, s->sbytes, stamps_used, stamps_ubytes);
+    if (opt_treesmall > 0)
+        printf("  small pictures so far (-treesmall %d): %ld pines; by their rows 1-8: %ld %ld %ld %ld %ld %ld %ld %ld\n", opt_treesmall, small_trees,
+               small_hist[1], small_hist[2], small_hist[3], small_hist[4], small_hist[5], small_hist[6], small_hist[7], small_hist[8]);
 }
 
 static void init(void) {
@@ -7849,6 +7985,9 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-split")) { opt_split = opt_fam = opt_fixedlight = 1; a++; continue; }
         if (!strcmp(argv[a], "-farclean") && a + 1 < argc) { opt_farclean = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-farlight")) { opt_farlight = 1; a++; continue; }
+        if (!strcmp(argv[a], "-treetip")) { opt_treetip = 1; a++; continue; }   /* (the rule now: a scaled stamp's other two points from its tip) */
+        if (!strcmp(argv[a], "-treethree")) { opt_treetip = 0; a++; continue; }   /* (a scaled stamp's three points each transformed, as before 2026-11-13: for comparing) */
+        if (!strcmp(argv[a], "-treesmall") && a + 1 < argc) { opt_treesmall = atoi(argv[a + 1]); a += 2; continue; }   /* (with -treescale: a pine of N rows or under a small picture, a texel a pixel; a prototype) */
         if (!strcmp(argv[a], "-masterdump") && a + 1 < argc) { opt_masterdump = argv[a + 1]; a += 2; continue; }   /* (with -treescale: the masters as emu/r3d_masters.h) */
         if (!strcmp(argv[a], "-treescale") && a + 1 < argc) { opt_treescale = atof(argv[a + 1]); opt_treestamp = 100000; a += 2; continue; }   /* (pines past D cells: a master stamp scaled; a prototype) */
         if (!strcmp(argv[a], "-treestamp") && a + 1 < argc) { opt_treestamp = atof(argv[a + 1]); a += 2; continue; }   /* (far pines as stamps past D cells; 0 off) */

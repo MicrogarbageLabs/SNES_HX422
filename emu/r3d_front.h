@@ -43,7 +43,9 @@
  *
  *    - a pine past the frame's distance as one scaled stamp: a record of
  *      a call's size (bit 7 of its flags) for the back end to place and
- *      draw (r3d_ref.c: pine_scaled has the record and the rule).
+ *      draw (r3d_ref.c: pine_scaled has the record and the rule). One
+ *      point of it is transformed, its tip; the record's other two (the
+ *      crown's foot, the trunk's) are worked from the tip.
  *
  *  Not here yet: the flow patterns' state (the cart has none).
  *
@@ -76,6 +78,9 @@ typedef struct {
     int SC16;                                             /* the pines past this (16ths of a cell) are scaled stamps: a record each (0: none) */
     int npine, seed, R16, LOOP16, D16, FR16, TREE16, TRE16, TRI16, HB16, H[3], FFL, lt[4], lc[3][8][4], kpine, ktrunk, kbroad;   /* the pines' (the .fin's 192 on) */
     int cull, y0, y1;                                     /* the culling on: the band's rows y0..y1 (the caller's, not the .fin's) */
+    const uint8_t *vis;                                   /* cull 2 (r3f_ground_tree): the tiles' map from one walk down the tree of tiles: */
+    int vx0, vz0, vw, vh;                                 /*   a 16-cell tile's state, 0 off the screen, 1 across its edge, 2 wholly on it */
+    int64_t s121, s97;                                    /*   and the sides' slopes' lengths, up (the sphere's test) */
 } r3f_frame;
 #define R3F_MORPH 1
 #define R3F_SKIRT 2
@@ -121,6 +126,7 @@ static int r3f_frame_read(const uint8_t *h, r3f_frame *F) {
     F->kpine = h[348]; F->ktrunk = h[349]; F->kbroad = h[350];
     F->SC16 = (int)r3f_le(h + 352, 4);
     F->cull = 0; F->y0 = 0; F->y1 = 192;
+    F->vis = NULL; F->vx0 = F->vz0 = F->vw = F->vh = 0; F->s121 = F->s97 = 0;
     return (int)r3f_le(h + 4, 4);
 }
 
@@ -148,7 +154,7 @@ static uint32_t r3f_u24(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | 
 typedef struct { const uint8_t *p; uint32_t n; } r3f_bits;
 /* (measuring, for the core's design: what a pass reads and works: fields and their bits, bytes read whole, directory
    entries, boxes tested, points transformed) */
-static struct { long fields, bits, bytes, dir, box, xf; } r3f_n;
+static struct { long fields, bits, bytes, dir, box, xf, node, peek; } r3f_n;   /* (node: spheres tested; peek: tiles' heights looked up for the tree's nodes, which a tree-shaped image would hold) */
 static unsigned r3f_get(r3f_bits *b, int k) {
     unsigned v = 0;
     int i;
@@ -255,6 +261,163 @@ static int r3f_box_out(const r3f_frame *F, int X0, int X1, int Z0, int Z1, int l
     return out_n | out_r | out_l | out_t | out_b;
 }
 
+/* ---- the walk as a tree (docs/3d-core.md, "Once a frame, not once a band"): one walk a frame down a tree of
+   tiles (a node: 2 x 2 of the next size down, its tiles' squares and heights together), the whole screen, a
+   sphere a node; it leaves each 16-cell tile's state in a map, and the parts' walks (the ground's, the pines')
+   read the map where they tested boxes. Whole numbers.
+   The sphere round the cells [X0, X1] x [Z0, Z1], heights lo..hi: the box's own span up and down (r3f_box_out's:
+   the low side at the farthest point's drop, the high side at the nearest's; the farthest's distance squared the
+   larger square of each pair of sides), then everything twice over (the engine has no shift by one): twice its
+   middle into camera space (no drop of its own), twice its radius with no root: a = the longer side x root 2
+   (92682 / 65536, up) and b = its height make at most the larger + (root 2 - 1) x the smaller (27146 / 65536,
+   up); + twice mrg (what stands past the square: a pine's crown) + 10 (the shifts and the turns' rounding).
+   Against a side a x - b z > k: twice the middle's value less or plus the radius x the slope's length (up)
+   against twice k: all of it past the side, 0; none of it, on every side and the near plane, 2; else 1. A box
+   in a sphere that is 2 is never out: its tests can be left out ---- */
+static int r3f_s16(const uint8_t *p);
+static void (*r3f_sphere_tap)(const r3f_frame *F, int X0, int X1, int Z0, int Z1, int lo, int hi, int mrg, int st);   /* (measuring: each sphere tested, and what it was) */
+static int r3f_sphere(const r3f_frame *F, int X0, int X1, int Z0, int Z1, int lo, int hi, int mrg) {
+    int64_t dx0 = (int64_t)X0 * 256 - F->cx, dx1 = (int64_t)X1 * 256 - F->cx, dz0 = (int64_t)Z0 * 256 - F->cz, dz1 = (int64_t)Z1 * 256 - F->cz;
+    int64_t nx = dx0 > 0 ? dx0 : dx1 < 0 ? dx1 : 0, nz = dz0 > 0 ? dz0 : dz1 < 0 ? dz1 : 0;
+    int64_t qx0 = dx0 * dx0, qx1 = dx1 * dx1, qz0 = dz0 * dz0, qz1 = dz1 * dz1, fr2 = (int64_t)F->fall_r0 * F->fall_r0 * 65536;
+    int64_t d2f = (qx0 > qx1 ? qx0 : qx1) + (qz0 > qz1 ? qz0 : qz1), d2n = nx * nx + nz * nz, tf = d2f > fr2 ? d2f - fr2 : 0, tn = d2n > fr2 ? d2n - fr2 : 0;
+    int64_t ylo = (int64_t)lo * F->hs - F->cy - ((d2f * F->curv) >> 24) - ((tf * F->fall) >> 24);
+    int64_t yhi = (int64_t)hi * F->hs - F->cy - ((d2n * F->curv) >> 24) - ((tn * F->fall) >> 24);
+    int64_t mx = dx0 + dx1, mz = dz0 + dz1, my = ylo + yhi;                          /* twice the middle */
+    int64_t ex = dx1 - dx0, ez = dz1 - dz0, eh = yhi - ylo, e = ex > ez ? ex : ez;   /* the sides, the height: twice the halves */
+    int64_t ra = ((e * 92682) >> 16) + 2, R = (ra > eh ? ra : eh) + (((ra > eh ? eh : ra) * 27146) >> 16) + 2 * mrg + 10 - (R3F_BRK == 11 ? ra >> 2 : 0);
+    int64_t sy = r3f_sinq(F->yaw, F->yf), cy = r3f_sinq(F->yaw + 256, F->yf), sp = r3f_sinq(F->pitch, F->pf), cp = r3f_sinq(F->pitch + 256, F->pf);
+    int64_t x1 = (mx * cy - mz * sy) >> 14, z1 = (mx * sy + mz * cy) >> 14, vx = x1, vy = (my * cp + z1 * sp) >> 14, vz = (z1 * cp - my * sp) >> 14;
+    int64_t f = F->focal, M = 64, a = vx * f, b = 121 * vz, c = vy * f, d = 97 * vz, r1 = R * F->s121, r2 = R * F->s97;
+    int64_t k1 = 2 * M * (f + 121), k2 = 2 * M * (f + 97), zn = 2 * (F->znear - M);
+    int st = vz + R < zn || a - b - r1 > k1 || a + b + r1 < -k1 || c - d - r2 > k2 || c + d + r2 < -k2 ? 0
+           : vz - R >= zn && a - b + r1 <= k1 && a + b - r1 >= -k1 && c - d + r2 <= k2 && c + d - r2 >= -k2 ? 2 : 1;
+    r3f_n.node++;
+    if (r3f_sphere_tap) r3f_sphere_tap(F, X0, X1, Z0, Z1, lo, hi, mrg, st);
+    return st;
+}
+static int r3f_visf(const r3f_frame *F, int tx, int tz) {   /* a tile's byte: its state, +4 it has baked pieces, +8 a low wood's body (where the map doesn't reach: across the edge, both) */
+    int x = tx - F->vx0, z = tz - F->vz0;
+    return x < 0 || z < 0 || x >= F->vw || z >= F->vh ? 13 : F->vis[z * F->vw + x];
+}
+static int r3f_vis(const r3f_frame *F, int tx, int tz) { return r3f_visf(F, tx, tz) & 3; }
+typedef struct { int X0, X1, Z0, Z1, lo, hi, mrg, on, fl; } r3f_vt;   /* a tile as the tree sees it: what is drawn from it, squared and bounded */
+static void r3f_vt_add(r3f_vt *q, int X0, int X1, int Z0, int Z1, int lo, int hi) {
+    if (!q->on) { q->X0 = X0; q->X1 = X1; q->Z0 = Z0; q->Z1 = Z1; q->lo = lo; q->hi = hi; q->on = 1; return; }
+    if (X0 < q->X0) q->X0 = X0;
+    if (X1 > q->X1) q->X1 = X1;
+    if (Z0 < q->Z0) q->Z0 = Z0;
+    if (Z1 > q->Z1) q->Z1 = Z1;
+    if (lo < q->lo) q->lo = lo;
+    if (hi > q->hi) q->hi = hi;
+}
+static void r3f_viswalk(const r3f_frame *F, const r3f_vt *t, uint8_t *m, int gw, int gh, int x, int z, int s, int in) {
+    int i, j, any = 0, st, lo = 1 << 30, hi = -(1 << 30), mrg = 0, X0 = 1 << 30, X1 = -(1 << 30), Z0 = 1 << 30, Z1 = -(1 << 30);
+    if (x >= gw || z >= gh) return;
+    if (in) {                                             /* under a node wholly on the screen: no test */
+        for (j = z; j < z + s && j < gh; j++) for (i = x; i < x + s && i < gw; i++) if (t[j * gw + i].on) m[j * gw + i] = (uint8_t)(2 | t[j * gw + i].fl);
+        return;
+    }
+    for (j = z; j < z + s && j < gh; j++)
+        for (i = x; i < x + s && i < gw; i++) {
+            const r3f_vt *q = &t[j * gw + i];
+            if (!q->on) continue;
+            any = 1;
+            if (q->lo < lo) lo = q->lo;
+            if (q->hi > hi) hi = q->hi;
+            if (q->mrg > mrg) mrg = q->mrg;
+            if (q->X0 < X0) X0 = q->X0;
+            if (q->X1 > X1) X1 = q->X1;
+            if (q->Z0 < Z0) Z0 = q->Z0;
+            if (q->Z1 > Z1) Z1 = q->Z1;
+        }
+    if (!any) return;
+    st = r3f_sphere(F, X0, X1, Z0, Z1, lo, hi, mrg);
+    if (!st) return;
+    if (s == 1) { m[z * gw + x] = (uint8_t)(st | t[z * gw + x].fl); return; }
+    r3f_viswalk(F, t, m, gw, gh, x, z, s / 2, st == 2); r3f_viswalk(F, t, m, gw, gh, x + s / 2, z, s / 2, st == 2);
+    r3f_viswalk(F, t, m, gw, gh, x, z + s / 2, s / 2, st == 2); r3f_viswalk(F, t, m, gw, gh, x + s / 2, z + s / 2, s / 2, st == 2);
+}
+/* the map for the frame (F's cull 2, its rows the whole screen): every tile the ground's walk or the pines' looks
+   at, each as what is drawn from it: the ground's tile at its level (a large tile: the whole of it, for each of
+   its 16-cell tiles), the pines' (level 0's heights, 24 under to the tallest tip over, as their tile's box; a
+   crown's reach past the square in mrg), its baked pieces' box and its low wood's body's (each may stand past
+   the tile's square). The caller frees F->vis */
+static void r3f_vismap(const r3f_world *w, r3f_frame *F) {
+    r3f_lev V;
+    int T = w->t, bigf = w->tf / w->t, tx, tz, top;
+    int tx0 = r3f_fdiv(F->gx - F->far_ - T, T), tx1 = r3f_fdiv(F->gx + F->far_ + T, T), tz0 = r3f_fdiv(F->gz - F->far_, T), tz1 = r3f_fdiv(F->gz + F->far_, T);
+    int gx0 = tx0, gx1 = tx1, gz0 = tz0, gz1 = tz1;       /* the ground's walk's tiles (r3f_ground) */
+    int cx = (int)(F->ux8 >> 8), cz = (int)(F->uz8 >> 8), R = F->LOOP16 / 16, PR = F->R16 / 16;
+    int px0 = r3f_fdiv(cx - R, T), px1 = r3f_fdiv(cx + R, T), pz0 = r3f_fdiv(cz - R, T), pz1 = r3f_fdiv(cz + R, T);   /* the pines' (r3f_pines) */
+    int bx0 = r3f_fdiv(cx - F->far_, T), bx1 = r3f_fdiv(cx + F->far_, T), bz0 = r3f_fdiv(cz - F->far_, T), bz1 = r3f_fdiv(cz + F->far_, T);   /* the bodies' (r3f_domes) */
+    int gw, gh;
+    r3f_vt *t;
+    uint8_t *m;
+    r3f_levels(F, T, &V);
+    if (bigf > 1) {
+        gx0 = r3f_fdiv(gx0, bigf) * bigf; gx1 = r3f_fdiv(gx1, bigf) * bigf + bigf - 1;
+        gz0 = r3f_fdiv(gz0, bigf) * bigf; gz1 = r3f_fdiv(gz1, bigf) * bigf + bigf - 1;
+    }
+    tx0 = gx0; tx1 = gx1; tz0 = gz0; tz1 = gz1;
+    if (F->D16) { if (px0 < tx0) tx0 = px0; if (px1 > tx1) tx1 = px1; if (pz0 < tz0) tz0 = pz0; if (pz1 > tz1) tz1 = pz1; }
+    if (bx0 < tx0) tx0 = bx0;
+    if (bx1 > tx1) tx1 = bx1;
+    if (bz0 < tz0) tz0 = bz0;
+    if (bz1 > tz1) tz1 = bz1;
+    gw = tx1 - tx0 + 1; gh = tz1 - tz0 + 1;
+    t = (r3f_vt *)calloc((size_t)gw * gh, sizeof *t);
+    m = (uint8_t *)calloc((size_t)gw * gh, 1);
+    {   /* the sides' slopes' lengths, up: the whole roots of f^2 + 121^2 and f^2 + 97^2, and one */
+        int64_t f = F->focal;
+        F->s121 = r3f_isqrt(f * f + 121 * 121) + 1; F->s97 = r3f_isqrt(f * f + 97 * 97) + 1;
+    }
+    for (tz = tz0; tz <= tz1; tz++)
+        for (tx = tx0; tx <= tx1; tx++) {
+            r3f_vt *q = &t[(tz - tz0) * gw + (tx - tx0)];
+            if (tx >= gx0 && tx <= gx1 && tz >= gz0 && tz <= gz1) {   /* the ground's tile, as r3f_ground and r3f_tile have it */
+                int L = r3f_level(F, &V, T, tx, tz), ts, nts, fq, ti;
+                const uint8_t *de;
+                if (bigf > 1) { if (r3f_bigfar(F, &V, w, tx, tz)) L = R3F_NL - 1; else if (L > R3F_NL - 2) L = R3F_NL - 2; }
+                ts = L == R3F_NL - 1 ? w->tf : w->t; nts = w->gn / ts; fq = ts / w->t;
+                ti = (r3f_fdiv(tz, fq) & (nts - 1)) * nts + (r3f_fdiv(tx, fq) & (nts - 1));
+                de = w->im + w->dir[L] + 5u * (uint32_t)ti;
+                q->X0 = r3f_fdiv(tx, fq) * ts; q->X1 = q->X0 + ts; q->Z0 = r3f_fdiv(tz, fq) * ts; q->Z1 = q->Z0 + ts;
+                q->lo = de[3]; q->hi = de[4]; q->mrg = 0; q->on = 1;
+                r3f_n.peek++;
+            }
+            if (F->D16 && tx >= px0 && tx <= px1 && tz >= pz0 && tz <= pz1) {   /* its pines, as r3f_pines has their tile's box */
+                int ti = (tz & (w->nt - 1)) * w->nt + (tx & (w->nt - 1));
+                const uint8_t *de = w->im + w->dpine + 3u * (uint32_t)ti, *d0 = w->im + w->dir[0] + 5u * (uint32_t)ti;
+                int64_t ddx = cx < tx * T ? tx * T - cx : cx > tx * T + T - 1 ? cx - (tx * T + T - 1) : 0, ddz = cz < tz * T ? tz * T - cz : cz > tz * T + T - 1 ? cz - (tz * T + T - 1) : 0;
+                if (r3f_u24(de + 3) != r3f_u24(de) && ddx * ddx + ddz * ddz < (int64_t)PR * PR) {
+                    int lo = d0[3] - 24, hi = d0[4] + (3 * F->H[1] + 1) / 2 + 2;
+                    r3f_vt_add(q, tx * T, tx * T + T, tz * T, tz * T + T, lo < 0 ? 0 : lo, hi > 255 ? 255 : hi);
+                    q->mrg = 320;                         /* a crown's corner past its cell: its half width x root 2, under 1.25 cells */
+                    r3f_n.peek++;
+                }
+            }
+            if (tx >= gx0 && tx <= gx1 && tz >= gz0 && tz <= gz1) {   /* its baked pieces (r3f_pieces: the ground's tiles), their box */
+                const uint8_t *de = w->im + w->dpiece + 3u * (uint32_t)((tz & (w->nt - 1)) * w->nt + (tx & (w->nt - 1))), *pb = w->im + r3f_u24(de);
+                if (r3f_u24(de + 3) != r3f_u24(de)) {
+                    r3f_vt_add(q, tx * T + r3f_s16(pb + 4), tx * T + r3f_s16(pb + 6), tz * T + r3f_s16(pb + 8), tz * T + r3f_s16(pb + 10), pb[2], pb[3]);
+                    q->fl |= 4; r3f_n.peek++;
+                }
+            }
+            if (tx >= bx0 && tx <= bx1 && tz >= bz0 && tz <= bz1) {   /* its low wood's body (r3f_domes), its box */
+                const uint8_t *de = w->im + w->ddome + 3u * (uint32_t)((tz & (w->nt - 1)) * w->nt + (tx & (w->nt - 1))), *pb = w->im + r3f_u24(de);
+                if (r3f_u24(de + 3) != r3f_u24(de)) {
+                    r3f_vt_add(q, tx * T + r3f_s16(pb + 8), tx * T + r3f_s16(pb + 10), tz * T + r3f_s16(pb + 12), tz * T + r3f_s16(pb + 14), pb[6], pb[7]);
+                    q->fl |= 8; r3f_n.peek++;
+                }
+            }
+        }
+    for (top = 1; top < gw || top < gh; top *= 2) ;
+    r3f_viswalk(F, t, m, gw, gh, 0, 0, top, 0);
+    free(t);
+    F->vis = m; F->vx0 = tx0; F->vz0 = tz0; F->vw = gw; F->vh = gh;
+}
+
 /* ---- the materials' rules ---- */
 /* (the worlds checked so far have no sea triangle it changes: a sea triangle's material is water already) */
 static int r3f_remap_sea(int m) {                        /* all sea: land -> shallow water (the model's waterify) */
@@ -330,14 +493,16 @@ static int r3f_tile(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, in
     int ts = L == R3F_NL - 1 ? w->tf : w->t, nts = w->gn / ts, f = ts / w->t;
     int ti = (r3f_fdiv(tz, f) & (nts - 1)) * nts + (r3f_fdiv(tx, f) & (nts - 1));
     const uint8_t *de = w->im + w->dir[L] + 5u * (uint32_t)ti;
-    r3f_bits B = { w->im + r3f_u24(de), (r3f_n.dir++, 0) };
+    int vs = F->cull == 2 ? r3f_vis(F, tx, tz) : 1;       /* (the tree's walk: the tile's state) */
+    r3f_bits B = { w->im + r3f_u24(de), (vs ? r3f_n.dir++ : 0, 0) };
     int big, nu, nt, np, ns = 0, fl, G, Wf, H, D, grouped, hlo, hb, db = 0, sb = 0, cb = r3f_nbits(ts * 16), bb = r3f_nbits(ts), ib, pb, tb;
     int bnt[4] = { 0, 0, 0, 0 }, box[4][6], gout[4] = { 0, 0, 0, 0 }, i, k, q, g, gend, bigf = w->tf / w->t;
     int X0c = r3f_fdiv(tx, f) * ts, Z0c = r3f_fdiv(tz, f) * ts;   /* the tile's corner, cells */
     static r3f_pv *pv; static r3f_v *cv; static r3f_pt *tr; static uint8_t *sfl, (*sfv)[3], *tgr; static int cap;
     r3f_pp pal[256];
     static const int LOWM[3] = { 3, 4, 7 };
-    if (F->cull && r3f_box_out(F, X0c, X0c + ts, Z0c, Z0c + ts, de[3], de[4])) return 0;   /* the tile's box: the directory's heights */
+    if (F->cull == 2) { if (!vs) return 0; }             /* the tree's walk has said: off the screen */
+    else if (F->cull && r3f_box_out(F, X0c, X0c + ts, Z0c, Z0c + ts, de[3], de[4])) return 0;   /* the tile's box: the directory's heights */
     big = (int)r3f_get(&B, 1);
     if (big) { nu = (int)r3f_get(&B, 14); nt = (int)r3f_get(&B, 14); np = (int)r3f_get(&B, 8); ns = (int)r3f_get(&B, 14); }
     else { nu = (int)r3f_get(&B, 6); nt = (int)r3f_get(&B, 6); np = (int)r3f_get(&B, 4); }
@@ -352,7 +517,8 @@ static int r3f_tile(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, in
             if (!bnt[i]) continue;
             for (k = 0; k < 4; k++) box[i][k] = (int)r3f_get(&B, bb);   /* its box x0, x1, z0, z1 (cells in the tile), its heights */
             box[i][4] = (int)r3f_get(&B, 8); box[i][5] = (int)r3f_get(&B, 8);
-            gout[i] = F->cull && r3f_box_out(F, X0c + box[i][0], X0c + box[i][1], Z0c + box[i][2], Z0c + box[i][3], box[i][4], box[i][5]);
+            gout[i] = F->cull && vs != 2   /* (a tile wholly on the screen: its blocks are) */
+                      && r3f_box_out(F, X0c + box[i][0], X0c + box[i][1], Z0c + box[i][2], Z0c + box[i][3], box[i][4], box[i][5]);
         }
     } else bnt[0] = nt;
     for (i = 0; i < np; i++) {
@@ -476,11 +642,13 @@ static void r3f_pieces(const r3f_world *w, const r3f_frame *F, int tx0, int tx1,
                 const uint8_t *de = w->im + w->dpiece + 3u * (uint32_t)((tz & (w->nt - 1)) * w->nt + (tx & (w->nt - 1)));
                 uint32_t at = r3f_u24(de), end = r3f_u24(de + 3);
                 const uint8_t *p = w->im + at, *r;
-                int n, j;
+                int n, j, vs = F->cull == 2 ? r3f_visf(F, tx, tz) : 5;
+                if (!(vs & 3) || !(vs & 4)) continue;      /* (the tree's walk: off the screen, or no piece here) */
                 r3f_n.dir++;
                 if (end == at) continue;
                 r3f_n.bytes += 12;
-                if (F->cull && r3f_box_out(F, tx * w->t + r3f_s16(p + 4), tx * w->t + r3f_s16(p + 6), tz * w->t + r3f_s16(p + 8), tz * w->t + r3f_s16(p + 10), p[2], p[3])) continue;
+                if (F->cull && (vs & 3) != 2
+                    && r3f_box_out(F, tx * w->t + r3f_s16(p + 4), tx * w->t + r3f_s16(p + 6), tz * w->t + r3f_s16(p + 8), tz * w->t + r3f_s16(p + 10), p[2], p[3])) continue;
                 n = p[0] | p[1] << 8;
                 for (j = 0, r = p + 12; j < n; j++, r += 48 + (r[3] & 0x80 ? 24 : 0)) {
                     r3f_v v[3];
@@ -518,11 +686,13 @@ static void r3f_domes(const r3f_world *w, const r3f_frame *F, r3f_out *o) {
             const uint8_t *de = w->im + w->ddome + 3u * (uint32_t)((tz & (w->nt - 1)) * w->nt + (tx & (w->nt - 1)));
             uint32_t at = r3f_u24(de), end = r3f_u24(de + 3);
             const uint8_t *p = w->im + at, *pp, *pvx, *pt;
-            int n, nv, np, ib, j;
+            int n, nv, np, ib, j, vs = F->cull == 2 ? r3f_visf(F, tx, tz) : 9;
+            if (!(vs & 3) || !(vs & 8)) continue;          /* (the tree's walk: off the screen, or no body here) */
             r3f_n.dir++;
             if (end == at) continue;
             r3f_n.bytes += 16;
-            if (F->cull && r3f_box_out(F, tx * T + r3f_s16(p + 8), tx * T + r3f_s16(p + 10), tz * T + r3f_s16(p + 12), tz * T + r3f_s16(p + 14), p[6], p[7])) continue;
+            if (F->cull && (vs & 3) != 2
+                && r3f_box_out(F, tx * T + r3f_s16(p + 8), tx * T + r3f_s16(p + 10), tz * T + r3f_s16(p + 12), tz * T + r3f_s16(p + 14), p[6], p[7])) continue;
             n = p[0] | p[1] << 8; nv = p[2] | p[3] << 8; np = p[4] ? p[4] : 256; ib = nv <= 256 ? 1 : 2;
             pp = p + 16; pvx = pp + 8 * np; pt = pvx + 9 * nv;
             r3f_n.bytes += 8 * np + 9 * nv + n * (3 * ib + 1);
@@ -583,13 +753,14 @@ static void r3f_pines(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, 
             const uint8_t *de = w->im + w->dpine + 3u * (uint32_t)ti, *d0 = w->im + w->dir[0] + 5u * (uint32_t)ti, *grid;
             uint32_t at = r3f_u24(de), end = r3f_u24(de + 3);
             r3f_bits B = { w->im + at, 0 };
+            if (F->cull == 2 && !r3f_vis(F, tx, tz)) continue;   /* the tree's walk has said: off the screen */
             r3f_n.dir++;
             if (end == at) continue;
             {   /* the tile's nearest cell within the pines' reach; its box: level 0's heights 24 under to the tallest tip over */
                 int64_t ddx = cx < tx * T ? tx * T - cx : cx > tx * T + T - 1 ? cx - (tx * T + T - 1) : 0, ddz = cz < tz * T ? tz * T - cz : cz > tz * T + T - 1 ? cz - (tz * T + T - 1) : 0;
                 int lo = d0[3] - 24, hi = d0[4] + (3 * F->H[1] + 1) / 2 + 2;
                 if (ddx * ddx + ddz * ddz >= (int64_t)PR * PR) continue;
-                if (F->cull && r3f_box_out(F, tx * T, tx * T + T, tz * T, tz * T + T, lo < 0 ? 0 : lo, hi > 255 ? 255 : hi)) continue;
+                if (F->cull == 1 && r3f_box_out(F, tx * T, tx * T + T, tz * T, tz * T + T, lo < 0 ? 0 : lo, hi > 255 ? 255 : hi)) continue;
             }
             n = (int)r3f_get(&B, 9); g0 = (int)r3f_get(&B, 8); gb = (int)r3f_get(&B, 4); hm = (int)r3f_get(&B, 2); form = (int)r3f_get(&B, 1); dm = (int)r3f_get(&B, 1); gp = g0;
             if (form) { for (i = 0; i < T * T; i++) if (r3f_get(&B, 1)) cells[nc++] = i; }
@@ -649,7 +820,9 @@ static void r3f_pines(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, 
                 ox8 = (int64_t)x * 256 + 128 + jx8; oz8 = (int64_t)z * 256 + 128 + jz8;
                 {
                     int m8 = (w8 * 362) >> 8;
-                    if (F->cull && r3f_box_out(F, (int)((ox8 - m8) >> 8), (int)((ox8 + m8 + 255) >> 8), (int)((oz8 - m8) >> 8), (int)((oz8 + m8 + 255) >> 8), pine ? foot : base, tip)) continue;
+                    /* (the tree's walk: no box for a tree that will be a stamp: off the screen, its own set-up refuses it for
+                       less than a box; one for a tree of triangles, 4 to 12 calls, in a tile across the screen's edge) */
+                    if ((F->cull == 1 || (F->cull == 2 && r3f_vis(F, tx, tz) != 2 && !(pine && F->SC16 && r16 > F->SC16))) && r3f_box_out(F, (int)((ox8 - m8) >> 8), (int)((ox8 + m8 + 255) >> 8), (int)((oz8 - m8) >> 8), (int)((oz8 + m8 + 255) >> 8), pine ? foot : base, tip)) continue;
                 }
                 turn = (int)(r3f_hash2(F, x * 53 + 7, z * 71 + 3) & 7);
                 loff = OFF8[(r3f_hash2(F, x * 29 + 11, z * 37 + 5) >> 4) & 7];
@@ -659,7 +832,13 @@ static void r3f_pines(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, 
                     int64_t ex = F->cx - ox8, ez = F->cz - oz8, ccy, ccz, dy, z1, u, wv, au, aw;
                     int64_t sp = r3f_sinq(F->pitch, F->pf), cp = r3f_sinq(F->pitch + 256, F->pf);
                     int ei, lt = 0, sec, Bt = (turn * 32 - 32) & 1023, l4[4];
-                    r3f_xform(F, ox8, oz8, (int64_t)tip * 256, &p3[0]); r3f_xform(F, ox8, oz8, (int64_t)base * 256, &p3[1]); r3f_xform(F, ox8, oz8, (int64_t)foot * 256, &p3[2]);
+                    r3f_xform(F, ox8, oz8, (int64_t)tip * 256, &p3[0]);
+                    {   /* one point a tree: the crown's foot and the trunk's from the tip (r3d_ref.c, pine_scaled's head: a point
+                           straight down d is the tilt's cosine of d lower in camera space, its sine deeper) */
+                        int64_t db = (int64_t)(tip - base) * F->hs, df = (int64_t)(tip - foot) * F->hs;
+                        p3[1] = p3[0]; p3[1].cy = p3[0].cy - ((db * cp) >> 14); p3[1].cz = p3[0].cz + ((db * sp) >> 14);
+                        p3[2] = p3[0]; p3[2].cy = p3[0].cy - ((df * cp) >> 14); p3[2].cz = p3[0].cz + ((df * sp) >> 14) + (R3F_BRK == 10);
+                    }
                     ccy = (p3[0].cy + p3[1].cy) >> 1; ccz = (p3[0].cz + p3[1].cz) >> 1;
                     if (p3[0].cz >= F->znear && p3[1].cz >= F->znear && !((int64_t)(tip - base) * F->hs * F->focal > 64 * ccz)) {
                         uint8_t *b;
@@ -684,6 +863,11 @@ static void r3f_pines(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, 
                         r3f_put(b + 19, 0, 3); r3f_put(b + 22, 0, 3); r3f_put(b + 25, ccz, 3);
                         b[17] = (uint8_t)l4[0]; b[18] = (uint8_t)l4[1]; b[28] = (uint8_t)l4[2]; b[29] = (uint8_t)l4[3]; b[39] = (uint8_t)(R3F_BRK == 9 ? 0 : lt);
                         continue;
+                    }
+                    /* (it can't be a stamp, so it is one of triangles: the tree's walk gives it the box it was spared) */
+                    if (F->cull == 2 && r3f_vis(F, tx, tz) != 2) {
+                        int m8 = (w8 * 362) >> 8;
+                        if (r3f_box_out(F, (int)((ox8 - m8) >> 8), (int)((ox8 + m8 + 255) >> 8), (int)((oz8 - m8) >> 8), (int)((oz8 + m8 + 255) >> 8), pine ? foot : base, tip)) continue;
                     }
                 }
                 if (pine && base > g + 1)                /* the trunk */
@@ -729,5 +913,17 @@ static void r3f_ground(const r3f_world *w, const r3f_frame *F, r3f_out *o) {
     r3f_pieces(w, F, tx0, tx1, tz0, tz1, o);
     r3f_domes(w, F, o);
     r3f_pines(w, F, &V, o);
+}
+/* the same once a frame, the walk a tree's: the tiles' map first (r3f_vismap), then the parts in their order,
+   each reading the map where it tested a tile's box; a block's box, the pieces' and a body's only in a tile
+   across the screen's edge, and there a tree's own if it is one of triangles; no box for a tree that will be a
+   stamp. Its calls are some of the frame's own (every tile in reach),
+   in their order, and every one of those that reaches the raster is among them (r3d_treecheck) */
+static void r3f_ground_tree(const r3f_world *w, const r3f_frame *F, r3f_out *o) {
+    r3f_frame G = *F;
+    G.cull = 2; G.y0 = 0; G.y1 = 192;
+    r3f_vismap(w, &G);
+    r3f_ground(w, &G, o);
+    free((void *)G.vis);
 }
 #endif

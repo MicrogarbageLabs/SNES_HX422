@@ -7,7 +7,8 @@
  * -break K plants a fault, and it must then fail: 1 the slide a 256th off, 2 a strip's second code's corners
  * turned, 3 the flat ground's light left out, 4 the skirts' drop a unit less, 5 the sway's second sine at
  * the first's rate, 6 a low wood's body's shadow flag dropped, 7 a band's first row 4 lines high (culls too
- * little: more calls than the model's), 8 a pine's own light offset left out, 9 a scaled stamp's trunk's light.
+ * little: more calls than the model's), 8 a pine's own light offset left out, 9 a scaled stamp's trunk's light,
+ * 10 a scaled stamp's trunk's foot, worked from its tip, a 256th of a cell too deep.
  *   gcc -O2 -o r3d_frontcheck r3d_frontcheck.c -lm
  * Public domain (CC0). No warranty. */
 #include <stdio.h>
