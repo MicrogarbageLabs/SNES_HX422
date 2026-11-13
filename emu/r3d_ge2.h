@@ -317,6 +317,12 @@ static e_ins e_code[1024];
 static int e_n = -1, e_entry, e_entry_st;
 static int e_start = -1;                             /* (measuring: run from this word, not from a call's or a stamp's entry) */
 static int e_extra[8], e_nextra;                     /* (measuring: more entries the pads' flow starts from, beside e_start) */
+/* (measuring, r3d_ge2two: a run's words as they issue: the clock, the result's distance, whether it writes the
+   RF, whether it is a product, one chained onto the sum) */
+typedef struct { long t; unsigned char lat, wr, mul, chn; } e_tr;
+static e_tr *e_trace;
+static int e_ntrace, e_tracecap;
+static long e_trace_end;
 static double e_pcc[1024], e_pcv[1024];              /* (measuring) each word's clocks and executions */
 
 static int e_label(const char *n) {
@@ -614,6 +620,11 @@ static int e_run(g_mach *m, g_rast_fn rast, void *ctx) {
         if (t != tin) slot = 0;
         if (e_real && t != tin) { fprintf(stderr, "r3d_ge2: word %d waits %ld clocks past its pad of %d\n", pc, t - tin, e_pad[pc]); exit(2); }
         if (c->op == E_MUL || c->op == E_MSU || c->op == E_MAD) mulc = t;
+        if (e_trace && e_ntrace < e_tracecap) {
+            e_tr *q = &e_trace[e_ntrace++];
+            q->t = t; q->lat = (unsigned char)lat; q->wr = (unsigned char)(da >= 0 && c->op >= E_LDA && c->op <= E_RCP);
+            q->mul = (unsigned char)(c->op == E_MUL || c->op == E_MSU || c->op == E_MAD); q->chn = (unsigned char)(c->op == E_MSU || c->op == E_MAD);
+        }
         if (c->op == E_MSU || c->op == E_MAD) chainc = t;
         if (c->op == E_RCP) rcpc = t;
         if (c->op == E_BR) brc = t;
@@ -678,6 +689,7 @@ static int e_run(g_mach *m, g_rast_fn rast, void *ctx) {
             break;
         case E_DONE:                              /* busy's clocks: DONE in E1 three after its issue, and everything landed */
             { long k = t + 3; if (last + 1 > k) k = last + 1; t = k; }
+            e_trace_end = t;
             m->cycles += t;
             e_pcv[pc]++; e_pcc[pc] += t - t0;
             return 0;

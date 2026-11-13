@@ -91,10 +91,17 @@ module hx_3d_if (
   wire        g_req, r_req, r_we;
   wire [18:0] g_addr, r_addr;
   wire  [7:0] g_wdata, r_wdata;
+`ifdef HX_3D_PATTERN                                      // (build-fpga -Pattern3D: step 2's test pattern, which the C4 bring-up ROM asks for)
   hx_3d_gen gen (
     .clk(clk), .on(on_pat), .base(d_base), .nring(d_nring), .used(used), .written(g_written),
     .b2_req(g_req), .b2_addr(g_addr), .b2_wdata(g_wdata), .b2_ack(b2_ack & on_pat)
   );
+`else                                                     // (not in the core as built, John 2026-11-13: $3CFA bit 1 then delivers nothing)
+  assign g_req = 1'b0;
+  assign g_addr = 19'd0;
+  assign g_wdata = 8'd0;
+  assign g_written = 16'd0;
+`endif
   hx_3d_rast rast (
     .clk(clk), .on(on_scene), .base(d_base), .nring(d_nring), .used(used), .scene_hi(d_scene_hi), .nomask(d_nomask),
     .written(r_written), .t_last(t_last), .t_max(t_max),

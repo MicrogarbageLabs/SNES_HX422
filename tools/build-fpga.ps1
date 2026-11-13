@@ -30,6 +30,7 @@ param(
     [switch] $Ge2,                     # with -Core3D: the second geometry engine (hx_3d_ge2.v) in the first's place, a trial: its own
                                        #   work folder, and build\cores\fpga_hx422_3d_ge2_trial.bi3 (the 3D core in build\sd is left as it
                                        #   is; to try it on the cart, put it on the card as hx422\fpga_hx422_3d.bi3)
+    [switch] $Pattern3D,               # with -Core3D: step 2's test pattern generator in the core (hx_3d_gen.v, ~340 LE; the C4 bring-up ROM asks for it)
     [int] $Seed = 0,                   # a fitter seed for this build only (0: main.qsf's); when timing misses by a hair
     [string] $QuartusBin = "C:\altera_lite\25.1std\quartus\bin64"
 )
@@ -97,6 +98,10 @@ if ($Core -eq "lean") {
     if ($Core3D) {
         Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_CORE3D=<None>"'
         Step "the 3D core: the 3D windows in the actor engine's place"
+    }
+    if ($Pattern3D) {
+        Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_3D_PATTERN=<None>"'
+        Step "the 3D core with step 2's test pattern generator"
     }
     if ($Ge2) {
         Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_GE2=<None>"'

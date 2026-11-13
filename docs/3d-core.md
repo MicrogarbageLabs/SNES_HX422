@@ -3437,6 +3437,33 @@ against the model drawing from the pack. So the model's draw from the pack runs 
     its records into the ring and the FMV player takes them from `hx_fstream`'s port by DMA and the siphon:
     `hx_fmv_start_core(..., HX_3D_RENDER)`); it was wrong to list it as room. Nothing removed. What is left
     of that list is the pattern generator alone (342 LE, no M9K; the C4 bring-up ROM uses it).
+  - **The pattern generator out of the core (John: "We don't need the test pattern").** `hx_3d_gen` is in
+    `hx_3d_if.v` only with `HX_3D_PATTERN` (`build-fpga -Core3D -Pattern3D`); without it `$3CFA` bit 1
+    delivers nothing, so the C4 ROM wants a core built with the switch. `tb/hx_3d_if_tb.v` passes either
+    way (4,677 checks, both engines). The trial fit (`-Core3D -Ge2`): 13,955 to 13,993 LE (91%; it was 14,282 to 14,373), 54 of 56 M9K, 96 MHz met on seeds 3, 5 and 2 (+0.138, +0.142, +0.100 ns).
+  - **Two calls at a time, modelled (John: "try two calls at a time").** `fpga/hx422_3d/ref/r3d_ge2two.c`
+    (the lean programs now in `r3d_ge2lean.h`, shared): each call of a frame's first pass run alone on the
+    simulator, its words taken down as they issue (`e_trace`), then the calls run two at a time: one word a
+    clock, the older call's first; a call's word no sooner after its own last than it was alone; one result
+    landing in the register file a clock; one sum of products open at a time; a call ending as it does
+    alone, the next in order taking the free place. One at a time the model gives the simulator's own
+    clocks, to the clock. The first pass, a frame, ms:
+
+    | | one at a time | two, the corners ready | two, waiting for a corner the other projects |
+    |---|---|---|---|
+    | the forest's walk | 12.0 | **8.0** (1.50x) | **9.2** (1.31x) |
+    | circling | 10.4 | 6.9 (1.49x) | 8.1 (1.28x) |
+    | from 60 up | 11.3 | 7.7 (1.48x) | 8.9 (1.28x) |
+    | the climb | 5.8 | 3.9 (1.47x) | 4.7 (1.21x) |
+
+    The third column is the calls as the reader gives them today: 5,425 calls a frame (the forest's walk)
+    read a corner the call before them is still projecting (a strip's next triangle), and wait for that
+    call's end. The second is what calls would do with their corners projected beforehand (a tile's
+    points in threes, as the transform's are). **3 to 4 ms of the first pass**; the second pass is made the
+    same way, but its two calls would also share the raster's fields, which this doesn't model. What it
+    would want in the machine, not built or sized: a second set of the call's registers, indexes, program
+    counter and wait; a product's sum each, or the rule above; a reservation of the register file's write
+    by its clock; the lists' writer keeping the calls' order.
 - **A second geometry engine?** (John, 2026-11-12: "If we have the LE's to support it, could we add a redundant
   geometry engine to the fpga to help speed things up?") The fit's own count: the engine is 2,189 LE, 6 M9K,
   12 multiplier elements; the core has 1,615 LE, 12 M9K and 72 multiplier elements free. So the blocks and the
