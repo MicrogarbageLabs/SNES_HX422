@@ -2,12 +2,12 @@
  *   r3d_frontcheck <world.r3w> <dir> N [-break K]
  * The world's image (r3d_ref ... -tinpackfile world.r3w) and each <dir>/fNNN.fin (r3d_ref ... -tinpack -frontdump
  * fly <dir> N: the frame's camera and the calls as the model makes them from the pack: the ground's, the baked
- * pieces', the low woods' bodies', every tile in reach). The front end, given the image and the .fin's head, must make the same calls, in the same order, byte
+ * pieces', the low woods' bodies', the pines', every tile in reach). The front end, given the image and the .fin's head, must make the same calls, in the same order, byte
  * for byte.
  * -break K plants a fault, and it must then fail: 1 the slide a 256th off, 2 a strip's second code's corners
  * turned, 3 the flat ground's light left out, 4 the skirts' drop a unit less, 5 the sway's second sine at
  * the first's rate, 6 a low wood's body's shadow flag dropped, 7 a band's first row 4 lines high (culls too
- * little: more calls than the model's).
+ * little: more calls than the model's), 8 a pine's own light offset left out.
  *   gcc -O2 -o r3d_frontcheck r3d_frontcheck.c -lm
  * Public domain (CC0). No warranty. */
 #include <stdio.h>
@@ -49,10 +49,10 @@ int main(int argc, char **argv) {
         uint32_t i;
         snprintf(p, sizeof p, "%s/f%03d.fin", argv[2], f);
         fb = slurp(p, &fl);
-        if (!fb || fl < 192 || (want = r3f_frame_read(fb, &F)) < 0) { fprintf(stderr, "%s: not a frame\n", p); return 2; }
+        if (!fb || fl < R3F_HDR || (want = r3f_frame_read(fb, &F)) < 0) { fprintf(stderr, "%s: not a frame\n", p); return 2; }
         if (brk == 4) F.drop8[0] -= 256, F.drop8[1] -= 256, F.drop8[2] -= 256, F.drop8[3] -= 256;
         {   /* every tile in reach; then each band's, the culling on */
-            const uint8_t *mc = fb + 192, *cnt = mc + (size_t)want * R3F_CALL;
+            const uint8_t *mc = fb + R3F_HDR, *cnt = mc + (size_t)want * R3F_CALL;
             int nb = (int)r3f_le(fb + 168, 4), b;
             for (b = -1; b < nb; b++) {
                 if (b >= 0) { F.cull = 1; F.y0 = b * 16 - (brk == 7 ? 4 : 0); F.y1 = b * 16 + 16; want = (int)r3f_le(cnt + 4 * b, 4); o.n = 0; }

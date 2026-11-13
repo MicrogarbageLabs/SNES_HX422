@@ -2756,6 +2756,46 @@ against the model drawing from the pack. So the model's draw from the pack runs 
   walk as the model walks it, 73 from the blobs (a 16-cell tile's blob is read whole where the model counted
   an 8-cell block's): over the 50 either way. The far pines as stamps are what brings it under (step 1's
   leftover: the back end has none yet).
+- **The pines, stage 2: the ground a pine stands on** (2026-11-12; `pk_tree_ground`, r3d_ref.c). The model found
+  the drawn mesh's triangle under each pine, at its level and the next, and slid between them as the mesh
+  does. The core's rule: at level 0 the pine's own ground (the blob's, now level 0's surface at its cell's
+  middle, not the cell's height); at levels 1-3 the level's surface as a 5 x 5 grid of the tile (every fourth
+  cell's corner, a byte each: 75 B after the tile's pines), read between four corners at the cell's middle
+  (weights in eighths); the two levels' by the slide's k, whole numbers. Against the pines on the drawn mesh,
+  three flights of 6 frames: 94-203 pixels of 46,080 a frame, no trunk seen off the ground
+  (build3d_pine_ground_mesh_vs_grid.png); holes 0. The pines' blobs 0.64 -> 1.01 MB; the image 12.09 MiB
+  (92 KB past the 12, of the 14 it may have).
+- **The pines, stage 3: the generator in whole numbers** (2026-11-12; `pine_frame`, `pine_q`, r3d_ref.c, whose
+  head has the rule). A frame's numbers first: the reaches in 16ths of a cell, the kinds' heights, the lights
+  as tables (a trunk's four faces; a crown's by its kind, its turn of 8 and the face, at the kind's usual
+  shape: the model lit each face by its own slope, under a tree's own offset of +-3), the thinning's
+  constants. A tree: its distance (a root), its cell's hashes (the jitter +-64/256 of a cell, the height's
+  and width's 0..255, its rank, its turn, its light's offset by 3 bits where it was a remainder of 7), the
+  fade and the thinning (rank x r^2 against 1024 D^2: no division a tree), its tip and trunk, its half width,
+  the trunk a square post, the crown's square turned by the sine table. PK_FLOATPINES: the model's own
+  generator, to compare. Against it: 466-3,517 pixels of 46,080 a frame (the forest's walk 7.5%: every face's
+  light is a table's now), the triangles within 0.5%, holes 0. John, shown the two side by side: "looks good".
+- **The pines, stage 4: in the specification** (`r3f_pines`, emu/r3d_front.h): a tile's blob (which cells, a
+  pine's ground, edge, kind; the grids), a tile within the reach and its box, a tree by the same rule, its
+  own box culled. The .fin's head is 512 B now and carries the pines' numbers and tables; its calls have the
+  pines' after the bodies', for all of a frame and each band.
+  - `r3d_frontcheck`, all four parts, a frame's and each band's, byte for byte: the forest's walk (6 frames),
+    the circling flight (4), a low wood (3), over the forest from 60 up at dusk (3), a climb with -tinalt
+    (10), the cliff with its overhang and fall (6): 7.9 M calls, the same. Fault 8 (a pine's own light offset
+    left out) caught, with the seven before.
+  - **What the pines are of a frame:** with the emulator's forests (every pine to 80 cells, thinned to 480)
+    142-146 K of a frame's 186-208 K calls with every tile in reach; the 12 bands together 76-137 K where the
+    ground, the pieces and the bodies were 21-33 K. As triangles the pines are four times the rest: the far
+    ones as stamps, next.
+- **A second geometry engine?** (John, 2026-11-12: "If we have the LE's to support it, could we add a redundant
+  geometry engine to the fpga to help speed things up?") The fit's own count: the engine is 2,189 LE, 6 M9K,
+  12 multiplier elements; the core has 1,615 LE, 12 M9K and 72 multiplier elements free. So the blocks and the
+  multipliers are there and the logic is 574 LE short, at a 90% fit whose timing a changed constant broke.
+  Where it would come from: the mixer is 2,207 LE (the overworld's music wants two lanes of it), the raster
+  8,897. What it would buy: the engine is the frame (the raster ~9% busy when measured), so two could near
+  halve the geometry's time if the bus feeds both (PSRAM: a word in 8 clocks) and the raster takes two
+  streams; the order two engines' triangles reach the raster in must then be a rule (a tie's winner is the
+  later one), or the pictures aren't the specification's.
 - **Found on the way: the low woods' bodies cost frames.** Drawn from the pack to the ground's whole reach
   (they were the model's within 96 cells), the circling flight makes 37,094 triangles a frame where it made
   30,505, and takes 25.7 ms where it took 20.9; the cliff's walk 20.8 for 15.1. Their reach wants a limit

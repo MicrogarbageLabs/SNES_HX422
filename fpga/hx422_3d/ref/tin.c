@@ -2003,12 +2003,17 @@ static void tin_gather(const camera *c, stats *st, int cx, int cz) {
       levels' reaches (3), 128 their slides' widths (3), 140 the skirts' drops x 256 (4)   156 the baked pieces'
       calls, 160 the low woods' bodies', after the ground's (the head's count is all three)   164 the frame's
       number (the sway, the mist's pattern)   168 the bands (12, of 16 lines)   172 the focal length   176 the
-      near plane   180 0 ... 192
+      near plane   180 0 ... 192   192 the pines' calls (after the bodies'; the head's count is all four parts)
+      196 the hash's seed   200 the pines' numbers (pine_frame, r3d_ref.c): their reach, the loop's, the dense
+      reach, the low woods', their trees', the trunks' at a wood's edge and inside, the trunk's band's half, all
+      in 16ths of a cell (8 x 4)   232 the kinds' heights (3 x 4)   244 a low wood's floor   248 a trunk's faces'
+      lights (4)   252 a crown's (kind, turn, face: 96)   348 the kinds the calls are made in: a pine's crown, a
+      trunk, a low wood's tree (3)   351 0 ... 512
    After those calls: a count for each band (4 each), then each band's calls: the same three parts with the
    culling on, the band's rows the pass's (a tile's box, a block's, a piece's blob's, a body's blob's) */
 static int opt_frontdump = 0;
 static void tin_front_dump(const camera *c, const char *prefix) {
-    uint8_t hd[192], *sb = vd_buf;
+    uint8_t hd[512], *sb = vd_buf;
     int sn = vd_n, sc = vd_cap, cull0 = opt_cull, L, i, nfull, nband[12];
     int cx = (int)(((ring_on ? ring_x : c->x) >> 8) & ~(i64)3) + opt_snap, cz = (int)(((ring_on ? ring_z : c->z) >> 8) & ~(i64)3) + opt_snap;
     char path[600];
@@ -2034,6 +2039,20 @@ static void tin_front_dump(const camera *c, const char *prefix) {
         np2 = vd_n;
         if (pk_domes_on) domes_draw(c, &st);
         vd_put(hd + 156, np2 - ng, 4); vd_put(hd + 160, vd_n - np2, 4); vd_put(hd + 164, anim_t, 4);
+        np2 = vd_n;
+        if (pk_pines_on && opt_trees) { cur_terr = 1; pines_draw(c, &st); }
+        vd_put(hd + 192, vd_n - np2, 4);
+        {
+            int a2, b2, c2;
+            vd_put(hd + 196, opt_seed, 4);
+            vd_put(hd + 200, pinep.R16, 4); vd_put(hd + 204, pinep.LOOP16, 4); vd_put(hd + 208, pinep.D16, 4); vd_put(hd + 212, pinep.FR16, 4);
+            vd_put(hd + 216, pinep.TREE16, 4); vd_put(hd + 220, pinep.TRE16, 4); vd_put(hd + 224, pinep.TRI16, 4); vd_put(hd + 228, pinep.HB16, 4);
+            for (a2 = 0; a2 < 3; a2++) vd_put(hd + 232 + 4 * a2, pinep.H[a2], 4);
+            vd_put(hd + 244, pinep.FFL, 4);
+            for (a2 = 0; a2 < 4; a2++) hd[248 + a2] = (uint8_t)pinep.lt[a2];
+            for (a2 = 0; a2 < 3; a2++) for (b2 = 0; b2 < 8; b2++) for (c2 = 0; c2 < 4; c2++) hd[252 + a2 * 32 + b2 * 4 + c2] = (uint8_t)pinep.lc[a2][b2][c2];
+            hd[348] = K_PINE; hd[349] = K_TRUNK; hd[350] = K_BROAD;
+        }
         cur_terr = 1; cur_kind = K_GROUND; cur_shadow = 0; cur_fine = 0; cur_a = 16; cur_pat = 0;
     }
     nfull = vd_n;
@@ -2052,6 +2071,7 @@ static void tin_front_dump(const camera *c, const char *prefix) {
             tin_gather(c, &st, cx, cz);
             if (pk_props_on) props_draw(c, &st, tx0, tx1, tz0, tz1);
             if (pk_domes_on) domes_draw(c, &st);
+            if (pk_pines_on && opt_trees) { cur_terr = 1; pines_draw(c, &st); }
             cur_terr = 1; cur_kind = K_GROUND; cur_shadow = 0; cur_fine = 0; cur_a = 16; cur_pat = 0;
             nband[b] = vd_n - n0;
         }

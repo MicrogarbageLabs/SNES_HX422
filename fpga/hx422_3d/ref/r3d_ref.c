@@ -4749,11 +4749,162 @@ static double tree_hl(int L, int x, int z) {
     return tree_hc[L][id] / 16.0;
 }
 static void tree_hc_clear(void) { int L; for (L = 0; L < TIN_L; L++) if (tree_hc[L]) memset(tree_hc[L], 0xFF, sizeof(int16_t) * (size_t)GN * GN); }
+/* -tinpack: the ground a pine stands on, by a rule the core can run (the model's own, below, finds the drawn
+   mesh's triangle under each pine: no core can). At level 0 the pine's own ground (the blob's: level 0's surface at
+   its cell's middle, said at the pack); at the others the level's surface as a 5 x 5 grid of the tile (every fourth
+   cell's corner, a byte each, after the tile's pines), read between its four corners at the cell's middle (the
+   weights eighths: 1, 3, 5, 7): units x 64. The two levels' by the slide, as the mesh's: (A x 256 + (B - A) x k
+   + 8192) >> 14 */
+static int pk_tree_h64(int L, int lx, int lz, int g0) {
+    const uint8_t *g = pk_tgrid + 25 * (L - 1) + (lz >> 2) * 5 + (lx >> 2);
+    int u = 2 * (lx & 3) + 1, w = 2 * (lz & 3) + 1;
+    if (!L) return g0 * 64;
+    return g[0] * (8 - u) * (8 - w) + g[1] * u * (8 - w) + g[5] * (8 - u) * w + g[6] * u * w;
+}
+static int pk_tree_ground(int x, int z, int g0) {
+    int L = tin_dlevel((int)floor((double)x / TIN_T), (int)floor((double)z / TIN_T)), lx = x - pk_tgx, lz = z - pk_tgz;
+    i64 A = pk_tree_h64(L, lx, lz, g0), B;
+    int kq;
+    if (L >= TIN_L - 1) return (int)((A + 32) >> 6);
+    B = pk_tree_h64(L + 1, lx, lz, g0);
+    kq = (int)lrint(tin_k(L, x + 0.5, z + 0.5) * 256);
+    return (int)((A * 256 + (B - A) * kq + 8192) >> 14);
+}
+/* ---- -tinpack: a pine (a low wood's tree) made in whole numbers: the core's rule (emu/r3d_front.h has it again).
+   The model's own (forest_tree_, above) is the look it keeps: the same tree to a rounding. A frame's numbers
+   first (pine_frame): the reaches in 16ths of a cell, the kinds' heights, the trunk's and the crown's faces'
+   lights as tables (a trunk's four; a crown's by the kind, its turn of 8 and the face: the model lit each face by
+   its own slope, which a tree's own offset of +-3 hides), the thinning's constants.
+   A tree, its cell (x, z), kind (0, 1 pines, 2 a low wood's), edge (0 the wood's outermost, 1 the next few, 2
+   inner), dx, dz its cell from the rings' centre:
+     r16 = root((dx^2 + dz^2) 256);  the cell's hashes: jx, jz -64..63 (256ths of a cell), jh 0..255, its rank
+       0..1023, its turn 0..7, its light's offset (-3..3 by 3 bits)
+     the fade, 256ths: 256 to the reach less its last cells (12; a low wood's 6), then down to 0 at the reach
+     a pine past the dense reach: gone if rank x r16^2 >= 1024 D16^2; keep = (what is left of that) x 3200 / it,
+       256ths, fades it the more; thin = r16 / D16 (256ths, 563 at most) widens it
+     its tip over the ground: H (1.2 + 0.3 jh) (a low wood's: 13 or 14), by the fade; a pine's trunk under its
+       crown: 10 units (0.8 + 0.4 jh), by the trunk's own fade (kt: all within its reach less 8 cells, none 8
+       past it) less 2 where it has none, by the fade; an outermost tree a quarter (a third) shorter
+     its half width, 256ths of a cell: 192 (154) x (0.85 + 0.3 jh) x thin, and x (0.4 + 0.6 fade) fading
+     its trunk a square post +-38 about its middle, the ground - 1 to the crown's foot + 1; its crown four faces
+       from the square of its half width turned by its turn to its tip */
+/* (pinep_t, pinep: tinpack.c) */
+static i64 pk_isqrt(i64 v) { i64 r; if (v <= 0) return 0; r = (i64)sqrt((double)v); while (r * r > v) r--; while ((r + 1) * (r + 1) <= v) r++; return r; }
+static void pine_frame(void) {
+    static const double SX[4] = { -1, 1, 1, -1 }, SZ[4] = { -1, -1, 1, 1 };
+    double gain = opt_sun ? sun_gain / 256.0 : 1.0, sv[3];
+    int k, t, kd;
+    sun_q14(0, sv);
+    pinep.R16 = PINE_R * 16; pinep.LOOP16 = FOREST_LOOP * 16; pinep.D16 = (int)lrint(PINE_DENSE * 16); pinep.FR16 = (int)lrint(opt_forest_r * 16); pinep.TREE16 = TREE_R * 16;
+    pinep.TRE16 = (int)lrint(PINE_EDGE_R * 16); pinep.TRI16 = PINE_TRUNK_R * 16; pinep.HB16 = PINE_TRUNK_BAND / 2 * 16;
+    pinep.H[0] = (int)lrint(17 * 24.0 / HS); pinep.H[1] = (int)lrint(26 * 24.0 / HS); pinep.H[2] = fh_small;
+    pinep.FFL = fh_small <= 13 ? 13 : fh_small * 7 / 10;
+    pinep.KD = (i64)1024 * pinep.D16 * pinep.D16; pinep.RK = ((i64)3200 << 16) / (pinep.KD >> 16); pinep.RD = ((i64)1 << 20) / pinep.D16;
+    for (k = 0; k < 4; k++) {                            /* a trunk's face: its outward way against the sun */
+        int k2 = (k + 1) & 3;
+        double ox = (SX[k] + SX[k2]) / 2, oz = (SZ[k] + SZ[k2]) / 2, b = (ox * sv[0] + oz * sv[2]) / hypot(ox, oz);
+        int l = AMB + (int)((b < 0 ? 0 : b) * 40 * gain);
+        pinep.lt[k] = l > 48 ? 48 : l;
+    }
+    for (kd = 0; kd < 3; kd++)                           /* a crown's face, the kind's usual shape: the model's light, wrapped */
+        for (t = 0; t < 8; t++) {
+            double th = t * (M_PI / 2) / 8, cs = cos(th), sn = sin(th), PX[4], PZ[4], w = pinep.H[kd] <= 13 ? 0.6 : 0.75;
+            double hh = (pinep.H[kd] <= 13 ? 14 - pinep.FFL + pinep.H[kd] / 4 : pinep.H[kd] * 1.35 - PINE_TRUNK) * HS / 256.0;
+            for (k = 0; k < 4; k++) { PX[k] = SX[k] * cs - SZ[k] * sn; PZ[k] = SX[k] * sn + SZ[k] * cs; }
+            for (k = 0; k < 4; k++) {
+                int k2 = (k + 1) & 3, l;
+                double ex = (PX[k] + PX[k2]) * 0.5 * w, ez = (PZ[k] + PZ[k2]) * 0.5 * w, nx = ex * hh, nz = ez * hh, ny = w * w, b = (nx * sv[0] + ny * sv[1] + nz * sv[2]) / sqrt(nx * nx + ny * ny + nz * nz);
+                b = (b + 0.35) / 1.35;
+                l = AMB + (int)((b < 0 ? 0 : b) * 40 * gain);
+                pinep.lc[kd][t][k] = l;
+            }
+        }
+}
+/* a face of the trunk's: a, b, c turned so it faces out (out2: twice its way out), as ftri turns it */
+static void pine_face(const camera *c, const i64 *a, const i64 *b, const i64 *q, int ox2, int oz2, int m, int l, stats *st) {
+    i64 ux = b[0] - a[0], uy = (b[1] - a[1]) * HS, uz = b[2] - a[2], wx = q[0] - a[0], wy = (q[1] - a[1]) * HS, wz = q[2] - a[2];
+    i64 nx = uy * wz - uz * wy, nz = ux * wy - uy * wx;
+    vtx va, vb, vc;
+    if (nx * ox2 + nz * oz2 > 0) { const i64 *t = b; b = q; q = t; }
+    va = transform_q(c, a[0], a[2], a[1] * 256); vb = transform_q(c, b[0], b[2], b[1] * 256); vc = transform_q(c, q[0], q[2], q[1] * 256);
+    triangle(&va, &vb, &vc, m, l, st);
+}
+static void pine_q(const camera *c, int x, int z, int kind, int edge, i64 dx, i64 dz, stats *st) {
+    static const int SX[4] = { -1, 1, 1, -1 }, SZ[4] = { -1, -1, 1, 1 }, OFF8[8] = { -3, -2, -1, 0, 0, 1, 2, 3 };
+    const pinep_t *P = &pinep;
+    int pine = kind < 2, H = P->H[kind], small = H <= 13, R16 = pine ? P->R16 : P->TREE16, FD16 = (pine ? PINE_FADE : 6) * 16;
+    int r16 = (int)pk_isqrt((dx * dx + dz * dz) * 256), g, lid, base, tip, foot, fade8, thin8 = 256, w8, k, was_kind = cur_kind, was_terr = cur_terr;
+    int jx8 = (((int)(hash2(x * 17 + 3, z * 29 + 7) & 255) - 128) * 128) >> 8, jz8 = (((int)(hash2(x * 23 + 5, z * 13 + 1) & 255) - 128) * 128) >> 8;
+    int jh = (int)(hash2(x * 37 + 11, z * 41 + 9) & 255), turn, loff;
+    i64 ox8, oz8;
+    vtx vb[4], vt;
+    if (r16 > P->LOOP16 || r16 >= R16 || (!pine && r16 > P->FR16)) return;
+    fade8 = r16 < R16 - FD16 ? 256 : ((R16 - r16) * 256) / FD16;
+    if (pine && r16 > P->D16) {                          /* thinned past the dense reach */
+        i64 num = P->KD - (i64)(hash2(x * 59 + 7, z * 83 + 29) & 1023) * r16 * r16, keep8;
+        if (num <= 0) return;
+        keep8 = ((num >> 16) * P->RK) >> 16;
+        if (keep8 < 256) fade8 = (int)((fade8 * keep8) >> 8);
+        thin8 = (int)((r16 * P->RD) >> 12);
+        if (thin8 > 563) thin8 = 563;
+        if (thin8 < 256) thin8 = 256;
+    }
+    g = pk_tree_ground(x, z, pk_tg0);
+    lid = pine ? g : g + P->FFL;
+    foot = g - 1;
+    tip = small ? g + 13 + ((jh * 3 + 256) >> 9) : g + ((H * (307 + ((77 * jh) >> 8)) + 128) >> 8);
+    if (pine) {
+        int TR16 = edge < 2 ? P->TRE16 : P->TRI16, kt8 = r16 < TR16 - P->HB16 ? 256 : r16 > TR16 + P->HB16 ? 0 : ((TR16 + P->HB16 - r16) * 256) / (2 * P->HB16);
+        int t8 = PINE_TRUNK * (205 + ((102 * jh) >> 8)), in8 = ((t8 * kt8) >> 8) - 2 * (256 - kt8);   /* the trunk's height, 256ths of a unit */
+        base = g + ((in8 * fade8 + 32768) >> 16);
+        tip = g + (((tip - g) * fade8 + 128) >> 8);
+        if (!edge) tip = base + (tip - base) * 3 / 4;
+        if (tip <= base + 1) return;
+    } else {
+        base = lid - H / 4;
+        if (!edge) tip = base + (tip - base) * 2 / 3;
+        tip = lid + (((tip - lid) * fade8 + 128) >> 8);
+        if (tip <= lid) return;
+    }
+    w8 = ((((small ? 154 : 192) * (218 + ((77 * jh) >> 8))) >> 8) * thin8) >> 8;
+    if (fade8 < 256) w8 = (w8 * (102 + ((154 * fade8) >> 8))) >> 8;
+    ox8 = (i64)x * 256 + 128 + jx8; oz8 = (i64)z * 256 + 128 + jz8;
+    {
+        int m8 = (w8 * 362) >> 8;                        /* its corners out to its half width x root 2 */
+        if (opt_cull && box_out(c, (int)((ox8 - m8) >> 8), (int)((ox8 + m8 + 255) >> 8), (int)((oz8 - m8) >> 8), (int)((oz8 + m8 + 255) >> 8), pine ? foot : base, tip)) return;
+    }
+    cur_terr = 2;
+    if (pine && base > g + 1) {                          /* the trunk: a square post, the dirt's brown */
+        cur_kind = K_TRUNK;
+        for (k = 0; k < 4; k++) {
+            int k2 = (k + 1) & 3;
+            i64 a[3] = { ox8 + SX[k] * 38, foot, oz8 + SZ[k] * 38 }, b[3] = { ox8 + SX[k2] * 38, foot, oz8 + SZ[k2] * 38 };
+            i64 b1[3] = { b[0], base + 1, b[2] }, a1[3] = { a[0], base + 1, a[2] };
+            pine_face(c, a, b, b1, SX[k] + SX[k2], SZ[k] + SZ[k2], 9, P->lt[k], st);
+            pine_face(c, a, b1, a1, SX[k] + SX[k2], SZ[k] + SZ[k2], 9, P->lt[k], st);
+        }
+    }
+    cur_kind = pine ? K_PINE : K_BROAD;
+    turn = (int)(hash2(x * 53 + 7, z * 71 + 3) & 7);
+    loff = OFF8[(hash2(x * 29 + 11, z * 37 + 5) >> 4) & 7];
+    {
+        int cs = SIN[turn * 32 + 256], sn = SIN[turn * 32];   /* the turn: a 32nd of a turn a step, the table's sine */
+        for (k = 0; k < 4; k++)
+            vb[k] = transform_q(c, ox8 + (((i64)(SX[k] * cs - SZ[k] * sn) * w8) >> 14), oz8 + (((i64)(SX[k] * sn + SZ[k] * cs) * w8) >> 14), (i64)base * 256);
+    }
+    vt = transform_q(c, ox8, oz8, (i64)tip * 256);
+    for (k = 0; k < 4; k++) {
+        int k2 = (k + 1) & 3, l = P->lc[kind][turn][k] + loff;
+        triangle(&vb[k2], &vb[k], &vt, 7, l < 0 ? 0 : l > 48 ? 48 : l, st);
+    }
+    cur_kind = was_kind; cur_terr = was_terr;
+}
 static int tree_ground(int x, int z, int g, double r) {
     double px = x + 0.5, pz = z + 0.5, h, hm;
     int L;
     static int dbg = -1;
     if (!opt_tin || !tin_built) return g;
+    if (pk_tgrid) return pk_tree_ground(x, z, pk_tg0);   /* (pines_draw's tile) */
     L = tin_dlevel((int)floor(px / TIN_T), (int)floor(pz / TIN_T));
     h = tree_hl(L, x, z);
     if (h < 0) return g;

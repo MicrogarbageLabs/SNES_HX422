@@ -426,10 +426,18 @@ static long *pk_len[PK_NL];                               /* (a blob's bytes: th
      1   the grounds: 0 over the least; 1 each from the pine's before it (signed), the less
      form 1: 256 bits, a cell each (rows of 16); form 0: a pine's cell, 8 bits, before its values
      a pine: its ground, its edge 2, its height's bit if they differ
-   (The low woods' bodies: the domes, below.) Not here: the ground a pine stands on
+     then, from the next byte: the ground under the tile for its pines at levels 1, 2, 3: 25 B each, the level's
+     surface at every fourth cell's corner (5 x 5, rows of 5), units (r3d_ref.c: pk_tree_ground)
+   A pine's ground is level 0's surface at its cell's middle, not the cell's own height: what it stands on near.
+   (The low woods' bodies: the domes, below.) Was not here: the ground a pine stands on
    at the mesh's other levels (the model takes the drawn mesh's, sliding as it does) */
 typedef struct { int cell, g, e, h; } pkpine;
 static long pk_tpines[PK_TL], pk_tbytes[PK_TL], pk_tblobs[PK_TL], pk_tdif, pk_lowwood;
+static int pk_surf(int L, double x, double z, int fallback) {   /* level L's surface there, units (the tiles as they stand) */
+    double h = tin_surf(&tin[L][TIN_TI(L, (int)floor(x < GN ? x : GN - 0.001), (int)floor(z < GN ? z : GN - 0.001))], x, z);
+    long v = h < 0 ? fallback : lrint(h);
+    return v < 0 ? 0 : v > 255 ? 255 : (int)v;
+}
 static int pk_tedge(int x, int z) { int d = CELL(fdist, x, z); return d <= 1 ? 0 : d <= PINE_EDGE_W ? 1 : 2; }
 static long tin_pack_pines(int lev, int ti, pkbuf *o) {
     int X0 = (ti % TIN_NT) * TIN_T, Z0 = (ti / TIN_NT) * TIN_T, x, z, n = 0, gmin = 255, gmax = 0, hs = 0, gb, hm, form, i, dbits = 0, dm;
@@ -443,14 +451,14 @@ static long tin_pack_pines(int lev, int ti, pkbuf *o) {
             if (!FPINE(f)) {                                 /* a low wood's tree (forest_mesh's rule) */
                 if (lev || CELL(fv, X0 + x, Z0 + z) < 0.75 || CELL(fv, X0 + x + 1, Z0 + z + 1) < 0.75) continue;
                 pk_lowwood++;
-                p[n].cell = z * TIN_T + x; p[n].g = CELL(hgtg, X0 + x, Z0 + z); p[n].e = pk_tedge(X0 + x, Z0 + z); p[n].h = 2;
+                p[n].cell = z * TIN_T + x; p[n].g = pk_surf(0, X0 + x + 0.5, Z0 + z + 0.5, CELL(hgtg, X0 + x, Z0 + z)); p[n].e = pk_tedge(X0 + x, Z0 + z); p[n].h = 2;
                 if (p[n].g < gmin) gmin = p[n].g;
                 if (p[n].g > gmax) gmax = p[n].g;
                 hs |= 4; n++;
                 continue;
             }
             if (pine_rank(X0 + x, Z0 + z) >= lim) continue;
-            p[n].cell = z * TIN_T + x; p[n].g = CELL(hgtg, X0 + x, Z0 + z); p[n].e = pk_tedge(X0 + x, Z0 + z); p[n].h = fheight[f] > (fh_small + (int)lrint(26 * 24.0 / HS)) / 2;
+            p[n].cell = z * TIN_T + x; p[n].g = pk_surf(0, X0 + x + 0.5, Z0 + z + 0.5, CELL(hgtg, X0 + x, Z0 + z)); p[n].e = pk_tedge(X0 + x, Z0 + z); p[n].h = fheight[f] > (fh_small + (int)lrint(26 * 24.0 / HS)) / 2;
             if (p[n].g < gmin) gmin = p[n].g;
             if (p[n].g > gmax) gmax = p[n].g;
             hs |= 1 << p[n].h; n++;
@@ -469,6 +477,12 @@ static long tin_pack_pines(int lev, int ti, pkbuf *o) {
         if (hm == 3) pk_put(o, p[i].h, 2);
     }
     pk_put(o, 0, (int)((8 - (o->n & 7)) & 7));
+    if (!lev) {                                          /* the ground under the tile at levels 1, 2, 3: every fourth cell's corner */
+        int L, gx, gz;
+        for (L = 1; L < TIN_L; L++)
+            for (gz = 0; gz <= TIN_T; gz += 4)
+                for (gx = 0; gx <= TIN_T; gx += 4) pk_put(o, pk_surf(L, X0 + gx, Z0 + gz, CELL(hgtg, X0 + gx, Z0 + gz)), 8);
+    }
     {   /* read back: the same pines */
         const uint8_t *b = o->p + a;
         long q = 0;
@@ -487,6 +501,9 @@ static long tin_pack_pines(int lev, int ti, pkbuf *o) {
 }
 static pkbuf pk_pines;                                    /* the pines' blobs, tile after tile */
 static long *pk_pine_off;                                 /* (where a tile's lies in them) */
+static const uint8_t *pk_tgrid;                           /* pines_draw's tile: its ground's grids, its corner (cells, as walked), */
+static int pk_tgx, pk_tgz, pk_tg0;                        /*   the pine's own ground */
+static const uint8_t *pk_pgrid;                           /* (pk_pines_read's: where the blob's grids start) */
 /* a tile's pines out of its blob: each one's cell, ground, edge, kind; how many */
 static int pk_pines_read(const uint8_t *b, pkpine *p) {
     long q = 0;
@@ -498,15 +515,25 @@ static int pk_pines_read(const uint8_t *b, pkpine *p) {
         p[i].e = (int)pk_get(b, &q, 2);
         p[i].h = hm == 3 ? (int)pk_get(b, &q, 2) : hm;
     }
+    pk_pgrid = b + ((q + 7) >> 3);
     return n;
 }
 /* -tinpack: the pines and the low woods' trees drawn from the blobs: the tiles the pines' reach covers, a tile's
    in its cells' order (the model's own walk is the cells' rows across the whole reach: the same trees) */
+typedef struct {                                          /* a frame's numbers for the pines (r3d_ref.c: pine_frame) */
+    int R16, LOOP16, D16, FR16, TREE16, TRE16, TRI16, HB16, H[3], FFL, lt[4], lc[3][8][4];
+    i64 KD, RK, RD;
+} pinep_t;
+static pinep_t pinep;
+static void pine_frame(void);                             /* (r3d_ref.c: a pine in whole numbers) */
+static void pine_q(const camera *c, int x, int z, int kind, int edge, i64 dx, i64 dz, stats *st);
 static void pines_draw(const camera *c, stats *st) {
     int cx = (int)((ring_on ? ring_x : c->x) >> 8), cz = (int)((ring_on ? ring_z : c->z) >> 8), R = FOREST_LOOP;
     int tx0 = (int)floor((cx - (double)R) / TIN_T), tx1 = (int)floor((cx + (double)R) / TIN_T), tz0 = (int)floor((cz - (double)R) / TIN_T), tz1 = (int)floor((cz + (double)R) / TIN_T), tx, tz, i;
     pkpine p[TIN_T * TIN_T];
+    int whole = !(opt_treestamp > 0) && !opt_trunkcol && !opt_pinesquare && !getenv("PK_FLOATPINES");   /* (the stamps, the columns: the model's own generator still) */
     if (!(pk_pines.n >> 3)) return;
+    if (whole) pine_frame();
     for (tz = tz0; tz <= tz1; tz++)
         for (tx = tx0; tx <= tx1; tx++) {
             int ti = (tz & (TIN_NT - 1)) * TIN_NT + (tx & (TIN_NT - 1)), n;
@@ -524,9 +551,13 @@ static void pines_draw(const camera *c, stats *st) {
             for (i = 0; i < n; i++) {
                 int x = tx * TIN_T + p[i].cell % TIN_T, z = tz * TIN_T + p[i].cell / TIN_T, dx = x - cx, dz = z - cz, f = CELL(fid, x, z);
                 double r = sqrt((double)(dx * dx + dz * dz));
-                if (r > FOREST_LOOP) continue;
-                if (p[i].h == 2 ? r > opt_forest_r || r >= TREE_R : r >= PINE_R) continue;   /* (a low wood's tree: near only) */
-                forest_tree(c, x, z, f, r, st);
+                if (!whole) {
+                    if (r > FOREST_LOOP) continue;
+                    if (p[i].h == 2 ? r > opt_forest_r || r >= TREE_R : r >= PINE_R) continue;   /* (a low wood's tree: near only) */
+                }
+                pk_tgrid = pk_pgrid; pk_tgx = tx * TIN_T; pk_tgz = tz * TIN_T; pk_tg0 = p[i].g;
+                if (whole) pine_q(c, x, z, p[i].h, p[i].e, dx, dz, st); else forest_tree(c, x, z, f, r, st);
+                pk_tgrid = NULL;
             }
         }
 }

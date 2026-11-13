@@ -36,7 +36,13 @@
  *      triangles, a tile's pieces', a tile's bodies'. The skirts go with
  *      their tile.
  *
- *  Not here yet: the pines, the flow patterns' state (the cart has none).
+ *    - the pines and the low woods' trees: a tile's blob (which cells, each
+ *      one's ground, edge, kind; the ground under the tile at the coarser
+ *      levels), each tree made from its cell's hashes and its distance: the
+ *      fade, the thinning, its trunk and its crown (r3d_ref.c: pine_q).
+ *
+ *  Not here yet: the far pines as stamps, the flow patterns' state (the
+ *  cart has none).
  *
  *  Public domain (CC0). No warranty.
  * ============================================================ */
@@ -64,6 +70,7 @@ typedef struct {
     int R[R3F_NL - 1], W[R3F_NL - 1], drop8[R3F_NL];
     int npiece, ndome, t;                                 /* the model's calls after the ground's; the frame's number */
     int focal, znear;
+    int npine, seed, R16, LOOP16, D16, FR16, TREE16, TRE16, TRI16, HB16, H[3], FFL, lt[4], lc[3][8][4], kpine, ktrunk, kbroad;   /* the pines' (the .fin's 192 on) */
     int cull, y0, y1;                                     /* the culling on: the band's rows y0..y1 (the caller's, not the .fin's) */
 } r3f_frame;
 #define R3F_MORPH 1
@@ -100,6 +107,14 @@ static int r3f_frame_read(const uint8_t *h, r3f_frame *F) {
     for (i = 0; i < R3F_NL; i++) F->drop8[i] = (int)r3f_le(h + 140 + 4 * i, 4);
     F->npiece = (int)r3f_le(h + 156, 4); F->ndome = (int)r3f_le(h + 160, 4); F->t = (int)r3f_le(h + 164, 4);
     F->focal = (int)r3f_le(h + 172, 4); F->znear = (int)r3f_le(h + 176, 4);
+    F->npine = (int)r3f_le(h + 192, 4); F->seed = (int)r3f_le(h + 196, 4);
+    F->R16 = (int)r3f_le(h + 200, 4); F->LOOP16 = (int)r3f_le(h + 204, 4); F->D16 = (int)r3f_le(h + 208, 4); F->FR16 = (int)r3f_le(h + 212, 4);
+    F->TREE16 = (int)r3f_le(h + 216, 4); F->TRE16 = (int)r3f_le(h + 220, 4); F->TRI16 = (int)r3f_le(h + 224, 4); F->HB16 = (int)r3f_le(h + 228, 4);
+    for (i = 0; i < 3; i++) F->H[i] = (int)r3f_le(h + 232 + 4 * i, 4);
+    F->FFL = (int)r3f_le(h + 244, 4);
+    for (i = 0; i < 4; i++) F->lt[i] = h[248 + i];
+    for (i = 0; i < 96; i++) F->lc[i / 32][i / 4 % 8][i % 4] = h[252 + i];
+    F->kpine = h[348]; F->ktrunk = h[349]; F->kbroad = h[350];
     F->cull = 0; F->y0 = 0; F->y1 = 192;
     return (int)r3f_le(h + 4, 4);
 }
@@ -510,7 +525,136 @@ static void r3f_domes(const r3f_world *w, const r3f_frame *F, r3f_out *o) {
         }
 }
 
-/* a frame's ground, its baked pieces, its low woods' bodies: every tile in reach, as the model walks them */
+/* ---- the pines and the low woods' trees (the model's pines_draw and pine_q) ---- */
+#define R3F_HDR 512                                       /* the .fin's head */
+static uint32_t r3f_hash2(const r3f_frame *F, int x, int z) {   /* a cell's hash (the core's hash unit) */
+    uint32_t hh = (uint32_t)x * 374761393u + (uint32_t)z * 668265263u + (uint32_t)F->seed * 2246822519u;
+    hh = (hh ^ (hh >> 13)) * 1274126177u;
+    return hh ^ (hh >> 16);
+}
+static void r3f_pine_tri(const r3f_frame *F, r3f_out *o, const r3f_v *a, const r3f_v *b, const r3f_v *c, int m, int l, int kind) {
+    static const int solid[3] = { 4096, 4096, 4096 }, none[3] = { 0, 0, 0 };
+    const r3f_v *v3[3] = { a, b, c };
+    r3f_st S = { 2, 0, 0, 0, 0, 16, 0, kind };
+    r3f_call_st(F, o, v3, none, solid, m, l, &S);
+}
+/* a trunk's face: a, b, c (x, height, z; x and z 256ths of a cell) turned to face out */
+static void r3f_pine_face(const r3f_frame *F, r3f_out *o, const int64_t *a, const int64_t *b, const int64_t *q, int ox2, int oz2, int l) {
+    int64_t ux = b[0] - a[0], uy = (b[1] - a[1]) * F->hs, uz = b[2] - a[2], wx = q[0] - a[0], wy = (q[1] - a[1]) * F->hs, wz = q[2] - a[2];
+    int64_t nx = uy * wz - uz * wy, nz = ux * wy - uy * wx;
+    r3f_v va, vb, vc;
+    if (nx * ox2 + nz * oz2 > 0) { const int64_t *t = b; b = q; q = t; }
+    r3f_xform(F, a[0], a[2], a[1] * 256, &va); r3f_xform(F, b[0], b[2], b[1] * 256, &vb); r3f_xform(F, q[0], q[2], q[1] * 256, &vc);
+    r3f_pine_tri(F, o, &va, &vb, &vc, 9, l, F->ktrunk);
+}
+static int r3f_grid64(const uint8_t *grid, int L, int lx, int lz, int g0) {   /* the ground under a tile's cell at level L, units x 64 */
+    const uint8_t *g = grid + 25 * (L - 1) + (lz >> 2) * 5 + (lx >> 2);
+    int u = 2 * (lx & 3) + 1, w = 2 * (lz & 3) + 1;
+    if (!L) return g0 * 64;
+    return g[0] * (8 - u) * (8 - w) + g[1] * u * (8 - w) + g[5] * (8 - u) * w + g[6] * u * w;
+}
+static void r3f_pines(const r3f_world *w, const r3f_frame *F, const r3f_lev *V, r3f_out *o) {
+    static const int SX[4] = { -1, 1, 1, -1 }, SZ[4] = { -1, -1, 1, 1 }, OFF8[8] = { -3, -2, -1, 0, 0, 1, 2, 3 };
+    int cx = (int)(F->ux8 >> 8), cz = (int)(F->uz8 >> 8), T = w->t, R = F->LOOP16 / 16, PR = F->R16 / 16, tx, tz, i, k;
+    int tx0 = r3f_fdiv(cx - R, T), tx1 = r3f_fdiv(cx + R, T), tz0 = r3f_fdiv(cz - R, T), tz1 = r3f_fdiv(cz + R, T);
+    int64_t KD = (int64_t)1024 * F->D16 * F->D16, RK = ((int64_t)3200 << 16) / (KD >> 16), RD = ((int64_t)1 << 20) / F->D16;
+    if (!F->D16) return;
+    for (tz = tz0; tz <= tz1; tz++)
+        for (tx = tx0; tx <= tx1; tx++) {
+            int ti = (tz & (w->nt - 1)) * w->nt + (tx & (w->nt - 1)), n, g0, gb, hm, form, dm, gp, nc = 0, cells[256], L;
+            const uint8_t *de = w->im + w->dpine + 3u * (uint32_t)ti, *d0 = w->im + w->dir[0] + 5u * (uint32_t)ti, *grid;
+            uint32_t at = r3f_u24(de), end = r3f_u24(de + 3);
+            r3f_bits B = { w->im + at, 0 };
+            if (end == at) continue;
+            {   /* the tile's nearest cell within the pines' reach; its box: level 0's heights 24 under to the tallest tip over */
+                int64_t ddx = cx < tx * T ? tx * T - cx : cx > tx * T + T - 1 ? cx - (tx * T + T - 1) : 0, ddz = cz < tz * T ? tz * T - cz : cz > tz * T + T - 1 ? cz - (tz * T + T - 1) : 0;
+                int lo = d0[3] - 24, hi = d0[4] + (3 * F->H[1] + 1) / 2 + 2;
+                if (ddx * ddx + ddz * ddz >= (int64_t)PR * PR) continue;
+                if (F->cull && r3f_box_out(F, tx * T, tx * T + T, tz * T, tz * T + T, lo < 0 ? 0 : lo, hi > 255 ? 255 : hi)) continue;
+            }
+            n = (int)r3f_get(&B, 9); g0 = (int)r3f_get(&B, 8); gb = (int)r3f_get(&B, 4); hm = (int)r3f_get(&B, 2); form = (int)r3f_get(&B, 1); dm = (int)r3f_get(&B, 1); gp = g0;
+            if (form) { for (i = 0; i < T * T; i++) if (r3f_get(&B, 1)) cells[nc++] = i; }
+            {   /* (the grids lie after the pines: found by reading past them) */
+                r3f_bits B2 = B;
+                for (i = 0; i < n; i++) r3f_get(&B2, (form ? 0 : 8) + gb + 2 + (hm == 3 ? 2 : 0));
+                grid = B2.p + ((B2.n + 7) >> 3);
+            }
+            L = r3f_dlevel(F, V, w, tx, tz);
+            for (i = 0; i < n; i++) {
+                int cell = form ? cells[i] : (int)r3f_get(&B, 8), g1 = dm ? (gp += r3f_sget(&B, gb)) : g0 + (int)r3f_get(&B, gb), edge = (int)r3f_get(&B, 2), kind = hm == 3 ? (int)r3f_get(&B, 2) : hm;
+                int x = tx * T + cell % T, z = tz * T + cell / T, lx = cell % T, lz = cell / T;
+                int64_t dx = x - cx, dz = z - cz, ox8, oz8;
+                int pine = kind < 2, H = F->H[kind], small = H <= 13, R16 = pine ? F->R16 : F->TREE16, FD16 = (pine ? 12 : 6) * 16;
+                int r16 = (int)r3f_isqrt((dx * dx + dz * dz) * 256), g, lid, base, tip, foot, fade8, thin8 = 256, w8, jx8, jz8, jh, turn, loff, cs, sn;
+                r3f_v vb[4], vt;
+                if (r16 > F->LOOP16 || r16 >= R16 || (!pine && r16 > F->FR16)) continue;
+                fade8 = r16 < R16 - FD16 ? 256 : ((R16 - r16) * 256) / FD16;
+                if (pine && r16 > F->D16) {              /* thinned past the dense reach */
+                    int64_t num = KD - (int64_t)(r3f_hash2(F, x * 59 + 7, z * 83 + 29) & 1023) * r16 * r16, keep8;
+                    if (num <= 0) continue;
+                    keep8 = ((num >> 16) * RK) >> 16;
+                    if (keep8 < 256) fade8 = (int)((fade8 * keep8) >> 8);
+                    thin8 = (int)((r16 * RD) >> 12);
+                    if (thin8 > 563) thin8 = 563;
+                    if (thin8 < 256) thin8 = 256;
+                }
+                {   /* its ground: the level's and the next's under its cell, by the slide */
+                    int64_t A = r3f_grid64(grid, L, lx, lz, g1);
+                    if (L >= R3F_NL - 1) g = (int)((A + 32) >> 6);
+                    else {
+                        int64_t Bn = r3f_grid64(grid, L + 1, lx, lz, g1);
+                        int kq = r3f_kq(F, V, L, (int64_t)x * 256 + 128, (int64_t)z * 256 + 128);
+                        g = (int)((A * 256 + (Bn - A) * kq + 8192) >> 14);
+                    }
+                }
+                jx8 = (((int)(r3f_hash2(F, x * 17 + 3, z * 29 + 7) & 255) - 128) * 128) >> 8; jz8 = (((int)(r3f_hash2(F, x * 23 + 5, z * 13 + 1) & 255) - 128) * 128) >> 8;
+                jh = (int)(r3f_hash2(F, x * 37 + 11, z * 41 + 9) & 255);
+                lid = pine ? g : g + F->FFL;
+                foot = g - 1;
+                tip = small ? g + 13 + ((jh * 3 + 256) >> 9) : g + ((H * (307 + ((77 * jh) >> 8)) + 128) >> 8);
+                if (pine) {
+                    int TR16 = edge < 2 ? F->TRE16 : F->TRI16, kt8 = r16 < TR16 - F->HB16 ? 256 : r16 > TR16 + F->HB16 ? 0 : ((TR16 + F->HB16 - r16) * 256) / (2 * F->HB16);
+                    int t8 = 10 * (205 + ((102 * jh) >> 8)), in8 = ((t8 * kt8) >> 8) - 2 * (256 - kt8);
+                    base = g + ((in8 * fade8 + 32768) >> 16);
+                    tip = g + (((tip - g) * fade8 + 128) >> 8);
+                    if (!edge) tip = base + (tip - base) * 3 / 4;
+                    if (tip <= base + 1) continue;
+                } else {
+                    base = lid - H / 4;
+                    if (!edge) tip = base + (tip - base) * 2 / 3;
+                    tip = lid + (((tip - lid) * fade8 + 128) >> 8);
+                    if (tip <= lid) continue;
+                }
+                w8 = ((((small ? 154 : 192) * (218 + ((77 * jh) >> 8))) >> 8) * thin8) >> 8;
+                if (fade8 < 256) w8 = (w8 * (102 + ((154 * fade8) >> 8))) >> 8;
+                ox8 = (int64_t)x * 256 + 128 + jx8; oz8 = (int64_t)z * 256 + 128 + jz8;
+                {
+                    int m8 = (w8 * 362) >> 8;
+                    if (F->cull && r3f_box_out(F, (int)((ox8 - m8) >> 8), (int)((ox8 + m8 + 255) >> 8), (int)((oz8 - m8) >> 8), (int)((oz8 + m8 + 255) >> 8), pine ? foot : base, tip)) continue;
+                }
+                if (pine && base > g + 1)                /* the trunk */
+                    for (k = 0; k < 4; k++) {
+                        int k2 = (k + 1) & 3;
+                        int64_t a[3] = { ox8 + SX[k] * 38, foot, oz8 + SZ[k] * 38 }, b[3] = { ox8 + SX[k2] * 38, foot, oz8 + SZ[k2] * 38 };
+                        int64_t b1[3] = { b[0], base + 1, b[2] }, a1[3] = { a[0], base + 1, a[2] };
+                        r3f_pine_face(F, o, a, b, b1, SX[k] + SX[k2], SZ[k] + SZ[k2], F->lt[k]);
+                        r3f_pine_face(F, o, a, b1, a1, SX[k] + SX[k2], SZ[k] + SZ[k2], F->lt[k]);
+                    }
+                turn = (int)(r3f_hash2(F, x * 53 + 7, z * 71 + 3) & 7);
+                loff = OFF8[(r3f_hash2(F, x * 29 + 11, z * 37 + 5) >> 4) & 7];
+                cs = r3f_sin[turn * 32 + 256]; sn = r3f_sin[turn * 32];
+                for (k = 0; k < 4; k++)
+                    r3f_xform(F, ox8 + (((int64_t)(SX[k] * cs - SZ[k] * sn) * w8) >> 14), oz8 + (((int64_t)(SX[k] * sn + SZ[k] * cs) * w8) >> 14), (int64_t)base * 256, &vb[k]);
+                r3f_xform(F, ox8, oz8, (int64_t)tip * 256, &vt);
+                for (k = 0; k < 4; k++) {
+                    int k2 = (k + 1) & 3, l = F->lc[kind][turn][k] + (R3F_BRK == 8 ? 0 : loff);
+                    r3f_pine_tri(F, o, &vb[k2], &vb[k], &vt, 7, l < 0 ? 0 : l > 48 ? 48 : l, pine ? F->kpine : F->kbroad);
+                }
+            }
+        }
+}
+
+/* a frame's ground, its baked pieces, its low woods' bodies, its pines: every tile in reach, as the model walks them */
 static void r3f_ground(const r3f_world *w, const r3f_frame *F, r3f_out *o) {
     r3f_lev V;
     int T = w->t, bigf = w->tf / w->t, tx, tz, i;
@@ -532,5 +676,6 @@ static void r3f_ground(const r3f_world *w, const r3f_frame *F, r3f_out *o) {
         }
     r3f_pieces(w, F, tx0, tx1, tz0, tz1, o);
     r3f_domes(w, F, o);
+    r3f_pines(w, F, &V, o);
 }
 #endif
