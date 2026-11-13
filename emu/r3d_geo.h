@@ -22,7 +22,8 @@
  *    0 with imm[11] set, outside jumps and SETX/LDX: RF[sa + XQ], S_XQ)
  *    [28:22] sa  [21] wen  [20:19] dmode (0 da, 1 + XA, 2 + XB, 3 + XQ)
  *    [18:12] da  [11:0] imm (a shift's index, a jump's condition and
- *    target, an output field, an index's choice and value)
+ *    target (its tenth bit da's first: 1,024 words), an output field, an
+ *    index's choice and value)
  *  ops: NOP, LD (ACC = S), ADD, SUB (ACC - S), RSB (S - ACC), MIN, MAX,
  *  MUL (P = ACC[39:0] x S[27:0], signed), RCP (ACC = recip30(ACC)), J
  *  (cond: always, ACC < 0, >= 0, == 0, != 0, ACC bit sa set, clear), CALL
@@ -98,7 +99,12 @@ enum {
     TV = 63,                                        /* a cut's point (63-68): cx, cy, cz, x, y, iz */
     RT = 69, FR, T16, HOLD, DX1, DY1, DX2, DY2, DZ1, DZ2, DW1, DW2, RD, NA, NB, QA, QB, NQ, MNX, MXX, MNY, MXY,
     TPX0, TPX1, TPY0, TPY1, DD,                     /* (69-95) */
-    Q0 = 96                                         /* the corners, 8 apart: x, y, iz, w, cz */
+    Q0 = 96,                                        /* the corners, 8 apart: x, y, iz, w, cz */
+    /* a scaled stamp's (below): constants and the frame's in the Q slots' unused words; its master's constants
+       (the reader, from the masters' table) where a cut's point goes */
+    K32768 = Q0, K255 = Q0 + 1, F16X = Q0 + 7, KN32768 = Q0 + 8,
+    YLO = Q0 + 9, YHI = Q0 + 15,                    /* the band's (the reader): 16 Y0 + 8, 16 Y31 + 9: a triangle's rows against them */
+    SKH = TV, SKW, SACQ, SMW, SROWS
 };
 static const int64_t G_KVAL[19] = { 0, 1, 4, 7, 8, 16, 48, 191, 239, 256, 1536, 1920, 4096, 65535, 65536,
                                     262144, -262144, 524288, -524288 };
@@ -130,7 +136,7 @@ static const g_src g_prog[] = {
     JMP(C_EQ, 0, "done"),                                                    /* all behind */
     JMP(C_BC, 0, "slow"), JMP(C_BC, 1, "slow"),                              /* 2 or 1 in front */
     /* (the projection: the corner's words at XA, cx, cy, cz read; x, y, iz written at +3, +4, +5) */
-#define PROJECT                                                                                  \
+#define PROJXY                                                                                   \
     LD(S_XA, 2),                                                                                 \
     W(G_RCP, 0, 0, 0, D_RF, RT),                                             /* r = recip30(cz) */ \
     I(G_MUL, S_RF, F16, 0),                                                                      \
@@ -138,7 +144,9 @@ static const g_src g_prog[] = {
     I(G_MUL, S_XA, 0, 0),                                                                        \
     I(G_LD, S_P, 0, SH30), I(G_ADD, S_RF, K1920, 0), I(G_MAX, S_RF, KSN, 0), W(G_MIN, S_RF, KS, 0, D_XA, 3),   \
     LD(S_RF, FR), I(G_MUL, S_XA, 1, 0),                                                          \
-    I(G_LD, S_P, 0, SH30), I(G_RSB, S_RF, K1536, 0), I(G_MAX, S_RF, KSN, 0), W(G_MIN, S_RF, KS, 0, D_XA, 4),  \
+    I(G_LD, S_P, 0, SH30), I(G_RSB, S_RF, K1536, 0), I(G_MAX, S_RF, KSN, 0), W(G_MIN, S_RF, KS, 0, D_XA, 4)
+#define PROJECT                                                                                  \
+    PROJXY,                                                                                      \
     I(G_LD, S_RF, RT, SH6), I(G_MAX, S_RF, K1, 0), W(G_MIN, S_RF, K65535, 0, D_XA, 5)              /* iz */
     /* the fast path's corner u: a hit has its projection already; a miss is projected into its words */
 #define FAST(u, h, mlab)                                                                          \
@@ -222,7 +230,11 @@ static const g_src g_prog[] = {
     /* ---- setup(): corners XQ, XA, XB (x, y, iz, cz at +3, +4, +5, +2), their w in W0, W0 + 3, W0 + 6;
        culled, or out to the raster ---- */
     L("setup"),
-    /* facing away or a sliver first (D, from x and y: ~45% of what reaches here) */
+    /* out of the band's rows first (most of a band's calls: its tiles reach further than it): the rows' bounds
+       against the band's, in 16ths (the pixel bounds below, (MNY + 7) >> 4 and (MXY - 8) >> 4, against Y31 and Y0) */
+    LD(S_XQ, 4), I(G_MIN, S_XA, 4, 0), W(G_MIN, S_XB, 4, 0, D_RF, MNY), I(G_SUB, S_RF, YHI, 0), JMP(C_GE, 0, "pdone"),
+    LD(S_XQ, 4), I(G_MAX, S_XA, 4, 0), W(G_MAX, S_XB, 4, 0, D_RF, MXY), I(G_SUB, S_RF, YLO, 0), JMP(C_LT, 0, "pdone"),
+    /* facing away or a sliver (D, from x and y) */
     LD(S_XB, 4), W(G_SUB, S_XQ, 4, 0, D_RF, DY2),
     LD(S_XB, 3), W(G_SUB, S_XQ, 3, 0, D_RF, DX2),
     LD(S_XA, 4), W(G_SUB, S_XQ, 4, 0, D_RF, DY1),
@@ -233,14 +245,12 @@ static const g_src g_prog[] = {
     L("s_bnd"),                                                              /* the bounds */
     LD(S_XQ, 3), I(G_MIN, S_XA, 3, 0), W(G_MIN, S_XB, 3, 0, D_RF, MNX),
     LD(S_XQ, 3), I(G_MAX, S_XA, 3, 0), W(G_MAX, S_XB, 3, 0, D_RF, MXX),
-    LD(S_XQ, 4), I(G_MIN, S_XA, 4, 0), W(G_MIN, S_XB, 4, 0, D_RF, MNY),
-    LD(S_XQ, 4), I(G_MAX, S_XA, 4, 0), W(G_MAX, S_XB, 4, 0, D_RF, MXY),
     L("s_guard"),                                                            /* the guard band */
     LD(S_RF, MNX), I(G_SUB, S_RF, KGN, 0), JMP(C_LT, 0, "pdone"),
     LD(S_RF, KG), I(G_SUB, S_RF, MXX, 0), JMP(C_LT, 0, "pdone"),
     LD(S_RF, MNY), I(G_SUB, S_RF, KGN, 0), JMP(C_LT, 0, "pdone"),
     LD(S_RF, KG), I(G_SUB, S_RF, MXY, 0), JMP(C_LT, 0, "pdone"),
-    L("s_box"),                                                              /* the pixel bounds: off the screen, or the band? */
+    L("s_box"),                                                              /* the pixel bounds: off the screen? */
     LD(S_RF, MNX), W(G_ADD, S_RF, K7, 0, D_RF, TPX0),       /* (only LD shifts: the sums first) */
     LD(S_RF, MXX), W(G_SUB, S_RF, K8, 0, D_RF, TPX1),
     LD(S_RF, MNY), W(G_ADD, S_RF, K7, 0, D_RF, TPY0),
@@ -251,8 +261,6 @@ static const g_src g_prog[] = {
     I(G_LD, S_RF, TPY1, SH4), W(G_MIN, S_RF, K191, 0, D_RF, TPY1),
     LD(S_RF, TPX1), I(G_SUB, S_RF, TPX0, 0), JMP(C_LT, 0, "pdone"),
     LD(S_RF, TPY1), I(G_SUB, S_RF, TPY0, 0), JMP(C_LT, 0, "pdone"),
-    LD(S_RF, TPY1), I(G_SUB, S_RF, Y0, 0), JMP(C_LT, 0, "pdone"),
-    LD(S_RF, Y31), I(G_SUB, S_RF, TPY0, 0), JMP(C_LT, 0, "pdone"),
     L("s_out"),                                                              /* the triangle out: bounds, corners, rD (the raster works out the planes) */
     LD(S_RF, DD), W(G_RCP, 0, 0, 0, D_RF, RD),
     OUT(O_PX0, S_RF, TPX0), OUT(O_PX1, S_RF, TPX1), OUT(O_PY0, S_RF, TPY0), OUT(O_PY1, S_RF, TPY1),
@@ -285,14 +293,94 @@ static const g_src g_prog[] = {
     I(G_RAST, 0, 0, 0),
     L("pdone"),
     I(G_RET, 0, 0, 0),
+
+    /* ---- a scaled stamp's record (r3d_back.h: r3v_stamp is the rule): the reader starts the program here for a
+       record with bit 7 of its flags. Its three points in the call's own slots (P0: the tip; P0 + 6: 0, 0 and
+       the crown's depth; P0 + 12: the trunk's foot), SS its crown's height, AA its half width, FF its quarter
+       and trunk bit, its lights in W0, W0 + 1, W0 + 3, W0 + 4 and the trunk's in W0 + 6, its master's constants
+       in SKH.. . Out to the raster: its box (PX0..PY1), its corner (VX0, VY0), its trunk's columns and last row
+       (VX1, VX2, VY1), the texel steps (VY2 across, RD down), its depth (IZ0), its rows (IZ1), its lights (MW0-2,
+       S; the trunk's A) and the haze to add to them (PAT: the raster's adder), its master (MM2), FF and the
+       flags. Out of the band's rows: nothing, and that found first (the tip's row, then its rows). A master's
+       tip is in its first row (R3M_TRQ 0: the reader's table has no other) ---- */
+    L("stamp"),
+    LD(S_RF, P0 + 2), W(G_RCP, 0, 0, 0, D_RF, RT),                           /* the tip: r = recip30(cz) */
+    I(G_MUL, S_RF, F16, 0),
+    LD(S_RF, P0 + 8), W(G_RCP, 0, 0, 0, D_RF, RD),                           /* (while it multiplies) recip30(the crown's depth) */
+    W(G_LD, S_P, 0, SH0, D_RF, FR),
+    I(G_MUL, S_RF, P0 + 1, 0),                                               /* its y */
+    OUT(O_MM2, S_RF, MM2), OUT(O_F, S_RF, FF), OUT(O_FLAGS, S_RF, FLAGS),
+    I(G_LD, S_RF, RD, SH6), I(G_MAX, S_RF, K1, 0), I(G_MIN, S_RF, K65535, 0), I(G_OUTA, 0, 0, O_IZ0),   /* the stamp's depth */
+    I(G_LD, S_P, 0, SH30), I(G_RSB, S_RF, K1536, 0), I(G_MAX, S_RF, KSN, 0), I(G_MIN, S_RF, KS, 0),
+    W(G_ADD, S_RF, K8, 0, D_RF, MNY),
+    LD(S_RF, FR), I(G_MUL, S_RF, P0, 0),                                     /* its x */
+    LD(S_RF, P0 + 8), I(G_ADD, S_RF, P0 + 8, 0), W(G_ADD, S_RF, P0 + 8, 0, D_RF, HOLD),   /* (3 x the depth, for the haze) */
+    W(G_LD, S_RF, MNY, SH4, D_RF, QA),                                       /* the stamp's first row (a master's tip is in its first) */
+    I(G_RSB, S_RF, Y31, 0), JMP(C_LT, 0, "st_done"),                         /* under the band */
+    I(G_LD, S_P, 0, SH30), I(G_ADD, S_RF, K1920, 0), I(G_MAX, S_RF, KSN, 0), W(G_MIN, S_RF, KS, 0, D_RF, P0 + 3),
+    LD(S_RF, RD), I(G_MUL, S_RF, F16X, 0),                                   /* pixels a cell, 16ths */
+    OUT(O_MW0, S_RF, W0), OUT(O_MW1, S_RF, W0 + 1), OUT(O_MW2, S_RF, W0 + 3), OUT(O_S, S_RF, W0 + 4), OUT(O_A, S_RF, W0 + 6),   /* its lights (the raster adds the haze) */
+    W(G_LD, S_P, 0, SH30, D_RF, T16),
+    I(G_MUL, S_RF, SS, 0),
+    W(G_LD, S_RF, P0 + 3, SH4, D_RF, TPY0),                                  /* the tip's column */
+    OUT(O_VY0, S_RF, QA),
+    SETX(0, P0 + 12),
+    LD(S_P, 0), I(G_MUL, S_RF, SKH, 0),
+    I(G_LD, S_P, 0, SH8), W(G_ADD, S_RF, K32768, 0, D_RF, DY1),
+    LD(S_RF, T16), I(G_MUL, S_RF, AA, 0), NOP,
+    I(G_LD, S_RF, DY1, SH16), W(G_MIN, S_RF, K255, 0, D_RF, DY2),            /* its rows */
+    I(G_SUB, S_RF, K1, 0), JMP(C_LT, 0, "st_done"),
+    W(G_LD, S_P, 0, SH0, D_RF, DX1),
+    LD(S_RF, QA), I(G_ADD, S_RF, DY2, 0), W(G_SUB, S_RF, K1, 0, D_RF, NB),   /* its last row (the crown's) */
+    LD(S_RF, FF), JMP(C_BC, 2, "st_nt"),                                     /* the trunk: its bit, a crown of 5 rows, its foot in front */
+    LD(S_RF, DY2), I(G_SUB, S_RF, K4, 0), I(G_SUB, S_RF, K1, 0), JMP(C_LT, 0, "st_nt"),
+    LD(S_RF, P0 + 14), I(G_SUB, S_RF, K256, 0), JMP(C_LT, 0, "st_nt"),
+    PROJXY,
+    LD(S_RF, FR), I(G_MUL, S_RF, K48, 0),                                    /* its half width: 48 f16 r >> 30 */
+    W(G_LD, S_P, 0, SH30, D_RF, DZ1),
+    I(G_RSB, S_RF, P0 + 15, 0), W(G_ADD, S_RF, K8, 0, D_RF, TPX0),           /* x - hw + 8 */
+    LD(S_RF, P0 + 16), W(G_SUB, S_RF, K8, 0, D_RF, TPY1),
+    LD(S_RF, P0 + 15), I(G_ADD, S_RF, DZ1, 0), W(G_SUB, S_RF, K8, 0, D_RF, TPX1),   /* x + hw - 8 */
+    I(G_LD, S_RF, TPY1, SH4), I(G_OUTA, 0, 0, O_VY1), W(G_MAX, S_RF, NB, 0, D_RF, NB),   /* its last row; the stamp's */
+    W(G_LD, S_RF, TPX1, SH4, D_RF, TPX1), W(G_LD, S_RF, TPX0, SH4, D_RF, TPX0),
+    NOP, NOP,
+    I(G_RSB, S_RF, TPX1, 0), JMP(C_GE, 0, "st_px"),
+    W(G_LD, S_RF, P0 + 15, SH4, D_RF, TPX0), W(G_ADD, S_RF, K0, 0, D_RF, TPX1),   /* narrower than a pixel: its foot's column */
+    L("st_px"),
+    LD(S_RF, NB), I(G_SUB, S_RF, Y0, 0), JMP(C_LT, 0, "st_done"),            /* over the band */
+    LD(S_RF, DX1), I(G_MUL, S_RF, SKW, 0),
+    LD(S_RF, QA), I(G_MAX, S_RF, K0, 0), I(G_OUTA, 0, 0, O_PY0),
+    LD(S_RF, NB), I(G_MIN, S_RF, K191, 0), I(G_OUTA, 0, 0, O_PY1),
+    I(G_LD, S_P, 0, SH8), W(G_ADD, S_RF, K32768, 0, D_RF, DX1),
+    LD(S_RF, DY2), I(G_OUTA, 0, 0, O_IZ1), I(G_RCP, 0, 0, 0), I(G_MUL, S_RF, SROWS, 0),   /* the texels a row */
+    I(G_LD, S_RF, DX1, SH16), W(G_MIN, S_RF, K255, 0, D_RF, DX2),            /* its columns */
+    I(G_SUB, S_RF, K1, 0), JMP(C_LT, 0, "st_done"),
+    I(G_LD, S_P, 0, SH14), I(G_OUTA, 0, 0, O_RD),
+    LD(S_RF, DX2), I(G_MUL, S_RF, SACQ, 0), LD(S_RF, K1), I(G_MSU, S_RF, KN32768, 0),   /* (columns x the tip's place + a half) */
+    LD(S_RF, DX2), W(G_RCP, 0, 0, 0, D_RF, DZ2),
+    I(G_LD, S_P, 0, SH16), W(G_RSB, S_RF, TPY0, 0, D_RF, QB),                /* its first column */
+    I(G_ADD, S_RF, DX2, 0), I(G_SUB, S_RF, K1, 0), W(G_MIN, S_RF, K239, 0, D_RF, DD), I(G_OUTA, 0, 0, O_PX1),
+    LD(S_RF, DZ2), I(G_MUL, S_RF, SMW, 0),                                   /* the texels a column */
+    LD(S_RF, QB), I(G_MAX, S_RF, K0, 0), I(G_OUTA, 0, 0, O_PX0),
+    I(G_RSB, S_RF, DD, 0), JMP(C_LT, 0, "st_done"),                          /* off the screen's sides */
+    I(G_LD, S_P, 0, SH14), I(G_OUTA, 0, 0, O_VY2),
+    I(G_LD, S_RF, HOLD, SH8), I(G_MUL, S_RF, HAZEK, 0),                      /* the haze */
+    OUT(O_VX0, S_RF, QB), OUT(O_VX1, S_RF, TPX0), OUT(O_VX2, S_RF, TPX1),
+    I(G_LD, S_P, 0, SH8), I(G_MIN, S_RF, K48, 0), I(G_OUTA, 0, 0, O_PAT),
+    I(G_RAST, 0, 0, 0),
+    L("st_done"),
+    I(G_DONE, 0, 0, 0),
+    L("st_nt"),                                                              /* no trunk: columns 1 to 0 */
+    W(G_LD, S_RF, K1, 0, D_RF, TPX0), W(G_LD, S_RF, K0, 0, D_RF, TPX1), OUT(O_VY1, S_RF, K0),
+    JMP(C_AL, 0, "st_px"),
 };
 #define G_NSRC ((int)(sizeof g_prog / sizeof g_prog[0]))
 
 /* the assembled program */
-#define G_MAXPC 512
+#define G_MAXPC 1024                                /* (512 until the scaled stamp's program: a jump's target's tenth bit is its da field's first) */
 typedef struct { int op, sm, sa, wen, dm, da, imm; } g_ins;
 static g_ins g_code[G_MAXPC];
-static int g_ncode = -1, g_entry, g_pr_lo = -1, g_pr_hi = -1;   /* (project()'s words, for measuring) */
+static int g_ncode = -1, g_entry, g_entry_st, g_pr_lo = -1, g_pr_hi = -1;   /* (project()'s words, for measuring) */
 static double g_pcv[G_MAXPC], g_pcc[G_MAXPC];   /* (measuring) each word's executions and clocks */
 /* the profile: each label's stretch of the program (to the next label), its clocks and how often its
    first word ran, per `per` (a frame, say) */
@@ -336,10 +424,10 @@ static void g_assemble(void) {
             c->sm = S_RF; c->imm |= 0x800;
         }
         if (s->sa > 127 || s->da > 127) { fprintf(stderr, "r3d_geo: word %d addresses past 127 directly\n", pc - 1); exit(2); }
-        if (s->op == G_J || s->op == G_CALL) c->imm = (s->cond << 9) | g_label(s->to);
+        if (s->op == G_J || s->op == G_CALL) { int t = g_label(s->to); c->imm = (s->cond << 9) | (t & 511); c->da = t >> 9; }
     }
     g_ncode = pc;
-    g_entry = g_label("entry");
+    g_entry = g_label("entry"); g_entry_st = g_label("stamp");
     g_pr_lo = g_label("proj"); g_pr_hi = g_label("cut");
 }
 /* one 36-bit word */
@@ -362,17 +450,17 @@ typedef struct {
     uint8_t tfront[64];
     long hits, misses, privs, vbytes;   /* (measuring) corners hit, missed, in their own slot; bytes read */
 } g_mach;
+/* the RF initial contents (the constants), as hx_3d_geo.v loads them */
+static int64_t g_rf_init(int a) { return a < 19 ? G_KVAL[a] : a == K32768 ? 32768 : a == K255 ? 255 : a == KN32768 ? -32768 : 0; }
 static int64_t g_s48(int64_t v) { return (int64_t)((uint64_t)v << 16) >> 16; }
 static int64_t g_sx(int64_t v, int bits) { return (int64_t)((uint64_t)v << (64 - bits)) >> (64 - bits); }
 
 static void g_init(g_mach *m) {
     int i;
     memset(m, 0, sizeof *m);
-    for (i = 0; i < 19; i++) m->rf[i] = G_KVAL[i];
+    for (i = 0; i < G_RFN; i++) m->rf[i] = g_rf_init(i);
     for (i = 0; i < 64; i++) m->tag[i] = -1;
 }
-/* the RF initial contents (the constants), as hx_3d_geo.v loads them */
-static int64_t g_rf_init(int a) { return a < 19 ? G_KVAL[a] : 0; }
 
 /* recip30 the way hx_3d_geo.v does it (the model's: z normalised to m in 512..1023, k the shift, a table
    of 2^20 / m, shifted back by 10 - k), and its clocks: a pipeline of four (the leading one, the
@@ -396,7 +484,7 @@ static void g_run(g_mach *m, g_rast_fn rast, void *ctx) {
     int pc, steps = 0, w1 = -1, w2 = -1, w3 = -1, x1 = 0, x2 = 0, pbusy = 0;
     long mul_at = -100;
     g_assemble();
-    pc = g_entry;
+    pc = (m->rf[FLAGS] & 0x80) ? g_entry_st : g_entry;       /* (the reader: a scaled stamp's record starts at its own) */
     for (;;) {
         const g_ins *c = &g_code[pc];
         __int128 s = 0, r;
@@ -456,10 +544,10 @@ static void g_run(g_mach *m, g_rast_fn rast, void *ctx) {
             case C_BS: t = (int)((m->acc >> c->sa) & 1); break;
             default:   t = !((m->acc >> c->sa) & 1); break;
             }
-            if (t) { next = c->imm & 511; m->cycles += 2; }
+            if (t) { next = (c->imm & 511) | c->da << 9; m->cycles += 2; }
             break;
         }
-        case G_CALL: m->link = pc + 1; next = c->imm & 511; m->cycles += 2; break;
+        case G_CALL: m->link = pc + 1; next = (c->imm & 511) | c->da << 9; m->cycles += 2; break;
         case G_RET: next = m->link; m->cycles += 2; break;
         case G_OUT: m->out[c->imm & 31] = (int64_t)s; break;
         case G_OUTA: m->out[c->imm & 31] = m->acc; break;
@@ -500,6 +588,19 @@ static void g_run(g_mach *m, g_rast_fn rast, void *ctx) {
 /* the reader (hx_3d_rast.v): an R3V2 call c of scene sc into the RF, the cache's tags as it keeps them */
 static void g_load_call(g_mach *m, const uint8_t *sc, const uint8_t *c) {
     int k, e[3];
+    if (c[1] & 0x80) {          /* a scaled stamp's record: its points into the call's own slots (no tags taken), its bytes one by one, its master's constants */
+        int mm = c[2] < R3M_N ? c[2] : 0;
+        m->rf[FLAGS] = c[1]; m->rf[MM2] = c[2]; m->rf[FF] = c[3]; m->rf[SS] = c[4] | c[5] << 8; m->rf[AA] = c[6] | c[19] << 8;
+        m->rf[W0] = c[14]; m->rf[W0 + 1] = c[15]; m->rf[W0 + 3] = c[16]; m->rf[W0 + 4] = c[17]; m->rf[W0 + 6] = c[18];
+        for (k = 0; k < 3; k++) {
+            const uint8_t *v = sc + r3v_base(sc) + R3V2_VTX * (uint32_t)(c[8 + 2 * k] | c[9 + 2 * k] << 8);
+            m->rf[P0 + 6 * k] = r3b_s(v, 3); m->rf[P0 + 6 * k + 1] = r3b_s(v + 3, 3); m->rf[P0 + 6 * k + 2] = r3b_s(v + 6, 3);
+            m->vbytes += 9;
+        }
+        m->rf[SKH] = R3M_KH[mm]; m->rf[SKW] = R3M_KW[mm]; m->rf[SACQ] = R3M_ACQ[mm];
+        m->rf[SMW] = R3M_W[mm]; m->rf[SROWS] = R3M_ROWS[mm];
+        return;
+    }
     m->rf[FLAGS] = c[1]; m->rf[MM2] = c[2]; m->rf[FF] = c[3]; m->rf[SS] = c[4]; m->rf[AA] = c[5]; m->rf[PAT] = c[6];
     for (k = 0; k < 3; k++) {
         int32_t ix = c[8 + 2 * k] | c[9 + 2 * k] << 8;
@@ -521,10 +622,10 @@ static void g_load_call(g_mach *m, const uint8_t *sc, const uint8_t *c) {
         m->rf[B0 + k] = base;
     }
 }
-static void g_load_frame(g_mach *m, int f16, int haze_k) { m->rf[F16] = f16; m->rf[HAZEK] = haze_k; }
+static void g_load_frame(g_mach *m, int f16, int haze_k) { m->rf[F16] = f16; m->rf[HAZEK] = haze_k; m->rf[F16X] = (int64_t)f16 << 8; }
 static void g_load_band(g_mach *m, int y0, int y31) {
     int i;
-    m->rf[Y0] = y0; m->rf[Y31] = y31;
+    m->rf[Y0] = y0; m->rf[Y31] = y31; m->rf[YLO] = 16 * y0 + 8; m->rf[YHI] = 16 * y31 + 9;
     for (i = 0; i < 64; i++) m->tag[i] = -1;               /* a band's tags start empty */
 }
 
@@ -574,11 +675,27 @@ static void g_tri(const g_mach *m, r3b_tri *t) {
     }
 }
 
+/* the raster's registers as a set-up scaled stamp (their widths) */
+static void g_stamp(const g_mach *m, r3b_stamp *s) {
+    const int64_t *o = m->out;
+    memset(s, 0, sizeof *s);
+    s->xa = (int)(o[O_PX0] & 255); s->xb = (int)(o[O_PX1] & 255); s->ya = (int)(o[O_PY0] & 255); s->yb = (int)(o[O_PY1] & 255);
+    s->px0 = (int)g_sx(o[O_VX0], 24); s->py0 = (int)g_sx(o[O_VY0], 24);
+    s->tx0 = (int)g_sx(o[O_VX1], 24); s->tx1 = (int)g_sx(o[O_VX2], 24); s->ty1 = (int)g_sx(o[O_VY1], 24);
+    s->su = g_sx(o[O_VY2], 24); s->sv = g_sx(o[O_RD], 28);
+    s->iz = (int)(o[O_IZ0] & 65535); s->dh = (int)(o[O_IZ1] & 255);
+    s->l[0] = (int)(o[O_MW0] & 255); s->l[1] = (int)(o[O_MW1] & 255); s->l[2] = (int)(o[O_MW2] & 255); s->l[3] = (int)(o[O_S] & 255);
+    s->l[4] = (int)(o[O_A] & 255);
+    { int k, hz = (int)(o[O_PAT] & 63); for (k = 0; k < 5; k++) { s->l[k] += hz; if (s->l[k] > 48) s->l[k] = 48; } }   /* (the raster's adder) */
+    s->m = (int)(o[O_MM2] & 255); s->q = (int)(o[O_F] & 3);
+}
+
 /* an R3V2 scene rendered with the engine in front of the back end (r3b_render_x's twin) */
 typedef struct { int caster, y0; } g_rctx;
 static void g_rast_draw(const g_mach *m, void *ctx) {
     const g_rctx *c = (const g_rctx *)ctx;
     r3b_tri t;
+    if (m->out[O_FLAGS] & 0x80) { r3b_stamp s; g_stamp(m, &s); r3b_stamp_draw(&s, c->y0); return; }
     g_tri(m, &t);
     r3b_draw(&t, c->caster, c->y0);
 }

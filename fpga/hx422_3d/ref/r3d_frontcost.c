@@ -2,9 +2,9 @@
  * step 3b): each band's calls from the model's .fin (r3d_ref -tinpack -frontdump: the calls the front end makes
  * for the band, its tiles culled) run through the engine's simulator on the core's program (emu/r3d_geo.h), the
  * 64-entry cache as built; the clocks are the simulator's. The raster isn't in it (a triangle handed over
- * costs the engine nothing more here), nor a scaled stamp's record (counted only), nor the front end's own work (the reading, the decode, the transform).
+ * costs the engine nothing more here), nor the front end's own work (the reading, the decode, the transform).
  *
- *   r3d_frontcost <dir> N
+ *   r3d_frontcost <dir> N [-p]      (-p: the clocks by the program's labels)
  *   gcc -O2 -o r3d_frontcost r3d_frontcost.c
  * Public domain (CC0). No warranty. */
 #include <stdio.h>
@@ -20,13 +20,13 @@ static long le(const uint8_t *p, int n) { long v = 0; int i; for (i = 0; i < n; 
 int main(int argc, char **argv) {
     static g_mach m;
     int n, f;
-    double tc = 0, tk = 0, td = 0, worst = 0, thit = 0, tmiss = 0, tpc = 0, tpk = 0, tpd = 0, tst = 0;
+    double tc = 0, tk = 0, td = 0, worst = 0, thit = 0, tmiss = 0, tpc = 0, tpk = 0, tpd = 0, tst = 0, tsc = 0, tsd = 0;
     if (argc < 3) { fprintf(stderr, "r3d_frontcost <dir> N\n"); return 2; }
     n = atoi(argv[2]);
     for (f = 0; f < n; f++) {
         char p[600];
         FILE *fp;
-        long l, all, nb, b, cyc = 0, calls = 0, pcyc = 0, pcalls = 0, pdraw = 0, nst = 0;
+        long l, all, nb, b, cyc = 0, calls = 0, pcyc = 0, pcalls = 0, pdraw = 0, nst = 0, scyc = 0, sdraw = 0;
         uint8_t *fb;
         const uint8_t *cnt, *mc;
         snprintf(p, sizeof p, "%s/f%03d.fin", argv[1], f);
@@ -48,9 +48,7 @@ int main(int argc, char **argv) {
             memcpy(sc, "R3F1", 4);
             if (k > 65535) { fprintf(stderr, "a band of %ld calls\n", k); return 2; }
             sc[4] = (uint8_t)k; sc[5] = (uint8_t)(k >> 8);
-            for (i = 0; i < k0; i++)                      /* (a scaled stamp's record isn't a call: counted, not run) */
-                if (mc[(size_t)i * R3V_REC + 1] & 0x80) nst++;
-                else memcpy(sc + R3B_HDR + R3F_LEN + (size_t)k++ * R3V_REC, mc + (size_t)i * R3V_REC, R3V_REC);
+            for (i = 0; i < k0; i++) memcpy(sc + R3B_HDR + R3F_LEN + (size_t)k++ * R3V_REC, mc + (size_t)i * R3V_REC, R3V_REC);
             sc[4] = (uint8_t)k; sc[5] = (uint8_t)(k >> 8);
             if (r3v_to_v2(sc, R3B_HDR + R3F_LEN + (uint32_t)k * R3V_REC, &v2, &vl)) { fprintf(stderr, "a band's vertices past 65,535\n"); return 2; }
             g_load_band(&m, (int)b * 16, (int)b * 16 + 15);
@@ -61,7 +59,8 @@ int main(int argc, char **argv) {
                     int kind = sc[R3B_HDR + R3F_LEN + (size_t)i * R3V_REC + 7] >> 4, tree = kind == fb[348] || kind == fb[349] || kind == fb[350];
                     long d0 = ndraw;
                     g_run(&m, count_draw, NULL);
-                    if (tree) { pcyc += m.cycles; pcalls++; pdraw += ndraw - d0; }
+                    if (sc[R3B_HDR + R3F_LEN + (size_t)i * R3V_REC + 1] & 0x80) { nst++; scyc += m.cycles; sdraw += ndraw - d0; }
+                    else if (tree) { pcyc += m.cycles; pcalls++; pdraw += ndraw - d0; }
                 }
                 cyc += m.cycles;
             }
@@ -71,14 +70,15 @@ int main(int argc, char **argv) {
         }
         printf("f%03d: %ld call-bands, %ld triangles to the raster, the engine %ld clocks (%.1f a call-band): %.1f ms at 96 MHz\n",
                f, calls, ndraw, cyc, calls ? (double)cyc / calls : 0, cyc / 96000.0);
-        tc += cyc; tk += calls; td += ndraw; thit += m.hits; tmiss += m.misses; tpc += pcyc; tpk += pcalls; tpd += pdraw; tst += nst;
+        tc += cyc; tk += calls; td += ndraw; thit += m.hits; tmiss += m.misses; tpc += pcyc; tpk += pcalls; tpd += pdraw; tst += nst; tsc += scyc; tsd += sdraw;
         if (cyc > worst) worst = cyc;
         free(fb);
     }
     if (n) printf("r3d_frontcost: %d frames: %.0f call-bands a frame, %.0f triangles to the raster, corners %.0f%% in the cache; the engine %.1f ms a frame (worst %.1f) of the 50, %.1f clocks a call-band\n",
                   n, tk / n, td / n, thit + tmiss > 0 ? 100 * thit / (thit + tmiss) : 0, tc / n / 96000.0, worst / 96000.0, tk ? tc / tk : 0);
-    if (n) printf("  of them the trees': %.0f call-bands, %.0f to the raster, %.1f ms; the rest: %.0f call-bands, %.0f to the raster, %.1f ms\n",
-                  tpk / n, tpd / n, tpc / n / 96000.0, (tk - tpk) / n, (td - tpd) / n, (tc - tpc) / n / 96000.0);
-    if (tst > 0) printf("  and %.0f scaled stamps' records a frame (in each band their tile reaches): not run (the engine has no program for them)\n", tst / n);
+    if (n) printf("  of them the trees' triangles: %.0f call-bands, %.0f to the raster, %.1f ms; the scaled stamps: %.0f records, %.0f to the raster, %.1f ms (%.0f clocks each); the rest: %.0f call-bands, %.0f to the raster, %.1f ms\n",
+                  tpk / n, tpd / n, tpc / n / 96000.0, tst / n, tsd / n, tsc / n / 96000.0, tst ? tsc / tst : 0,
+                  (tk - tpk - tst) / n, (td - tpd - tsd) / n, (tc - tpc - tsc) / n / 96000.0);
+    if (n && argc > 3 && !strcmp(argv[3], "-p")) { printf("  the program's stretches, a frame:\n"); g_profile(stdout, n); }
     return 0;
 }

@@ -2902,8 +2902,47 @@ against the model drawing from the pack. So the model's draw from the pack runs 
         (6 frames, 50,656 records), circling (6; 32,529), from 60 up at dusk (3; 21,057): each frame's record
         byte for byte, with its band bytes and with them ignored. Faults 1 (a tie to the later) and 8 (a stamp
         a row too high) fail.
-    - Not yet: the engine's program for a stamp's record (r3d_geo.h: what it costs), the raster's draw in the
-      core, the masters in block RAM.
+    - **The engine's program for a stamp's record, and what it costs** (2026-11-13; emu/r3d_geo.h, "stamp";
+      the specification only: hx_3d_geo.v and its .hex are as they were).
+      - The record's second point is now 0, 0 and the crown's depth (the tip's and its foot's mean, which the
+        front end has: the engine has no shift by one), so the record goes through the calls' reader as it
+        is (R3V2: three numbered vertices and the six bytes). The reader starts the program at "stamp" for a
+        record with bit 7, its points in the call's own slots, its bytes one by one, its master's five
+        constants from a table of 20 rows. New in the register file: 32768, 255, -32768, 256 x f16 (the
+        frame's), and the band's rows in 16ths (below), in the Q slots' unused words.
+      - Out to the raster in the triangle's registers: the stamp's box, its corner, the trunk's columns and
+        last row, the two texel steps, its depth, its rows, its five lights as the record has them and the
+        haze, which the raster adds (one adder at the pixel; the engine's five adds were 20 clocks).
+      - The program store is 1,024 words now (581 used; it was 422 of 512): a jump's target's tenth bit is
+        its da field's first. Two more M9K.
+      - `r3d_geocheck` on the three flights of `r3d_backcheck` above: every record's set-up stamp field for
+        field r3v_stamp's (104,242 records, 99,146 set up), and each frame through the engine the record,
+        with the band bytes and without. A stamp set up costs 142-149 clocks (186 as first written: the
+        products' waits are now filled with the outputs, the reciprocals and the tests).
+      - Out of the band first. A stamp's record: the tip's row against the band at 38 clocks, its last row
+        after its rows. A triangle: setup() now takes the rows' bounds against the band's before the facing
+        test (the same triangles out: a rejection's order doesn't show).
+      - **The engine, ms a frame of the 50, the stamps' records run** (`r3d_frontcost`; `-p` gives the clocks
+        by the program's labels):
+
+        | Flight | the ground and the rest | the trees' triangles | the stamps (records; to the raster) | all |
+        |---|---|---|---|---|
+        | the forest's walk | 19.6 | 2.8 | 20.3 (15,676; 10,348) | 42.6 (worst 43.1) |
+        | circling | 24.0 | 0.2 | 14.2 (10,741; 6,792) | 38.4 (worst 41.7) |
+        | from 60 up | 23.9 | 0 | 15.1 (12,489; 7,829) | 39.0 |
+        | the climb | 16.9 | 0 | 3.0 (2,458; 1,424) | 19.8 (worst 26.2) |
+
+        (As first written, before the two reorders: 52.0, 46.5, 48.0, 24.0.) The front end's own work is
+        not in these.
+      - Where the ground's 24 ms goes (circling, 28,212 call-bands): 27 clocks a call before setup() (the
+        corners counted, three hit flags, three index loads, the call), 7.2 ms of projections (18,165
+        corners a frame: a band's cache starts empty, so a vertex is projected again in each band its tile
+        reaches), 5.1 ms in setup()'s two tests, which 88% of calls don't pass. The band's test first bought
+        2-4 ms, not more: what is left is paid before a call's rows are known. The reader could load the
+        three indexes and one all-hit flag itself (about 11 clocks a call, 3 ms). The larger part is the
+        geometry coming once a band: a stamp's record runs in 1.9 bands for the 1.3 it is drawn in.
+    - Not yet: the raster's draw in the core (and its haze adder), the masters in block RAM (6 M9K) and their
+      constants' table, the reader's part and the engine's wider store in the RTL.
 - **A second geometry engine?** (John, 2026-11-12: "If we have the LE's to support it, could we add a redundant
   geometry engine to the fpga to help speed things up?") The fit's own count: the engine is 2,189 LE, 6 M9K,
   12 multiplier elements; the core has 1,615 LE, 12 M9K and 72 multiplier elements free. So the blocks and the

@@ -517,14 +517,14 @@ static int r3v_to_v2(const uint8_t *sc, uint32_t len, uint8_t **out, uint32_t *o
    triangle's pixel does; a texel is a crown's face (its light the record's, by the quarter turn) or clear, and
    under the crown's lower half its trunk's columns ---- */
 #include "r3d_masters.h"
-typedef struct { int m, q, px0, py0, dw, dh, iz, tx0, tx1, ty1; int64_t su, sv; int l[5]; } r3b_stamp;
+typedef struct { int m, q, px0, py0, dw, dh, iz, tx0, tx1, ty1, xa, xb, ya, yb; int64_t su, sv; int l[5]; } r3b_stamp;   /* (xa..yb: its box on the screen) */
 static int r3v_stamp(const uint8_t *r, int haze_k, int f16, r3b_stamp *s) {   /* 0: nothing to draw */
     r3v_v p[3];
     int k, m = r[2], ht8 = r[4] | r[5] << 8, w8 = r[6] | r[40] << 8, hz;
     int64_t ccz, rr, ppc, dh, dw;
     for (k = 0; k < 3; k++) { p[k].cx = r3b_s(r + 8 + 11 * k, 3); p[k].cy = r3b_s(r + 11 + 11 * k, 3); p[k].cz = r3b_s(r + 14 + 11 * k, 3); }
     if (m >= R3M_N) return 0;
-    ccz = (p[0].cz + p[1].cz) >> 1;
+    ccz = p[1].cz;                                        /* (the second point: the crown's depth alone) */
     rr = r3v_recip30(ccz);
     ppc = (256 * (int64_t)f16 * rr) >> 30;
     dh = ((int64_t)R3M_KH[m] * ht8 * ppc + (1 << 23)) >> 24;
@@ -550,12 +550,16 @@ static int r3v_stamp(const uint8_t *r, int haze_k, int f16, r3b_stamp *s) {   /*
         if (s->tx1 < s->tx0) s->tx0 = s->tx1 = (int)(p[2].x >> 4);
         s->ty1 = (int)((p[2].y - 8) >> 4);
     }
-    return 1;
+    s->xa = s->px0 > 0 ? s->px0 : 0; s->xb = s->px0 + s->dw - 1 < R3B_W - 1 ? s->px0 + s->dw - 1 : R3B_W - 1;
+    s->yb = s->py0 + s->dh - 1;
+    if (s->tx1 >= s->tx0 && s->ty1 > s->yb) s->yb = s->ty1;
+    if (s->yb > R3B_H - 1) s->yb = R3B_H - 1;
+    s->ya = s->py0 > 0 ? s->py0 : 0;
+    return s->xb >= s->xa && s->yb >= s->ya;
 }
 static void r3b_stamp_draw(const r3b_stamp *s, int y0) {
-    int h = s->dh + (s->tx1 >= s->tx0 && s->ty1 > s->py0 + s->dh - 1 ? s->ty1 - (s->py0 + s->dh - 1) : 0);
-    int ya = s->py0 > y0 ? s->py0 : y0, yb = s->py0 + h - 1 < y0 + r3b_bh - 1 ? s->py0 + h - 1 : y0 + r3b_bh - 1;
-    int xa = s->px0 > 0 ? s->px0 : 0, xb = s->px0 + s->dw - 1 < R3B_W - 1 ? s->px0 + s->dw - 1 : R3B_W - 1, x, y;
+    int ya = s->ya > y0 ? s->ya : y0, yb = s->yb < y0 + r3b_bh - 1 ? s->yb : y0 + r3b_bh - 1;
+    int xa = s->xa, xb = s->xb, x, y;
     const uint8_t *px = R3M_PX + R3M_OFF[s->m];
     for (y = ya; y <= yb; y++)
         for (x = xa; x <= xb; x++) {

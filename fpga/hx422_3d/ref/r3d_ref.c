@@ -4961,7 +4961,7 @@ static int pine_stamp(const camera *c, i64 ox8, i64 oz8, int tip, int base, int 
      [0] its bands (and [7]'s low half), as a call's  [1] 0x80  [2] the master (turn x SM_NE + view)  [3] the
      quarter, bit 2 it has a trunk  [4] the crown's height, 256ths of a cell (2)  [6] its half width, 256ths of a
      cell (the high byte at [40])  [7] its kind (the high half)
-     [8] the tip, [19] the crown's foot, [30] the trunk's foot: cx, cy, cz (3 each), then two bytes: the crown's
+     [8] the tip, [19] 0, 0 and the crown's depth (the tip's and its foot's mean), [30] the trunk's foot: cx, cy, cz (3 each), then two bytes: the crown's
      faces' lights 1, 2; 3, 4; the trunk's (before the haze) and the half width's high byte
    The front end, whole numbers: triangles still if the tip or the crown's foot is behind the near plane, or the
    crown stands over SM_MAXPX pixels (its height x the focal length > SM_MAXPX x its depth). The view down by the
@@ -4988,7 +4988,7 @@ static void stamp_rec(uint8_t *b) {
         const uint8_t *q = b + 8 + 11 * k;
         p[k].cx = vd_get(q, 3); p[k].cy = vd_get(q + 3, 3); p[k].cz = vd_get(q + 6, 3);
     }
-    ccz = (p[0].cz + p[1].cz) >> 1;
+    ccz = p[1].cz;                                        /* (the record's second point: the crown's depth alone) */
     r = recip30(ccz);
     ppc = (256 * (i64)opt_focal * 16 * r) >> 30;
     dh = ((i64)S->kh * ht8 * ppc + (1 << 23)) >> 24;
@@ -5053,6 +5053,7 @@ static int pine_scaled(const camera *c, i64 ox8, i64 oz8, int tip, int base, int
     rec[4] = (uint8_t)((tip - base) * HS); rec[5] = (uint8_t)((tip - base) * HS >> 8); rec[6] = (uint8_t)w8; rec[40] = (uint8_t)(w8 >> 8);
     rec[7] = (uint8_t)(opt_fam ? K_PINE << 4 : K_PINE);
     for (k = 0; k < 3; k++) { vd_put(rec + 8 + 11 * k, v[k].cx, 3); vd_put(rec + 11 + 11 * k, v[k].cy, 3); vd_put(rec + 14 + 11 * k, v[k].cz, 3); }
+    vd_put(rec + 19, 0, 3); vd_put(rec + 22, 0, 3); vd_put(rec + 25, ccz, 3);   /* (the crown's depth, the tip's and its foot's mean: the engine has no shift by one) */
     rec[17] = (uint8_t)l[0]; rec[18] = (uint8_t)l[1]; rec[28] = (uint8_t)l[2]; rec[29] = (uint8_t)l[3]; rec[39] = (uint8_t)lt;
     if (front_cap || vd_on) {
         if (vd_n == vd_cap) { vd_cap = vd_cap ? vd_cap * 2 : 8192; vd_buf = (uint8_t *)realloc(vd_buf, (size_t)vd_cap * VTX_B); }
