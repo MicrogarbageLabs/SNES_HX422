@@ -961,26 +961,28 @@ static bound_t *bound_new(void) {
     bound_stale = 1;
     return &bounds[nbound++];
 }
-/* a weather region is a closed boundary with a weather tag: "b w1 x z ..." snow, "b w2 x z ..." sand, "b w3 x z ..." marble dust (Aegea), "b w4 x z ..." lightning. Drawn with the
+/* a weather region is a closed boundary with a weather tag: "b w1 x z ..." snow, "b w2 x z ..." sand, "b w3 x z ..." marble dust (Aegea), "b w4 x z ..." lightning. "i<id>" names a region for weather_region_set(id, on); "d" starts it off. Drawn with the
  * boundaries, but kept apart from them: the walk does not see it, so a walker crosses it (see weather, below). */
 #define WZ_MAX 16
-static struct { int n, kind; float x[BOUND_MAXP], z[BOUND_MAXP]; } wzreg[WZ_MAX];
+static struct { int n, kind, id, on; float x[BOUND_MAXP], z[BOUND_MAXP]; } wzreg[WZ_MAX];   /* id: i<id> (default: its index); on: 0 when d (off) */
 static int nwzreg;
 static void bound_parse(const char *ln) {
     bound_t *B;
     double v[2];
-    int used, wk = 0, oneway = 0;
-    while (*ln == ' ' || *ln == '\t') ln++;
-    if (*ln == 'w') {                                   /* a weather tag: w<kind> */
-        wk = atoi(ln + 1);
-        while (*ln && *ln != ' ' && *ln != '\t') ln++;
+    int used, wk = 0, oneway = 0, rid = -1, rdis = 0;
+    for (;;) {                                          /* the tokens before the points: w<kind> i<id> d o */
         while (*ln == ' ' || *ln == '\t') ln++;
+        if (*ln == 'w' && ln[1] >= '0' && ln[1] <= '9') { wk = atoi(ln + 1); while (*ln && *ln != ' ' && *ln != '\t') ln++; }
+        else if (*ln == 'i' && ln[1] >= '0' && ln[1] <= '9') { rid = atoi(ln + 1); while (*ln && *ln != ' ' && *ln != '\t') ln++; }
+        else if (*ln == 'd' && (ln[1] == ' ' || ln[1] == '\t' || ln[1] == '\0')) { rdis = 1; ln++; }
+        else if (*ln == 'o' && (ln[1] == ' ' || ln[1] == '\t' || ln[1] == '\0')) { oneway = 1; ln++; }
+        else break;
     }
-    if (*ln == 'o') { oneway = 1; ln++; }
-    if (wk) {
+    if (wk) {                                           /* a weather region: kept out of the walk */
         int k = nwzreg;
         if (nwzreg >= WZ_MAX) return;
         wzreg[k].kind = wk; wzreg[k].n = 0;
+        wzreg[k].id = rid >= 0 ? rid : k; wzreg[k].on = !rdis;
         while (wzreg[k].n < BOUND_MAXP && sscanf(ln, "%lf %lf%n", &v[0], &v[1], &used) == 2) {
             wzreg[k].x[wzreg[k].n] = (float)v[0]; wzreg[k].z[wzreg[k].n] = (float)v[1]; wzreg[k].n++; ln += used;
         }
@@ -7414,6 +7416,7 @@ static int wreg_at(double x, double z) {               /* the region whose close
     int r, i, j;
     for (r = 0; r < nwzreg; r++) {
         int in = 0;
+        if (!wzreg[r].on) continue;
         for (i = 0, j = wzreg[r].n - 1; i < wzreg[r].n; j = i++)
             if ((wzreg[r].z[i] > z) != (wzreg[r].z[j] > z) &&
                 x < (wzreg[r].x[j] - wzreg[r].x[i]) * (z - wzreg[r].z[i]) / (wzreg[r].z[j] - wzreg[r].z[i]) + wzreg[r].x[i])
@@ -7434,11 +7437,20 @@ static void wx_log(const char *what) {
         fprintf(stderr, "weather: %s (region %d, kind %d, frame %ld)\n", what, wzs.region, wzs.kind, wx_frames);
 }
 
+static int wx_pend[16], wx_pend_on[16], nwx_pend;     /* -weatheron / -weatheroff, applied when the regions exist */
+void weather_region_set(int id, int on) {             /* the game's switch: a region on (1) or off (0) by its id */
+    int r;
+    for (r = 0; r < nwzreg; r++) if (wzreg[r].id == id) wzreg[r].on = on;
+}
+
 static void weather_step(const camera *c) {
     static int seeded;
-    int r;
+    int r, k;
     long f = wx_frames;
-    if (!seeded) { wx_rng = (uint32_t)wx_seed * 2654435761u + 1u; seeded = 1; }
+    if (!seeded) {
+        wx_rng = (uint32_t)wx_seed * 2654435761u + 1u; seeded = 1;
+        for (k = 0; k < nwx_pend; k++) weather_region_set(wx_pend[k], wx_pend_on[k]);
+    }
     r = wreg_at(c->x / 256.0, c->z / 256.0);
     if (r != wzs.region) {
         wzs.region = r; wzs.kind = 0; wzs.intensity = 0;
@@ -8131,6 +8143,9 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-tin")) { opt_tin = 1; a++; continue; }
         if (!strcmp(argv[a], "-weatherstorm")) { wx_forced = 1; a++; continue; }
         if (!strcmp(argv[a], "-weatherseed") && a + 1 < argc) { wx_seed = atoi(argv[a + 1]); a += 2; continue; }
+        if ((!strcmp(argv[a], "-weatheron") || !strcmp(argv[a], "-weatheroff")) && a + 1 < argc && nwx_pend < 16) {
+            wx_pend[nwx_pend] = atoi(argv[a + 1]); wx_pend_on[nwx_pend] = argv[a][9] == 'n'; nwx_pend++; a += 2; continue;
+        }
         if (!strcmp(argv[a], "-cloudy") && a + 1 < argc) { opt_cloudy = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-cloudfade") && a + 1 < argc) { opt_cloudfade = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-cloudr") && a + 1 < argc) { opt_cloudr = atof(argv[a + 1]); a += 2; continue; }
