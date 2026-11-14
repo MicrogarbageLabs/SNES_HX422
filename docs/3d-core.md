@@ -2484,6 +2484,44 @@ the colour families and the sky's bodies; the fit 52-53 of 56 M9K.
   80, the world's room 364,032 B (355 KB). Its cover then: a 100 ms stall, a refill's fifth (50 ms) and
   whatever of the world's read is ahead of it on the card, so the world is read in small pieces (8 KB: ~10
   ms). Not measured on the cart.
+- **The overworld's music at the DAC's rate, not converted in the core (2026-11-13).** The 3D core's music
+  is one stereo 16-bit stream; the mixer plays it at a step from the file's rate (`hx_rate_step`: 46,875 Hz
+  gives exactly 65,536, one sample a frame, so no conversion happens in the mixer). `tools/wav-rate.c` makes
+  that file offline, from a 44.1 kHz WAV (`tools/music-wav.ps1` makes it from an MP3): a 256-tap Kaiser
+  sinc, 625 phases, 21 kHz cutoff, loops rescaled, no dither. Its check on a test file (tones at 1 to 20 kHz,
+  a loop): the header and the loop's frames are right, and the tones come through within the 16-bit rounding
+  (about 87 to 88 dB SNR at this level). Cost: a file 6.3% bigger (187.5 KB/s, against 176.4). Not on the
+  cart; the overworld's own file hasn't been chosen.
+- **The mixer's voice path stripped from the 3D core (2026-11-13).** `hx_pcm.v` replaces `hx_mix.v` in the
+  3D build only (`main.v`, under `HX_CORE3D`; `build-fpga -Core3D` adds the file). It is one stereo 16-bit
+  stream from a ring on the second bus at the DAC's rate: the frame tick takes the frame fetched after the
+  last tick, and the reader fetches the next (four byte reads). No voices, sound records, effects, steering,
+  resampling or lane 1. The ring is the mixer's lane 0 as the ARM keeps it (the write index over SPI, the read
+  index back). Registers, the mixer's addresses where the audio library touches them: `$3C99` bit 0 enable
+  (the DAC's mix_en; the library's start-up sets it), `$3C9A-B` master (256 = 1.0), `$3CA0-2` write index,
+  `$3CA3-5` read index, `$3CA6` underruns; new: `$3CE0-2` ring base, `$3CE3-5` size in frames.
+  The bench (`tb/hx_pcm_tb.v`, PASS): 56 frames played in order, a stall shows as four silent ticks equal to
+  the underrun count, a disable silences at once, a re-enable starts from frame 0. Found by the bench and mended:
+  the read-back multiplexer had been dropped in a rewrite. The 2D build is unchanged (its instance and the
+  mixer are as they were).
+  **Not done in the 3D programs:** the 65816's music calls (`hx_music_*`, the voice records) address the
+  mixer's voices, which the 3D core no longer has: the 3D world's music needs calls for the ring's base and
+  size, the enable and the master, and the ARM's ring base must agree with `$3CE0`. The start-up still runs
+- **The front end, stage 1: the frame's setup (2026-11-13).** `hx_3d_setup.v`: the three levels' thresholds
+  (whole square roots, `r3f_levels`) and slopes (a division), once a frame, and on request a tile's level or its
+  large tile's far test (`r3f_level`, `r3f_bigfar`). One state machine runs the frame and the queries; the
+  square root and the division are its states (one step a clock). `r3d_setupdump.c` writes the specification's
+  vectors; `tb/hx_3d_setup_tb.v` checks them (PASS on three flights: 8,728 + 6,546 + 204 checks; all four levels
+  and 980 far large tiles). Found by Quartus and fixed: two registers driven from two blocks (a simulator
+  accepts it, the hardware would not), and a race on the squared altitude. **Size: 1,682 LE, 853 registers, 28
+  multiplier elements, no block memory** (`quartus_map` alone, the target device). The first version was 3,293 LE
+  at 40 bits throughout with four copies of the tile logic: narrowed to 24 bits (40 for the squares only) and one
+  shared query datapath. That is more than the 1,040 LE the front end's machine was given in these notes, and
+  about half of what the core has free (3,266 LE); the whole front end (the tree walk, the map, the tile decode,
+  the transform) isn't sized yet. Next: the tree walk, which takes its spheres from the second engine (its
+  sphere program needs moving into the core's microcode and an output for its result) and a 4-bit map of the
+  tiles (about 3 M9K).
+  (it checks the core's revision and signature, not the mixer). **Trial fit** (`build-fpga -Core3D -Ge2 -Seed 2`, the trial output, not the real core): 12,142 LE (79%, was 13,955), 50 of 56 M9K (was 54), 43 multiplier elements, timing +0.141 ns at 96 MHz (the mixer's four blocks and its ~2,300 LE are gone).
 - **The packer: `-tinpack`, `-tinpackfile F`** (`fpga/hx422_3d/ref/tinpack.c`, its head has the format). A tile
   at a level is one blob, a bit stream: its vertices once (x, z in whole cells, 5 bits each, or 16ths of a
   cell, 9; the height in quarters over the tile's least, in the bits the tile's range takes; the slide's end
@@ -4036,3 +4074,21 @@ rule, the OAM upload, `objmock`) once everything draws in BG1; not to be removed
    Next, 3c: the transform (world to camera space, the curve) in microcode, then the terrain and the
    block cull.
 5. **Terrain streaming** and LOD.
+
+6. **Built 2026-11-13: the front end's setup and tree walk** (`fpga/hx422_lean/hx_3d_setup.v`,
+   `hx_3d_walk.v`; the walk's sphere is a program in the second engine's microcode at `G2_SPH`, 91
+   words; `emu/r3d_front.h` is the specification). Setup: the frame's thresholds and slopes, a tile's
+   level, a large tile's far test. Walk: the quadtree walk to the frame's map (4 bits a tile: state,
+   pieces, body), each node's sphere on the second engine (131 clocks a sphere, 0 differ from the
+   specification on 7,000-odd spheres), the far test from setup, the fills.
+   Verified: the map matches the specification on 11 frames of four flights (4,624 to 4,896 tiles a
+   frame), run back to back in one simulation; 63 to 124 far queries a frame with 33 to 101 large tiles
+   drawn whole, so the far path is exercised. The setup bench passes on the same vectors (166 checks).
+   Cost: 456 to 508 sphere calls and 85 to 94 thousand clocks a frame (about 0.9 to 1.0 ms at 96 MHz).
+   Size (quartus_map, alone): setup 1,684 LE; walk 1,708 LE and 3 M9K (the map), of which the window
+   (`hx_3d_window.v`) is 335 LE, trimmed from 465 by 13-bit cell and 10-bit tile arithmetic (the walk's own
+   tile coordinates went to 10 bits too). Beside the 3D core's 12,142 LE (50 of 56 M9K) that leaves about
+   1,580 LE: setup plus walk (3,392 LE) is about 130 LE over. The sphere's seven-word mux narrowed to 24 bits saved nothing: synthesis had already dropped the zero and sign bits, and the walk stays at 1,708 LE (1,522 combinational functions, 447 registers). The `+ 10` as an OR cut 20 LE from that logic alone, but not from the walk. Measured: the map index (two tile subtractions, the 7 x 7 multiply, the add) is 27 LE, its multiply one embedded 9 x 9 block, so not worth trimming. The node address function (`nadr`) is 197 LE and the walk builds it twice, once per call site (394 LE, 23% of the walk). Sharing one address unit is the next trim (estimate: about 150 LE after the input mux). The vertex cache, measured with the cost model on flight N, 4 frames (engine time a frame; the cache is 64 tags of the corner's vertex, `r3d_geo.h`'s `g_corners`): 64 entries 42.6 ms; 32 entries 43.4 ms (+2%); 16 entries 45.1 ms (+6%); no cache 64.1 ms (+50%, over the 50 ms frame). The walk's own clocks rose about 4k a frame (about 0.04 ms) with the address pipelined, so that is the cheap change; retiring the cache is not. **Built, the walk's timing (kept the cache at 64, as recommended):** the node address (two stages), the map index (two stages) and the fill flag are registered. Standalone, 96 MHz, virtual pins: worst setup slack +0.07 ns at slow 85 C, +0.76 at slow 0 C, +5.9 at fast; the walk is 1,525 LE and 3 M9K. Its clocks rose from 85.8 k to 90.0 k a frame (+4.3 k, 0.045 ms, about 0.1% of the 50 ms frame: the 5% is the walk's, not the frame's). Setup + walk + the core's 12,142 LE comes to 15,351 of 15,408 LE: too tight to trust, so the next step is a trial fit of the core with the walk and setup in it, not more trimming.
+   **The large tile is 4 x 4 tiles** (the world's `tf / t` = 64 / 16 = 4): the specification's far test
+   (`r3f_bigfar`) and the window's rounding both use it. The setup unit's far test covers sixteen tiles
+   (its earlier 2 x 2 vectors were for the wrong size).

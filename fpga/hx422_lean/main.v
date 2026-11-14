@@ -769,6 +769,33 @@ wire       MIX_HIT, MIX_EN;
 wire [7:0] mix_dout;
 wire signed [15:0] MIX_L, MIX_R;
 
+`ifdef HX_CORE3D
+// the 3D core's music: one stereo stream at the DAC's rate, no voices (hx_pcm.v)
+hx_pcm mix (
+  .clk(CLK2),
+
+  .addr_q(ADDR_q),
+  .wr_end(SNES_WR_end),
+  .din(SNES_DATA),
+  .reg_hit(MIX_HIT),
+  .dout(mix_dout),
+  .tick(SAMPLE_REQ),
+  .mix_en(MIX_EN),
+  .out_l(MIX_L),
+  .out_r(MIX_R),
+  .mx_req(MX_REQ),
+  .mx_addr(MX_ADDR),
+  .mx_we(MX_WE),
+  .mx_wdata(MX_WDATA),
+  .mx_ack_in(MX_ACK),
+  .mx_rdata(MX_RDATA),
+  .mcu_wr_we(STR_WR_WE),
+  .mcu_wr_lane(STR_WR_LANE),
+  .mcu_wr_val(STR_WR_VAL),
+  .rd0(STR_RD0),
+  .rd1(STR_RD1)
+);
+`else
 hx_mix #(.BRINGUP(BRINGUP_ON), .LITE(MIX_LITE)) mix (
   .clk(CLK2),
   .addr_q(ADDR_q),
@@ -792,6 +819,7 @@ hx_mix #(.BRINGUP(BRINGUP_ON), .LITE(MIX_LITE)) mix (
   .rd0(STR_RD0),
   .rd1(STR_RD1)
 );
+`endif
 
 hx_dac dac (
   .clk(CLK2),

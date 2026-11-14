@@ -97,6 +97,7 @@ if ($Core -eq "lean") {
     }
     if ($Core3D) {
         Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_CORE3D=<None>"'
+        Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_FILE hx_pcm.v'   # the 3D core's music (hx_pcm.v): in place of the mixer's voices
         Step "the 3D core: the 3D windows in the actor engine's place"
     }
     if ($Pattern3D) {

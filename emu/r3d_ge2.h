@@ -176,6 +176,20 @@ typedef struct { const char *lab; int op, a, b, sh, rnd, pa, cl, d, of, of2, con
     ELDX(0, R_(B0 + (w))), ELDX(1, R_(B0 + (u))), ECALL("cut")
 #define TV_(o)       R_(TV + (o))
 
+/* ---- the tree walk's sphere (hx_3d_walk.v; emu/r3d_front.h's r3f_sphere): the node's words at SPH_NB + nX..,
+   the frame's constants at SPH_CB + cCX.., the state out as the field O_F. The sphere's own measure: r3d_ge2sph ---- */
+#define SPH_NB 128
+#define SPH_CB 448
+#define SPH_N(k)  XA_(k)
+#define SPH_C(k)  XB_(k)
+#define SPH_ALU(o, a, b, cl, d)  EA(o, a, b, SH0, cl, d, NOF)
+#define SPH_MUL(a, b, sh, d)     EM(E_MUL, a, b, sh, 0, PA_NO, CL_NO, d, NOF)
+#define SPH_MULN(a, b)           EM(E_MUL, a, b, SH0, 0, PA_NO, CL_NO, NOW, NOF)
+#define SPH_CH(o, a, b, sh, d)   EM(o, a, b, sh, 0, PA_NO, CL_NO, d, NOF)
+enum { nX0, nX1, nZ0, nZ1, nLO, nHI, nMRG, nST, nDX0, nDX1, nDZ0, nDZ1, nNX, nNZ, nS0, nS1, nS2, nS3, nQX, nQZ, nD2F, nD2N, nTF, nTN, nYLO, nYHI,
+       nT1, nT2, nT3, nT4, nT5, nT6, nT7, nMX, nMZ, nMY, nEX, nEZ, nE, nEH, nRA, nBIG, nSM, nR, nVX, nZ1R, nVY, nVZ, nA, nB, nC, nD, nR1, nR2,
+       nU, nW, nP, nQ, nO0, nO1, nO2, nO3, nO4, nI0, nI1, nI2, nI3, nI4 };
+enum { cCX, cCZ, cCY, cHS, cSY, cCYAW, cSP, cCP, cCURV, cFALL, cFR2, cF, c121, c97, cS121, cS97, cK1, cNK1, cK2, cNK2, cZN, c92682, c27146, cTWO };
 static const e_src e_prog[] = {
     /* ---- a call, all three corners in front; a corner the cache missed is projected into its words ---- */
     EL("entry"),
@@ -306,6 +320,60 @@ static const e_src e_prog[] = {
     EA(E_LDA, R_(K1), R_(K0), SH0, CL_NO, R_(TPX0), NOF), EA(E_LDA, R_(K0), R_(K0), SH0, CL_NO, R_(TPX1), NOF),
     EO1(O_VY1, R_(K0)),
     EB(C_AL, R_(K0), R_(K0), "st_px"),
+    /* ---- the tree walk's sphere ---- */
+    EL("sph"), ESETX(0, SPH_NB), ESETX(1, SPH_CB),
+    SPH_ALU(E_SUB, SPH_N(nX0), SPH_C(cCX), CL_NO, SPH_N(nDX0)), SPH_ALU(E_SUB, SPH_N(nX1), SPH_C(cCX), CL_NO, SPH_N(nDX1)),
+    SPH_ALU(E_SUB, SPH_N(nZ0), SPH_C(cCZ), CL_NO, SPH_N(nDZ0)), SPH_ALU(E_SUB, SPH_N(nZ1), SPH_C(cCZ), CL_NO, SPH_N(nDZ1)),
+    SPH_MUL(SPH_N(nLO), SPH_C(cHS), SH0, SPH_N(nYLO)), SPH_MUL(SPH_N(nHI), SPH_C(cHS), SH0, SPH_N(nYHI)),
+    /* the nearest point, the squares: the farthest's and the nearest's distances squared */
+    SPH_ALU(E_MIN, SPH_N(nDX1), R_(K0), CL_NO, SPH_N(nT1)), SPH_ALU(E_MIN, SPH_N(nDZ1), R_(K0), CL_NO, SPH_N(nT2)),
+    SPH_MUL(SPH_N(nDX0), SPH_N(nDX0), SH0, SPH_N(nS0)), SPH_MUL(SPH_N(nDX1), SPH_N(nDX1), SH0, SPH_N(nS1)),
+    SPH_MUL(SPH_N(nDZ0), SPH_N(nDZ0), SH0, SPH_N(nS2)), SPH_MUL(SPH_N(nDZ1), SPH_N(nDZ1), SH0, SPH_N(nS3)),
+    SPH_ALU(E_MAX, SPH_N(nDX0), SPH_N(nT1), CL_NO, SPH_N(nNX)), SPH_ALU(E_MAX, SPH_N(nDZ0), SPH_N(nT2), CL_NO, SPH_N(nNZ)),
+    SPH_ALU(E_ADD, SPH_N(nDX0), SPH_N(nDX1), CL_NO, SPH_N(nMX)), SPH_ALU(E_ADD, SPH_N(nDZ0), SPH_N(nDZ1), CL_NO, SPH_N(nMZ)),
+    SPH_ALU(E_SUB, SPH_N(nDX1), SPH_N(nDX0), CL_NO, SPH_N(nEX)), SPH_ALU(E_SUB, SPH_N(nDZ1), SPH_N(nDZ0), CL_NO, SPH_N(nEZ)),
+    SPH_ALU(E_SUB, SPH_N(nYLO), SPH_C(cCY), CL_NO, SPH_N(nYLO)), SPH_ALU(E_SUB, SPH_N(nYHI), SPH_C(cCY), CL_NO, SPH_N(nYHI)),
+    SPH_MULN(SPH_N(nNX), SPH_N(nNX)), SPH_CH(E_MAD, SPH_N(nNZ), SPH_N(nNZ), SH0, SPH_N(nD2N)),
+    SPH_ALU(E_MAX, SPH_N(nS0), SPH_N(nS1), CL_NO, SPH_N(nQX)), SPH_ALU(E_MAX, SPH_N(nS2), SPH_N(nS3), CL_NO, SPH_N(nQZ)),
+    SPH_ALU(E_MAX, SPH_N(nEX), SPH_N(nEZ), CL_NO, SPH_N(nE)),
+    /* the turn of twice the middle's x and z meanwhile */
+    SPH_MULN(SPH_N(nMX), SPH_C(cCYAW)), SPH_CH(E_MSU, SPH_N(nMZ), SPH_C(cSY), SH14, SPH_N(nVX)),
+    SPH_ALU(E_ADD, SPH_N(nQX), SPH_N(nQZ), CL_NO, SPH_N(nD2F)),
+    SPH_MULN(SPH_N(nMX), SPH_C(cSY)), SPH_CH(E_MAD, SPH_N(nMZ), SPH_C(cCYAW), SH14, SPH_N(nZ1R)),
+    SPH_ALU(E_SUB, SPH_N(nD2N), SPH_C(cFR2), CL_GE0, SPH_N(nTN)),
+    SPH_MUL(SPH_N(nE), SPH_C(c92682), SH16, SPH_N(nRA)), SPH_MUL(SPH_N(nD2N), SPH_C(cCURV), SH24, SPH_N(nT5)),
+    SPH_ALU(E_SUB, SPH_N(nD2F), SPH_C(cFR2), CL_GE0, SPH_N(nTF)),
+    SPH_MUL(SPH_N(nD2F), SPH_C(cCURV), SH24, SPH_N(nT3)), SPH_MUL(SPH_N(nTN), SPH_C(cFALL), SH24, SPH_N(nT6)),
+    SPH_MUL(SPH_N(nTF), SPH_C(cFALL), SH24, SPH_N(nT4)),
+    SPH_ALU(E_ADD, SPH_N(nRA), SPH_C(cTWO), CL_NO, SPH_N(nRA)),
+    SPH_ALU(E_SUB, SPH_N(nYHI), SPH_N(nT5), CL_NO, SPH_N(nYHI)), SPH_ALU(E_SUB, SPH_N(nYLO), SPH_N(nT3), CL_NO, SPH_N(nYLO)),
+    SPH_ALU(E_SUB, SPH_N(nYHI), SPH_N(nT6), CL_NO, SPH_N(nYHI)), SPH_ALU(E_SUB, SPH_N(nYLO), SPH_N(nT4), CL_NO, SPH_N(nYLO)),
+    SPH_ALU(E_ADD, SPH_N(nYLO), SPH_N(nYHI), CL_NO, SPH_N(nMY)), SPH_ALU(E_SUB, SPH_N(nYHI), SPH_N(nYLO), CL_NO, SPH_N(nEH)),
+    /* twice the radius; the turn's other half */
+    SPH_ALU(E_MIN, SPH_N(nRA), SPH_N(nEH), CL_NO, SPH_N(nSM)), SPH_ALU(E_MAX, SPH_N(nRA), SPH_N(nEH), CL_NO, SPH_N(nBIG)),
+    SPH_MULN(SPH_N(nMY), SPH_C(cCP)), SPH_CH(E_MAD, SPH_N(nZ1R), SPH_C(cSP), SH14, SPH_N(nVY)),
+    SPH_ALU(E_ADD, SPH_N(nBIG), SPH_N(nMRG), CL_NO, SPH_N(nBIG)),
+    SPH_MULN(SPH_N(nZ1R), SPH_C(cCP)), SPH_CH(E_MSU, SPH_N(nMY), SPH_C(cSP), SH14, SPH_N(nVZ)),
+    SPH_MUL(SPH_N(nSM), SPH_C(c27146), SH16, SPH_N(nT7)),
+    SPH_MUL(SPH_N(nVX), SPH_C(cF), SH0, SPH_N(nA)),
+    SPH_ALU(E_ADD, SPH_N(nBIG), SPH_N(nT7), CL_NO, SPH_N(nR)),
+    SPH_MUL(SPH_N(nVY), SPH_C(cF), SH0, SPH_N(nC)), SPH_MUL(SPH_N(nVZ), SPH_C(c121), SH0, SPH_N(nB)), SPH_MUL(SPH_N(nVZ), SPH_C(c97), SH0, SPH_N(nD)),
+    SPH_MUL(SPH_N(nR), SPH_C(cS121), SH0, SPH_N(nR1)), SPH_MUL(SPH_N(nR), SPH_C(cS97), SH0, SPH_N(nR2)),
+    /* the middle's values against the sides, less and plus the radius's */
+    SPH_ALU(E_ADD, SPH_N(nVZ), SPH_N(nR), CL_NO, SPH_N(nO0)), SPH_ALU(E_SUB, SPH_N(nVZ), SPH_N(nR), CL_NO, SPH_N(nI0)),
+    SPH_ALU(E_SUB, SPH_N(nA), SPH_N(nB), CL_NO, SPH_N(nU)), SPH_ALU(E_ADD, SPH_N(nA), SPH_N(nB), CL_NO, SPH_N(nW)),
+    SPH_ALU(E_SUB, SPH_N(nC), SPH_N(nD), CL_NO, SPH_N(nP)), SPH_ALU(E_ADD, SPH_N(nC), SPH_N(nD), CL_NO, SPH_N(nQ)),
+    SPH_ALU(E_SUB, SPH_N(nU), SPH_N(nR1), CL_NO, SPH_N(nO1)), SPH_ALU(E_ADD, SPH_N(nW), SPH_N(nR1), CL_NO, SPH_N(nO2)),
+    SPH_ALU(E_SUB, SPH_N(nP), SPH_N(nR2), CL_NO, SPH_N(nO3)), SPH_ALU(E_ADD, SPH_N(nQ), SPH_N(nR2), CL_NO, SPH_N(nO4)),
+    SPH_ALU(E_ADD, SPH_N(nU), SPH_N(nR1), CL_NO, SPH_N(nI1)), SPH_ALU(E_SUB, SPH_N(nW), SPH_N(nR1), CL_NO, SPH_N(nI2)),
+    SPH_ALU(E_ADD, SPH_N(nP), SPH_N(nR2), CL_NO, SPH_N(nI3)), SPH_ALU(E_SUB, SPH_N(nQ), SPH_N(nR2), CL_NO, SPH_N(nI4)),
+    EB(C_LT, SPH_N(nO0), SPH_C(cZN), "sph_o"), EB(C_LT, SPH_C(cK1), SPH_N(nO1), "sph_o"), EB(C_LT, SPH_N(nO2), SPH_C(cNK1), "sph_o"),
+    EB(C_LT, SPH_C(cK2), SPH_N(nO3), "sph_o"), EB(C_LT, SPH_N(nO4), SPH_C(cNK2), "sph_o"),
+    EB(C_LT, SPH_N(nI0), SPH_C(cZN), "sph_a"), EB(C_LT, SPH_C(cK1), SPH_N(nI1), "sph_a"), EB(C_LT, SPH_N(nI2), SPH_C(cNK1), "sph_a"),
+    EB(C_LT, SPH_C(cK2), SPH_N(nI3), "sph_a"), EB(C_LT, SPH_N(nI4), SPH_C(cNK2), "sph_a"),
+    EO1(O_F, SPH_C(cTWO)), EOP(E_DONE),
+    EL("sph_a"), EO1(O_F, R_(K1)), EOP(E_DONE),
+    EL("sph_o"), EO1(O_F, R_(K0)), EOP(E_DONE),
 #ifdef E_PROG_EXTRA                                                /* (a kernel being measured, behind the core's program: its words */
     E_PROG_EXTRA                                                   /*  change no address before them; e_start runs it) */
 #endif
@@ -314,7 +382,7 @@ static const e_src e_prog[] = {
 
 typedef struct { int op, am, aa, bm, ba, sh, rnd, pa, cl, dm, da, of, of2, cond, x, to, sy; } e_ins;
 static e_ins e_code[1024];
-static int e_n = -1, e_entry, e_entry_st;
+static int e_n = -1, e_entry, e_entry_st, e_entry_sph;
 static int e_start = -1;                             /* (measuring: run from this word, not from a call's or a stamp's entry) */
 static int e_extra[8], e_nextra;                     /* (measuring: more entries the pads' flow starts from, beside e_start) */
 /* (measuring, r3d_ge2two: a run's words as they issue: the clock, the result's distance, whether it writes the
@@ -351,7 +419,7 @@ static void e_assemble(void) {
         if (c->aa > 127 || c->ba > 127 || c->da > 127) { fprintf(stderr, "r3d_ge2: word %d addresses past 127 directly\n", pc - 1); exit(2); }
     }
     e_n = pc;
-    e_entry = e_label("entry"); e_entry_st = e_label("stamp");
+    e_entry = e_label("entry"); e_entry_st = e_label("stamp"); e_entry_sph = e_label("sph");
 }
 /* one 54-bit word, as hx_3d_ge2.v takes it */
 static uint64_t e_word(const e_ins *c, int pad) {
@@ -387,7 +455,7 @@ static int e_hex(const char *uc, const char *rf, const char *vh) {
     fclose(f);
     f = fopen(vh, "w");
     if (!f) return -1;
-    fprintf(f, "// the second engine's entries (r3d_ge2cost -hex)\nlocalparam [8:0] G2_ENTRY = 9'd%d, G2_ENTRY_ST = 9'd%d;\n", e_entry, e_entry_st);
+    fprintf(f, "// the second engine's entries (r3d_ge2cost -hex)\nlocalparam [8:0] G2_ENTRY = 9'd%d, G2_ENTRY_ST = 9'd%d, G2_ENTRY_SPH = 9'd%d;\n", e_entry, e_entry_st, e_entry_sph);
     fclose(f);
     return e_n;
 }
@@ -513,7 +581,7 @@ static int e_pad_program(void) {
         int ch;
         again = 0;
         memset(in, 0, sizeof in);
-        in[e_entry].valid = 1; in[e_entry_st].valid = 1;
+        in[e_entry].valid = 1; in[e_entry_st].valid = 1; in[e_entry_sph].valid = 1;
         if (e_start >= 0) in[e_start].valid = 1;
         { int q; for (q = 0; q < e_nextra; q++) in[e_extra[q]].valid = 1; }
         if (++rounds > 400) { fprintf(stderr, "r3d_ge2: the pads don't settle\n"); exit(2); }
