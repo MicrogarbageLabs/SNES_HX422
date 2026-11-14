@@ -7461,7 +7461,8 @@ static void weather_step(const camera *c) {
 }
 
 /* marble dust (Aegea, kind 3): puffs come up from the ground at the walker's feet, the hero's place on the screen, while
- * the camera moves (a step of 0.02 to 1.5 cells a frame; faster is flight, slower is standing). Each puff rises and
+ * the camera moves (a step of 0.1 to 1.2 cells a frame: the hero walks at 0.47 and runs at 0.7, at 20 frames a second;
+ * the airship flies at 1.5 and up, so flight is past the window). Each puff rises and
  * spreads, fades over 12-24 frames, and is white (the snow colour, a shade down as it ages). 48 puffs at most. */
 #define DUST_N 48
 static struct { float x, y, vx, vy; int age, life; } dust[DUST_N];
@@ -7474,7 +7475,7 @@ static void wx_dust(const camera *c) {
     if (!wx_lhave) { wx_lx = cx; wx_lz = cz; wx_lhave = 1; }
     dx = cx - wx_lx; dz = cz - wx_lz; wx_lx = cx; wx_lz = cz;
     sp = sqrt(dx * dx + dz * dz);
-    if (sp > 0.02 && sp < 1.5) { n = (int)(sp * 40) + 1; if (n > 4) n = 4; }
+    if (sp > 0.1 && sp < 1.2) { n = (int)(sp * 40) + 1; if (n > 4) n = 4; }
     for (k = 0; k < n; k++) {
         for (i = 0; i < DUST_N && dust[i].life; i++) ;
         if (i == DUST_N) break;
