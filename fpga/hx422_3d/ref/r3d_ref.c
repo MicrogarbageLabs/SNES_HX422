@@ -961,7 +961,7 @@ static bound_t *bound_new(void) {
     bound_stale = 1;
     return &bounds[nbound++];
 }
-/* a weather region is a closed boundary with a weather tag: "b w1 x z ..." snow, "b w2 x z ..." sand, "b w3 x z ..." marble dust (Aegea). Drawn with the
+/* a weather region is a closed boundary with a weather tag: "b w1 x z ..." snow, "b w2 x z ..." sand, "b w3 x z ..." marble dust (Aegea), "b w4 x z ..." lightning. Drawn with the
  * boundaries, but kept apart from them: the walk does not see it, so a walker crosses it (see weather, below). */
 #define WZ_MAX 16
 static struct { int n, kind; float x[BOUND_MAXP], z[BOUND_MAXP]; } wzreg[WZ_MAX];
@@ -7540,13 +7540,47 @@ static void wx_sand(int I) {
     }
 }
 
+/* lightning (kind 4): in a lightning storm, a strike now and then: a jagged bolt from the top of the screen to the ground,
+ * three frames, and the sky goes white on the first. About once in six seconds at full storm (1 in 120 a frame at 16). */
+#define BOLT_MAX 64
+static struct { int left, n, px[BOLT_MAX], py[BOLT_MAX]; } bolt;
+
+static void wx_lightning(int I) {
+    int i, x, y;
+    if (bolt.left == 0 && wx_range(0, 1919) < I) {
+        int gx = wx_range(20, SW - 20), gnd = (int)(SH * 0.7) + wx_range(0, 8);
+        bolt.n = 0; bolt.left = 3;
+        x = gx; y = 0;
+        while (y < gnd && bolt.n < BOLT_MAX) {
+            bolt.px[bolt.n] = x; bolt.py[bolt.n] = y; bolt.n++;
+            y += 3; x += wx_range(-2, 2);
+            if (x < 1) x = 1;
+            if (x > SW - 2) x = SW - 2;
+        }
+        wx_log("lightning strike");
+    }
+    if (bolt.left == 0) return;
+    if (bolt.left == 3)
+        for (y = 0; y < SH; y++)
+            for (x = 0; x < SW; x++)
+                if (fb_m[y][x] == SKY) { fb_m[y][x] = 12; fb_l[y][x] = 3; }
+    for (i = 0; i + 1 < bolt.n; i++)                   /* the bolt, joined: each step drawn down its length, 2 pixels across */
+        for (y = bolt.py[i]; y <= bolt.py[i + 1] && y < SH; y++) {
+            x = bolt.px[i] + (bolt.px[i + 1] - bolt.px[i]) * (y - bolt.py[i]) / (bolt.py[i + 1] - bolt.py[i]);
+            fb_m[y][x] = 12; fb_l[y][x] = 3;
+            if (x + 1 < SW) { fb_m[y][x + 1] = 12; fb_l[y][x + 1] = 3; }
+        }
+    bolt.left--;
+}
+
 static void weather_apply(const camera *c) {
     wx_frames++;
     weather_step(c);
     if (wzs.kind == 3) { wx_dust(c); return; }
     if (!wzs.kind || !wzs.intensity) return;
     if (wzs.kind == 1) wx_snow(wzs.intensity);
-    else wx_sand(wzs.intensity);
+    else if (wzs.kind == 2) wx_sand(wzs.intensity);
+    else wx_lightning(wzs.intensity);
 }
 
 static stats frame(const camera *c, int parity, int prev_parity, const char *prefix) {
