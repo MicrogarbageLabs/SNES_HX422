@@ -136,6 +136,7 @@ static DWORD WINAPI render_worker(LPVOID arg) {
             raster(&st);
             silhouette();
             sky_fill();
+            weather_apply(&job.c);                           /* snow storms and sandstorms, in the map's weather regions */
             if (opt_fam) { fam_palette(); fam_resolve(); }   /* (the colour families, the sky) */
             encode();
             record(job.parity, rec, job.prev);
@@ -427,7 +428,21 @@ static void world_bake(void) {
                      "-tin", "-tinlowmerge", "-fallvol", "-lavadither", "-lavafringe", "-tinfar", "512", "-piner", "480", "-pineedge", "600", "-pinedense", "80", "-skylat", "1", "emu", NULL };   /* (gray ranges, peaks 1.67x, the grass's light baked, soft borders, one pair a coast: John, 2026-11-09/10) */
     DWORD t0 = GetTickCount();
     if (getenv("HX422_R3DGRID")) { argv[38] = "emu"; argv[39] = NULL; }   /* (a test: the world as before the mesh, to compare) */
-    r3d_ref_main(getenv("HX422_R3DGRID") ? 39 : 54, argv);   /* (the triangle mesh: the cliffs, the falls, the roofs: 2026-11-11; and the far pines and puffs as stamps, the trunks as columns, the pines from clusters: 2026-11-11) */
+    {   /* a test of the weather: HX422_WEATHER="-matedit FILE -weatherstorm" is inserted before the output folder (a test) */
+        static char *wargv[96];
+        static char wbuf[256];
+        const char *wx = getenv("HX422_WEATHER");
+        int nargs = getenv("HX422_R3DGRID") ? 39 : 54, nw = 0, i;
+        for (i = 0; i < nargs - 1; i++) wargv[nw++] = argv[i];
+        if (wx && strlen(wx) < sizeof wbuf) {
+            char *tok;
+            strcpy(wbuf, wx);
+            for (tok = strtok(wbuf, " "); tok && nw < 90; tok = strtok(NULL, " ")) wargv[nw++] = tok;
+        }
+        wargv[nw++] = argv[nargs - 1];
+        wargv[nw] = NULL;
+        r3d_ref_main(nw, wargv);
+    }   /* (the triangle mesh: the cliffs, the falls, the roofs: 2026-11-11; and the far pines and puffs as stamps, the trunks as columns, the pines from clusters: 2026-11-11) */
     opt_bands = 0; opt_adaptive = 0; opt_sprites = 1;   /* as the live viewer renders */
     kfly = opt_curv; kwalk = kfly / 4;
     w_reset();

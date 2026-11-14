@@ -104,6 +104,7 @@ static int opt_qlight = 0;
 /* ---- parameters ---- */
 static int opt_clip = 1;
 static int opt_seed = 1, opt_dither = 1, opt_curv = 6, opt_haze = 13, opt_focal = 170, opt_scale = 3;
+static double opt_hblur = 1.5;                            /* -hblur S: the height field blurred (sigma S cells) before it is made whole; the default 1.5 (chosen 2026-11-13: the shore's notch gone, the narrow ravines kept, the bridge's deck seen from above); -hblur 0: the raw heights */
 
 /* ---- tables the core holds ---- */
 static int16_t SIN[1024];               /* Q14 */
@@ -420,6 +421,26 @@ static void bake(void) {
             if (v < lo) lo = v;
             if (v > hi) hi = v;
         }
+    if (opt_hblur > 0) {                                 /* -hblur S: a Gaussian of sigma S cells over the field, wrapping, before the heights are made whole */
+        int R = (int)ceil(3 * opt_hblur), W1 = 2 * R + 1, i, j;
+        double *kn = malloc(sizeof(double) * W1 * W1), *hb = malloc(sizeof(double) * GN * GN);
+        for (j = -R; j <= R; j++)
+            for (i = -R; i <= R; i++)
+                kn[(j + R) * W1 + (i + R)] = exp(-(double)(i * i + j * j) / (2 * opt_hblur * opt_hblur));
+        for (z = 0; z < GN; z++)
+            for (x = 0; x < GN; x++) {
+                double s = 0, n = 0;
+                for (j = -R; j <= R; j++)
+                    for (i = -R; i <= R; i++) {
+                        double k = kn[(j + R) * W1 + (i + R)];
+                        s += k * hf[((z + j + GN) % GN) * GN + (x + i + GN) % GN];
+                        n += k;
+                    }
+                hb[z * GN + x] = s / n;
+            }
+        memcpy(hf, hb, sizeof(double) * GN * GN);
+        free(kn); free(hb);
+    }
     for (z = 0; z < GN; z++)
         for (x = 0; x < GN; x++) {
             double v = (hf[z * GN + x] - lo) / (hi - lo);
@@ -940,12 +961,34 @@ static bound_t *bound_new(void) {
     bound_stale = 1;
     return &bounds[nbound++];
 }
+/* a weather region is a closed boundary with a weather tag: "b w1 x z ..." snow, "b w2 x z ..." sand. Drawn with the
+ * boundaries, but kept apart from them: the walk does not see it, so a walker crosses it (see weather, below). */
+#define WZ_MAX 16
+static struct { int n, kind; float x[BOUND_MAXP], z[BOUND_MAXP]; } wzreg[WZ_MAX];
+static int nwzreg;
 static void bound_parse(const char *ln) {
-    bound_t *B = bound_new();
+    bound_t *B;
     double v[2];
-    int used;
+    int used, wk = 0, oneway = 0;
     while (*ln == ' ' || *ln == '\t') ln++;
-    if (*ln == 'o') { B->oneway = 1; ln++; }
+    if (*ln == 'w') {                                   /* a weather tag: w<kind> */
+        wk = atoi(ln + 1);
+        while (*ln && *ln != ' ' && *ln != '\t') ln++;
+        while (*ln == ' ' || *ln == '\t') ln++;
+    }
+    if (*ln == 'o') { oneway = 1; ln++; }
+    if (wk) {
+        int k = nwzreg;
+        if (nwzreg >= WZ_MAX) return;
+        wzreg[k].kind = wk; wzreg[k].n = 0;
+        while (wzreg[k].n < BOUND_MAXP && sscanf(ln, "%lf %lf%n", &v[0], &v[1], &used) == 2) {
+            wzreg[k].x[wzreg[k].n] = (float)v[0]; wzreg[k].z[wzreg[k].n] = (float)v[1]; wzreg[k].n++; ln += used;
+        }
+        if (wzreg[k].n >= 3) nwzreg++;
+        return;
+    }
+    B = bound_new();
+    B->oneway = oneway;
     while (B->n < BOUND_MAXP && sscanf(ln, "%lf %lf%n", &v[0], &v[1], &used) == 2) { B->x[B->n] = (float)v[0]; B->z[B->n] = (float)v[1]; B->n++; ln += used; }
     if (B->n < 2) nbound--;
 }
@@ -7353,6 +7396,117 @@ static void tridump(const camera *c, int parity, const char *prefix) {
     fclose(f);
 }
 
+/* ---- weather: snow storms and sandstorms in the map's weather regions. The player (the camera, for now) in a region:
+ * its weather cycles at random, clear for 60-120 s, then a storm of the region's kind for 20-40 s, fading in and out
+ * over a second (the frames are 20 a second). A snow storm: flakes, and a haze over the far ground that grows with the
+ * storm. A sandstorm: dust toward the ground, and streaks. weather_status() is the hook for the game: the region (-1
+ * none), the kind (0 clear, 1 snow, 2 sand) and the intensity (0-16). -weatherstorm starts in a storm (for stills);
+ * -weatherseed N; HX422_WEATHERLOG=1 logs the changes. Costs: a few hundred pixel writes; the haze and the dust, a hash
+ * and a compare a pixel. */
+static uint32_t wx_rng = 1;
+static uint32_t wx_next(void) { wx_rng ^= wx_rng << 13; wx_rng ^= wx_rng >> 17; wx_rng ^= wx_rng << 5; return wx_rng; }
+static int wx_range(int lo, int hi) { return lo + (int)(wx_next() % (uint32_t)(hi - lo + 1)); }
+static int wx_forced, wx_seed = 1;
+static long wx_frames;
+static struct { int region, kind, intensity; long next, t0; } wzs = { -1, 0, 0, 0, 0 };
+
+static int wreg_at(double x, double z) {               /* the region whose closed boundary holds the point (even-odd rule) */
+    int r, i, j;
+    for (r = 0; r < nwzreg; r++) {
+        int in = 0;
+        for (i = 0, j = wzreg[r].n - 1; i < wzreg[r].n; j = i++)
+            if ((wzreg[r].z[i] > z) != (wzreg[r].z[j] > z) &&
+                x < (wzreg[r].x[j] - wzreg[r].x[i]) * (z - wzreg[r].z[i]) / (wzreg[r].z[j] - wzreg[r].z[i]) + wzreg[r].x[i])
+                in = !in;
+        if (in) return r;
+    }
+    return -1;
+}
+
+void weather_status(int *region, int *kind, int *intensity) {
+    if (region) *region = wzs.region;
+    if (kind) *kind = wzs.kind;
+    if (intensity) *intensity = wzs.intensity;
+}
+
+static void wx_log(const char *what) {
+    if (getenv("HX422_WEATHERLOG"))
+        fprintf(stderr, "weather: %s (region %d, kind %d, frame %ld)\n", what, wzs.region, wzs.kind, wx_frames);
+}
+
+static void weather_step(const camera *c) {
+    static int seeded;
+    int r;
+    long f = wx_frames;
+    if (!seeded) { wx_rng = (uint32_t)wx_seed * 2654435761u + 1u; seeded = 1; }
+    r = wreg_at(c->x / 256.0, c->z / 256.0);
+    if (r != wzs.region) {
+        wzs.region = r; wzs.kind = 0; wzs.intensity = 0;
+        wzs.next = f + wx_range(1200, 2400);
+        wx_log(r >= 0 ? "entered a weather region" : "left the weather regions");
+        if (r >= 0 && wx_forced) { wzs.kind = wzreg[r].kind; wzs.t0 = f; wzs.next = f + wx_range(400, 800); wx_log("storm begins"); }
+    }
+    if (r < 0) return;
+    if (f >= wzs.next) {
+        if (wzs.kind == 0) { wzs.kind = wzreg[r].kind; wzs.t0 = f; wzs.next = f + wx_range(400, 800); wx_log("storm begins"); }
+        else { wzs.kind = 0; wzs.next = f + wx_range(1200, 2400); wx_log("the storm clears"); }
+    }
+    if (!wzs.kind) { wzs.intensity = 0; return; }
+    if (wx_forced) wzs.intensity = 16;
+    else {
+        int up = (int)((f - wzs.t0) * 16 / 20), down = (int)((wzs.next - f) * 16 / 20), v = up < down ? up : down;
+        wzs.intensity = v < 0 ? 0 : v > 16 ? 16 : v;
+    }
+}
+
+static void wx_snow(int I) {
+    int i, x, y, n = 24 + 72 * I / 16;
+    for (i = 0; i < n; i++) {                           /* the flakes: falling, drifting, 2 pixels each */
+        uint32_t h = (uint32_t)i * 2654435761u + 12345u;
+        int x0 = (int)(h % SW), y0 = (int)((h >> 9) % SH), sp = 1 + (int)((h >> 20) & 1);
+        int yy = (int)((y0 + wx_frames * sp) % SH);
+        int xx = (x0 + (int)lrint(3.0 * sin((wx_frames + i) * 0.07))) % SW;
+        if (xx < 0) xx += SW;
+        fb_m[yy][xx] = 12; fb_l[yy][xx] = 3;
+        if (xx + 1 < SW) { fb_m[yy][xx + 1] = 12; fb_l[yy][xx + 1] = 3; }
+    }
+    for (y = 0; y < SH; y++)                            /* the haze: the far ground, past 40 cells, more with the storm */
+        for (x = 0; x < SW; x++) {
+            int d;
+            uint32_t h;
+            if (fb_m[y][x] == SKY || !fb_iz[y][x]) continue;
+            d = 65536 / fb_iz[y][x];
+            if (d <= 40) continue;
+            h = (uint32_t)x * 73856093u ^ (uint32_t)y * 19349663u ^ (uint32_t)wx_frames * 83492791u;
+            h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+            if ((int)(h & 15) < (d - 40) * I / 40) { fb_m[y][x] = 12; fb_l[y][x] = 2; }
+        }
+}
+
+static void wx_sand(int I) {
+    int x, y;
+    for (y = 0; y < SH; y++) {
+        int d = (y > SH / 3 ? (y - SH / 3) * 3 / (2 * SH / 3) : 0) * I / 16;   /* 0..3 of 16 at full strength: none in the sky's top third */
+        for (x = 0; x < SW; x++) {
+            uint32_t h = (uint32_t)x * 73856093u ^ (uint32_t)y * 19349663u ^ (uint32_t)wx_frames * 83492791u;
+            h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+            if ((int)(h & 15) < d) { fb_m[y][x] = 3; fb_l[y][x] = 3; }
+        }
+        if (I >= 8 && ((((uint32_t)y * 2654435761u + (uint32_t)wx_frames * 7u) >> 7) % 9 == 0)) {   /* a streak across this row, on the land */
+            int s = (int)((((uint32_t)y * 2246822519u) ^ ((uint32_t)wx_frames * 3266489917u)) % SW), len = 10 + (y % 20), k;
+            for (k = s; k < s + len && k < SW; k++) if (fb_m[y][k] != SKY) { fb_m[y][k] = 3; fb_l[y][k] = 3; }
+        }
+    }
+}
+
+static void weather_apply(const camera *c) {
+    wx_frames++;
+    weather_step(c);
+    if (!wzs.kind || !wzs.intensity) return;
+    if (wzs.kind == 1) wx_snow(wzs.intensity);
+    else wx_sand(wzs.intensity);
+}
+
 static stats frame(const camera *c, int parity, int prev_parity, const char *prefix) {
     static uint8_t rec[REC_BYTES], rgb[SW * SH * 3];
     stats st;
@@ -7467,6 +7621,7 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
         }
     }
     sky_fill();
+    weather_apply(c);                                 /* snow storms and sandstorms, in the map's weather regions */
     if (opt_fam) { fam_palette(); fam_resolve(); }
     encode();
     n = record(parity, rec, prev_parity);
@@ -7898,6 +8053,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-mbfam")) { opt_mbfam = 1; a++; continue; }
         if (!strcmp(argv[a], "-nudge")) { opt_nudge = 1; a++; continue; }
         if (!strcmp(argv[a], "-tin")) { opt_tin = 1; a++; continue; }
+        if (!strcmp(argv[a], "-weatherstorm")) { wx_forced = 1; a++; continue; }
+        if (!strcmp(argv[a], "-weatherseed") && a + 1 < argc) { wx_seed = atoi(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-cloudy") && a + 1 < argc) { opt_cloudy = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-cloudfade") && a + 1 < argc) { opt_cloudfade = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-cloudr") && a + 1 < argc) { opt_cloudr = atof(argv[a + 1]); a += 2; continue; }
@@ -8060,6 +8217,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "-expmax")) opt_expmax = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-zeq")) opt_zeq = atoi(argv[a + 1]);
         else if (!strcmp(argv[a], "-worldc")) opt_worldc = atoi(argv[a + 1]);
+        else if (!strcmp(argv[a], "-hblur")) opt_hblur = atof(argv[a + 1]);
         else if (!strcmp(argv[a], "-skyk")) opt_skyk = atof(argv[a + 1]);
         else if (!strcmp(argv[a], "-moon")) opt_moon = atof(argv[a + 1]);
         else if (!strcmp(argv[a], "-moondays")) opt_moondays = atof(argv[a + 1]);
@@ -9050,6 +9208,50 @@ int main(int argc, char **argv) {
                n, 100.0 * diff / ((double)n * SW * SH), diff ? (double)dist / diff : 0.0, (double)dist / ((double)n * SW * SH));
         printf("pops: 8x8 areas whose mean colour moves 3+ (sum of RGB): %.2f a frame of 720 (%.2f coastal); mean move %.3f\n",
                (double)bpop / n, (double)bcoast / n, bsum / ((double)n * 720));
+        return 0;
+    }
+    if (!strcmp(argv[a], "profile") && argc - a == 5) {   /* the stored heights along a line: profile x|z from to at (a row along x at z, or a column along z at x) */
+        int i, from = atoi(argv[a + 2]), to = atoi(argv[a + 3]), at = atoi(argv[a + 4]);
+        for (i = from; i <= to; i++) printf("%d ", argv[a + 1][0] == 'x' ? CELL(hraw, i, at) : CELL(hraw, at, i));
+        printf("\n");
+        return 0;
+    }
+    if (!strcmp(argv[a], "scan") && argc - a == 1) {      /* the world's coasts and flat ground, spread out: poses for the tests */
+        int x, z, nc = 0, np = 0;
+        for (z = 40; z < GN - 40 && (nc < 6 || np < 6); z += 61)
+            for (x = 40; x < GN - 40; x += 61) {
+                int h = CELL(hraw, x, z), dx, dz, mn = 255, mx = 0, sea_near = 0;
+                for (dz = -8; dz <= 8; dz++)
+                    for (dx = -8; dx <= 8; dx++) {
+                        int v = CELL(hraw, x + dx, z + dz);
+                        if (v < mn) mn = v;
+                        if (v > mx) mx = v;
+                        if (v < SEA && dz >= -4 && dz <= 4 && dx >= -4 && dx <= 4) sea_near = 1;
+                    }
+                if (nc < 6 && h >= SEA && h <= SEA + 12 && sea_near) { printf("coast %d %d height %d relief %d\n", x, z, h, mx - mn); nc++; }
+                if (np < 6 && h >= SEA + 8 && h <= SEA + 60 && mx - mn <= 10 && !sea_near) { printf("plain %d %d height %d relief %d\n", x, z, h, mx - mn); np++; }
+            }
+        {   /* ravines: a land at least 4 above the sea, with banks 8 or more higher 6 cells off across x or z (a bridge's place) */
+            int rx[4], rz[4], nr = 0, k, ok, dir;
+            for (z = 40; z < GN - 40 && nr < 4; z += 2)
+                for (x = 40; x < GN - 40 && nr < 4; x += 2) {
+                    int h = CELL(hraw, x, z);
+                    if (h < SEA + 4) continue;
+                    for (dir = 0; dir < 2 && nr < 4; dir++) {
+                        int ax = dir == 0 ? 6 : 0, az = dir == 0 ? 0 : 6;
+                        if (CELL(hraw, x - ax, z - az) >= h + 8 && CELL(hraw, x + ax, z + az) >= h + 8) {
+                            ok = 1;
+                            for (k = 0; k < nr; k++) if (abs(rx[k] - x) + abs(rz[k] - z) < 150) ok = 0;
+                            if (ok) {
+                                rx[nr] = x; rz[nr] = z; nr++;
+                                printf("ravine across %s at %d %d: floor %d, banks %d and %d\n", dir ? "z" : "x", x, z, h,
+                                       CELL(hraw, x - ax, z - az), CELL(hraw, x + ax, z + az));
+                            }
+                        }
+                    }
+                }
+        }
+        printf("roofs in the world (bridges and tunnels, from the edits file): %d\n", nroof);
         return 0;
     }
     if (!strcmp(argv[a], "shot") && argc - a == 7) {
