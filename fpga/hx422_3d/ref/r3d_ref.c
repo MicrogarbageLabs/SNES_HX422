@@ -961,7 +961,7 @@ static bound_t *bound_new(void) {
     bound_stale = 1;
     return &bounds[nbound++];
 }
-/* a weather region is a closed boundary with a weather tag: "b w1 x z ..." snow, "b w2 x z ..." sand. Drawn with the
+/* a weather region is a closed boundary with a weather tag: "b w1 x z ..." snow, "b w2 x z ..." sand, "b w3 x z ..." marble dust (Aegea). Drawn with the
  * boundaries, but kept apart from them: the walk does not see it, so a walker crosses it (see weather, below). */
 #define WZ_MAX 16
 static struct { int n, kind; float x[BOUND_MAXP], z[BOUND_MAXP]; } wzreg[WZ_MAX];
@@ -7444,9 +7444,10 @@ static void weather_step(const camera *c) {
         wzs.region = r; wzs.kind = 0; wzs.intensity = 0;
         wzs.next = f + wx_range(1200, 2400);
         wx_log(r >= 0 ? "entered a weather region" : "left the weather regions");
-        if (r >= 0 && wx_forced) { wzs.kind = wzreg[r].kind; wzs.t0 = f; wzs.next = f + wx_range(400, 800); wx_log("storm begins"); }
+        if (r >= 0 && wx_forced && wzreg[r].kind != 3) { wzs.kind = wzreg[r].kind; wzs.t0 = f; wzs.next = f + wx_range(400, 800); wx_log("storm begins"); }
     }
     if (r < 0) return;
+    if (wzreg[r].kind == 3) { wzs.kind = 3; wzs.intensity = 16; return; }   /* marble dust: no storms; the dust comes up as you walk */
     if (f >= wzs.next) {
         if (wzs.kind == 0) { wzs.kind = wzreg[r].kind; wzs.t0 = f; wzs.next = f + wx_range(400, 800); wx_log("storm begins"); }
         else { wzs.kind = 0; wzs.next = f + wx_range(1200, 2400); wx_log("the storm clears"); }
@@ -7456,6 +7457,45 @@ static void weather_step(const camera *c) {
     else {
         int up = (int)((f - wzs.t0) * 16 / 20), down = (int)((wzs.next - f) * 16 / 20), v = up < down ? up : down;
         wzs.intensity = v < 0 ? 0 : v > 16 ? 16 : v;
+    }
+}
+
+/* marble dust (Aegea, kind 3): puffs come up from the ground at the walker's feet, the hero's place on the screen, while
+ * the camera moves (a step of 0.02 to 1.5 cells a frame; faster is flight, slower is standing). Each puff rises and
+ * spreads, fades over 12-24 frames, and is white (the snow colour, a shade down as it ages). 48 puffs at most. */
+#define DUST_N 48
+static struct { float x, y, vx, vy; int age, life; } dust[DUST_N];
+static double wx_lx, wx_lz;
+static int wx_lhave;
+
+static void wx_dust(const camera *c) {
+    double cx = c->x / 256.0, cz = c->z / 256.0, dx, dz, sp;
+    int i, k, n = 0;
+    if (!wx_lhave) { wx_lx = cx; wx_lz = cz; wx_lhave = 1; }
+    dx = cx - wx_lx; dz = cz - wx_lz; wx_lx = cx; wx_lz = cz;
+    sp = sqrt(dx * dx + dz * dz);
+    if (sp > 0.02 && sp < 1.5) { n = (int)(sp * 40) + 1; if (n > 4) n = 4; }
+    for (k = 0; k < n; k++) {
+        for (i = 0; i < DUST_N && dust[i].life; i++) ;
+        if (i == DUST_N) break;
+        dust[i].x = SW / 2.0 + wx_range(-6, 6);
+        dust[i].y = SH * 0.68;
+        dust[i].vx = wx_range(-4, 4) * 0.1f;
+        dust[i].vy = -(0.4f + wx_range(0, 6) * 0.1f);
+        dust[i].age = 0;
+        dust[i].life = wx_range(12, 24);
+    }
+    for (i = 0; i < DUST_N; i++) {
+        int px, py;
+        if (!dust[i].life) continue;
+        dust[i].x += dust[i].vx; dust[i].y += dust[i].vy;
+        dust[i].vx *= 0.96f; dust[i].vy *= 0.97f;
+        dust[i].age++;
+        if (dust[i].age >= dust[i].life) { dust[i].life = 0; continue; }
+        px = (int)dust[i].x; py = (int)dust[i].y;
+        if (px < 0 || px + 1 >= SW || py < 0 || py >= SH) { dust[i].life = 0; continue; }
+        fb_m[py][px] = 12; fb_l[py][px] = dust[i].age * 2 < dust[i].life ? 3 : 2;
+        fb_m[py][px + 1] = 12; fb_l[py][px + 1] = fb_l[py][px];
     }
 }
 
@@ -7502,6 +7542,7 @@ static void wx_sand(int I) {
 static void weather_apply(const camera *c) {
     wx_frames++;
     weather_step(c);
+    if (wzs.kind == 3) { wx_dust(c); return; }
     if (!wzs.kind || !wzs.intensity) return;
     if (wzs.kind == 1) wx_snow(wzs.intensity);
     else wx_sand(wzs.intensity);
