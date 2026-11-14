@@ -998,6 +998,9 @@ static const char *opt_cliffadd;                         /* -cliff "0 x z x z ..
 static double opt_cliffraise, opt_cliffw;                /* -cliffraise D W: its left side's cells raised (testing) */
 static uint8_t *iwat;                                    /* inland water (see sandify) */
 static int iw_at(int x, int z) { return iwat && CELL(iwat, x, z); }
+static void patch_parse(const char *ln);
+static void patch_apply_pending(void);
+
 static void matedit_load(void) {
     FILE *f;
     char ln[4096];
@@ -1010,6 +1013,7 @@ static void matedit_load(void) {
             if (ln[0] == '#') continue;
             if (ln[0] == 'c') { if (pass == 0) cliff_parse(ln + 1); continue; }   /* a cliff line */
             if (ln[0] == 'r') { if (pass == 0) roof_parse(ln + 1); continue; }    /* a roof: a land bridge, a tunnel */
+            if (ln[0] == 'p') { if (pass == 0) patch_parse(ln + 1); continue; }   /* a patch: p<id> x z height, off until patch_set */
             if (ln[0] == 'b') { if (pass == 0) bound_parse(ln + 1); continue; }   /* a boundary */
             if (ln[0] == '*') { if (pass == 0) star_parse(ln + 1); continue; }    /* a star */
             if (ln[0] == 'K') { if (pass == 0) skycon_parse(ln + 1); continue; }  /* a constellation */
@@ -7964,6 +7968,7 @@ static void init(void) {
     bake();
     despeckle();
     matedit_load();
+    patch_apply_pending();
     if (opt_cliffadd) { cliff_parse(opt_cliffadd); cliff_tiles(); if (opt_cliffraise > 0) cliff_raise(&cliffs[ncliff - 1], opt_cliffraise, opt_cliffw); }
     flow_bake_all();                                     /* where the water and the lava run */
     if (getenv("FLOWDBG")) { flow_dbg = 1; atexit(flow_dir_print); }
@@ -8107,6 +8112,50 @@ static int usage(void) {
 #ifdef R3D_LIVE
 static int live_main(int argc, char **argv);
 #endif
+/* ---- patches: a change to the terrain made in the story (an island where the sea was). A patch is "p<id> x z height"
+ * lines, one per cell, all its cells' new heights. It starts off; patch_set(id, 1) puts the new heights in (the old
+ * kept), makes the cells and their neighbours again, and rebuilds the mesh over them (tin_rebuild, the editor's live
+ * path); patch_set(id, 0) puts the old back. -patchon ID / -patchoff ID set the start, for tests. */
+#define PATCH_MAX 65536
+static struct { int id, x, z, h, old, on; } pch[PATCH_MAX];
+static int npch;
+static int pch_pend[16], pch_pend_on[16], npch_pend;
+
+static void patch_parse(const char *ln) {
+    int id, x, z, h;
+    if (npch >= PATCH_MAX) return;
+    if (sscanf(ln, "%d %d %d %d", &id, &x, &z, &h) != 4) return;
+    pch[npch].id = id; pch[npch].x = x; pch[npch].z = z; pch[npch].h = h; pch[npch].old = 0; pch[npch].on = 0;
+    npch++;
+}
+
+void patch_set(int id, int on) {
+    int i, x0 = 1 << 30, z0 = 1 << 30, x1 = -(1 << 30), z1 = -(1 << 30), any = 0;
+    for (i = 0; i < npch; i++) {
+        if (pch[i].id != id || pch[i].on == on) continue;
+        if (on) { pch[i].old = CELL(hraw, pch[i].x, pch[i].z); height_set(pch[i].x, pch[i].z, pch[i].h); }
+        else height_set(pch[i].x, pch[i].z, pch[i].old);
+        pch[i].on = on; any = 1;
+        if (pch[i].x < x0) x0 = pch[i].x;
+        if (pch[i].x > x1) x1 = pch[i].x;
+        if (pch[i].z < z0) z0 = pch[i].z;
+        if (pch[i].z > z1) z1 = pch[i].z;
+    }
+    if (!any) return;
+    for (i = 0; i < npch; i++)
+        if (pch[i].id == id) {                           /* the cells and their neighbours: their slopes, their light; the cell's own material */
+            int a, b;
+            for (b = -1; b <= 1; b++)
+                for (a = -1; a <= 1; a++) cell_rebake(pch[i].x + a, pch[i].z + b, a == 0 && b == 0);
+        }
+    tin_rebuild(x0 - 4, z0 - 4, x1 + 4, z1 + 4);
+}
+
+static void patch_apply_pending(void) {
+    int k;
+    for (k = 0; k < npch_pend; k++) patch_set(pch_pend[k], pch_pend_on[k]);
+}
+
 int main(int argc, char **argv) {
     int a = 1;
     while (a < argc && argv[a][0] == '-') {
@@ -8143,6 +8192,9 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-tin")) { opt_tin = 1; a++; continue; }
         if (!strcmp(argv[a], "-weatherstorm")) { wx_forced = 1; a++; continue; }
         if (!strcmp(argv[a], "-weatherseed") && a + 1 < argc) { wx_seed = atoi(argv[a + 1]); a += 2; continue; }
+        if ((!strcmp(argv[a], "-patchon") || !strcmp(argv[a], "-patchoff")) && a + 1 < argc && npch_pend < 16) {
+            pch_pend[npch_pend] = atoi(argv[a + 1]); pch_pend_on[npch_pend] = argv[a][7] == 'n'; npch_pend++; a += 2; continue;
+        }
         if ((!strcmp(argv[a], "-weatheron") || !strcmp(argv[a], "-weatheroff")) && a + 1 < argc && nwx_pend < 16) {
             wx_pend[nwx_pend] = atoi(argv[a + 1]); wx_pend_on[nwx_pend] = argv[a][9] == 'n'; nwx_pend++; a += 2; continue;
         }
