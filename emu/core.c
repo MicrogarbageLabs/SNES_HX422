@@ -502,6 +502,7 @@ HX422EMU_API int hx422emu_init(const Hx422Config *cfg) {
 
 HX422EMU_API void hx422emu_shutdown(void) {
     if (wav_f) { wav_header(); fclose(wav_f); wav_f = NULL; }
+    r3d_shutdown();                       /* the render thread first: it must not run once the DLL is unloaded */
     arm_shutdown();
     mx_shutdown();
     free(E.psram); E.psram = NULL;

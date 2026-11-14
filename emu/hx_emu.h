@@ -113,6 +113,7 @@ int  r3d_read(uint32_t addr, uint8_t *d);    /* its windows, CORE_3D only */
 int  r3d_write(uint32_t addr, uint8_t d);
 void r3d_power(void);
 void r3d_tick(void);
+void r3d_shutdown(void);                          /* stops the render thread: called by hx422emu_shutdown, before the DLL unloads */
 int  r3d_live_record(uint32_t n, uint8_t *out);   /* a rendered frame's record n (38,400 B): 1 when it's in out */
 int  r3d_mbox_read(uint32_t off, uint8_t *v);     /* $2BCC-$2BCF while the core delivers: 1 if it answers */
 void r3d_mbox_write(uint32_t off, uint8_t v);     /* the player's count at $2BC0-$2BC1 */

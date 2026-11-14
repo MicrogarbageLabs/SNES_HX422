@@ -459,6 +459,18 @@ void r3d_power(void) {
     }
 }
 
+/* the render thread stops before the DLL is unloaded: bsnes calls hx422emu_shutdown, then frees the DLL. Left running,
+   the thread went on in the unloaded code and crashed (an access violation in render_worker, at its wait) */
+void r3d_shutdown(void) {
+    if (!rw_h) return;
+    atomic_store(&rw_run, 0);
+    SetEvent(rw_ev);
+    WaitForSingleObject(rw_h, INFINITE);
+    CloseHandle(rw_h); rw_h = NULL;
+    CloseHandle(rw_ev); rw_ev = NULL;
+    atomic_store(&rw_state, 0);
+}
+
 void r3d_tick(void) {
     if (!(E.passes & 15)) deliver();
     if (!world_ready || E.passes < next_step) return;
