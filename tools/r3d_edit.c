@@ -624,6 +624,13 @@ static void save(void) {
         fprintf(f, "%c", 10);
         n++;
     }
+    for (i = 0; i < nwzreg; i++) {                     /* the weather regions: b w<kind> x z x z ... (kept out of the walk, so not in bounds) */
+        int k;
+        fprintf(f, "b w%d", wzreg[i].kind);
+        for (k = 0; k < wzreg[i].n; k++) fprintf(f, " %.2f %.2f", wzreg[i].x[k], wzreg[i].z[k]);
+        fprintf(f, "%c", 10);
+        n++;
+    }
     for (i = 0; i < nroof; i++) {                      /* the roofs: r half-width [t thickness | h clearance] x z x z ... */
         int k;
         fprintf(f, "r %.2f m%d", roofs[i].half, roofs[i].mat);

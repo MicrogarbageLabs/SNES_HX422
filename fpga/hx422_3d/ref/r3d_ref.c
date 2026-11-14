@@ -7470,23 +7470,23 @@ static void wx_snow(int I) {
         fb_m[yy][xx] = 12; fb_l[yy][xx] = 3;
         if (xx + 1 < SW) { fb_m[yy][xx + 1] = 12; fb_l[yy][xx + 1] = 3; }
     }
-    for (y = 0; y < SH; y++)                            /* the haze: the far ground, past 40 cells, more with the storm */
+    for (y = 0; y < SH; y++)                            /* the haze: the far ground, past 60 cells, more with the storm */
         for (x = 0; x < SW; x++) {
             int d;
             uint32_t h;
             if (fb_m[y][x] == SKY || !fb_iz[y][x]) continue;
             d = 65536 / fb_iz[y][x];
-            if (d <= 40) continue;
+            if (d <= 60) continue;
             h = (uint32_t)x * 73856093u ^ (uint32_t)y * 19349663u ^ (uint32_t)wx_frames * 83492791u;
             h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
-            if ((int)(h & 15) < (d - 40) * I / 40) { fb_m[y][x] = 12; fb_l[y][x] = 2; }
+            if ((int)(h & 15) < (d - 60) * I / 60) { fb_m[y][x] = 12; fb_l[y][x] = 2; }
         }
 }
 
 static void wx_sand(int I) {
     int x, y;
     for (y = 0; y < SH; y++) {
-        int d = (y > SH / 3 ? (y - SH / 3) * 3 / (2 * SH / 3) : 0) * I / 16;   /* 0..3 of 16 at full strength: none in the sky's top third */
+        int d = (y > SH / 3 ? (y - SH / 3) * 2 / (2 * SH / 3) : 0) * I / 16;   /* 0..2 of 16 at full strength: none in the sky's top third */
         for (x = 0; x < SW; x++) {
             uint32_t h = (uint32_t)x * 73856093u ^ (uint32_t)y * 19349663u ^ (uint32_t)wx_frames * 83492791u;
             h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
