@@ -7486,20 +7486,56 @@ static void wx_dust(const camera *c) {
     }
 }
 
+/* the snow: flakes fall in the view around the hero (the picture's centre, a box SNOW_R cells either side and up from
+ * the hero's place on the screen). Each falls until the first terrain pixel it meets (in screen space: where the land is
+ * seen under it), lies there SNOW_LAND frames and fades out in the fixed dither. A pool of SNOW_N flakes; the storm's
+ * count of them falling. Flakes that leave the view are free again. The haze: the far ground, see below. */
+#define SNOW_N    160
+#define SNOW_LAND 14
+#define SNOW_R    56
+static struct { double x, y, vy; int st, age; } snowf[SNOW_N];   /* st: 0 free, 1 falling, 2 lying */
+
+static void snow_clear(void) { memset(snowf, 0, sizeof snowf); }
+
 static void wx_snow(int I) {
-    int i, x, y, n = 24 + 72 * I / 16;
-    for (i = 0; i < n; i++) {                           /* the flakes: falling, drifting, 2 pixels each */
-        uint32_t h = (uint32_t)i * 2654435761u + 12345u;
-        int x0 = (int)(h % SW), y0 = (int)((h >> 9) % SH), sp = 1 + (int)((h >> 20) & 1);
-        int yy = (int)((y0 + wx_frames * sp) % SH);
-        int xx = (x0 + (int)lrint(3.0 * sin((wx_frames + i) * 0.07))) % SW;
-        if (xx < 0) xx += SW;
-        fb_m[yy][xx] = 12; fb_l[yy][xx] = 3;
-        if (xx + 1 < SW) { fb_m[yy][xx + 1] = 12; fb_l[yy][xx + 1] = 3; }
+    int i, x, y, falling = 0, want = 24 + 72 * I / 16, spawned = 0;
+    for (i = 0; i < SNOW_N; i++) if (snowf[i].st == 1) falling++;
+    for (i = 0; i < SNOW_N && falling < want && spawned < 6; i++)   /* new flakes, at random in the box round the hero */
+        if (!snowf[i].st) {
+            snowf[i].x = SW / 2.0 + wx_range(-SNOW_R, SNOW_R);
+            snowf[i].y = SH * 0.62 - wx_range(0, SNOW_R);
+            snowf[i].vy = 0.7 + 0.1 * wx_range(0, 6);
+            snowf[i].st = 1; snowf[i].age = 0;
+            falling++; spawned++;
+        }
+    for (i = 0; i < SNOW_N; i++) {
+        int xi, yi;
+        if (!snowf[i].st) continue;
+        xi = (int)lrint(snowf[i].x); yi = (int)snowf[i].y;
+        if (snowf[i].st == 2) {                          /* lying: a few frames, fading out in the dither */
+            int lv;
+            if (++snowf[i].age >= SNOW_LAND) { snowf[i].st = 0; continue; }
+            lv = (SNOW_LAND - snowf[i].age) * 16 / SNOW_LAND;
+            if (xi >= 0 && xi + 1 < SW && yi >= 0 && yi < SH && BAYER[yi & 3][xi & 3] < lv) {
+                fb_m[yi][xi] = 12; fb_l[yi][xi] = 3; fb_m[yi][xi + 1] = 12; fb_l[yi][xi + 1] = 3;
+            }
+            continue;
+        }
+        /* falling: down, and a slight drift */
+        snowf[i].y += snowf[i].vy;
+        snowf[i].x += 0.3 * sin((wx_frames + i) * 0.07);
+        xi = (int)lrint(snowf[i].x); yi = (int)snowf[i].y;
+        if (xi < 0 || xi + 1 >= SW || yi >= SH) { snowf[i].st = 0; continue; }
+        if (yi >= 0 && fb_m[yi][xi] != SKY) {            /* the land: it lies here */
+            snowf[i].st = 2; snowf[i].age = 0; snowf[i].y = yi;
+            fb_m[yi][xi] = 12; fb_l[yi][xi] = 3; fb_m[yi][xi + 1] = 12; fb_l[yi][xi + 1] = 3;
+            continue;
+        }
+        if (yi >= 0) { fb_m[yi][xi] = 12; fb_l[yi][xi] = 3; fb_m[yi][xi + 1] = 12; fb_l[yi][xi + 1] = 3; }
     }
     /* the haze: the far ground, past 60 cells, whitened by the fixed ordered dither (BAYER). It thickens with the distance
      * and with the storm, and it does not move: a random pattern redrawn each frame crawls like noise, and this settles
-     * into fog. The flakes are the motion. */
+     * into fog. */
     for (y = 0; y < SH; y++)
         for (x = 0; x < SW; x++) {
             int d, lv;
@@ -7657,8 +7693,11 @@ static void bolts_frame(const camera *c) {          /* the game's placed strikes
 static void weather_apply(const camera *c) {        /* the frame's weather, as the game set it */
     wx_frames++;
     if (wx_kind == 1) wx_snow(wx_I);
-    else if (wx_kind == 2) wx_sand(wx_I);
-    else if (wx_kind == 3) wx_dust(c);
+    else {
+        snow_clear();                                  /* no snow: the flakes go */
+        if (wx_kind == 2) wx_sand(wx_I);
+        else if (wx_kind == 3) wx_dust(c);
+    }
     bolts_frame(c);
 }
 
