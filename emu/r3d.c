@@ -428,7 +428,7 @@ static void world_bake(void) {
                      "-tin", "-tinlowmerge", "-fallvol", "-lavadither", "-lavafringe", "-tinfar", "512", "-piner", "480", "-pineedge", "600", "-pinedense", "80", "-skylat", "1", "emu", NULL };   /* (gray ranges, peaks 1.67x, the grass's light baked, soft borders, one pair a coast: John, 2026-11-09/10) */
     DWORD t0 = GetTickCount();
     if (getenv("HX422_R3DGRID")) { argv[38] = "emu"; argv[39] = NULL; }   /* (a test: the world as before the mesh, to compare) */
-    {   /* a test of the weather: HX422_WEATHER="-matedit FILE -weatherstorm" is inserted before the output folder (a test) */
+    {   /* a test of the weather: HX422_WEATHER="-matedit FILE -weather 1 16 -skygrey" is inserted before the output folder (a test) */
         static char *wargv[96];
         static char wbuf[256];
         const char *wx = getenv("HX422_WEATHER");
@@ -472,6 +472,38 @@ void r3d_power(void) {
         atomic_store(&rw_run, 1);
         rw_h = CreateThread(NULL, 0, render_worker, NULL, 0, NULL);
     }
+}
+
+/* the 3D command block: $3CD1 the argument, $3CD2 the op (provisional: see the register map above). Ops: 1 the weather
+ * (arg: kind in bits 0-2, 0 clear, 1 snow, 2 sand, 3 marble dust; intensity in bits 3-7, 0-16); 2 a terrain patch (arg: id
+ * in bits 0-6, on in bit 7); 3 a strike on the cell at $3CD3-$3CD6 (x low, x high, z low, z high: the game's 0-2047 map);
+ * 4 the sky's base colour ($3CD3-$3CD4: BGR555); 5 the sun ($3CD3-$3CD4 azimuth, $3CD5-$3CD6 elevation, 1024ths, up
+ * positive); 6 the moon, the same; 7 the star globe's angle ($3CD3-$3CD4, 1024ths). The 65816 keeps the time of day and
+ * sends these; the renderer has no zones, storms or clock of its own for them. Ops that change the weather, the mesh or
+ * the sky wait until the render is idle. Any other op does nothing. */
+void r3d_cmd_write(uint32_t a, uint8_t d) {     /* the 3D command block: $3CD1 the argument, $3CD2 the op; $3CD3-$3CD6 a strike's cell (x, z) */
+    static uint8_t arg, xl, xh, zl, zh;
+    if (a == 0xD1) { arg = d; return; }
+    if (a == 0xD3) { xl = d; return; }
+    if (a == 0xD4) { xh = d; return; }
+    if (a == 0xD5) { zl = d; return; }
+    if (a == 0xD6) { zh = d; return; }
+    if (a != 0xD2) return;
+    if (d == 3) {                                  /* a strike on the cell (the game's 0-2047 map): the game's, anywhere */
+        int x = ((int)xl | ((int)xh << 8)) & (GN - 1), z = ((int)zl | ((int)zh << 8)) & (GN - 1);
+        if (getenv("HX422CMDLOG")) fprintf(stderr, "cmd: strike at %d %d\n", x, z);
+        while (atomic_load(&rw_state) == 1) Sleep(1);
+        weather_strike_at(x, z);
+        return;
+    }
+    if (getenv("HX422CMDLOG")) fprintf(stderr, "cmd: op %u arg %u\n", (unsigned)d, (unsigned)arg);
+    while (atomic_load(&rw_state) == 1) Sleep(1);
+    if (d == 1) weather_set(arg & 7, arg >> 3);   /* the weather: arg = kind (bits 0-2) | intensity << 3 */
+    else if (d == 2) patch_set(arg & 127, arg >> 7);   /* a terrain patch: arg = id | on << 7 */
+    else if (d == 4) sky_colour_set((int)xl | ((int)xh << 8));   /* the sky's colour, BGR555 */
+    else if (d == 5) sun_set((int)xl | ((int)xh << 8), (int)(int16_t)((uint16_t)zl | ((uint16_t)zh << 8)));   /* the sun: az, el */
+    else if (d == 6) moon_set((int)xl | ((int)xh << 8), (int)(int16_t)((uint16_t)zl | ((uint16_t)zh << 8)));   /* the moon: az, el */
+    else if (d == 7) star_set((int)xl | ((int)xh << 8));   /* the star globe's angle */
 }
 
 /* the render thread stops before the DLL is unloaded: bsnes calls hx422emu_shutdown, then frees the DLL. Left running,

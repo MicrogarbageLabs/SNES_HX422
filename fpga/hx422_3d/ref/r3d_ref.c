@@ -208,6 +208,12 @@ static double opt_dry = 0;
                                                     mountains lose their definition": the whole shading now) */
 static int opt_days = 1;                                /* fly -sun: days over the flight */
 static int sun_tod, day_k = 256, haze_k, sun_gain = 256;    /* this frame's time, daylight at the camera (0..256), haze, exposure (Q8) */
+/* the 65816's time of day (ops 4-7): the sky's base colour (5-bit RGB, replacing the day's), the sun's and the moon's
+ * directions (world, unit vectors), the star globe's angle (1024ths). Each is the FPGA's only while set; until then the
+ * hour (sun_tod) drives them as before */
+static int cmd_sky_set, cmd_sun_on, cmd_moon_on, cmd_star_on;
+static int cmd_sky_rgb[3];
+static double cmd_sun[3], cmd_moon[3], cmd_star_rot;
 static int sun_warm = 0;                                /* set_palette's sunset warmth, w (0..256; -fam: the land's dusk blend) */
 /* the time register is 16 bits, 1/65536 of a day: sun_tod the 1024ths, sun_frac the 64ths of one, so a
  * 20-30 minute day moves the sun a little every frame (with only the 1024ths a step came every ~1.5 s and
@@ -961,11 +967,6 @@ static bound_t *bound_new(void) {
     bound_stale = 1;
     return &bounds[nbound++];
 }
-/* a weather region is a closed boundary with a weather tag: "b w1 x z ..." snow, "b w2 x z ..." sand, "b w3 x z ..." marble dust (Aegea), "b w4 x z ..." lightning. "i<id>" names a region for weather_region_set(id, on); "d" starts it off. Drawn with the
- * boundaries, but kept apart from them: the walk does not see it, so a walker crosses it (see weather, below). */
-#define WZ_MAX 16
-static struct { int n, kind, id, on; float x[BOUND_MAXP], z[BOUND_MAXP]; } wzreg[WZ_MAX];   /* id: i<id> (default: its index); on: 0 when d (off) */
-static int nwzreg;
 static void bound_parse(const char *ln) {
     bound_t *B;
     double v[2];
@@ -978,17 +979,7 @@ static void bound_parse(const char *ln) {
         else if (*ln == 'o' && (ln[1] == ' ' || ln[1] == '\t' || ln[1] == '\0')) { oneway = 1; ln++; }
         else break;
     }
-    if (wk) {                                           /* a weather region: kept out of the walk */
-        int k = nwzreg;
-        if (nwzreg >= WZ_MAX) return;
-        wzreg[k].kind = wk; wzreg[k].n = 0;
-        wzreg[k].id = rid >= 0 ? rid : k; wzreg[k].on = !rdis;
-        while (wzreg[k].n < BOUND_MAXP && sscanf(ln, "%lf %lf%n", &v[0], &v[1], &used) == 2) {
-            wzreg[k].x[wzreg[k].n] = (float)v[0]; wzreg[k].z[wzreg[k].n] = (float)v[1]; wzreg[k].n++; ln += used;
-        }
-        if (wzreg[k].n >= 3) nwzreg++;
-        return;
-    }
+    if (wk) return;                                    /* a weather boundary (b w<kind>): the 65816 holds those now */
     B = bound_new();
     B->oneway = oneway;
     while (B->n < BOUND_MAXP && sscanf(ln, "%lf %lf%n", &v[0], &v[1], &used) == 2) { B->x[B->n] = (float)v[0]; B->z[B->n] = (float)v[1]; B->n++; ln += used; }
@@ -1356,7 +1347,7 @@ static void sun_colour(int w) {
 static void set_palette(i64 cam_x) {
     static const uint8_t SKY_N[3] = { 1, 2, 6 }, SKY_S[3] = { 24, 12, 9 }, TOWN_N[3] = { 24, 18, 6 };
     int e, d, w, i, k;
-    if (!opt_sun) {
+    if (!opt_sun && !cmd_sun_on) {
         memcpy(PAL1, PAL1_DAY, sizeof PAL1_DAY); memcpy(ADD3, ADD3_DAY, sizeof ADD3);
         obj_palette(256, 0);
         day_k = 256; haze_k = opt_haze; sun_warm = 0;
@@ -1366,7 +1357,7 @@ static void set_palette(i64 cam_x) {
     {
         i64 sx0, sy0, sz0;
         sun_cam(cam_x, &sx0, &sy0, &sz0);
-        e = (int)sy0;
+        e = cmd_sun_on ? (int)lrint(cmd_sun[1] * 16384) : (int)sy0;   /* the commanded sun's elevation, Q14 as sun_cam's */
     }
     d = (e + 1638) * 256 / 8000; d = d < 0 ? 0 : d > 256 ? 256 : d;
     w = 256 - abs(e - 1638) * 256 / 4000; w = w < 0 ? 0 : w;
@@ -5348,6 +5339,7 @@ static void gather(const camera *c, stats *st) {
     sky_camv = *c; sky_cam_ok = 1;                         /* (the sky's bodies are drawn with the sky, after the raster) */
     sky_dip_set(c);
     set_palette(c->x);
+    if (cmd_sky_set) { int kc; for (kc = 0; kc < 3; kc++) PAL1[15][kc] = (uint8_t)cmd_sky_rgb[kc]; }   /* the 65816's sky colour (op 4): PAL1 entry 15 is SKY */
     if (opt_sun && opt_shadow && !opt_fixedlight) shadow_sweep(c->x);   /* (the core: spread over frames, the sun moves slowly) */
     if (opt_near) { near_ring(c, st); cur_fine = 0; }    /* half-cell detail in ring 0's hole */
     if (opt_tin) tin_gather(c, st, cx, cz);             /* -tin: the tiles instead of the rings */
@@ -5511,7 +5503,7 @@ static camera sky_camv;
  * keep the true rate: the sun's direction is the lighting's. After a lap the stars are turned (1 - K)
  * of a turn: nothing to see, as there is nothing to check them against. */
 static double opt_skyk = 0.125, sky_k = 1.0;            /* -skyk K; the core's star-rate register, 256ths (32) */
-static double star_hour(i64 cam_x) { return sun_tod + sun_frac / 64.0 + opt_skyk * cam_x * 4.0 / opt_worldc; }
+static double star_hour(i64 cam_x) { if (cmd_star_on) return cmd_star_rot; return sun_tod + sun_frac / 64.0 + opt_skyk * cam_x * 4.0 / opt_worldc; }
 static double sky_phi(void) {                            /* the observer's latitude for a body, radians (+ north) */
     double phi = opt_globe ? sky_k * lat_raw(cam_zq / 256.0) : 0;
     if (sky_star && sky_phi_force < 1e8) phi = sky_phi_force;
@@ -5562,12 +5554,20 @@ static int sky_count(uint8_t sky[SH][SW], double px, double py, double r) {   /*
             if (x >= 0 && x < SW && y >= 0 && y < SH && sky[y][x] && (x + 0.5 - px) * (x + 0.5 - px) + (y + 0.5 - py) * (y + 0.5 - py) <= r * r) n++;
     return n;
 }
+static void sun_vec(double hour, double *sv) {          /* the sun's world direction: the 65816's (op 5), else from the hour */
+    if (cmd_sun_on) { sv[0] = cmd_sun[0]; sv[1] = cmd_sun[1]; sv[2] = cmd_sun[2]; return; }
+    sky_dir(hour, opt_tilt, sv);
+}
+static void moon_vec(double hour, double *mv) {         /* the moon's: the 65816's (op 6), else its orbit */
+    if (cmd_moon_on) { mv[0] = cmd_moon[0]; mv[1] = cmd_moon[1]; mv[2] = cmd_moon[2]; return; }
+    sky_dir(hour - moon_el(), opt_tilt * cos(moon_el() * 2 * M_PI / 1024), mv);
+}
 /* where the moon is on the screen, the sun's direction on the screen from it (tx, ty), and the phase
    angle's cosine and sine; 0 if it's down or behind the camera */
 static int moon_view(double hour, double *px, double *py, double *tx, double *ty, double *cpsi, double *spsi) {
     double el = moon_el(), m[3], s[3], qx, qy, tl, dot;
-    sky_dir(hour - el, opt_tilt * cos(el * 2 * M_PI / 1024), m);
-    sky_dir(hour, opt_tilt, s);
+    moon_vec(hour, m);
+    sun_vec(hour, s);
     if (m[1] <= BODY_LOW || !sky_project(m, px, py)) return 0;
     /* the sun's direction on the screen from the moon: project a point a little toward the sun */
     dot = s[0] * m[0] + s[1] * m[1] + s[2] * m[2];
@@ -5806,7 +5806,7 @@ static void sky_bodies(uint8_t sky[SH][SW]) {
     /* the sun and its glow, BG1's: with the merge a fixed hot colour (lava's), drawn as it is; else
        the setting disc in view holds its deepest orange down to the hills (the warmth curve peaks 6
        degrees up and whitens below it, for the stars, which share the colour then) */
-    sky_dir(hour, opt_tilt, sv);
+    sun_vec(hour, sv);
     sun_up = sv[1] > BODY_LOW && sky_project(sv, &px, &py) && sky_count(sky, px, py, sunr) > 0;
     if (!opt_merge && sun_up && sv[1] < 0.1) sun_colour(256);
     if (getenv("SKYDBG")) {
@@ -6058,6 +6058,7 @@ static void fam_palette(void) {
         int r = PAL1[SKY][0], b = PAL1[SKY][2], gg = PAL1[SKY][1];
         double lum = sk / skd;
         fam_sky = b * 10 >= r * 12 ? FA_BLUE : b * 10 >= r * 8 ? FA_VIOLET : r * 2 > gg * 3 ? FA_RED : FA_ORANGE;
+        if (cmd_sky_set && abs(r - gg) <= 2 && abs(gg - b) <= 2 && abs(r - b) <= 2) fam_sky = FA_GRAY;   /* a gray sky from the 65816 */
         fam_skyhi = FAM_MAT[SKY].lo + (int)lrint((FAM_MAT[SKY].hi - FAM_MAT[SKY].lo) * pow(lum > 1 ? 1 : lum, 1.5));   /* (^1.5: day's top, night's low: John) */
     }
     {   /* The sky by colour, not by family (John, 2026-11-09: the dusk jumped blue -> purple -> deep red, "bright
@@ -7402,78 +7403,47 @@ static void tridump(const camera *c, int parity, const char *prefix) {
     fclose(f);
 }
 
-/* ---- weather: snow storms and sandstorms in the map's weather regions. The player (the camera, for now) in a region:
- * its weather cycles at random, clear for 60-120 s, then a storm of the region's kind for 20-40 s, fading in and out
- * over a second (the frames are 20 a second). A snow storm: flakes, and a haze over the far ground that grows with the
- * storm. A sandstorm: dust toward the ground, and streaks. weather_status() is the hook for the game: the region (-1
- * none), the kind (0 clear, 1 snow, 2 sand) and the intensity (0-16). -weatherstorm starts in a storm (for stills);
- * -weatherseed N; HX422_WEATHERLOG=1 logs the changes. Costs: a few hundred pixel writes; the haze and the dust, a hash
- * and a compare a pixel. */
+/* ---- weather: the 3D core obeys the 65816's commands and nothing else: no zones, no storms of its own. The lever is a
+ * kind (0 clear, 1 snow, 2 sand, 3 marble dust) and an intensity (0-16), held until the game sets them again (weather_set,
+ * the command block's op 1). Snow: flakes, and a haze over the far ground that grows with the intensity. Sand: dust
+ * toward the ground, and streaks. Marble dust: puffs at the walker's feet while the camera moves; its intensity is only
+ * on or off. The sky's colour, sun, moon and star globe come from the 65816 (ops 4-7). weather_status() reports the lever for the game; the
+ * region is -1 (zones are the 65816's now). -weather K I sets the lever at the start, for tests. Costs: a few hundred
+ * pixel writes; the haze and the dust, a hash and a compare a pixel. */
 static uint32_t wx_rng = 1;
 static uint32_t wx_next(void) { wx_rng ^= wx_rng << 13; wx_rng ^= wx_rng >> 17; wx_rng ^= wx_rng << 5; return wx_rng; }
 static int wx_range(int lo, int hi) { return lo + (int)(wx_next() % (uint32_t)(hi - lo + 1)); }
-static int wx_forced, wx_seed = 1;
 static long wx_frames;
-static struct { int region, kind, intensity; long next, t0; } wzs = { -1, 0, 0, 0, 0 };
+static int wx_kind, wx_I;                        /* the lever: the kind, and the intensity (0-16) */
 
-static int wreg_at(double x, double z) {               /* the region whose closed boundary holds the point (even-odd rule) */
-    int r, i, j;
-    for (r = 0; r < nwzreg; r++) {
-        int in = 0;
-        if (!wzreg[r].on) continue;
-        for (i = 0, j = wzreg[r].n - 1; i < wzreg[r].n; j = i++)
-            if ((wzreg[r].z[i] > z) != (wzreg[r].z[j] > z) &&
-                x < (wzreg[r].x[j] - wzreg[r].x[i]) * (z - wzreg[r].z[i]) / (wzreg[r].z[j] - wzreg[r].z[i]) + wzreg[r].x[i])
-                in = !in;
-        if (in) return r;
-    }
-    return -1;
+void weather_set(int kind, int intensity) {      /* the game's lever (op 1): the kind 0-3 (others: clear), the intensity 0-16 */
+    wx_kind = kind >= 0 && kind <= 3 ? kind : 0;
+    wx_I = intensity < 0 ? 0 : intensity > 16 ? 16 : intensity;
+    if (!wx_I) wx_kind = 0;
 }
+
+void sky_colour_set(int c15) {                 /* the sky's base colour (op 4): the SNES's BGR555 */
+    cmd_sky_rgb[0] = c15 & 31; cmd_sky_rgb[1] = (c15 >> 5) & 31; cmd_sky_rgb[2] = (c15 >> 10) & 31;
+    cmd_sky_set = 1;
+}
+static void cmd_body(double *out, int az, int el) {   /* azimuth (the yaw's convention, 1024ths) and elevation (+ up, 1024ths, to 90) as a world direction */
+    double a = az * 2 * M_PI / 1024, e = (el < -256 ? -256 : el > 256 ? 256 : el) * 2 * M_PI / 1024;
+    out[0] = sin(a) * cos(e); out[1] = sin(e); out[2] = cos(a) * cos(e);
+}
+void sun_set(int az, int el) { cmd_body(cmd_sun, az, el); cmd_sun_on = 1; }    /* op 5 */
+void moon_set(int az, int el) { cmd_body(cmd_moon, az, el); cmd_moon_on = 1; }  /* op 6 */
+void star_set(int ang) { cmd_star_rot = ang & 1023; cmd_star_on = 1; }          /* op 7: the globe's angle, 1024ths */
 
 void weather_status(int *region, int *kind, int *intensity) {
-    if (region) *region = wzs.region;
-    if (kind) *kind = wzs.kind;
-    if (intensity) *intensity = wzs.intensity;
+    if (region) *region = -1;
+    if (kind) *kind = wx_kind;
+    if (intensity) *intensity = wx_I;
 }
+
 
 static void wx_log(const char *what) {
     if (getenv("HX422_WEATHERLOG"))
-        fprintf(stderr, "weather: %s (region %d, kind %d, frame %ld)\n", what, wzs.region, wzs.kind, wx_frames);
-}
-
-static int wx_pend[16], wx_pend_on[16], nwx_pend;     /* -weatheron / -weatheroff, applied when the regions exist */
-void weather_region_set(int id, int on) {             /* the game's switch: a region on (1) or off (0) by its id */
-    int r;
-    for (r = 0; r < nwzreg; r++) if (wzreg[r].id == id) wzreg[r].on = on;
-}
-
-static void weather_step(const camera *c) {
-    static int seeded;
-    int r, k;
-    long f = wx_frames;
-    if (!seeded) {
-        wx_rng = (uint32_t)wx_seed * 2654435761u + 1u; seeded = 1;
-        for (k = 0; k < nwx_pend; k++) weather_region_set(wx_pend[k], wx_pend_on[k]);
-    }
-    r = wreg_at(c->x / 256.0, c->z / 256.0);
-    if (r != wzs.region) {
-        wzs.region = r; wzs.kind = 0; wzs.intensity = 0;
-        wzs.next = f + wx_range(1200, 2400);
-        wx_log(r >= 0 ? "entered a weather region" : "left the weather regions");
-        if (r >= 0 && wx_forced && wzreg[r].kind != 3) { wzs.kind = wzreg[r].kind; wzs.t0 = f; wzs.next = f + wx_range(400, 800); wx_log("storm begins"); }
-    }
-    if (r < 0) return;
-    if (wzreg[r].kind == 3) { wzs.kind = 3; wzs.intensity = 16; return; }   /* marble dust: no storms; the dust comes up as you walk */
-    if (f >= wzs.next) {
-        if (wzs.kind == 0) { wzs.kind = wzreg[r].kind; wzs.t0 = f; wzs.next = f + wx_range(400, 800); wx_log("storm begins"); }
-        else { wzs.kind = 0; wzs.next = f + wx_range(1200, 2400); wx_log("the storm clears"); }
-    }
-    if (!wzs.kind) { wzs.intensity = 0; return; }
-    if (wx_forced) wzs.intensity = 16;
-    else {
-        int up = (int)((f - wzs.t0) * 16 / 20), down = (int)((wzs.next - f) * 16 / 20), v = up < down ? up : down;
-        wzs.intensity = v < 0 ? 0 : v > 16 ? 16 : v;
-    }
+        fprintf(stderr, "weather: %s (frame %ld)\n", what, wx_frames);
 }
 
 /* marble dust (Aegea, kind 3): puffs come up from the ground at the walker's feet, the hero's place on the screen, while
@@ -7556,16 +7526,27 @@ static void wx_sand(int I) {
     }
 }
 
-/* lightning (kind 4): in a lightning storm, a strike now and then: about once in six seconds at full storm (1 in 120 a
- * frame at 16). It lands on the ground at a random spot 10 to 50 cells from the camera, in front of it: a try that lands
- * behind the camera or off the screen is drawn again. The bolt comes down from a cloud 40 to 50 cells above the ground,
- * jagged: seventeen points, the middle ones pushed sideways and up or down at random (midpoint displacement). It is drawn where it is in front
- * of the land (the depth buffer), for three frames: the sky goes white on the first, and the ground under the strike
- * flashes on the first two. -weatherbolt makes the next storm frame strike (a test). */
-#define BOLT_N   17                              /* the bolt's points: 2^4 + 1 */
-#define BOLT_TOP 40                              /* cells: the cloud's base above the ground, at least */
-static struct { int left, n; double x[BOLT_N], z[BOLT_N]; i64 h[BOLT_N]; double dist; } bolt;
-static int wx_bolt_now;
+/* lightning: bolts, one per strike on the ground. The game places them (weather_strike_at: the command block's op 3, with
+ * its cell at $3CD3-$3CD6, the game's 0-2047 map; the copy of the cell nearest the camera is used). A placed strike waits
+ * in a ring of STRIKE_Q until a bolt slot is free. Each bolt comes down from a cloud 40 to 50 cells above the ground:
+ * seventeen jagged points, drawn where the land does not hide them (the depth buffer). Three frames: the sky goes white
+ * on the first frame of a new strike, and the ground under each strike flashes on the first two. Up to BOLT_SLOTS bolts
+ * at once. -strikeat X Z places one (a test). */
+#define BOLT_N         17                        /* the bolt's points: 2^4 + 1 */
+#define BOLT_TOP       40                        /* cells: the cloud's base above the ground, at least */
+#define BOLT_SLOTS     8
+#define STRIKE_Q       16
+typedef struct { int left; double x[BOLT_N], z[BOLT_N], dist; i64 h[BOLT_N]; } bolt_t;
+static bolt_t bolts[BOLT_SLOTS];
+static struct { int x, z; } sq[STRIKE_Q];       /* the game's placed strikes: cells, in order */
+static int sq_head, sq_n;
+
+void weather_strike_at(int x, int z) {           /* one strike on the game's cell (x, z), 0 to 2047 (the 65816's op 3, -strikeat) */
+    if (sq_n == STRIKE_Q) return;                /* the ring is full: this one is dropped */
+    sq[(sq_head + sq_n) % STRIKE_Q].x = x & (GN - 1);
+    sq[(sq_head + sq_n) % STRIKE_Q].z = z & (GN - 1);
+    sq_n++;
+}
 
 /* a world point on the screen: 0 when it is not in front of the camera; else its pixel and its depth (iz, as the land's) */
 static int bolt_screen(const camera *c, double x, double z, i64 h8, int *sx, int *sy, int *iz) {
@@ -7593,75 +7574,85 @@ static void bolt_line(int x0, int y0, int x1, int y1, int iz0, int iz1) {   /* 2
     }
 }
 
-static void bolt_make(double gx, double gz, i64 gh8) {  /* the strike at (gx, gz) on the ground, and the bolt down to it */
+static void bolt_make(bolt_t *b, double gx, double gz, i64 gh8) {   /* the strike at (gx, gz) on the ground, and the bolt down to it */
     double top = BOLT_TOP + wx_range(0, 10);
     i64 th8 = gh8 + (i64)(top * 256.0 * 256.0 / HS);
     int i, step;
-    bolt.n = BOLT_N;
-    bolt.x[0] = gx + wx_range(-60, 60) * 0.1; bolt.z[0] = gz + wx_range(-60, 60) * 0.1; bolt.h[0] = th8;
-    bolt.x[BOLT_N - 1] = gx; bolt.z[BOLT_N - 1] = gz; bolt.h[BOLT_N - 1] = gh8;
+    b->x[0] = gx + wx_range(-60, 60) * 0.1; b->z[0] = gz + wx_range(-60, 60) * 0.1; b->h[0] = th8;
+    b->x[BOLT_N - 1] = gx; b->z[BOLT_N - 1] = gz; b->h[BOLT_N - 1] = gh8;
     for (step = BOLT_N - 1; step > 1; step /= 2)
         for (i = 0; i + step < BOLT_N; i += step) {
             int m = i + step / 2;
-            double dx = bolt.x[i + step] - bolt.x[i], dz = bolt.z[i + step] - bolt.z[i], L = sqrt(dx * dx + dz * dz);
-            double Lh = (double)(bolt.h[i + step] - bolt.h[i]); if (Lh < 0) Lh = -Lh;
-            bolt.x[m] = (bolt.x[i] + bolt.x[i + step]) / 2 + wx_range(-100, 100) * 0.005 * L;   /* up to half the segment, sideways */
-            bolt.z[m] = (bolt.z[i] + bolt.z[i + step]) / 2 + wx_range(-100, 100) * 0.005 * L;
-            bolt.h[m] = (bolt.h[i] + bolt.h[i + step]) / 2 + (i64)(wx_range(-100, 100) * 0.0015 * Lh);   /* and up or down, a little */
+            double dx = b->x[i + step] - b->x[i], dz = b->z[i + step] - b->z[i], L = sqrt(dx * dx + dz * dz);
+            double Lh = (double)(b->h[i + step] - b->h[i]); if (Lh < 0) Lh = -Lh;
+            b->x[m] = (b->x[i] + b->x[i + step]) / 2 + wx_range(-100, 100) * 0.005 * L;   /* up to half the segment, sideways */
+            b->z[m] = (b->z[i] + b->z[i + step]) / 2 + wx_range(-100, 100) * 0.005 * L;
+            b->h[m] = (b->h[i] + b->h[i + step]) / 2 + (i64)(wx_range(-100, 100) * 0.0015 * Lh);   /* and up or down, a little */
         }
 }
 
-static void wx_lightning(const camera *c, int I) {
-    int i, x, y, tries, ok = 0;
-    if (bolt.left == 0 && (wx_bolt_now || wx_range(0, 1919) < I)) {
-        for (tries = 0; tries < 24 && !ok; tries++) {
-            double ang = wx_range(0, 4095) * (2.0 * M_PI / 4096.0), d = 10.0 + wx_range(0, 4000) * (40.0 / 4000.0);
-            double gx = c->x / 256.0 + d * cos(ang), gz = c->z / 256.0 + d * sin(ang);
-            i64 gh8 = ground8((i64)lrint(gx * 256.0), (i64)lrint(gz * 256.0));
-            int sx, sy, siz;
-            if (!bolt_screen(c, gx, gz, gh8, &sx, &sy, &siz)) continue;
-            if (sx < 0 || sx >= SW || sy < 0 || sy >= SH) continue;
-            bolt_make(gx, gz, gh8);
-            bolt.dist = d;
-            ok = 1;
-        }
-        if (ok) {
-            char msg[80];
-            bolt.left = 3;
-            wx_bolt_now = 0;
-            snprintf(msg, sizeof msg, "lightning strike, %.0f cells away", bolt.dist);
-            wx_log(msg);
-        }
-    }
-    if (bolt.left == 0) return;
-    if (bolt.left == 3)                                  /* the sky goes white */
-        for (y = 0; y < SH; y++)
-            for (x = 0; x < SW; x++)
-                if (fb_m[y][x] == SKY) { fb_m[y][x] = 12; fb_l[y][x] = 3; }
-    for (i = 0; i + 1 < BOLT_N; i++) {                   /* the bolt, segment by segment, where it is in front */
+static double wrap_near(double v, double ref) {   /* the copy of cell coordinate v (the world wraps every GN cells) nearest ref */
+    double d = v - ref;
+    d -= GN * floor(d / GN + 0.5);
+    return ref + d;
+}
+
+static int bolt_place(const camera *c, int x, int z) {   /* a strike on the game's cell (x, z), 0 to GN-1: the copy nearest the camera; the slot's number, or -1 when there is none */
+    int s;
+    double gx, gz;
+    for (s = 0; s < BOLT_SLOTS && bolts[s].left; s++) ;
+    if (s == BOLT_SLOTS) return -1;
+    gx = wrap_near(x + 0.5, c->x / 256.0);
+    gz = wrap_near(z + 0.5, c->z / 256.0);
+    bolt_make(&bolts[s], gx, gz, ground8((i64)lrint(gx * 256.0), (i64)lrint(gz * 256.0)));
+    bolts[s].dist = hypot(gx - c->x / 256.0, gz - c->z / 256.0);
+    bolts[s].left = 3;
+    return s;
+}
+
+static void bolt_draw(const camera *c, const bolt_t *b) {   /* its segments where they are in front, and the ground flash */
+    int i, x, y;
+    for (i = 0; i + 1 < BOLT_N; i++) {
         int x0, y0, iz0, x1, y1, iz1;
-        if (!bolt_screen(c, bolt.x[i], bolt.z[i], bolt.h[i], &x0, &y0, &iz0)) continue;
-        if (!bolt_screen(c, bolt.x[i + 1], bolt.z[i + 1], bolt.h[i + 1], &x1, &y1, &iz1)) continue;
+        if (!bolt_screen(c, b->x[i], b->z[i], b->h[i], &x0, &y0, &iz0)) continue;
+        if (!bolt_screen(c, b->x[i + 1], b->z[i + 1], b->h[i + 1], &x1, &y1, &iz1)) continue;
         bolt_line(x0, y0, x1, y1, iz0, iz1);
     }
-    if (bolt.left >= 2) {                                /* the ground under the strike flashes */
+    if (b->left >= 2) {
         int gxp, gyp, giz;
-        if (bolt_screen(c, bolt.x[BOLT_N - 1], bolt.z[BOLT_N - 1], bolt.h[BOLT_N - 1], &gxp, &gyp, &giz))
+        if (bolt_screen(c, b->x[BOLT_N - 1], b->z[BOLT_N - 1], b->h[BOLT_N - 1], &gxp, &gyp, &giz))
             for (y = -1; y <= 1; y++)
                 for (x = -4; x <= 4; x++)
                     bolt_put(gxp + x, gyp + y, giz);
     }
-    bolt.left--;
 }
 
-static void weather_apply(const camera *c) {
+static void bolts_frame(const camera *c) {          /* the game's placed strikes, in order as slots are free; then the sky flash and the bolts */
+    int s, x, y, flash = 0;
+    while (sq_n > 0) {
+        char msg[100];
+        s = bolt_place(c, sq[sq_head].x, sq[sq_head].z);
+        if (s < 0) break;
+        snprintf(msg, sizeof msg, "lightning strike at %d %d, %.0f cells away", sq[sq_head].x, sq[sq_head].z, bolts[s].dist);
+        wx_log(msg);
+        sq_head = (sq_head + 1) % STRIKE_Q;
+        sq_n--;
+    }
+    for (s = 0; s < BOLT_SLOTS; s++) if (bolts[s].left == 3) flash = 1;
+    if (flash)                                       /* the sky goes white, once for the new strikes */
+        for (y = 0; y < SH; y++)
+            for (x = 0; x < SW; x++)
+                if (fb_m[y][x] == SKY) { fb_m[y][x] = 12; fb_l[y][x] = 3; }
+    for (s = 0; s < BOLT_SLOTS; s++)
+        if (bolts[s].left > 0) { bolt_draw(c, &bolts[s]); bolts[s].left--; }
+}
+
+static void weather_apply(const camera *c) {        /* the frame's weather, as the game set it */
     wx_frames++;
-    weather_step(c);
-    if (wzs.kind == 3) { wx_dust(c); return; }
-    if (!wzs.kind || !wzs.intensity) return;
-    if (wzs.kind == 1) wx_snow(wzs.intensity);
-    else if (wzs.kind == 2) wx_sand(wzs.intensity);
-    else wx_lightning(c, wzs.intensity);
+    if (wx_kind == 1) wx_snow(wx_I);
+    else if (wx_kind == 2) wx_sand(wx_I);
+    else if (wx_kind == 3) wx_dust(c);
+    bolts_frame(c);
 }
 
 static stats frame(const camera *c, int parity, int prev_parity, const char *prefix) {
@@ -8255,14 +8246,14 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-mbfam")) { opt_mbfam = 1; a++; continue; }
         if (!strcmp(argv[a], "-nudge")) { opt_nudge = 1; a++; continue; }
         if (!strcmp(argv[a], "-tin")) { opt_tin = 1; a++; continue; }
-        if (!strcmp(argv[a], "-weatherstorm")) { wx_forced = 1; a++; continue; }
-        if (!strcmp(argv[a], "-weatherseed") && a + 1 < argc) { wx_seed = atoi(argv[a + 1]); a += 2; continue; }
-        if (!strcmp(argv[a], "-weatherbolt")) { wx_bolt_now = 1; a++; continue; }
+        if (!strcmp(argv[a], "-weather") && a + 2 < argc) { weather_set(atoi(argv[a + 1]), atoi(argv[a + 2])); a += 3; continue; }
+        if (!strcmp(argv[a], "-skycol") && a + 3 < argc) { sky_colour_set(atoi(argv[a + 1]) | atoi(argv[a + 2]) << 5 | atoi(argv[a + 3]) << 10); a += 4; continue; }
+        if (!strcmp(argv[a], "-skysun") && a + 2 < argc) { sun_set(atoi(argv[a + 1]), atoi(argv[a + 2])); a += 3; continue; }
+        if (!strcmp(argv[a], "-skymoon") && a + 2 < argc) { moon_set(atoi(argv[a + 1]), atoi(argv[a + 2])); a += 3; continue; }
+        if (!strcmp(argv[a], "-skystar") && a + 1 < argc) { star_set(atoi(argv[a + 1])); a += 2; continue; }
+        if (!strcmp(argv[a], "-strikeat") && a + 2 < argc) { weather_strike_at(atoi(argv[a + 1]), atoi(argv[a + 2])); a += 3; continue; }
         if ((!strcmp(argv[a], "-patchon") || !strcmp(argv[a], "-patchoff")) && a + 1 < argc && npch_pend < 16) {
             pch_pend[npch_pend] = atoi(argv[a + 1]); pch_pend_on[npch_pend] = argv[a][7] == 'n'; npch_pend++; a += 2; continue;
-        }
-        if ((!strcmp(argv[a], "-weatheron") || !strcmp(argv[a], "-weatheroff")) && a + 1 < argc && nwx_pend < 16) {
-            wx_pend[nwx_pend] = atoi(argv[a + 1]); wx_pend_on[nwx_pend] = argv[a][9] == 'n'; nwx_pend++; a += 2; continue;
         }
         if (!strcmp(argv[a], "-cloudy") && a + 1 < argc) { opt_cloudy = atof(argv[a + 1]); a += 2; continue; }
         if (!strcmp(argv[a], "-cloudfade") && a + 1 < argc) { opt_cloudfade = atof(argv[a + 1]); a += 2; continue; }

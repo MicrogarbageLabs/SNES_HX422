@@ -315,6 +315,7 @@ static void page_write(int a, uint8_t d) {
         return;
     }
     if (a == 0xD0) { E.win_top = (d & 4) ? (d & 7) : 1; return; }
+    if (a >= 0xD1 && a <= 0xD6 && E.core == CORE_3D) { r3d_cmd_write(a, d); return; }   /* the 3D command block */
     if (a >= 0xE0 && a < 0xF0) { mx_write((uint16_t)(0x3C00 + a), d); return; }
     if (a >= 0xF0 && E.core == CORE_3D) r3d_write(0x3C00 + a, d);
 }
