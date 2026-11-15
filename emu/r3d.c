@@ -476,11 +476,13 @@ void r3d_power(void) {
 
 /* the 3D command block: $3CD1 the argument, $3CD2 the op (provisional: see the register map above). Ops: 1 the weather
  * (arg: kind in bits 0-2, 0 clear, 1 snow, 2 sand, 3 marble dust; intensity in bits 3-7, 0-16); 2 a terrain patch (arg: id
- * in bits 0-6, on in bit 7); 3 a strike on the cell at $3CD3-$3CD6 (x low, x high, z low, z high: the game's 0-2047 map);
- * 4 the sky's base colour ($3CD3-$3CD4: BGR555); 5 the sun ($3CD3-$3CD4 azimuth, $3CD5-$3CD6 elevation, 1024ths, up
- * positive); 6 the moon, the same; 7 the star globe's angle ($3CD3-$3CD4, 1024ths). The 65816 keeps the time of day and
- * sends these; the renderer has no zones, storms or clock of its own for them. Ops that change the weather, the mesh or
- * the sky wait until the render is idle. Any other op does nothing. */
+ * in bits 0-6, on in bit 7); 4 the sky's base colour ($3CD3-$3CD4: BGR555); 5 the sun and 6 the moon ($3CD3-$3CD4 azimuth,
+ * $3CD5-$3CD6 elevation, 1024ths, up positive); 7 the star globe's angle ($3CD3-$3CD4, 1024ths); 9 push a byte of a 3D line
+ * list (arg) into the buffer begun; 10 begin the list in buffer arg & 1; 11 commit it: drawn every frame until the next commit.
+ * A line is 7 bytes: start x, z (cells from the camera's cell, signed), start height (cells above the ground there), the end
+ * (the same three), and colour (material in bits 0-3, light in bits 4-5). The 65816 keeps the time of day and sends these;
+ * the renderer has no zones, storms or clock of its own for them. Ops 1, 2, 4-7 wait until the render is idle; 9 and 10 do
+ * not (the buffer is not drawn); 11 waits. Any other op does nothing. */
 void r3d_cmd_write(uint32_t a, uint8_t d) {     /* the 3D command block: $3CD1 the argument, $3CD2 the op; $3CD3-$3CD6 a strike's cell (x, z) */
     static uint8_t arg, xl, xh, zl, zh;
     if (a == 0xD1) { arg = d; return; }
@@ -489,11 +491,12 @@ void r3d_cmd_write(uint32_t a, uint8_t d) {     /* the 3D command block: $3CD1 t
     if (a == 0xD5) { zl = d; return; }
     if (a == 0xD6) { zh = d; return; }
     if (a != 0xD2) return;
-    if (d == 3) {                                  /* a strike on the cell (the game's 0-2047 map): the game's, anywhere */
-        int x = ((int)xl | ((int)xh << 8)) & (GN - 1), z = ((int)zl | ((int)zh << 8)) & (GN - 1);
-        if (getenv("HX422CMDLOG")) fprintf(stderr, "cmd: strike at %d %d\n", x, z);
+    if (d == 10) { line_begin(arg & 1); return; }   /* op 10: begin a line list in buffer 0 or 1 (no wait: the buffer is not drawn) */
+    if (d == 9) { line_push(arg); return; }         /* op 9: a byte of that list (no wait) */
+    if (d == 11) {                                  /* op 11: commit the list: drawn from the next frame, until the next commit */
         while (atomic_load(&rw_state) == 1) Sleep(1);
-        weather_strike_at(x, z);
+        line_commit();
+        if (getenv("HX422CMDLOG")) fprintf(stderr, "cmd: lines committed: %u bytes\n", (unsigned)lpush_n);
         return;
     }
     if (getenv("HX422CMDLOG")) fprintf(stderr, "cmd: op %u arg %u\n", (unsigned)d, (unsigned)arg);

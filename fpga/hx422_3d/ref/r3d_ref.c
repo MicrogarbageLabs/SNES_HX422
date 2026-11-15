@@ -7580,26 +7580,22 @@ static void wx_sand(int I) {
     }
 }
 
-/* lightning: bolts, one per strike on the ground. The game places them (weather_strike_at: the command block's op 3, with
- * its cell at $3CD3-$3CD6, the game's 0-2047 map; the copy of the cell nearest the camera is used). A placed strike waits
- * in a ring of STRIKE_Q until a bolt slot is free. Each bolt comes down from a cloud 40 to 50 cells above the ground:
- * seventeen jagged points, drawn where the land does not hide them (the depth buffer). Three frames: the ground under each
- * strike flashes on the first two. The sky's flash is the 65816's (op 4: its colour for a frame or two). Up to BOLT_SLOTS bolts
- * at once. -strikeat X Z places one (a test). */
-#define BOLT_N         17                        /* the bolt's points: 2^4 + 1 */
-#define BOLT_TOP       40                        /* cells: the cloud's base above the ground, at least */
-#define BOLT_SLOTS     8
-#define STRIKE_Q       16
-typedef struct { int left; double x[BOLT_N], z[BOLT_N], dist; i64 h[BOLT_N]; } bolt_t;
-static bolt_t bolts[BOLT_SLOTS];
-static struct { int x, z; } sq[STRIKE_Q];       /* the game's placed strikes: cells, in order */
-static int sq_head, sq_n;
+/* the 3D lines: the 65816 streams a list of segments through the command block: op 10 begins the list in buffer 0 or 1,
+ * op 9 pushes a byte into it, op 11 commits it as the list to draw. A segment is 7 bytes: its start (x, z: cells from the
+ * camera's cell, signed; h: cells above the ground there), its end (the same), and its colour: the scene's material in
+ * bits 0-3, its light (0-3) in bits 4-5. The committed list is drawn every frame until the next commit, each segment where
+ * the land does not hide it (the depth buffer). Lightning is such a list, prepared by the 65816 ahead of the strike. */
+#define LINE_BYTES 1024
+#define LINE_SEG   7
+static uint8_t lbuf[2][LINE_BYTES];
+static int lpush_to, lpush_n, lact = -1, lact_n;
 
-void weather_strike_at(int x, int z) {           /* one strike on the game's cell (x, z), 0 to 2047 (the 65816's op 3, -strikeat) */
-    if (sq_n == STRIKE_Q) return;                /* the ring is full: this one is dropped */
-    sq[(sq_head + sq_n) % STRIKE_Q].x = x & (GN - 1);
-    sq[(sq_head + sq_n) % STRIKE_Q].z = z & (GN - 1);
-    sq_n++;
+void line_begin(int b) { lpush_to = b & 1; lpush_n = 0; }
+void line_push(int v) { if (lpush_n < LINE_BYTES) lbuf[lpush_to][lpush_n++] = (uint8_t)v; }
+void line_commit(void) { lact = lpush_to; lact_n = lpush_n; }
+
+static void line_seg(int x0, int z0, int h0, int x1, int z1, int h1, int col) {   /* (a test's helper: seven pushes) */
+    line_push(x0); line_push(z0); line_push(h0); line_push(x1); line_push(z1); line_push(h1); line_push(col);
 }
 
 /* a world point on the screen: 0 when it is not in front of the camera; else its pixel and its depth (iz, as the land's) */
@@ -7611,89 +7607,48 @@ static int bolt_screen(const camera *c, double x, double z, i64 h8, int *sx, int
     return 1;
 }
 
-static void bolt_put(int x, int y, int iz) {            /* one pixel, unless the land is nearer */
+static void bolt_put(int x, int y, int iz, int mat, int lt) {   /* one pixel, unless the land is nearer */
     if (x < 0 || x >= SW || y < 0 || y >= SH) return;
     if (fb_iz[y][x] && iz < (int)fb_iz[y][x]) return;
-    fb_m[y][x] = 12; fb_l[y][x] = 3;
+    fb_m[y][x] = (uint8_t)mat; fb_l[y][x] = (uint8_t)lt;
 }
 
-static void bolt_line(int x0, int y0, int x1, int y1, int iz0, int iz1) {   /* 2 pixels across */
+static void line_draw(int x0, int y0, int x1, int y1, int iz0, int iz1, int mat, int lt) {   /* 2 pixels across */
     int k, steps = abs(x1 - x0) > abs(y1 - y0) ? abs(x1 - x0) : abs(y1 - y0);
     if (steps < 1) steps = 1;
     for (k = 0; k <= steps; k++) {
         double t = (double)k / steps;
         int x = (int)lrint(x0 + (x1 - x0) * t), y = (int)lrint(y0 + (y1 - y0) * t), iz = (int)lrint(iz0 + (iz1 - iz0) * t);
-        bolt_put(x, y, iz);
-        bolt_put(x + 1, y, iz);
+        bolt_put(x, y, iz, mat, lt);
+        bolt_put(x + 1, y, iz, mat, lt);
     }
 }
 
-static void bolt_make(bolt_t *b, double gx, double gz, i64 gh8) {   /* the strike at (gx, gz) on the ground, and the bolt down to it */
-    double top = BOLT_TOP + wx_range(0, 10);
-    i64 th8 = gh8 + (i64)(top * 256.0 * 256.0 / HS);
-    int i, step;
-    b->x[0] = gx + wx_range(-60, 60) * 0.1; b->z[0] = gz + wx_range(-60, 60) * 0.1; b->h[0] = th8;
-    b->x[BOLT_N - 1] = gx; b->z[BOLT_N - 1] = gz; b->h[BOLT_N - 1] = gh8;
-    for (step = BOLT_N - 1; step > 1; step /= 2)
-        for (i = 0; i + step < BOLT_N; i += step) {
-            int m = i + step / 2;
-            double dx = b->x[i + step] - b->x[i], dz = b->z[i + step] - b->z[i], L = sqrt(dx * dx + dz * dz);
-            double Lh = (double)(b->h[i + step] - b->h[i]); if (Lh < 0) Lh = -Lh;
-            b->x[m] = (b->x[i] + b->x[i + step]) / 2 + wx_range(-100, 100) * 0.005 * L;   /* up to half the segment, sideways */
-            b->z[m] = (b->z[i] + b->z[i + step]) / 2 + wx_range(-100, 100) * 0.005 * L;
-            b->h[m] = (b->h[i] + b->h[i + step]) / 2 + (i64)(wx_range(-100, 100) * 0.0015 * Lh);   /* and up or down, a little */
-        }
-}
-
-static double wrap_near(double v, double ref) {   /* the copy of cell coordinate v (the world wraps every GN cells) nearest ref */
-    double d = v - ref;
-    d -= GN * floor(d / GN + 0.5);
-    return ref + d;
-}
-
-static int bolt_place(const camera *c, int x, int z) {   /* a strike on the game's cell (x, z), 0 to GN-1: the copy nearest the camera; the slot's number, or -1 when there is none */
-    int s;
-    double gx, gz;
-    for (s = 0; s < BOLT_SLOTS && bolts[s].left; s++) ;
-    if (s == BOLT_SLOTS) return -1;
-    gx = wrap_near(x + 0.5, c->x / 256.0);
-    gz = wrap_near(z + 0.5, c->z / 256.0);
-    bolt_make(&bolts[s], gx, gz, ground8((i64)lrint(gx * 256.0), (i64)lrint(gz * 256.0)));
-    bolts[s].dist = hypot(gx - c->x / 256.0, gz - c->z / 256.0);
-    bolts[s].left = 3;
-    return s;
-}
-
-static void bolt_draw(const camera *c, const bolt_t *b) {   /* its segments where they are in front, and the ground flash */
-    int i, x, y;
-    for (i = 0; i + 1 < BOLT_N; i++) {
-        int x0, y0, iz0, x1, y1, iz1;
-        if (!bolt_screen(c, b->x[i], b->z[i], b->h[i], &x0, &y0, &iz0)) continue;
-        if (!bolt_screen(c, b->x[i + 1], b->z[i + 1], b->h[i + 1], &x1, &y1, &iz1)) continue;
-        bolt_line(x0, y0, x1, y1, iz0, iz1);
-    }
-    if (b->left >= 2) {
-        int gxp, gyp, giz;
-        if (bolt_screen(c, b->x[BOLT_N - 1], b->z[BOLT_N - 1], b->h[BOLT_N - 1], &gxp, &gyp, &giz))
-            for (y = -1; y <= 1; y++)
-                for (x = -4; x <= 4; x++)
-                    bolt_put(gxp + x, gyp + y, giz);
+static void lines_frame(const camera *c) {          /* the committed list: each segment drawn where it is in front */
+    int i, n = lact >= 0 ? lact_n / LINE_SEG : 0;
+    int cx = (int)floor(c->x / 256.0), cz = (int)floor(c->z / 256.0);
+    for (i = 0; i < n; i++) {
+        const uint8_t *s = lbuf[lact] + i * LINE_SEG;
+        double x0 = cx + (int8_t)s[0] + 0.5, z0 = cz + (int8_t)s[1] + 0.5, x1 = cx + (int8_t)s[3] + 0.5, z1 = cz + (int8_t)s[4] + 0.5;
+        i64 h0 = ground8((i64)lrint(x0 * 256.0), (i64)lrint(z0 * 256.0)) + (i64)(s[2] * 256.0 * 256.0 / HS);
+        i64 h1 = ground8((i64)lrint(x1 * 256.0), (i64)lrint(z1 * 256.0)) + (i64)(s[5] * 256.0 * 256.0 / HS);
+        int sx0, sy0, iz0, sx1, sy1, iz1;
+        if (!bolt_screen(c, x0, z0, h0, &sx0, &sy0, &iz0)) continue;
+        if (!bolt_screen(c, x1, z1, h1, &sx1, &sy1, &iz1)) continue;
+        line_draw(sx0, sy0, sx1, sy1, iz0, iz1, s[6] & 15, (s[6] >> 4) & 3);
     }
 }
 
-static void bolts_frame(const camera *c) {          /* the game's placed strikes, in order as slots are free; then the bolts */
-    int s;
-    while (sq_n > 0) {
-        char msg[100];
-        s = bolt_place(c, sq[sq_head].x, sq[sq_head].z);
-        if (s < 0) break;
-        snprintf(msg, sizeof msg, "lightning strike at %d %d, %.0f cells away", sq[sq_head].x, sq[sq_head].z, bolts[s].dist);
-        wx_log(msg);
-        sq_head = (sq_head + 1) % STRIKE_Q;
-        sq_n--;
-    }
-    for (s = 0; s < BOLT_SLOTS; s++)
-        if (bolts[s].left > 0) { bolt_draw(c, &bolts[s]); bolts[s].left--; }
+/* -linetest: a four-point bolt and its ground cross, relative to the camera (a test of the list) */
+static void line_test(void) {
+    line_begin(0);
+    line_seg(12, 7, 60, 11, 9, 45, 0x3C);
+    line_seg(11, 9, 45, 9, 9, 30, 0x3C);
+    line_seg(9, 9, 30, 11, 12, 15, 0x3C);
+    line_seg(11, 12, 15, 10, 10, 0, 0x3C);
+    line_seg(8, 10, 0, 12, 10, 0, 0x3C);
+    line_seg(10, 8, 0, 10, 12, 0, 0x3C);
+    line_commit();
 }
 
 static void weather_apply(const camera *c) {        /* the frame's weather, as the game set it */
@@ -7704,7 +7659,7 @@ static void weather_apply(const camera *c) {        /* the frame's weather, as t
         if (wx_kind == 2) wx_sand(wx_I);
         else if (wx_kind == 3) wx_dust(c);
     }
-    bolts_frame(c);
+    lines_frame(c);
 }
 
 static stats frame(const camera *c, int parity, int prev_parity, const char *prefix) {
@@ -8305,7 +8260,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-skysun") && a + 2 < argc) { sun_set(atoi(argv[a + 1]), atoi(argv[a + 2])); a += 3; continue; }
         if (!strcmp(argv[a], "-skymoon") && a + 2 < argc) { moon_set(atoi(argv[a + 1]), atoi(argv[a + 2])); a += 3; continue; }
         if (!strcmp(argv[a], "-skystar") && a + 1 < argc) { star_set(atoi(argv[a + 1])); a += 2; continue; }
-        if (!strcmp(argv[a], "-strikeat") && a + 2 < argc) { weather_strike_at(atoi(argv[a + 1]), atoi(argv[a + 2])); a += 3; continue; }
+        if (!strcmp(argv[a], "-linetest")) { line_test(); a++; continue; }
         if ((!strcmp(argv[a], "-patchon") || !strcmp(argv[a], "-patchoff")) && a + 1 < argc && npch_pend < 16) {
             pch_pend[npch_pend] = atoi(argv[a + 1]); pch_pend_on[npch_pend] = argv[a][7] == 'n'; npch_pend++; a += 2; continue;
         }

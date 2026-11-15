@@ -232,17 +232,44 @@ static void land_done(void) {
 static u16 cmd_frames;
 
 /* op 3: a strike on the game's cell (x, z), 0 to 2047, low byte first. The game adds its own random offset to the cell it means. */
+/* the strike's shape, from the 65816: four points down to the ground, each an offset from the ground cell (the same routine as
+ * the demo's: a Galois LFSR and a few steps, no multiply) */
+static u8 lfsr = 0xA5;
+static void pair(int a, int b) { CMD_XL = (u8)(a & 255); CMD_XH = (u8)((a >> 8) & 255); CMD_ZL = (u8)(b & 255); CMD_ZH = (u8)((b >> 8) & 255); }
+static u8 rnd8(void) { u8 lsb = lfsr & 1; lfsr >>= 1; if (lsb) lfsr ^= 0xB8; return lfsr; }
+static int toward0(int v, int step) { return v > 0 ? (v > step ? v - step : 0) : (v < -step ? v + step : 0); }
+/* the bolt as a 3D line list (ops 9-11): four points down to the ground, and a cross on it, relative to the camera's cell
+ * (the test's camera starts at the heading 913: its view is 10 cells ahead and 10 to the side) */
+static u8 line_buf = 0, staged = 0;
+static void push(int v) { CMD_ARG = (u8)v; CMD_OP = 9; }
+static void seg(int x0, int z0, int h0, int x1, int z1, int h1, int col) {
+    push(x0); push(z0); push(h0); push(x1); push(z1); push(h1); push(col);
+}
+static int bpx[5], bpz[5], bph[5];          /* the bolt's points (static: the 816's array code) */
+static void bolt_stage(void) {
+    int gx = 10, gz = 10, i, dx = (rnd8() & 15) - 8, dz = (rnd8() & 15) - 8;
+    for (i = 0; i < 4; i++) {
+        bpx[i] = gx + dx; bpz[i] = gz + dz; bph[i] = 60 - 15 * i;
+        dx = toward0(dx, 2) + (rnd8() & 3) - 1;
+        dz = toward0(dz, 2) + (rnd8() & 3) - 1;
+    }
+    bpx[4] = gx; bpz[4] = gz; bph[4] = 0;
+    CMD_ARG = (u8)(1 - line_buf); CMD_OP = 10;
+    for (i = 0; i < 4; i++) seg(bpx[i], bpz[i], bph[i], bpx[i + 1], bpz[i + 1], bph[i + 1], 0x3C);
+    seg(gx - 2, gz, 0, gx + 2, gz, 0, 0x3C);
+    seg(gx, gz - 2, 0, gx, gz + 2, 0, 0x3C);
+    staged = 1;
+}
+static void bolt_commit(void) { CMD_ARG = 0; CMD_OP = 11; line_buf = (u8)(1 - line_buf); staged = 0; }
+static void bolt_clear(void) { CMD_ARG = (u8)(1 - line_buf); CMD_OP = 10; CMD_ARG = 0; CMD_OP = 11; line_buf = (u8)(1 - line_buf); }
+
+
 /* two 16-bit values in the latch: $3CD3-$3CD4 (a), $3CD5-$3CD6 (b), low byte first; signed or not */
 static void words(int a, int b) {
     CMD_XL = (u8)(a & 255); CMD_XH = (u8)((a >> 8) & 255);
     CMD_ZL = (u8)(b & 255); CMD_ZH = (u8)((b >> 8) & 255);
 }
 
-static void strike_at(int x, int z) {
-    CMD_XL = (u8)(x & 255); CMD_XH = (u8)((x >> 8) & 255);
-    CMD_ZL = (u8)(z & 255); CMD_ZH = (u8)((z >> 8) & 255);
-    CMD_OP = 3;
-}
 
 int main(void) {
     u16 st, ms, pad, h, held;
@@ -312,11 +339,12 @@ int main(void) {
         if (cmd_frames == 800) { words(512, 200); CMD_ARG = 0; CMD_OP = 5; }    /* the sun: azimuth 512, 200 up */
         if (cmd_frames == 800) { words(0, 150); CMD_ARG = 0; CMD_OP = 6; }      /* the moon: azimuth 0, 150 up */
         if (cmd_frames == 800) { words(300, 0); CMD_ARG = 0; CMD_OP = 7; }      /* the star globe: 300 */
+        if (cmd_frames == 260) bolt_clear();
         if (cmd_frames == 900) { CMD_ARG = 0; CMD_OP = 1; }               /* weather off */
         if (cmd_frames == 200) { words(0x7FFF, 0); CMD_ARG = 0; CMD_OP = 4; }   /* the sky flashes white with the strikes (op 4) */
         if (cmd_frames == 204) { words(25030, 0); CMD_ARG = 0; CMD_OP = 4; }    /* and back to blue: four frames of white (the test; a real flash may be one or two) */
-        if (cmd_frames == 200) {                                  /* four strikes, 15 cells round the camera (game cell 167.7, 2045.7) */
-            strike_at(183, 2046); strike_at(152, 2046); strike_at(168, 13); strike_at(168, 2031);
+        if (cmd_frames == 200) {                                  /* two shaped strikes near the camera, and one straight at the game's cell */
+            bolt_stage(); bolt_commit();
         }
         P(0) = 1;                        /* FRAME DONE */
     }

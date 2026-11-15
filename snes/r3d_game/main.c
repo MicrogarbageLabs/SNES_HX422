@@ -79,16 +79,99 @@ static void stop_here(const char *a, u16 st) {
     for (;;) ;
 }
 
-/* the player's buttons -> the core's pad word (w3d.c's mapping: Y forward, X back,
- * Left/Right turn, L/R step aside, Up/Down climb, B boost). John, 2026-11-08: the
- * d-pad drives, L/R strafe, Y/B climb and descend, A boosts; X boards and lands. */
+/* ---- the effects: the 3D core's command block ($3CD1-$3CD6; emu/r3d.c): the weather, the sky, the lightning. The
+ * SNES cannot read the camera, so a strike is relative to it: its ground cell is 16 cells either side of the camera. */
+#define CMD_ARG (*(volatile u8 *)0x003CD1)
+#define CMD_OP  (*(volatile u8 *)0x003CD2)
+#define CMD_XL  (*(volatile u8 *)0x003CD3)
+#define CMD_XH  (*(volatile u8 *)0x003CD4)
+#define CMD_ZL  (*(volatile u8 *)0x003CD5)
+#define CMD_ZH  (*(volatile u8 *)0x003CD6)
+static u8 weather_kind = 0, sky_gray = 0, flash_frames = 0, lfsr = 0xA5;
+static void pair(int a, int b) {                    /* two 16-bit values in the latch, low byte first */
+    CMD_XL = (u8)(a & 255); CMD_XH = (u8)((a >> 8) & 255);
+    CMD_ZL = (u8)(b & 255); CMD_ZH = (u8)((b >> 8) & 255);
+}
+static void weather_next(void) {                    /* off, snow, sand, marble dust, and off again; at full strength */
+    weather_kind = (u8)((weather_kind + 1) & 3);
+    CMD_ARG = weather_kind ? (u8)(weather_kind | (16 << 3)) : 0; CMD_OP = 1;
+}
+static void sky_send(void) {                        /* the sky's colour, BGR555: gray, or the day's blue */
+    pair(sky_gray ? 0x4210 : 25030, 0); CMD_ARG = 0; CMD_OP = 4;
+}
+static u8 rnd8(void) {                              /* an 8-bit Galois LFSR: a few shifts, no arithmetic */
+    u8 lsb = lfsr & 1;
+    lfsr >>= 1;
+    if (lsb) lfsr ^= 0xB8;
+    return lfsr;
+}
+static int toward0(int v, int step) {               /* a point's offset, a step nearer the ground cell */
+    return v > 0 ? (v > step ? v - step : 0) : (v < -step ? v + step : 0);
+}
+/* the aim: 14 cells ahead of the view (16 headings of the render's yaw, cam_yaw + 256 in 1024ths, at 22.5 degrees),
+ * and the side step's unit vector (the strike's cell moves up to 8 cells to either side of it) */
+extern u16 cam_yaw;                                 /* (declared below: the walking heading) */
+static const int AIM_FX[16] = { 0, 5, 10, 13, 14, 13, 10, 5, 0, -5, -10, -13, -14, -13, -10, -5 };
+static const int AIM_FZ[16] = { 14, 13, 10, 5, 0, -5, -10, -13, -14, -13, -10, -5, 0, 5, 10, 13 };
+static const int AIM_SX[16] = { 1, 1, 1, 0, 0, 0, -1, -1, -1, -1, -1, 0, 0, 0, 1, 1 };
+static const int AIM_SZ[16] = { 0, 0, -1, -1, -1, -1, -1, 0, 0, 0, 1, 1, 1, 1, 1, 0 };
+/* The bolt: a list of 3D lines (the command block's ops 9-11: a byte pushed, a buffer begun, a list committed; emu/r3d.c).
+ * The 65816 prepares the next bolt while the picture is quiet, into the buffer the picture is not using; A commits it
+ * (with the sky's flash), and it stays for six frames, then an empty list takes it away. A segment: its start and end
+ * (cells from the camera's cell, signed; the height above the ground there), and its colour (BGR, material 12 at light 3). */
+#define BOLT_COL 0x3C
+static u8 line_buf = 0, staged = 0, bolt_frames = 0;
+static void push(int v) { CMD_ARG = (u8)v; CMD_OP = 9; }
+static void seg(int x0, int z0, int h0, int x1, int z1, int h1, int col) {
+    push(x0); push(z0); push(h0); push(x1); push(z1); push(h1); push(col);
+}
+static int bpx[5], bpz[5], bph[5];          /* the bolt's points (static: the 816's array code) */
+static void bolt_stage(void) {                       /* the next bolt, into the buffer the picture is not using */
+    int a = ((cam_yaw + 256) >> 6) & 15, side = (rnd8() & 15) - 8;   /* 14 cells ahead of the view, to one side */
+    int gx = AIM_FX[a] + side * AIM_SX[a], gz = AIM_FZ[a] + side * AIM_SZ[a];
+    int i, dx = (rnd8() & 15) - 8, dz = (rnd8() & 15) - 8;
+    for (i = 0; i < 4; i++) {                        /* four points down to the ground: top first */
+        bpx[i] = gx + dx; bpz[i] = gz + dz; bph[i] = 60 - 15 * i;
+        dx = toward0(dx, 2) + (rnd8() & 3) - 1;
+        dz = toward0(dz, 2) + (rnd8() & 3) - 1;
+    }
+    bpx[4] = gx; bpz[4] = gz; bph[4] = 0;
+    CMD_ARG = (u8)(1 - line_buf); CMD_OP = 10;      /* begin the list in the other buffer */
+    for (i = 0; i < 4; i++) seg(bpx[i], bpz[i], bph[i], bpx[i + 1], bpz[i + 1], bph[i + 1], BOLT_COL);
+    seg(gx - 2, gz, 0, gx + 2, gz, 0, BOLT_COL);    /* the ground flash: a cross */
+    seg(gx, gz - 2, 0, gx, gz + 2, 0, BOLT_COL);
+    staged = 1;
+}
+static void bolt_commit(void) {                      /* the staged bolt on screen */
+    CMD_ARG = 0; CMD_OP = 11;
+    line_buf = (u8)(1 - line_buf);
+    staged = 0;
+    bolt_frames = 6;
+}
+static void bolt_clear(void) {                       /* an empty list in the other buffer: no bolt */
+    CMD_ARG = (u8)(1 - line_buf); CMD_OP = 10;
+    CMD_ARG = 0; CMD_OP = 11;
+    line_buf = (u8)(1 - line_buf);
+    bolt_frames = 0;
+}
+static void strike(void) {                           /* A: the staged bolt, and the sky's flash for four frames */
+    if (!staged) bolt_stage();
+    bolt_commit();
+    if (!flash_frames) { pair(0x7FFF, 0); CMD_ARG = 0; CMD_OP = 4; }
+    flash_frames = 4;
+}
+
+/* The player's buttons -> the core's pad word (w3d.c's mapping: Y forward, X back, Left/Right turn, L/R step aside,
+ * Up/Down climb, B boost). John, 2026-11-15: the d-pad drives, L/R strafe, Y is the modifier (Y + Up climbs, Y + Down
+ * descends), B sprints on foot and boosts in the airship, X boards and lands, A strikes lightning, Start cycles the weather
+ * (Y + Start: the ground flat or lit), Select toggles the gray sky (held: time runs fast). */
 static u16 controls(u16 held) {
     u16 c = held & (HX_PAD_LEFT | HX_PAD_RIGHT | HX_PAD_L | HX_PAD_R);
     if (held & HX_PAD_UP)   c |= HX_PAD_Y;      /* forward */
     if (held & HX_PAD_DOWN) c |= HX_PAD_X;      /* back */
     if (held & HX_PAD_Y)    c |= HX_PAD_UP;     /* climb */
-    if (held & HX_PAD_B)    c |= HX_PAD_DOWN;   /* descend */
-    if (held & HX_PAD_A)    c |= HX_PAD_B;      /* boost */
+    if ((held & HX_PAD_Y) && (held & HX_PAD_DOWN)) c = (u16)((c & ~HX_PAD_X) | HX_PAD_DOWN);   /* Y + down: descend, not back */
+    if (held & HX_PAD_B)    c |= HX_PAD_B;      /* boost */
     return c;
 }
 
@@ -131,7 +214,7 @@ static u16 walk_controls(u16 held) {
     hy = (u16)(cam_yaw - 256 + (u16)dir) & 1023;   /* the heading: the camera's forward, turned by the pad */
     T(HERO + 9) = (u8)hy; T(HERO + 10) = (u8)(hy >> 8);
     c = HX_PAD_Y;                                  /* forward */
-    if (held & HX_PAD_A) c |= HX_PAD_B;            /* run */
+    if (held & HX_PAD_B) c |= HX_PAD_B;            /* sprint */
     return c;
 }
 
@@ -260,7 +343,15 @@ int main(void) {
             walk_pitch();
         }
         pad = mode == WALK ? walk_controls(held) : controls(held);
-        if (hx_pad_new[0] & HX_PAD_START) P(15) ^= 1;   /* the ground: flat or lit */
+        if (hx_pad_new[0] & HX_PAD_START) {
+            if (hx_pad_held[0] & HX_PAD_Y) P(15) ^= 1;   /* Y + Start: the ground flat or lit */
+            else weather_next();                          /* Start: the weather, round */
+        }
+        if (hx_pad_new[0] & HX_PAD_SELECT) { sky_gray ^= 1; sky_send(); }   /* Select: the sky, gray or blue */
+        if (hx_pad_new[0] & HX_PAD_A) strike();          /* A: the bolt, near the camera's view */
+        if (bolt_frames && --bolt_frames == 0) bolt_clear();   /* the bolt's six frames are up */
+        if (!bolt_frames && !staged) bolt_stage();     /* the next bolt, prepared ahead, while the picture is quiet */
+        if (flash_frames && --flash_frames == 0) sky_send();   /* the flash is over: the sky's colour again */
         if (hx_pad_new[0] & HX_PAD_X) {
             if (mode == WALK) board();
             else if (mode == FLY || mode == RISE) { mode = LAND; low = 0xFFFF; still = 0; }
