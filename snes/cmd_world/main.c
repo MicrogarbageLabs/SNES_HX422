@@ -313,6 +313,8 @@ int main(void) {
         if (cmd_frames == 800) { words(0, 150); CMD_ARG = 0; CMD_OP = 6; }      /* the moon: azimuth 0, 150 up */
         if (cmd_frames == 800) { words(300, 0); CMD_ARG = 0; CMD_OP = 7; }      /* the star globe: 300 */
         if (cmd_frames == 900) { CMD_ARG = 0; CMD_OP = 1; }               /* weather off */
+        if (cmd_frames == 200) { words(0x7FFF, 0); CMD_ARG = 0; CMD_OP = 4; }   /* the sky flashes white with the strikes (op 4) */
+        if (cmd_frames == 204) { words(25030, 0); CMD_ARG = 0; CMD_OP = 4; }    /* and back to blue: four frames of white (the test; a real flash may be one or two) */
         if (cmd_frames == 200) {                                  /* four strikes, 15 cells round the camera (game cell 167.7, 2045.7) */
             strike_at(183, 2046); strike_at(152, 2046); strike_at(168, 13); strike_at(168, 2031);
         }

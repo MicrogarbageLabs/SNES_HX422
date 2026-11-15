@@ -7497,40 +7497,52 @@ static void wx_snow(int I) {
         fb_m[yy][xx] = 12; fb_l[yy][xx] = 3;
         if (xx + 1 < SW) { fb_m[yy][xx + 1] = 12; fb_l[yy][xx + 1] = 3; }
     }
-    for (y = 0; y < SH; y++)                            /* the haze: the far ground, past 60 cells, more with the storm */
+    /* the haze: the far ground, past 60 cells, whitened by the fixed ordered dither (BAYER). It thickens with the distance
+     * and with the storm, and it does not move: a random pattern redrawn each frame crawls like noise, and this settles
+     * into fog. The flakes are the motion. */
+    for (y = 0; y < SH; y++)
         for (x = 0; x < SW; x++) {
-            int d;
-            uint32_t h;
+            int d, lv;
             if (fb_m[y][x] == SKY || !fb_iz[y][x]) continue;
             d = 65536 / fb_iz[y][x];
             if (d <= 60) continue;
-            h = (uint32_t)x * 73856093u ^ (uint32_t)y * 19349663u ^ (uint32_t)wx_frames * 83492791u;
-            h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
-            if ((int)(h & 15) < (d - 60) * I / 60) { fb_m[y][x] = 12; fb_l[y][x] = 2; }
+            lv = (d - 60) * I / 50;                     /* 0 at 60 cells, the whole ground white at 110 in a full storm */
+            if (lv > 16) lv = 16;
+            if (BAYER[y & 3][x & 3] < lv) { fb_m[y][x] = 12; fb_l[y][x] = 2; }
         }
 }
 
 static void wx_sand(int I) {
-    int x, y;
-    for (y = 0; y < SH; y++) {
-        int d = (y > SH / 3 ? (y - SH / 3) * 2 / (2 * SH / 3) : 0) * I / 16;   /* 0..2 of 16 at full strength: none in the sky's top third */
+    int x, y, s, n = 12 + 40 * I / 16;
+    /* the dust near the ground: a fixed ordered dither (BAYER), denser toward the bottom, with gusts that roll across it to
+     * the right. The dither does not move; the gusts and the streaks do, so the dust reads as wind, not noise. */
+    for (y = SH / 3; y < SH; y++) {
+        int base = (y - SH / 3) * 16 / (SH - SH / 3);   /* 0 at the top of the band, 15 at the bottom */
         for (x = 0; x < SW; x++) {
-            uint32_t h = (uint32_t)x * 73856093u ^ (uint32_t)y * 19349663u ^ (uint32_t)wx_frames * 83492791u;
-            h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
-            if ((int)(h & 15) < d) { fb_m[y][x] = 3; fb_l[y][x] = 3; }
+            int gust = (int)lrint(4.0 * sin(x * 0.04 - wx_frames * 0.12));   /* -4..4 */
+            int lv = (base + gust) * I / 16;
+            if (lv > 0 && BAYER[y & 3][x & 3] < lv && fb_m[y][x] != SKY) { fb_m[y][x] = 3; fb_l[y][x] = 3; }
         }
-        if (I >= 8 && ((((uint32_t)y * 2654435761u + (uint32_t)wx_frames * 7u) >> 7) % 9 == 0)) {   /* a streak across this row, on the land */
-            int s = (int)((((uint32_t)y * 2246822519u) ^ ((uint32_t)wx_frames * 3266489917u)) % SW), len = 10 + (y % 20), k;
-            for (k = s; k < s + len && k < SW; k++) if (fb_m[y][k] != SKY) { fb_m[y][k] = 3; fb_l[y][k] = 3; }
-        }
+    }
+    /* the streaks: dust blown along the wind, left to right: a fixed set of short runs, each moving 2 or 3 pixels a frame */
+    for (s = 0; s < n; s++) {
+        uint32_t h = (uint32_t)s * 2654435761u + 4242u;
+        int y0 = SH / 3 + (int)((h >> 3) % (2 * SH / 3)), len = 24 + (int)((h >> 12) % 40), row;
+        int x0 = (int)((h >> 20) % SW) + (int)(wx_frames * (2 + (int)((h >> 26) & 1)));
+        int k;
+        for (row = y0; row <= y0 + 1 && row < SH; row++)   /* two rows thick: a streak reads at the game's size */
+            for (k = 0; k < len; k++) {
+                int xx = (x0 + k) % SW;
+                if (fb_m[row][xx] != SKY) { fb_m[row][xx] = 3; fb_l[row][xx] = 3; }
+            }
     }
 }
 
 /* lightning: bolts, one per strike on the ground. The game places them (weather_strike_at: the command block's op 3, with
  * its cell at $3CD3-$3CD6, the game's 0-2047 map; the copy of the cell nearest the camera is used). A placed strike waits
  * in a ring of STRIKE_Q until a bolt slot is free. Each bolt comes down from a cloud 40 to 50 cells above the ground:
- * seventeen jagged points, drawn where the land does not hide them (the depth buffer). Three frames: the sky goes white
- * on the first frame of a new strike, and the ground under each strike flashes on the first two. Up to BOLT_SLOTS bolts
+ * seventeen jagged points, drawn where the land does not hide them (the depth buffer). Three frames: the ground under each
+ * strike flashes on the first two. The sky's flash is the 65816's (op 4: its colour for a frame or two). Up to BOLT_SLOTS bolts
  * at once. -strikeat X Z places one (a test). */
 #define BOLT_N         17                        /* the bolt's points: 2^4 + 1 */
 #define BOLT_TOP       40                        /* cells: the cloud's base above the ground, at least */
@@ -7627,8 +7639,8 @@ static void bolt_draw(const camera *c, const bolt_t *b) {   /* its segments wher
     }
 }
 
-static void bolts_frame(const camera *c) {          /* the game's placed strikes, in order as slots are free; then the sky flash and the bolts */
-    int s, x, y, flash = 0;
+static void bolts_frame(const camera *c) {          /* the game's placed strikes, in order as slots are free; then the bolts */
+    int s;
     while (sq_n > 0) {
         char msg[100];
         s = bolt_place(c, sq[sq_head].x, sq[sq_head].z);
@@ -7638,11 +7650,6 @@ static void bolts_frame(const camera *c) {          /* the game's placed strikes
         sq_head = (sq_head + 1) % STRIKE_Q;
         sq_n--;
     }
-    for (s = 0; s < BOLT_SLOTS; s++) if (bolts[s].left == 3) flash = 1;
-    if (flash)                                       /* the sky goes white, once for the new strikes */
-        for (y = 0; y < SH; y++)
-            for (x = 0; x < SW; x++)
-                if (fb_m[y][x] == SKY) { fb_m[y][x] = 12; fb_l[y][x] = 3; }
     for (s = 0; s < BOLT_SLOTS; s++)
         if (bolts[s].left > 0) { bolt_draw(c, &bolts[s]); bolts[s].left--; }
 }
