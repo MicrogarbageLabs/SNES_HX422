@@ -7556,36 +7556,101 @@ static void wx_sand(int I) {
     }
 }
 
-/* lightning (kind 4): in a lightning storm, a strike now and then: a jagged bolt from the top of the screen to the ground,
- * three frames, and the sky goes white on the first. About once in six seconds at full storm (1 in 120 a frame at 16). */
-#define BOLT_MAX 64
-static struct { int left, n, px[BOLT_MAX], py[BOLT_MAX]; } bolt;
+/* lightning (kind 4): in a lightning storm, a strike now and then: about once in six seconds at full storm (1 in 120 a
+ * frame at 16). It lands on the ground at a random spot 10 to 50 cells from the camera, in front of it: a try that lands
+ * behind the camera or off the screen is drawn again. The bolt comes down from a cloud 40 to 50 cells above the ground,
+ * jagged: seventeen points, the middle ones pushed sideways and up or down at random (midpoint displacement). It is drawn where it is in front
+ * of the land (the depth buffer), for three frames: the sky goes white on the first, and the ground under the strike
+ * flashes on the first two. -weatherbolt makes the next storm frame strike (a test). */
+#define BOLT_N   17                              /* the bolt's points: 2^4 + 1 */
+#define BOLT_TOP 40                              /* cells: the cloud's base above the ground, at least */
+static struct { int left, n; double x[BOLT_N], z[BOLT_N]; i64 h[BOLT_N]; double dist; } bolt;
+static int wx_bolt_now;
 
-static void wx_lightning(int I) {
-    int i, x, y;
-    if (bolt.left == 0 && wx_range(0, 1919) < I) {
-        int gx = wx_range(20, SW - 20), gnd = (int)(SH * 0.7) + wx_range(0, 8);
-        bolt.n = 0; bolt.left = 3;
-        x = gx; y = 0;
-        while (y < gnd && bolt.n < BOLT_MAX) {
-            bolt.px[bolt.n] = x; bolt.py[bolt.n] = y; bolt.n++;
-            y += 3; x += wx_range(-2, 2);
-            if (x < 1) x = 1;
-            if (x > SW - 2) x = SW - 2;
+/* a world point on the screen: 0 when it is not in front of the camera; else its pixel and its depth (iz, as the land's) */
+static int bolt_screen(const camera *c, double x, double z, i64 h8, int *sx, int *sy, int *iz) {
+    vtx v = transform_q(c, (i64)lrint(x * 256.0), (i64)lrint(z * 256.0), h8);
+    if (v.cz < ZNEAR) return 0;
+    project(&v);
+    *sx = (int)(v.x >> 4); *sy = (int)(v.y >> 4); *iz = v.iz;
+    return 1;
+}
+
+static void bolt_put(int x, int y, int iz) {            /* one pixel, unless the land is nearer */
+    if (x < 0 || x >= SW || y < 0 || y >= SH) return;
+    if (fb_iz[y][x] && iz < (int)fb_iz[y][x]) return;
+    fb_m[y][x] = 12; fb_l[y][x] = 3;
+}
+
+static void bolt_line(int x0, int y0, int x1, int y1, int iz0, int iz1) {   /* 2 pixels across */
+    int k, steps = abs(x1 - x0) > abs(y1 - y0) ? abs(x1 - x0) : abs(y1 - y0);
+    if (steps < 1) steps = 1;
+    for (k = 0; k <= steps; k++) {
+        double t = (double)k / steps;
+        int x = (int)lrint(x0 + (x1 - x0) * t), y = (int)lrint(y0 + (y1 - y0) * t), iz = (int)lrint(iz0 + (iz1 - iz0) * t);
+        bolt_put(x, y, iz);
+        bolt_put(x + 1, y, iz);
+    }
+}
+
+static void bolt_make(double gx, double gz, i64 gh8) {  /* the strike at (gx, gz) on the ground, and the bolt down to it */
+    double top = BOLT_TOP + wx_range(0, 10);
+    i64 th8 = gh8 + (i64)(top * 256.0 * 256.0 / HS);
+    int i, step;
+    bolt.n = BOLT_N;
+    bolt.x[0] = gx + wx_range(-60, 60) * 0.1; bolt.z[0] = gz + wx_range(-60, 60) * 0.1; bolt.h[0] = th8;
+    bolt.x[BOLT_N - 1] = gx; bolt.z[BOLT_N - 1] = gz; bolt.h[BOLT_N - 1] = gh8;
+    for (step = BOLT_N - 1; step > 1; step /= 2)
+        for (i = 0; i + step < BOLT_N; i += step) {
+            int m = i + step / 2;
+            double dx = bolt.x[i + step] - bolt.x[i], dz = bolt.z[i + step] - bolt.z[i], L = sqrt(dx * dx + dz * dz);
+            double Lh = (double)(bolt.h[i + step] - bolt.h[i]); if (Lh < 0) Lh = -Lh;
+            bolt.x[m] = (bolt.x[i] + bolt.x[i + step]) / 2 + wx_range(-100, 100) * 0.005 * L;   /* up to half the segment, sideways */
+            bolt.z[m] = (bolt.z[i] + bolt.z[i + step]) / 2 + wx_range(-100, 100) * 0.005 * L;
+            bolt.h[m] = (bolt.h[i] + bolt.h[i + step]) / 2 + (i64)(wx_range(-100, 100) * 0.0015 * Lh);   /* and up or down, a little */
         }
-        wx_log("lightning strike");
+}
+
+static void wx_lightning(const camera *c, int I) {
+    int i, x, y, tries, ok = 0;
+    if (bolt.left == 0 && (wx_bolt_now || wx_range(0, 1919) < I)) {
+        for (tries = 0; tries < 24 && !ok; tries++) {
+            double ang = wx_range(0, 4095) * (2.0 * M_PI / 4096.0), d = 10.0 + wx_range(0, 4000) * (40.0 / 4000.0);
+            double gx = c->x / 256.0 + d * cos(ang), gz = c->z / 256.0 + d * sin(ang);
+            i64 gh8 = ground8((i64)lrint(gx * 256.0), (i64)lrint(gz * 256.0));
+            int sx, sy, siz;
+            if (!bolt_screen(c, gx, gz, gh8, &sx, &sy, &siz)) continue;
+            if (sx < 0 || sx >= SW || sy < 0 || sy >= SH) continue;
+            bolt_make(gx, gz, gh8);
+            bolt.dist = d;
+            ok = 1;
+        }
+        if (ok) {
+            char msg[80];
+            bolt.left = 3;
+            wx_bolt_now = 0;
+            snprintf(msg, sizeof msg, "lightning strike, %.0f cells away", bolt.dist);
+            wx_log(msg);
+        }
     }
     if (bolt.left == 0) return;
-    if (bolt.left == 3)
+    if (bolt.left == 3)                                  /* the sky goes white */
         for (y = 0; y < SH; y++)
             for (x = 0; x < SW; x++)
                 if (fb_m[y][x] == SKY) { fb_m[y][x] = 12; fb_l[y][x] = 3; }
-    for (i = 0; i + 1 < bolt.n; i++)                   /* the bolt, joined: each step drawn down its length, 2 pixels across */
-        for (y = bolt.py[i]; y <= bolt.py[i + 1] && y < SH; y++) {
-            x = bolt.px[i] + (bolt.px[i + 1] - bolt.px[i]) * (y - bolt.py[i]) / (bolt.py[i + 1] - bolt.py[i]);
-            fb_m[y][x] = 12; fb_l[y][x] = 3;
-            if (x + 1 < SW) { fb_m[y][x + 1] = 12; fb_l[y][x + 1] = 3; }
-        }
+    for (i = 0; i + 1 < BOLT_N; i++) {                   /* the bolt, segment by segment, where it is in front */
+        int x0, y0, iz0, x1, y1, iz1;
+        if (!bolt_screen(c, bolt.x[i], bolt.z[i], bolt.h[i], &x0, &y0, &iz0)) continue;
+        if (!bolt_screen(c, bolt.x[i + 1], bolt.z[i + 1], bolt.h[i + 1], &x1, &y1, &iz1)) continue;
+        bolt_line(x0, y0, x1, y1, iz0, iz1);
+    }
+    if (bolt.left >= 2) {                                /* the ground under the strike flashes */
+        int gxp, gyp, giz;
+        if (bolt_screen(c, bolt.x[BOLT_N - 1], bolt.z[BOLT_N - 1], bolt.h[BOLT_N - 1], &gxp, &gyp, &giz))
+            for (y = -1; y <= 1; y++)
+                for (x = -4; x <= 4; x++)
+                    bolt_put(gxp + x, gyp + y, giz);
+    }
     bolt.left--;
 }
 
@@ -7596,7 +7661,7 @@ static void weather_apply(const camera *c) {
     if (!wzs.kind || !wzs.intensity) return;
     if (wzs.kind == 1) wx_snow(wzs.intensity);
     else if (wzs.kind == 2) wx_sand(wzs.intensity);
-    else wx_lightning(wzs.intensity);
+    else wx_lightning(c, wzs.intensity);
 }
 
 static stats frame(const camera *c, int parity, int prev_parity, const char *prefix) {
@@ -8192,6 +8257,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-tin")) { opt_tin = 1; a++; continue; }
         if (!strcmp(argv[a], "-weatherstorm")) { wx_forced = 1; a++; continue; }
         if (!strcmp(argv[a], "-weatherseed") && a + 1 < argc) { wx_seed = atoi(argv[a + 1]); a += 2; continue; }
+        if (!strcmp(argv[a], "-weatherbolt")) { wx_bolt_now = 1; a++; continue; }
         if ((!strcmp(argv[a], "-patchon") || !strcmp(argv[a], "-patchoff")) && a + 1 < argc && npch_pend < 16) {
             pch_pend[npch_pend] = atoi(argv[a + 1]); pch_pend_on[npch_pend] = argv[a][7] == 'n'; npch_pend++; a += 2; continue;
         }
