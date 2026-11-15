@@ -4422,6 +4422,12 @@ static void clusters_rebox(int x0, int z0, int x1, int z1) {
             if (S->n) { S->lo = (uint8_t)lo; S->hi = (uint8_t)hi; }
         }
 }
+/* the forest's reads, once a frame: the band passes share one scan of the clusters and the cells. Only the frame's first
+ * pass counts them (forest_reads); the later passes draw from the same visible lists, and what they would read goes to a
+ * scratch record. The pictures are the same either way (the drawing is not changed). */
+static int forest_reads = 1;
+static stats forest_scratch;
+#define FRD(st) (forest_reads ? (st) : &forest_scratch)
 static double box_dist(int cx, int cz, int x0, int z0, int n) {   /* the nearest cell of an n x n box at (x0, z0) */
     double dx = cx < x0 ? x0 - cx : cx > x0 + n - 1 ? cx - (x0 + n - 1) : 0, dz = cz < z0 ? z0 - cz : cz > z0 + n - 1 ? cz - (z0 + n - 1) : 0;
     return sqrt(dx * dx + dz * dz);
@@ -4430,7 +4436,7 @@ static void clus_pines(const camera *c, int cx, int cz, int x0, int z0, int sh, 
     double dens = rmin > PINE_DENSE ? (PINE_DENSE / rmin) * (PINE_DENSE / rmin) : 1.01;
     int lim = (int)ceil(dens * 1024), k, i;
     for (k = 0; k < n && rk[k] < lim; k++) ;           /* the head of the list */
-    st->sram += (wide ? 3 : 2) * k;
+    FRD(st)->sram += (wide ? 3 : 2) * k;
     for (i = 0; i < k; i++) {
         int id = wide ? ((const uint16_t *)ix)[i] : ((const uint8_t *)ix)[i];
         int x = x0 + (id & ((1 << sh) - 1)), z = z0 + (id >> sh), f = CELL(fid, x, z);
@@ -4450,7 +4456,7 @@ static void clusters_draw(const camera *c, int cx, int cz, stats *st) {
             if (rs >= PINE_R) continue;
             if (rs >= SUPER_R) {                          /* far: its own list */
                 if (!S->n) continue;
-                st->blocks++; st->sram += 4;
+                FRD(st)->blocks++; FRD(st)->sram += 4;
                 if (opt_cull && box_out(c, sx * 32, sx * 32 + 32, sz * 32, sz * 32 + 32, S->lo, S->hi)) continue;
                 clus_pines(c, cx, cz, sx * 32, sz * 32, 5, S->rank, S->n, S->idx, 1, rs, st);
                 continue;
@@ -4463,7 +4469,7 @@ static void clusters_draw(const camera *c, int cx, int cz, stats *st) {
                     if (!C->n) continue;
                     rmin = box_dist(cx, cz, bx * 8, bz * 8, 8);
                     if (rmin >= PINE_R) continue;
-                    st->blocks++; st->sram += 4;          /* its header */
+                    FRD(st)->blocks++; FRD(st)->sram += 4;          /* its header */
                     if (opt_cull && box_out(c, bx * 8, bx * 8 + 8, bz * 8, bz * 8 + 8, C->lo, C->hi)) continue;
                     clus_pines(c, cx, cz, bx * 8, bz * 8, 3, C->rank, C->n, C->idx, 0, rmin, st);
                 }
@@ -4499,9 +4505,9 @@ static void forest_scan_cost(const camera *c, int cx, int cz, stats *st) {
             double ddx = bx * 8 + 4 - cx, ddz = bz * 8 + 4 - cz;
             if (!fbo_any[k] || sqrt(ddx * ddx + ddz * ddz) > R + 6) continue;
             if (opt_clusters) { if (!fclus) clusters_bake(); if (!fclus[k].wood) continue; }   /* (-clusters: a pines-only block is its cluster's) */
-            st->blocks++; st->sram += 2;
+            FRD(st)->blocks++; FRD(st)->sram += 2;
             if (opt_cull && box_out(c, bx * 8, bx * 8 + 8, bz * 8, bz * 8 + 8, fbo_lo[k] - 8, fbo_hi[k] + 8)) continue;
-            st->sram += 64 * 4;
+            FRD(st)->sram += 64 * 4;
         }
 }
 static int pk_domes_on;                                  /* (tinpack.c: the low woods' bodies drawn from the pack) */
@@ -7732,6 +7738,7 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
         }
         nbands = 0;
         for (k = 0; k < ng; k++) {
+            forest_reads = (k == 0);                 /* the frame's first pass reads the forest; the others share it */
             int tries[8], nt = 0, t, r;
             tries[nt++] = groups[k];
             for (t = 0; t < nt; t++) {
@@ -7776,6 +7783,7 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
                 stats_add(&st, b);
             }
         }
+        forest_reads = 1;
         row_bins_ok = 1;
         if (opt_adaptive) { int np = 0; for (k = 0; k < nbands; k++) np += band_mask[k] != 0; ad_hist[np > 6 ? 6 : np]++; }
         band_rows_set(0);
