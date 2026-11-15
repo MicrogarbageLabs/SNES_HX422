@@ -137,7 +137,7 @@ static DWORD WINAPI render_worker(LPVOID arg) {
             silhouette();
             sky_fill();
             weather_apply(&job.c);                           /* snow storms and sandstorms, in the map's weather regions */
-            if (opt_fam) { fam_palette(); fam_resolve(); }   /* (the colour families, the sky) */
+            palette_now();                                   /* (the colour families, the sky: computed, or the block) */
             encode();
             record(job.parity, rec, job.prev);
             if (getenv("HX422_R3DSHOT") && job.n % 20 == 0) {   /* (a test: every 20th frame's picture and its camera, to that folder) */

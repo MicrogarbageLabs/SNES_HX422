@@ -5333,6 +5333,8 @@ static int tree_ground(int x, int z, int g, double r) {
     if (dbg) { int b = r < 64 ? 0 : r < 144 ? 1 : r < 244 ? 2 : 3; double d = fabs(h - g); tree_dn[b]++; tree_dsum[b] += d; if (d > tree_dmax[b]) tree_dmax[b] = d; }
     return env_once(&env_treefine, "TREEFINE") ? g : (int)lrint(h);
 }
+static int pal_block_on;                 /* (the palette block, below: its forward declarations) */
+static void palb_apply(void);
 static void gather(const camera *c, stats *st) {
     int cx = (int)(((ring_on ? ring_x : c->x) >> 8) & ~(i64)3) + opt_snap, cz = (int)(((ring_on ? ring_z : c->z) >> 8) & ~(i64)3) + opt_snap;
     int r, x, z;
@@ -5345,7 +5347,7 @@ static void gather(const camera *c, stats *st) {
     }
     sky_camv = *c; sky_cam_ok = 1;                         /* (the sky's bodies are drawn with the sky, after the raster) */
     sky_dip_set(c);
-    set_palette(c->x);
+    if (pal_block_on) palb_apply(); else set_palette(c->x);   /* the palette: computed, or the 65816's block */
     if (cmd_sky_set) { int kc; for (kc = 0; kc < 3; kc++) PAL1[15][kc] = (uint8_t)cmd_sky_rgb[kc]; }   /* the 65816's sky colour (op 4): PAL1 entry 15 is SKY */
     if (opt_sun && opt_shadow && !opt_fixedlight) shadow_sweep(c->x);   /* (the core: spread over frames, the sun moves slowly) */
     if (opt_near) { near_ring(c, st); cur_fine = 0; }    /* half-cell detail in ring 0's hole */
@@ -7802,6 +7804,82 @@ static void weather_apply(const camera *c) {        /* the frame's weather, as t
     lines_frame(c);
 }
 
+/* ---- the palette block: the palette state the per-pixel stage reads, as set_palette and fam_palette leave it, for one
+ * time of day (3,763 bytes). The 65816 streams one (or the emulator's -palblock loads one): the frame then skips the palette
+ * computation, the pair search included (its result, fam_skyA/B/T, is in the block; fam_O, the search's scratch, is not).
+ * -palkeys FILE N writes N of them, the times 1024 * k / N. The skyline, skytile and split options are not in the block. */
+#define PALB_BYTES 3763
+static int pal_block_on = 0;
+static uint8_t pal_block[PALB_BYTES];
+static void palb_put(uint8_t **p, const void *src, size_t n) { memcpy(*p, src, n); *p += n; }
+static void palb_put_int(uint8_t **p, int v) { (*p)[0] = (uint8_t)(v & 255); (*p)[1] = (uint8_t)((v >> 8) & 255); *p += 2; }
+static int palb_get_int(const uint8_t **p) { int v = (*p)[0] | ((*p)[1] << 8); if (v & 0x8000) v -= 0x10000; *p += 2; return v; }
+static void palb_pack(uint8_t *buf) {
+    uint8_t *p = buf;
+    palb_put(&p, PAL1, sizeof PAL1); palb_put(&p, ADD3, sizeof ADD3);
+    palb_put(&p, FAM_CG1, sizeof FAM_CG1); palb_put(&p, FAM_CG3, sizeof FAM_CG3);
+    palb_put_int(&p, fam_bright); palb_put_int(&p, fam_sky); palb_put_int(&p, fam_skyhi);
+    palb_put(&p, fam_skyA, sizeof fam_skyA); palb_put(&p, fam_skyB, sizeof fam_skyB); palb_put(&p, fam_skyT, sizeof fam_skyT);
+    palb_put(&p, fam_dithU, sizeof fam_dithU);
+    palb_put(&p, fam_scrA, sizeof fam_scrA); palb_put(&p, &fam_scrB, 1); palb_put(&p, fam_scrT, sizeof fam_scrT);
+    palb_put_int(&p, fam_sky3j); palb_put_int(&p, fam_b2vofs); palb_put(&p, fam_b2col, sizeof fam_b2col);
+    palb_put(&p, fam_dA, sizeof fam_dA); palb_put(&p, fam_dB, sizeof fam_dB); palb_put(&p, fam_dT, sizeof fam_dT); palb_put(&p, fam_dok, sizeof fam_dok);
+    palb_put_int(&p, day_k); palb_put_int(&p, haze_k); palb_put_int(&p, sun_gain); palb_put_int(&p, sun_warm);
+    if (p - buf != PALB_BYTES) { fprintf(stderr, "palette block: %d bytes, not %d\n", (int)(p - buf), PALB_BYTES); exit(1); }
+}
+static void palb_apply(void) {                       /* the block into the palette state: the frame's palette */
+    const uint8_t *p = pal_block;
+    memcpy(PAL1, p, sizeof PAL1); p += sizeof PAL1;
+    memcpy(ADD3, p, sizeof ADD3); p += sizeof ADD3;
+    memcpy(FAM_CG1, p, sizeof FAM_CG1); p += sizeof FAM_CG1;
+    memcpy(FAM_CG3, p, sizeof FAM_CG3); p += sizeof FAM_CG3;
+    fam_bright = palb_get_int(&p); fam_sky = palb_get_int(&p); fam_skyhi = palb_get_int(&p);
+    memcpy(fam_skyA, p, sizeof fam_skyA); p += sizeof fam_skyA;
+    memcpy(fam_skyB, p, sizeof fam_skyB); p += sizeof fam_skyB;
+    memcpy(fam_skyT, p, sizeof fam_skyT); p += sizeof fam_skyT;
+    memcpy(fam_dithU, p, sizeof fam_dithU); p += sizeof fam_dithU;
+    memcpy(fam_scrA, p, sizeof fam_scrA); p += sizeof fam_scrA;
+    fam_scrB = p[0]; p += 1;
+    memcpy(fam_scrT, p, sizeof fam_scrT); p += sizeof fam_scrT;
+    fam_sky3j = palb_get_int(&p); fam_b2vofs = palb_get_int(&p);
+    memcpy(fam_b2col, p, sizeof fam_b2col); p += sizeof fam_b2col;
+    memcpy(fam_dA, p, sizeof fam_dA); p += sizeof fam_dA;
+    memcpy(fam_dB, p, sizeof fam_dB); p += sizeof fam_dB;
+    memcpy(fam_dT, p, sizeof fam_dT); p += sizeof fam_dT;
+    memcpy(fam_dok, p, sizeof fam_dok); p += sizeof fam_dok;
+    day_k = palb_get_int(&p); haze_k = palb_get_int(&p); sun_gain = palb_get_int(&p); sun_warm = palb_get_int(&p);
+}
+static void palkeys_write(const char *path, int n) {  /* N blocks, the times 1024 * k / N (the palette computed for each) */
+    FILE *f = fopen(path, "wb");
+    uint8_t buf[PALB_BYTES];
+    int k, saved_tod = sun_tod, saved_sun = opt_sun, saved_frac = sun_frac;
+    if (!f) { fprintf(stderr, "can't write %s\n", path); exit(1); }
+    opt_sun = 1;
+    for (k = 0; k < n; k++) {
+        sun_tod = (int)((long)k * 1024 / n); sun_frac = 0;
+        set_palette(0);
+        fam_palette();
+        palb_pack(buf);
+        fwrite(buf, 1, PALB_BYTES, f);
+    }
+    sun_tod = saved_tod; sun_frac = saved_frac; opt_sun = saved_sun;
+    fclose(f);
+}
+static int palblock_load(const char *path, int k) {   /* keyframe k of a file written by -palkeys (-palblock FILE K) */
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, (long)k * PALB_BYTES, SEEK_SET) != 0 || fread(pal_block, 1, PALB_BYTES, f) != PALB_BYTES) { fclose(f); return 0; }
+    fclose(f);
+    pal_block_on = 1;
+    return 1;
+}
+/* the frame's palette, after the gather's: the family palette computed, unless a block gave it */
+static void palette_now(void) {
+    if (!opt_fam) return;
+    if (!pal_block_on) fam_palette();
+    fam_resolve();
+}
+
 static stats frame(const camera *c, int parity, int prev_parity, const char *prefix) {
     static uint8_t rec[REC_BYTES], rgb[SW * SH * 3];
     stats st;
@@ -7919,7 +7997,7 @@ static stats frame(const camera *c, int parity, int prev_parity, const char *pre
     }
     sky_fill();
     weather_apply(c);                                 /* snow storms and sandstorms, in the map's weather regions */
-    if (opt_fam) { fam_palette(); fam_resolve(); }
+    palette_now();
     encode();
     n = record(parity, rec, prev_parity);
     bad = preview(parity, rgb);
@@ -8404,6 +8482,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-oldsky")) { opt_oldsky = 1; a++; continue; }
         if (!strcmp(argv[a], "-skyscr") && a + 2 < argc) { sun_scr_set(atoi(argv[a + 1]), atoi(argv[a + 2]), 0); a += 3; continue; }   /* (a test: the sun at a screen position, as op 12) */
         if (!strcmp(argv[a], "-projtest") && a + 1 < argc) { init(); trig_make(); projtest(atoi(argv[a + 1])); return 0; }
+        if (!strcmp(argv[a], "-palkeys") && a + 2 < argc) { palkeys_write(argv[a + 1], atoi(argv[a + 2])); a += 3; continue; }
+        if (!strcmp(argv[a], "-palblock") && a + 2 < argc) { if (!palblock_load(argv[a + 1], atoi(argv[a + 2]))) { fprintf(stderr, "no block\n"); return 1; } a += 3; continue; }
         if ((!strcmp(argv[a], "-patchon") || !strcmp(argv[a], "-patchoff")) && a + 1 < argc && npch_pend < 16) {
             pch_pend[npch_pend] = atoi(argv[a + 1]); pch_pend_on[npch_pend] = argv[a][7] == 'n'; npch_pend++; a += 2; continue;
         }
