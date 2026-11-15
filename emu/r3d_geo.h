@@ -123,6 +123,16 @@ typedef struct { const char *lab; int op, sm, sa, wen, dm, da, imm; const char *
 #define LDX(which)           I(G_LDX, 0, 0, (which) << 9)
 #define NOP                  I(G_NOP, 0, 0, 0)
 
+/* ---- the tree walk's sphere (hx_3d_walk.v; emu/r3d_front.h's r3f_sphere): the second engine's program
+   (emu/r3d_ge2.h, checked by r3d_ge2sph) in this machine's instructions (fpga/hx422_3d/ref/gen_sph.py): the
+   node's seven words at SPH_NB + nX.. (XA), the frame's constants at SPH_CB + cCX.. (XB), its state out as
+   the field O_F (18), its temporaries in the register file from SPH_NB (the cache's words, which each band
+   clears the tags of). The program is the last of g_prog, "sph" its entry ---- */
+#define SPH_NB 128
+#define SPH_CB 448
+enum { nX0, nX1, nZ0, nZ1, nLO, nHI, nMRG, nST, nDX0, nDX1, nDZ0, nDZ1, nNX, nNZ, nS0, nS1, nS2, nS3, nQX, nQZ, nD2F, nD2N, nTF, nTN, nYLO, nYHI, nT1, nT2, nT3, nT4, nT5, nT6, nT7, nMX, nMZ, nMY, nEX, nEZ, nE, nEH, nRA, nBIG, nSM, nR, nVX, nZ1R, nVY, nVZ, nA, nB, nC, nD, nR1, nR2, nU, nW, nP, nQ, nO0, nO1, nO2, nO3, nO4, nI0, nI1, nI2, nI3, nI4 };
+enum { cCX, cCZ, cCY, cHS, cSY, cCYAW, cSP, cCP, cCURV, cFALL, cFR2, cF, c121, c97, cS121, cS97, cK1, cNK1, cK2, cNK2, cZN, c92682, c27146, cTWO };
+
 static const g_src g_prog[] = {
     /* ---- a call: the corners in front counted; all three (no near-plane cut): the fast path, its
        corners addressed where they are (a cache entry or the call's own slot: XQ, XA, XB for setup),
@@ -373,6 +383,317 @@ static const g_src g_prog[] = {
     L("st_nt"),                                                              /* no trunk: columns 1 to 0 */
     W(G_LD, S_RF, K1, 0, D_RF, TPX0), W(G_LD, S_RF, K0, 0, D_RF, TPX1), OUT(O_VY1, S_RF, K0),
     JMP(C_AL, 0, "st_px"),
+    L("sph"),
+    SETX(0, 128),
+    SETX(1, 448),
+    /* product nYLO = nLO cHS */
+    NOP,
+    LD(S_XA, 4),
+    I(G_MUL, S_XB, 3, 0),
+    /* nDX0 = nX0 SUB cCX */
+    LD(S_XA, 0),
+    W(G_SUB, S_XB, 0, 0, D_XA, 8),
+    /* nDX1 = nX1 SUB cCX */
+    LD(S_XA, 1),
+    W(G_SUB, S_XB, 0, 0, D_XA, 9),
+    W(G_LD, S_P, 0, SH0, D_XA, 24),
+    /* product nS0 = nDX0 nDX0 */
+    LD(S_XA, 8),
+    I(G_MUL, S_XA, 8, 0),
+    /* nDZ0 = nZ0 SUB cCZ */
+    LD(S_XA, 2),
+    W(G_SUB, S_XB, 1, 0, D_XA, 10),
+    /* nDZ1 = nZ1 SUB cCZ */
+    LD(S_XA, 3),
+    W(G_SUB, S_XB, 1, 0, D_XA, 11),
+    W(G_LD, S_P, 0, SH0, D_XA, 14),
+    /* product nS1 = nDX1 nDX1 */
+    LD(S_XA, 9),
+    I(G_MUL, S_XA, 9, 0),
+    /* nT1 = nDX1 MIN K0 */
+    W(G_MIN, S_RF, 0, 0, D_XA, 26),
+    /* nT2 = nDZ1 MIN K0 */
+    LD(S_XA, 11),
+    W(G_MIN, S_RF, 0, 0, D_XA, 27),
+    /* nEX = nDX1 SUB nDX0 */
+    LD(S_XA, 9),
+    W(G_SUB, S_XA, 8, 0, D_XA, 36),
+    W(G_LD, S_P, 0, SH0, D_XA, 15),
+    /* product nS2 = nDZ0 nDZ0 */
+    LD(S_XA, 10),
+    I(G_MUL, S_XA, 10, 0),
+    /* nNX = nDX0 MAX nT1 */
+    LD(S_XA, 8),
+    W(G_MAX, S_XA, 26, 0, D_XA, 12),
+    /* nNZ = nDZ0 MAX nT2 */
+    LD(S_XA, 10),
+    W(G_MAX, S_XA, 27, 0, D_XA, 13),
+    W(G_LD, S_P, 0, SH0, D_XA, 16),
+    /* product nS3 = nDZ1 nDZ1 */
+    LD(S_XA, 11),
+    I(G_MUL, S_XA, 11, 0),
+    /* nQX = nS0 MAX nS1 */
+    LD(S_XA, 14),
+    W(G_MAX, S_XA, 15, 0, D_XA, 18),
+    /* nEZ = nDZ1 SUB nDZ0 */
+    LD(S_XA, 11),
+    W(G_SUB, S_XA, 10, 0, D_XA, 37),
+    W(G_LD, S_P, 0, SH0, D_XA, 17),
+    /* product nYHI = nHI cHS */
+    LD(S_XA, 5),
+    I(G_MUL, S_XB, 3, 0),
+    /* nYLO = nYLO SUB cCY */
+    LD(S_XA, 24),
+    W(G_SUB, S_XB, 2, 0, D_XA, 24),
+    /* nQZ = nS2 MAX nS3 */
+    LD(S_XA, 16),
+    W(G_MAX, S_XA, 17, 0, D_XA, 19),
+    W(G_LD, S_P, 0, SH0, D_XA, 25),
+    /* product nD2N = nNX nNX nNZ nNZ */
+    LD(S_XA, 12),
+    I(G_MUL, S_XA, 12, 0),
+    /* nD2F = nQX ADD nQZ */
+    LD(S_XA, 18),
+    W(G_ADD, S_XA, 19, 0, D_XA, 20),
+    /* nYHI = nYHI SUB cCY */
+    LD(S_XA, 25),
+    W(G_SUB, S_XB, 2, 0, D_XA, 25),
+    LD(S_RF, K0),
+    I(G_SUB, S_XA, 13, 0),
+    I(G_MSU, S_XA, 13, 0),
+    /* nTF = nD2F SUB cFR2 */
+    LD(S_XA, 20),
+    I(G_SUB, S_XB, 10, 0),
+    W(G_MAX, S_RF, K0, 0, D_XA, 22),
+    /* nE = nEX MAX nEZ */
+    LD(S_XA, 36),
+    W(G_MAX, S_XA, 37, 0, D_XA, 38),
+    W(G_LD, S_P, 0, SH0, D_XA, 21),
+    /* product nT5 = nD2N cCURV */
+    I(G_MUL, S_XB, 8, 0),
+    /* nMX = nDX0 ADD nDX1 */
+    LD(S_XA, 8),
+    W(G_ADD, S_XA, 9, 0, D_XA, 33),
+    /* nTN = nD2N SUB cFR2 */
+    LD(S_XA, 21),
+    I(G_SUB, S_XB, 10, 0),
+    W(G_MAX, S_RF, K0, 0, D_XA, 23),
+    W(G_LD, S_P, 0, SH8, D_XA, 30),
+    NOP,
+    NOP,
+    NOP,
+    W(G_LD, S_XA, 30, SH16, D_XA, 30),
+    /* product nT3 = nD2F cCURV */
+    LD(S_XA, 20),
+    I(G_MUL, S_XB, 8, 0),
+    /* nMZ = nDZ0 ADD nDZ1 */
+    LD(S_XA, 10),
+    W(G_ADD, S_XA, 11, 0, D_XA, 34),
+    /* nYHI = nYHI SUB nT5 */
+    LD(S_XA, 25),
+    W(G_SUB, S_XA, 30, 0, D_XA, 25),
+    W(G_LD, S_P, 0, SH8, D_XA, 28),
+    NOP,
+    NOP,
+    NOP,
+    W(G_LD, S_XA, 28, SH16, D_XA, 28),
+    /* product nT6 = nTN cFALL */
+    LD(S_XA, 23),
+    I(G_MUL, S_XB, 9, 0),
+    /* nYLO = nYLO SUB nT3 */
+    LD(S_XA, 24),
+    W(G_SUB, S_XA, 28, 0, D_XA, 24),
+    W(G_LD, S_P, 0, SH8, D_XA, 31),
+    NOP,
+    NOP,
+    NOP,
+    W(G_LD, S_XA, 31, SH16, D_XA, 31),
+    /* product nT4 = nTF cFALL */
+    LD(S_XA, 22),
+    I(G_MUL, S_XB, 9, 0),
+    /* nYHI = nYHI SUB nT6 */
+    LD(S_XA, 25),
+    W(G_SUB, S_XA, 31, 0, D_XA, 25),
+    W(G_LD, S_P, 0, SH8, D_XA, 29),
+    NOP,
+    NOP,
+    NOP,
+    W(G_LD, S_XA, 29, SH16, D_XA, 29),
+    /* product nRA = nE c92682 */
+    LD(S_XA, 38),
+    I(G_MUL, S_XB, 21, 0),
+    /* nYLO = nYLO SUB nT4 */
+    LD(S_XA, 24),
+    W(G_SUB, S_XA, 29, 0, D_XA, 24),
+    /* nEH = nYHI SUB nYLO */
+    LD(S_XA, 25),
+    NOP,
+    NOP,
+    W(G_SUB, S_XA, 24, 0, D_XA, 39),
+    W(G_LD, S_P, 0, SH16, D_XA, 40),
+    /* product nZ1R = nMX cSY nMZ cCYAW */
+    LD(S_XA, 33),
+    I(G_MUL, S_XB, 4, 0),
+    /* nMY = nYLO ADD nYHI */
+    LD(S_XA, 24),
+    W(G_ADD, S_XA, 25, 0, D_XA, 35),
+    /* nRA = nRA ADD cTWO */
+    LD(S_XA, 40),
+    W(G_ADD, S_XB, 23, 0, D_XA, 40),
+    LD(S_RF, K0),
+    I(G_SUB, S_XA, 34, 0),
+    I(G_MSU, S_XB, 5, 0),
+    /* nSM = nRA MIN nEH */
+    LD(S_XA, 40),
+    W(G_MIN, S_XA, 39, 0, D_XA, 42),
+    /* nBIG = nRA MAX nEH */
+    LD(S_XA, 40),
+    W(G_MAX, S_XA, 39, 0, D_XA, 41),
+    /* nBIG = nBIG ADD nMRG */
+    W(G_ADD, S_XA, 6, 0, D_XA, 41),
+    W(G_LD, S_P, 0, SH14, D_XA, 45),
+    /* product nVX = nMX cCYAW nMZ cSY */
+    LD(S_XA, 33),
+    I(G_MUL, S_XB, 5, 0),
+    LD(S_XA, 34),
+    I(G_MSU, S_XB, 4, 0),
+    W(G_LD, S_P, 0, SH14, D_XA, 44),
+    /* product nVY = nMY cCP nZ1R cSP */
+    LD(S_XA, 35),
+    I(G_MUL, S_XB, 7, 0),
+    LD(S_RF, K0),
+    I(G_SUB, S_XA, 45, 0),
+    I(G_MSU, S_XB, 6, 0),
+    W(G_LD, S_P, 0, SH14, D_XA, 46),
+    /* product nVZ = nZ1R cCP nMY cSP */
+    LD(S_XA, 45),
+    I(G_MUL, S_XB, 7, 0),
+    LD(S_XA, 35),
+    I(G_MSU, S_XB, 6, 0),
+    W(G_LD, S_P, 0, SH14, D_XA, 47),
+    /* product nT7 = nSM c27146 */
+    LD(S_XA, 42),
+    I(G_MUL, S_XB, 22, 0),
+    W(G_LD, S_P, 0, SH16, D_XA, 32),
+    /* product nA = nVX cF */
+    LD(S_XA, 44),
+    I(G_MUL, S_XB, 11, 0),
+    /* nR = nBIG ADD nT7 */
+    LD(S_XA, 41),
+    W(G_ADD, S_XA, 32, 0, D_XA, 43),
+    /* nO0 = nVZ ADD nR */
+    LD(S_XA, 47),
+    NOP,
+    NOP,
+    W(G_ADD, S_XA, 43, 0, D_XA, 58),
+    W(G_LD, S_P, 0, SH0, D_XA, 48),
+    /* product nC = nVY cF */
+    LD(S_XA, 46),
+    I(G_MUL, S_XB, 11, 0),
+    /* nI0 = nVZ SUB nR */
+    LD(S_XA, 47),
+    W(G_SUB, S_XA, 43, 0, D_XA, 63),
+    W(G_LD, S_P, 0, SH0, D_XA, 50),
+    /* product nB = nVZ c121 */
+    LD(S_XA, 47),
+    I(G_MUL, S_XB, 12, 0),
+    W(G_LD, S_P, 0, SH0, D_XA, 49),
+    /* product nD = nVZ c97 */
+    LD(S_XA, 47),
+    I(G_MUL, S_XB, 13, 0),
+    /* nU = nA SUB nB */
+    LD(S_XA, 48),
+    W(G_SUB, S_XA, 49, 0, D_XA, 54),
+    /* nW = nA ADD nB */
+    LD(S_XA, 48),
+    W(G_ADD, S_XA, 49, 0, D_XA, 55),
+    W(G_LD, S_P, 0, SH0, D_XA, 51),
+    /* product nR1 = nR cS121 */
+    LD(S_XA, 43),
+    I(G_MUL, S_XB, 14, 0),
+    /* nP = nC SUB nD */
+    LD(S_XA, 50),
+    W(G_SUB, S_XA, 51, 0, D_XA, 56),
+    /* nQ = nC ADD nD */
+    LD(S_XA, 50),
+    W(G_ADD, S_XA, 51, 0, D_XA, 57),
+    W(G_LD, S_P, 0, SH0, D_XA, 52),
+    /* product nR2 = nR cS97 */
+    LD(S_XA, 43),
+    I(G_MUL, S_XB, 15, 0),
+    /* nO1 = nU SUB nR1 */
+    LD(S_XA, 54),
+    W(G_SUB, S_XA, 52, 0, D_XA, 59),
+    /* nO2 = nW ADD nR1 */
+    LD(S_XA, 55),
+    W(G_ADD, S_XA, 52, 0, D_XA, 60),
+    W(G_LD, S_P, 0, SH0, D_XA, 53),
+    /* nI1 = nU ADD nR1 */
+    LD(S_XA, 54),
+    W(G_ADD, S_XA, 52, 0, D_XA, 64),
+    /* nI2 = nW SUB nR1 */
+    LD(S_XA, 55),
+    W(G_SUB, S_XA, 52, 0, D_XA, 65),
+    /* nO3 = nP SUB nR2 */
+    LD(S_XA, 56),
+    W(G_SUB, S_XA, 53, 0, D_XA, 61),
+    /* nO4 = nQ ADD nR2 */
+    LD(S_XA, 57),
+    W(G_ADD, S_XA, 53, 0, D_XA, 62),
+    /* nI3 = nP ADD nR2 */
+    LD(S_XA, 56),
+    W(G_ADD, S_XA, 53, 0, D_XA, 66),
+    /* nI4 = nQ SUB nR2 */
+    LD(S_XA, 57),
+    W(G_SUB, S_XA, 53, 0, D_XA, 67),
+    /* jump if nO0 < cZN to sph_o */
+    LD(S_XA, 58),
+    I(G_SUB, S_XB, 20, 0),
+    JMP(C_LT, 0, "sph_o"),
+    /* jump if cK1 < nO1 to sph_o */
+    LD(S_XB, 16),
+    I(G_SUB, S_XA, 59, 0),
+    JMP(C_LT, 0, "sph_o"),
+    /* jump if nO2 < cNK1 to sph_o */
+    LD(S_XA, 60),
+    I(G_SUB, S_XB, 17, 0),
+    JMP(C_LT, 0, "sph_o"),
+    /* jump if cK2 < nO3 to sph_o */
+    LD(S_XB, 18),
+    I(G_SUB, S_XA, 61, 0),
+    JMP(C_LT, 0, "sph_o"),
+    /* jump if nO4 < cNK2 to sph_o */
+    LD(S_XA, 62),
+    I(G_SUB, S_XB, 19, 0),
+    JMP(C_LT, 0, "sph_o"),
+    /* jump if nI0 < cZN to sph_a */
+    LD(S_XA, 63),
+    I(G_SUB, S_XB, 20, 0),
+    JMP(C_LT, 0, "sph_a"),
+    /* jump if cK1 < nI1 to sph_a */
+    LD(S_XB, 16),
+    I(G_SUB, S_XA, 64, 0),
+    JMP(C_LT, 0, "sph_a"),
+    /* jump if nI2 < cNK1 to sph_a */
+    LD(S_XA, 65),
+    I(G_SUB, S_XB, 17, 0),
+    JMP(C_LT, 0, "sph_a"),
+    /* jump if cK2 < nI3 to sph_a */
+    LD(S_XB, 18),
+    I(G_SUB, S_XA, 66, 0),
+    JMP(C_LT, 0, "sph_a"),
+    /* jump if nI4 < cNK2 to sph_a */
+    LD(S_XA, 67),
+    I(G_SUB, S_XB, 19, 0),
+    JMP(C_LT, 0, "sph_a"),
+    OUT(O_F, S_XB, 23),
+    I(G_DONE, 0, 0, 0),
+    L("sph_a"),
+    OUT(O_F, S_RF, K1),
+    I(G_DONE, 0, 0, 0),
+    L("sph_o"),
+    OUT(O_F, S_RF, K0),
+    I(G_DONE, 0, 0, 0),
 };
 #define G_NSRC ((int)(sizeof g_prog / sizeof g_prog[0]))
 
@@ -380,7 +701,8 @@ static const g_src g_prog[] = {
 #define G_MAXPC 1024                                /* (512 until the scaled stamp's program: a jump's target's tenth bit is its da field's first) */
 typedef struct { int op, sm, sa, wen, dm, da, imm; } g_ins;
 static g_ins g_code[G_MAXPC];
-static int g_ncode = -1, g_entry, g_entry_st, g_pr_lo = -1, g_pr_hi = -1;   /* (project()'s words, for measuring) */
+static int g_ncode = -1, g_entry, g_entry_st, g_pr_lo = -1, g_pr_hi = -1, g_entry_sph = -1;   /* (project()'s words, for measuring) */
+static int g_start_pc = -1;             /* (a caller's start: the sphere's, say; -1: the entry the reader gives) */
 static double g_pcv[G_MAXPC], g_pcc[G_MAXPC];   /* (measuring) each word's executions and clocks */
 /* the profile: each label's stretch of the program (to the next label), its clocks and how often its
    first word ran, per `per` (a frame, say) */
@@ -428,7 +750,7 @@ static void g_assemble(void) {
     }
     g_ncode = pc;
     g_entry = g_label("entry"); g_entry_st = g_label("stamp");
-    g_pr_lo = g_label("proj"); g_pr_hi = g_label("cut");
+    g_pr_lo = g_label("proj"); g_pr_hi = g_label("cut"); g_entry_sph = g_label("sph");
 }
 /* one 36-bit word */
 static uint64_t g_word(const g_ins *c) {
@@ -484,7 +806,7 @@ static void g_run(g_mach *m, g_rast_fn rast, void *ctx) {
     int pc, steps = 0, w1 = -1, w2 = -1, w3 = -1, x1 = 0, x2 = 0, pbusy = 0;
     long mul_at = -100;
     g_assemble();
-    pc = (m->rf[FLAGS] & 0x80) ? g_entry_st : g_entry;       /* (the reader: a scaled stamp's record starts at its own) */
+    pc = g_start_pc >= 0 ? g_start_pc : (m->rf[FLAGS] & 0x80) ? g_entry_st : g_entry;       /* (the reader: a scaled stamp's record starts at its own) */
     for (;;) {
         const g_ins *c = &g_code[pc];
         __int128 s = 0, r;

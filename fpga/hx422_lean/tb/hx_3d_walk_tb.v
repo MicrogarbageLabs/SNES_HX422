@@ -1,14 +1,14 @@
 `timescale 1 ns / 1 ns
 // ============================================================
 //  hx_3d_walk_tb.v -- the tree walk (hx_3d_walk.v) with the setup unit (hx_3d_setup.v) and the second engine
-//  (hx_3d_ge2.v, its sphere program) against the specification's frames (fpga/hx422_3d/ref/r3d_walkdump.c):
+//  (hx_3d_geo.v, its sphere program: the first engine) against the specification's frames (fpga/hx422_3d/ref/r3d_walkdump.c):
 //  the window, and every tile's map byte. A vector file may hold several frames; they run one after another
 //  in the same walk, so the state carried from one frame to the next is checked too. The tree is read from a
 //  hex file (one byte a line); the image's port answers a request in two clocks.
 //
 //    walkdump <world.r3w> <dir> <frame> walk.vec tree.hex       (one frame; cat them for several)
-//    copy hx_3d_ge2_uc.hex, hx_3d_ge2_rf.hex and hx_3d_geo_rt.hex into the run's folder, then:
-//    iverilog -g2012 -o walk_sim hx_3d_walk_tb.v ../hx_3d_walk.v ../hx_3d_setup.v ../hx_3d_ge2.v
+//    copy hx_3d_geo_uc.hex, hx_3d_geo_rf.hex and hx_3d_geo_rt.hex into the run's folder, then:
+//    iverilog -g2012 -o walk_sim hx_3d_walk_tb.v ../hx_3d_walk.v ../hx_3d_setup.v ../hx_3d_geo.v
 //    vvp -n walk_sim +vec=walk.vec +tree=tree.hex
 //
 //  Public domain (CC0). No warranty.
@@ -36,7 +36,7 @@ module hx_3d_walk_tb;
     .qvalid(sq_valid), .qlevel(sq_level), .qfar(sq_far));
 
   // ---- the second engine (the sphere program) ----
-  wire [8:0]  g_entry;
+  wire [9:0]  e_entry = 10'd581;      // the sphere's entry (G_ENTRY_SPH in hx_3d_stamp.vh)
   wire        g_start, g_busy;
   wire        x_we;
   wire [8:0]  x_wa;
@@ -46,7 +46,7 @@ module hx_3d_walk_tb;
   wire [47:0] e_out_d;
   wire        e_rast_go;
 
-  hx_3d_ge2 eng (.clk(clk), .start(g_start), .entry(g_entry), .busy(g_busy), .ext_we(x_we), .ext_wa(x_wa),
+  hx_3d_geo eng (.clk(clk), .start(g_start), .entry(e_entry), .busy(g_busy), .ext_we(x_we), .ext_wa(x_wa),
     .ext_wd(x_wd), .out_we(e_out_we), .out_f(e_out_f), .out_d(e_out_d), .rast_go(e_rast_go), .rast_done(1'b0));
 
   // ---- the walk ----
@@ -75,7 +75,7 @@ module hx_3d_walk_tb;
     .d16(d16), .h1(h1), .nlog(nlog), .img_base(img_base), .rel0(rel0), .rel1(rel1), .rel2(rel2), .rel3(rel3),
     .rel4(rel4), .kc_wr(kc_wr), .kc_idx(kc_idx), .kc_val(kc_val), .busy(w_busy), .done(w_done),
     .vx0(vx0), .vz0(vz0), .gw(gw), .gh(gh), .img_req(img_req), .img_addr(img_addr), .img_ack(img_ack),
-    .img_data(img_data), .g_start(g_start), .g_entry(g_entry), .g_busy(g_busy), .x_we(x_we), .x_wa(x_wa),
+    .img_data(img_data), .g_start(g_start), .sph_entry(e_entry), .g_busy(g_busy), .x_we(x_we), .x_wa(x_wa),
     .x_wd(x_wd), .o_we(e_out_we), .o_f(e_out_f), .o_d(e_out_d), .q_req(wq_req), .q_tx(wq_tx), .q_tz(wq_tz),
     .q_big(wq_big), .q_valid(sq_valid), .q_far(sq_far), .m_rd_addr(m_addr), .m_rd(m_rd));
 

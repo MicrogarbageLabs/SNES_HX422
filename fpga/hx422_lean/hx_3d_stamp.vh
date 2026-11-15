@@ -2,6 +2,7 @@
 // program's entry and its masters' constants (k: 0 KH, 1 KW, 2 ACQ, 3 the width, 4 the rows), their
 // pixels' offsets. Included inside hx_3d_rast.v.
 localparam [9:0] G_ENTRY_ST = 10'd420;
+localparam [9:0] G_ENTRY_SPH = 10'd581;   // the tree walk's sphere (hx_3d_walk.v)
 function [14:0] st_k(input [4:0] m, input [2:0] k);
   case ({m, k})
     8'd0: st_k = 15'd4267;

@@ -51,6 +51,8 @@ module hx_3d_if (
   wire tbl_hit = sysbank & (a >= 16'h3400) & (a < 16'h3C00);
   wire pg_hit  = sysbank & (a[15:4] == 12'h3C2);
   wire pg2_hit = sysbank & (a[15:4] == 12'h3CF);
+  wire fr_go_w = wr_end & pg_hit & (a[3:0] == 4'h0) & din[3];   // $3C20 bit 3 written: the front end's frame (a trial)
+  wire fr_busy, fr_done, fr_ok;
   wire b32     = sysbank & (addr_q[21:16] == 6'h32) & (a[15:13] == 3'b011);
   wire in_hit  = b32 & (a[12:11] == 2'b00);               // $6000-$67FF
   wire res_hit = b32 & (a[12:9] == 4'b0100);              // $6800-$69FF
@@ -105,13 +107,14 @@ module hx_3d_if (
   hx_3d_rast rast (
     .clk(clk), .on(on_scene), .base(d_base), .nring(d_nring), .used(used), .scene_hi(d_scene_hi), .nomask(d_nomask),
     .written(r_written), .t_last(t_last), .t_max(t_max),
-    .b2_req(r_req), .b2_we(r_we), .b2_addr(r_addr), .b2_wdata(r_wdata), .b2_ack(b2_ack & on_scene), .b2_rdata(b2_rdata)
+    .b2_req(r_req), .b2_we(r_we), .b2_addr(r_addr), .b2_wdata(r_wdata), .b2_ack(b2_ack), .b2_rdata(b2_rdata),
+    .fr_go(fr_go_w), .fr_busy(fr_busy), .fr_done(fr_done), .fr_ok(fr_ok)
   );
   // (one is on at a time; off, each drops its request at once)
-  assign b2_req   = on_scene ? r_req : g_req;
-  assign b2_we    = on_scene ? r_we : 1'b1;
-  assign b2_addr  = on_scene ? r_addr : g_addr;
-  assign b2_wdata = on_scene ? r_wdata : g_wdata;
+  assign b2_req   = (on_scene | fr_busy) ? r_req : g_req;
+  assign b2_we    = (on_scene | fr_busy) ? r_we : 1'b1;
+  assign b2_addr  = (on_scene | fr_busy) ? r_addr : g_addr;
+  assign b2_wdata = (on_scene | fr_busy) ? r_wdata : g_wdata;
 
   assign hit = tbl_hit | pg_hit | pg2_hit | b32 | mb_ovr;
 
@@ -154,7 +157,13 @@ module hx_3d_if (
   reg done_pend = 1'b0;                                   // FRAME DONE since the last snapshot (the renderer's)
   always @(posedge clk)
     if (wr & pg_hit & (a[3:0] == 4'h0) & din[0]) done_pend <= 1'b1;
-  wire [7:0] status = 8'h80;                              // a 3D core; TAKEN, LATE, RESULTS READY come with the renderer
+  // the front end's frame (the trial): bit 3 done (since the last start), bit 4 the map's checksum matched
+  reg fr_done_r = 1'b0, fr_ok_r = 1'b0;
+  always @(posedge clk) begin
+    if (fr_go_w) fr_done_r <= 1'b0;
+    else if (fr_done) begin fr_done_r <= 1'b1; fr_ok_r <= fr_ok; end
+  end
+  wire [7:0] status = {1'b1, 2'b00, fr_ok_r, fr_done_r, 3'b000};                              // a 3D core; TAKEN, LATE, RESULTS READY come with the renderer
 
   always @* begin
     if (mb_ovr)                           dout = a[1] ? {7'd0, a[0]} : (a[0] ? written[15:8] : written[7:0]);

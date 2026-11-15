@@ -9,12 +9,12 @@
 //  pines, bit 1 pieces, bit 2 body), rc (the reach past the square: rc * 256 in 256ths of a cell). The world goes
 //  round: the node at (ax, az) is ((az >> k) & (n-1)) * n + ((ax >> k) & (n-1)), n = nt >> k (r3f_node).
 //
-//  Per node: its sphere comes from the second engine (program at G2_SPH; the frame's 24 constants at 448..471,
+//  Per node: its sphere comes from the geometry engine (program at sph_entry; the frame's 24 constants at 448..471,
 //  the node's seven words at 128..134, its state out as field O_F). A leaf is a tile. A large tile (level KB,
 //  4 x 4 tiles: the world's tf / t) that is far (the setup unit's query over its sixteen tiles) is drawn whole.
 //  Pines under a node (D16) raise and lower its heights and reach.
 //
-//  Widths: the window's cells are 13 bits signed and its tiles 10 (hx_3d_window.v); the tile coordinates of the
+//  Widths: the window's cells are 13 bits signed and its tiles 10 (the window is worked serially here, twelve candidates; hx_3d_window.v is the combinational form); the tile coordinates of the
 //  walk are 10 bits signed (the window and the nodes' origins: |tile| < 512), its map index 7 x 7 bits.
 //
 //  Use: the caller loads the frame's constants with kc_wr (idle), runs the setup unit for the frame (its done),
@@ -51,7 +51,7 @@ module hx_3d_walk (
   input                     img_ack,
   input             [7:0]   img_data,
   output reg                g_start = 1'b0,           // the second engine
-  output            [8:0]   g_entry,
+  input             [9:0]   sph_entry,        // the sphere's entry in the geometry engine's microcode (G_ENTRY_SPH)
   input                     g_busy,
   output reg                x_we = 1'b0,              // its RF writes (idle only)
   output reg        [8:0]   x_wa = 9'd0,
@@ -68,19 +68,31 @@ module hx_3d_walk (
   output reg        [3:0]   m_rd = 4'd0
 );
 
-  localparam [8:0] G2_SPH = 9'd353;                   // the sphere's entry in the engine's microcode (hx_3d_ge2.vh)
   localparam [8:0] SPH_NB = 9'd128, SPH_CB = 9'd448;  // the node's words and the constants in the engine's RF
   localparam [4:0] O_F    = 5'd18;                    // the field the sphere's state goes out on
   localparam [2:0] KB     = 3'd2;                     // the large tile's level: log2 of the world's tf / t (4 x 4 tiles)
-  assign g_entry = G2_SPH;
 
-  // ---- the window (hx_3d_window.v), latched at start: inclusive tx0..tx1, tz0..tz1 ----
-  wire signed [9:0] w_tx0, w_tx1, w_tz0, w_tz1;
-  wire        [6:0] w_gw, w_gh;
-  hx_3d_window win (.gx(gx), .gz(gz), .far(far), .cx(cx), .cz(cz), .rr(loop16[13:4]), .d16(d16),
-    .w_tx0(w_tx0), .w_tx1(w_tx1), .w_tz0(w_tz0), .w_tz1(w_tz1), .w_gw(w_gw), .w_gh(w_gh));
+  // ---- the window, worked serially (r3f_vismap's bounds in tiles: the base reach rounded out to large tiles, the
+  //      pines, the bodies; all inclusive). Twelve candidates, one a clock: a sum of two cell values, its tile, a min
+  //      (the lower edges) or a max (the upper) into the edge. The edges are the walk's registers below; the
+  //      combinational bounds are hx_3d_window.v (the same, larger and slower) ----
   reg signed [9:0]  tx0 = 10'sd0, tx1 = 10'sd0, tz0 = 10'sd0, tz1 = 10'sd0;
   reg        [6:0]  gwr = 7'd0;                       // the window's width, tiles
+  reg signed [12:0] far16 = 13'sd0;                   // far + 16: the base reach's margin, one tile
+  reg        [3:0]  ws = 4'd0;                        // the candidate being worked (0..11)
+  wire signed [12:0] rr13 = $signed({3'd0, loop16[13:4]});
+  // candidate k: 0 gx - far16 (tx0, base), 1 gx + far16 (tx1, base), 2 gz - far (tz0), 3 gz + far (tz1),
+  //   4 cx - far (tx0, bodies), 5 cx + far (tx1), 6 cz - far (tz0), 7 cz + far (tz1),
+  //   8 cx - rr (tx0, pines), 9 cx + rr (tx1), 10 cz - rr (tz0), 11 cz + rr (tz1)
+  wire signed [12:0] wA = (ws < 4'd2) ? gx : (ws < 4'd4) ? gz : (ws[1] ? cz : cx);
+  wire signed [12:0] wB = (ws < 4'd2) ? far16 : (ws < 4'd8) ? far : rr13;
+  wire signed [12:0] wsum = ws[0] ? wA + wB : wA - wB;      // (even k subtract)
+  // the sum is registered, and its edge updated a clock later (wsd: its candidate, wv: it is one)
+  reg signed [12:0] wsr = 13'sd0;
+  reg        [3:0]  wsd = 4'd0;
+  reg               wv = 1'b0;
+  wire signed [9:0]  wt = $signed(wsr[12:4]);                // the tile (a cell sum's bits 12..4)
+  wire signed [9:0]  wc = (wsd < 4'd4) ? (wsd[0] ? (wt | 10'sd3) : (wt & ~10'sd3)) : wt;   // large tiles: whole
 
   // ---- the node's index within its level (the world goes round): stage 1 of the address, registered ----
   function [13:0] nidx;
@@ -101,8 +113,8 @@ module hx_3d_walk (
   // ---- the walk's state ----
   localparam S_IDLE = 4'd0, S_CLR = 4'd1, S_TOP = 4'd2, S_VISIT = 4'd3, S_RDN = 4'd4, S_DEC = 4'd5,
              S_SPHW = 4'd6, S_SPHR = 4'd7, S_SPHW2 = 4'd8, S_AFTER = 4'd9, S_QWT = 4'd10, S_FILLRD = 4'd11,
-             S_RET = 4'd12, S_TOPN = 4'd13, S_DONE = 4'd14;
-  reg [3:0]          st = S_IDLE;
+             S_RET = 4'd12, S_TOPN = 4'd13, S_DONE = 4'd14, S_WIN = 5'd15, S_WD = 5'd16, S_WA = 5'd17;
+  reg [4:0]          st = S_IDLE;
   reg [2:0]          cur_k = 3'd0;                    // the node being visited: its level, its origin (tiles), its in-flag
   reg signed [9:0]   cur_ax = 10'sd0, cur_az = 10'sd0;
   reg                cur_in = 1'b0;
@@ -127,6 +139,11 @@ module hx_3d_walk (
   reg        [3:0]   wd_map = 4'd0;
   reg        [3:0]   mem [0:6143];                    // the map: up to 6144 tiles (72 x 72 and their room)
 
+  always @(posedge clk) begin
+    wsr <= wsum;
+    wsd <= ws;
+    wv  <= (st == S_WIN);
+  end
   always @(posedge clk) begin                     // one write port, one synchronous read port: block RAM
     if (we_map) mem[addr_map] <= wd_map;
     m_rd <= mem[m_rd_addr];
@@ -185,7 +202,7 @@ module hx_3d_walk (
   // ---- the node's heights and reach, with pines (r3f_treewalk) ----
   wire               pine  = d16 & nb2[0];
   wire signed [15:0] lo_adj = $signed({8'd0, nb0}) - 16'sd24;
-  wire signed [31:0] hadd  = ((3 * h1 + 32'sd1) >>> 1) + 32'sd2;
+  reg  signed [31:0] hadd  = 32'sd0;                  // (3 H1 + 1) / 2 + 2: the frame's, registered at start
   wire signed [31:0] hsum  = $signed({24'd0, nb1}) + hadd;
   wire        [17:0] mrg0  = {2'd0, nb3, 8'd0};
 
@@ -214,16 +231,37 @@ module hx_3d_walk (
     q_req   <= 1'b0;
     we_map  <= 1'b0;
     x_we    <= 1'b0;
+    // the candidate's edge: the lower edges by min, the upper by max (a pines candidate only with pines)
+    if (wv && !(wsd >= 4'd8 && !d16)) begin
+      if (!wsd[0]) begin
+        if (wsd[1]) begin if (wc < tz0) tz0 <= wc; end
+        else begin if (wc < tx0) tx0 <= wc; end
+      end else begin
+        if (wsd[1]) begin if (wc > tz1) tz1 <= wc; end
+        else begin if (wc > tx1) tx1 <= wc; end
+      end
+    end
     case (st)
       S_IDLE: begin
         if (kc_wr) begin
           x_we <= 1'b1; x_wa <= SPH_CB + {4'd0, kc_idx}; x_wd <= kc_val;
         end
         if (start) begin
-          tx0 <= w_tx0; tx1 <= w_tx1; tz0 <= w_tz0; tz1 <= w_tz1; gwr <= w_gw;
-          vx0 <= w_tx0; vz0 <= w_tz0; gw <= w_gw; gh <= w_gh;
-          busy <= 1'b1; cl <= 13'd0; st <= S_CLR;
+          tx0 <= 10'sd511; tz0 <= 10'sd511; tx1 <= -10'sd512; tz1 <= -10'sd512;
+          far16 <= far + 13'sd16; ws <= 4'd0;
+          hadd <= ((3 * h1 + 32'sd1) >>> 1) + 32'sd2;
+          busy <= 1'b1; cl <= 13'd0; st <= S_WIN;
         end
+      end
+      S_WIN: begin                                    // candidate ws: its sum is registered this clock
+        ws <= ws + 4'd1;
+        if (ws == 4'd11) st <= S_WA;
+      end
+      S_WA: st <= S_WD;                               // the last candidate's edge
+      S_WD: begin                                     // the window's origin and size
+        vx0 <= tx0; vz0 <= tz0;
+        gw <= tx1 - tx0 + 10'sd1; gh <= tz1 - tz0 + 10'sd1; gwr <= tx1 - tx0 + 10'sd1;
+        st <= S_CLR;
       end
       S_CLR: begin                                    // the whole map cleared (6144 cells: the window's are all it reads)
         we_map <= 1'b1; addr_map <= cl; wd_map <= 4'd0;

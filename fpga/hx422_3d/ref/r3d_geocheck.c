@@ -148,6 +148,7 @@ int main(int argc, char **argv) {
                    "// program's entry and its masters' constants (k: 0 KH, 1 KW, 2 ACQ, 3 the width, 4 the rows), their\n"
                    "// pixels' offsets. Included inside hx_3d_rast.v.\n");
         fprintf(o, "localparam [9:0] G_ENTRY_ST = 10'd%d;\n", g_entry_st);
+        fprintf(o, "localparam [9:0] G_ENTRY_SPH = 10'd%d;   // the tree walk's sphere (hx_3d_walk.v)\n", g_entry_sph);
         fprintf(o, "function [14:0] st_k(input [4:0] m, input [2:0] k);\n  case ({m, k})\n");
         for (i = 0; i < R3M_N; i++) {
             long v[5] = { R3M_KH[i], R3M_KW[i], R3M_ACQ[i], R3M_W[i], R3M_ROWS[i] };

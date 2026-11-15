@@ -30,6 +30,8 @@ param(
     [switch] $Ge2,                     # with -Core3D: the second geometry engine (hx_3d_ge2.v) in the first's place, a trial: its own
                                        #   work folder, and build\cores\fpga_hx422_3d_ge2_trial.bi3 (the 3D core in build\sd is left as it
                                        #   is; to try it on the cart, put it on the card as hx422\fpga_hx422_3d.bi3)
+    [switch] $Front,                   # with -Core3D: the front end (hx_3d_front.v: the setup and the walk on a built-in test
+                                       #   frame, its map checked): a trial, its own work folder and build\cores\fpga_hx422_3d_front_trial.bi3
     [switch] $Pattern3D,               # with -Core3D: step 2's test pattern generator in the core (hx_3d_gen.v, ~340 LE; the C4 bring-up ROM asks for it)
     [int] $Seed = 0,                   # a fitter seed for this build only (0: main.qsf's); when timing misses by a hair
     [string] $QuartusBin = "C:\altera_lite\25.1std\quartus\bin64"
@@ -65,6 +67,12 @@ if ($Core3D) {
         $bi3  = Join-Path $repo "build\cores\fpga_hx422_3d_ge2_trial.bi3"
     }
 } elseif ($Ge2) { throw "-Ge2 goes with -Core3D" }
+if ($Front) {
+    if (-not $Core3D) { throw "-Front goes with -Core3D" }
+    if ($Ge2) { throw "-Front and -Ge2 are separate trials" }
+    $work = Join-Path $repo "build\fpga\lean3d_front"
+    $bi3  = Join-Path $repo "build\cores\fpga_hx422_3d_front_trial.bi3"
+}
 $quartus = Join-Path $QuartusBin "quartus_sh.exe"
 if (-not (Test-Path $quartus)) { throw "Quartus not found at $quartus (pass -QuartusBin)" }
 if (-not (Test-Path (Join-Path $src "main.qsf"))) { throw "no main.qsf in $src (submodule checked out?)" }
@@ -108,6 +116,13 @@ if ($Core -eq "lean") {
         Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_GE2=<None>"'
         Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_FILE hx_3d_ge2.v'
         Step "trial: the second geometry engine in the first's place (-> build\cores, not build\sd)"
+    }
+    if ($Front) {
+        Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_FRONT=<None>"'
+        foreach ($f in "hx_3d_front.v", "hx_3d_walk.v", "hx_3d_window.v", "hx_3d_setup.v") {
+            Add-Content -Path (Join-Path $work "main.qsf") -Value ('set_global_assignment -name VERILOG_FILE ' + $f)
+        }
+        Step "trial: the front end (setup and walk, a built-in test frame) in the core (-> build\cores)"
     }
     if ($SortModes) {
         Add-Content -Path (Join-Path $work "main.qsf") -Value 'set_global_assignment -name VERILOG_MACRO "HX_AE_MODES=<None>"'

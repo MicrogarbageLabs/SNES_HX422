@@ -83,14 +83,22 @@ module hx_3d_rast (
   output reg [15:0] t_last = 16'd0,   // the last frame's time, 1024 clocks a unit
   output reg [15:0] t_max = 16'd0,
 
-  output reg        b2_req = 1'b0,
-  output reg        b2_we = 1'b0,
-  output reg [18:0] b2_addr = 19'd0,
-  output reg  [7:0] b2_wdata = 8'd0,
+  output            b2_req,
+  output            b2_we,
+  output     [18:0] b2_addr,
+  output      [7:0] b2_wdata,
   input             b2_ack,
-  input       [7:0] b2_rdata
+  input       [7:0] b2_rdata,
+  // the front end's frame (hx_3d_front.v, a trial: -Front): a go, its busy and done, the map's checksum matched
+  input             fr_go,
+  output            fr_busy,
+  output            fr_done,
+  output            fr_ok
 );
 
+  reg               rb2_req = 1'b0, rb2_we = 1'b0;      // the raster's own bus requests
+  reg        [18:0] rb2_addr = 19'd0;
+  reg         [7:0] rb2_wdata = 8'd0;
   localparam [18:0] SLOT = 19'd38400;
   localparam [18:0] CALL = 19'd20;      // an R3F2 call's bytes
   localparam [12:0] TABN = 13'd2624;    // the frame's tables (R3F_LEN)
@@ -162,16 +170,49 @@ module hx_3d_rast (
   wire [47:0] o_d;
   reg         stq = 1'b0;               // the call is a scaled stamp's record
   reg   [4:0] stm = 5'd0;               //   its master
+  wire eg_start, eg_we;                                // the engine's ports: the raster's, or the front end's while it runs
+  wire  [9:0] eg_entry;
+  wire  [8:0] eg_wa;
+  wire [47:0] eg_wd;
 `ifdef HX_GE2
   // (a trial fit only: the second engine, emu/r3d_ge2.h, in the first's place: build-fpga -Core3D -Ge2. Not a core to run)
   `include "hx_3d_ge2.vh"
   hx_3d_ge2 geo (.clk(clk), .start(g_start), .entry(stq ? G2_ENTRY_ST : G2_ENTRY), .busy(g_busy), .ext_we(x_we), .ext_wa(x_wa), .ext_wd(x_wd),
     .out_we(o_we), .out_f(o_f), .out_d(o_d), .rast_go(g_rgo), .rast_done(g_rdone));
 `else
-  hx_3d_geo geo (.clk(clk), .start(g_start), .entry(stq ? G_ENTRY_ST : 10'd0), .busy(g_busy), .ext_we(x_we), .ext_wa(x_wa), .ext_wd(x_wd),
+  hx_3d_geo geo (.clk(clk), .start(eg_start), .entry(eg_entry), .busy(g_busy), .ext_we(eg_we), .ext_wa(eg_wa), .ext_wd(eg_wd),
     .out_we(o_we), .out_f(o_f), .out_d(o_d), .rast_go(g_rgo), .rast_done(g_rdone));
 `endif
 
+`ifdef HX_FRONT
+  wire fr_busy_w, fr_done_w, fr_ok_w, fr_b2_req, fr_e_start, fr_e_we;
+  wire  [9:0] fr_e_entry;
+  wire  [8:0] fr_e_wa;
+  wire [47:0] fr_e_wd;
+  wire [18:0] fr_b2_addr;
+  hx_3d_front fr (.clk(clk), .go(fr_go), .busy(fr_busy_w), .done(fr_done_w), .ok(fr_ok_w),
+    .e_start(fr_e_start), .e_entry(fr_e_entry), .e_busy(g_busy), .e_we(fr_e_we), .e_wa(fr_e_wa), .e_wd(fr_e_wd),
+    .e_out_we(o_we), .e_out_f(o_f), .e_out_d(o_d),
+    .b2_req(fr_b2_req), .b2_addr(fr_b2_addr), .b2_ack(b2_ack), .b2_rdata(b2_rdata));
+`else
+  wire fr_busy_w = 1'b0, fr_done_w = 1'b0, fr_ok_w = 1'b0, fr_b2_req = 1'b0, fr_e_start = 1'b0, fr_e_we = 1'b0;
+  wire  [9:0] fr_e_entry = 10'd0;
+  wire  [8:0] fr_e_wa = 9'd0;
+  wire [47:0] fr_e_wd = 48'd0;
+  wire [18:0] fr_b2_addr = 19'd0;
+`endif
+  assign eg_start = fr_busy_w ? fr_e_start : g_start;
+  assign eg_we    = fr_busy_w ? fr_e_we : x_we;
+  assign eg_wa    = fr_busy_w ? fr_e_wa : x_wa;
+  assign eg_wd    = fr_busy_w ? fr_e_wd : x_wd;
+  assign eg_entry = fr_busy_w ? fr_e_entry : (stq ? G_ENTRY_ST : 10'd0);
+  assign b2_req   = fr_busy_w ? fr_b2_req : rb2_req;
+  assign b2_we    = fr_busy_w ? 1'b0 : rb2_we;
+  assign b2_addr  = fr_busy_w ? fr_b2_addr : rb2_addr;
+  assign b2_wdata = fr_busy_w ? 8'd0 : rb2_wdata;
+  assign fr_busy = fr_busy_w;
+  assign fr_done = fr_done_w;
+  assign fr_ok = fr_ok_w;
   // the call's bytes into the engine's registers: 1-6 FLAGS..PAT (7 the kind: none), 8-13 the corners'
   // vertex numbers, 14-19 their w into W0 + 3 k. Then each corner k: the cache's tag (its number mod
   // 64): a hit, or the vertex's 9 bytes read into its words (the entry, or the call's own slot if an
@@ -554,10 +595,10 @@ module hx_3d_rast (
                   :                     (wm ? 2'd0 : wd ? 2'd1 : 2'd2);
   always @(posedge clk) begin
     m_ack <= 1'b0; d_ack <= 1'b0; p_ack <= 1'b0;
-    if (!on) begin ab_busy <= 1'b0; b2_req <= 1'b0; end
+    if (!on) begin ab_busy <= 1'b0; rb2_req <= 1'b0; end
     else if (ab_busy) begin
       if (b2_ack) begin
-        b2_req <= 1'b0; ab_busy <= 1'b0; ab_last <= ab_who;
+        rb2_req <= 1'b0; ab_busy <= 1'b0; ab_last <= ab_who;
         case (ab_who)
           2'd0: begin m_ack <= 1'b1; m_rd <= b2_rdata; end
           2'd1: d_ack <= 1'b1;
@@ -565,11 +606,11 @@ module hx_3d_rast (
         endcase
       end
     end else if (wm | wd | wp) begin
-      ab_busy <= 1'b1; ab_who <= pick; b2_req <= 1'b1;
+      ab_busy <= 1'b1; ab_who <= pick; rb2_req <= 1'b1;
       case (pick)
-        2'd0: begin b2_we <= m_we; b2_addr <= m_a; b2_wdata <= m_d; end
-        2'd1: begin b2_we <= 1'b1; b2_addr <= d_a; b2_wdata <= d_d; end
-        default: begin b2_we <= 1'b0; b2_addr <= p_a; end
+        2'd0: begin rb2_we <= m_we; rb2_addr <= m_a; rb2_wdata <= m_d; end
+        2'd1: begin rb2_we <= 1'b1; rb2_addr <= d_a; rb2_wdata <= d_d; end
+        default: begin rb2_we <= 1'b0; rb2_addr <= p_a; end
       endcase
     end
   end
