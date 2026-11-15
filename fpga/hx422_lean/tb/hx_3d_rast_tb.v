@@ -9,8 +9,8 @@
 //     fNNN.vtx and .prec (docs/3d-core.md has the flight's options) by r3d_geocheck -v2 a.vtx s0.vf2 and
 //     r3d_geocheck -pack a.prec s0.frec (the record as the families' player takes it)
 //   r0, r1 the same from r3d_vtxgen 1 2000 0 r0 fam; r3d_vtxgen 2 2000 1 r1 fam
-//   iverilog -g2012 -o hx_3d_rast_sim hx_3d_rast_tb.v ../hx_3d_rast.v ../hx_sram2.v sram_model.v
-//   vvp -n hx_3d_rast_sim [+cart] [+nomask] [+only=N] [+rand] [+trace]     (from the folder with hx_3d_rtab.hex too)
+//   iverilog -g2012 -I .. -o hx_3d_rast_sim hx_3d_rast_tb.v ../hx_3d_rast.v ../hx_3d_geo.v ../hx_sram2.v sram_model.v
+//   vvp -n hx_3d_rast_sim [+cart] [+nomask] [+only=N] [+rand] [+trace]   (from a folder holding hx_3d_masters.hex and hx_3d_geo_uc.hex, hx_3d_geo_rf.hex, hx_3d_geo_rt.hex: the geometry engine loads them; tb\regress.ps1 does all of it)
 // The scene at $00000, the ring one slot at $48000; the mover works at $60000 (writing back what's
 // there), away from both.
 module hx_3d_rast_tb;

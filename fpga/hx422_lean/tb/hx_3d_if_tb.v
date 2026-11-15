@@ -1,6 +1,6 @@
 `timescale 1 ns / 1 ns
 // hx_3d_if_tb.v -- directed, self-checking test of hx_3d_if.v (the 3D core's windows).
-// Icarus: iverilog -g2012 -o hx_3d_if_sim hx_3d_if_tb.v ../hx_3d_if.v ../hx_3d_gen.v ../hx_3d_rast.v && vvp -n hx_3d_if_sim
+// Icarus: iverilog -g2012 -I .. -o hx_3d_if_sim hx_3d_if_tb.v ../hx_3d_if.v ../hx_3d_gen.v ../hx_3d_rast.v ../hx_3d_geo.v && vvp -n hx_3d_if_sim
 //
 // Every byte of every window written with a pattern that differs between windows, then all
 // read back (so one window aliasing another, or a wrong offset folding two bytes together,
