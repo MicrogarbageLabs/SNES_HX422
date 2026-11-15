@@ -214,6 +214,7 @@ static int sun_tod, day_k = 256, haze_k, sun_gain = 256;    /* this frame's time
 static int cmd_sky_set, cmd_sun_on, cmd_moon_on, cmd_star_on;
 static int cmd_sky_rgb[3];
 static double cmd_sun[3], cmd_moon[3], cmd_star_rot;
+static int cmd_sun_az, cmd_sun_el, cmd_moon_az, cmd_moon_el;   /* the 65816's angles (1024ths): the stamps' positions */
 static int sun_warm = 0;                                /* set_palette's sunset warmth, w (0..256; -fam: the land's dusk blend) */
 /* the time register is 16 bits, 1/65536 of a day: sun_tod the 1024ths, sun_frac the 64ths of one, so a
  * 20-30 minute day moves the sun a little every frame (with only the 1024ths a step came every ~1.5 s and
@@ -5788,6 +5789,144 @@ static void star_undir(const double *sv, double *ra, double *dec) {
     *ra = star_hour(sky_camv.x) - atan2(-s0, u) * 1024 / (2 * M_PI);
     *ra -= 1024 * floor(*ra / 1024);
 }
+/* ---- the sun and the moon as stamps (-oldsky: the drawn-by-geometry sun and moon, for comparison). The 65816 has the
+ * angles it sent; it projects them onto the screen with tables (below: sine and cosine of 1024ths, a reciprocal of the
+ * depth), the same frame as sky_project. A stamp: a small grid, each pixel clear, or a material and light written over the
+ * sky, or a light level added to the sky's (the glow). The moon's phase is one of eight stamps, chosen by the azimuth
+ * between the moon and the sun. Only sky pixels take a stamp, so the terrain still hides them. */
+static int opt_oldsky = 0;
+#include "../../../snes/sky_clock/sky_tables.h"   /* the sky's tables: SKY_SIN (Q14) and SKY_RECIP, the 65816's too (sky.c) */
+static void trig_make(void) { }                  /* (the tables are in sky_tables.h) */
+#define TS(a) ((int)SKY_SIN[(a) & 1023])
+#define TC(a) ((int)SKY_SIN[((a) + 256) & 1023])
+static int skm14(int a, int b) { return (a * b) >> 14; }   /* floor, as the 65816's multiplier words give it */
+/* a body's screen position from its azimuth and elevation (1024ths) and the camera's yaw and pitch: the core's integer
+ * model, which the 65816 computes too (snes/sky_clock/sky.c, sk_body), bit for bit. 0 when it is behind the camera, more
+ * than 76 degrees off the view's middle, off the screen (the tangent beyond 1), or below the sun's horizon margin (BODY_LOW) */
+static int body_screen_tbl(int yaw, int pitch, int az, int el, int *sx, int *sy) {
+    int ce, se, w0, w1, w2, cy, syw, cp, sp, x1, z1, cyv, czv, i, rr, rx, ry;
+    trig_make();
+    if (el < -41 || el > 256) return 0;
+    ce = TC(el); se = TS(el);
+    w0 = skm14(ce, TS(az)); w1 = se; w2 = skm14(ce, TC(az));
+    cy = TC(yaw); syw = TS(yaw); cp = TC(pitch); sp = TS(pitch);
+    x1 = skm14(w0, cy) - skm14(w2, syw);
+    z1 = skm14(w0, syw) + skm14(w2, cy);
+    cyv = skm14(w1, cp) + skm14(z1, sp);
+    czv = skm14(z1, cp) - skm14(w1, sp);
+    if (czv < 4096) return 0;
+    if (x1 > czv || x1 < -czv || cyv > czv || cyv < -czv) return 0;
+    i = czv >> 5; if (i > 511) i = 511;
+    rr = SKY_RECIP[i];                               /* 2^27 / czv */
+    rx = (x1 * rr) >> 13; ry = (cyv * rr) >> 13;     /* x / depth, Q14 */
+    *sx = 120 + skm14(opt_focal, rx);
+    *sy = 96 - skm14(opt_focal, ry);
+    return 1;
+}
+typedef struct { int w, h, ox, oy, day_add; uint8_t *mode, *mat, *lt; } skystamp_t;   /* mode: 0 clear, 1 write mat and light, 2 add a light; day_add: a mode 1 pixel adds a light by day (the moon's lit side) */
+static skystamp_t stamp_sun, stamp_moon[8];
+static uint8_t sun_m[41 * 41], sun_t[41 * 41], sun_l[41 * 41];   /* up to the halo's B2_GLOW (20) each side */
+static uint8_t moon_m[8][41 * 41], moon_t[8][41 * 41], moon_l[8][41 * 41];   /* up to B2_MOONR (11) each side */
+static int skystamps_made = 0;
+static void stamps_make(void) {
+    int x, y, p;
+    if (skystamps_made) return;
+    {   /* the old drawing's sizes: the halo (B2_GLOW with merge or bg2, else SUN_GLOW), the disc (7 with merge, else SUN_R);
+         * the disc's light 0 with merge, else 3 */
+        int gr = (opt_merge || opt_bg2) ? B2_GLOW : SUN_GLOW, S = 2 * gr + 1;
+        double dr = opt_merge ? 7.0 : SUN_R;
+        stamp_sun.w = stamp_sun.h = S; stamp_sun.ox = stamp_sun.oy = gr; stamp_sun.day_add = 0;
+        stamp_sun.mode = sun_m; stamp_sun.mat = sun_t; stamp_sun.lt = sun_l;
+        for (y = 0; y < S; y++)
+            for (x = 0; x < S; x++) {
+                int dx = x - gr, dy = y - gr, d2 = dx * dx + dy * dy, k = y * S + x;
+                sun_m[k] = (uint8_t)(d2 <= dr * dr ? 1 : d2 <= gr * gr ? 2 : 0);
+                sun_t[k] = (uint8_t)SUNC; sun_l[k] = (uint8_t)(opt_merge ? 0 : 3);
+            }
+    }
+    {
+        int mr = (opt_merge || opt_bg2) ? B2_MOONR : MOON_R, S = 2 * mr + 1;   /* the old drawing's radius (moon_r) */
+        for (p = 0; p < 8; p++) {                    /* 0 new, 4 full; 1-3 waxing, 5-7 waning */
+            skystamp_t *st = &stamp_moon[p];
+            int sgn = p <= 4 ? -1 : 1, kf = p <= 4 ? p : 8 - p;   /* the sun's side: left while the moon is east of it */
+            double f = (1 - cos(kf * M_PI / 4)) / 2, thr = mr * (1 - 2 * f);   /* the terminator, the lit fraction f */
+            st->w = st->h = S; st->ox = st->oy = mr; st->day_add = 1;
+            st->mode = moon_m[p]; st->mat = moon_t[p]; st->lt = moon_l[p];
+            for (y = 0; y < S; y++)
+                for (x = 0; x < S; x++) {
+                    int dx = x - mr, dy = y - mr, k = y * S + x;
+                    int disc = dx * dx + dy * dy <= mr * mr;
+                    moon_m[p][k] = (uint8_t)(!disc ? 0 : (sgn * dx > thr ? 1 : 0));
+                    moon_t[p][k] = 14; moon_l[p][k] = 2;
+                }
+        }
+    }
+    skystamps_made = 1;
+}
+static void stamp_draw(uint8_t sky[SH][SW], const skystamp_t *st, int cx, int cy, int day) {
+    int i, j;
+    for (j = 0; j < st->h; j++)
+        for (i = 0; i < st->w; i++) {
+            int k = j * st->w + i, x = cx - st->ox + i, y = cy - st->oy + j;
+            int add;
+            if (!st->mode[k] || x < 0 || x >= SW || y < 0 || y >= SH || !sky[y][x]) continue;
+            add = st->mode[k] == 2 || (st->mode[k] == 1 && st->day_add && day);
+            if (add) { if (fb_m[y][x] == SKY && fb_l[y][x] < 3) fb_l[y][x]++; }
+            else { fb_m[y][x] = st->mat[k]; fb_l[y][x] = st->lt[k]; }
+        }
+}
+/* the sun's and the moon's screen positions, sent by the 65816 (ops 12 and 13; sky.c): when set they are drawn where they
+ * say, and the projection above is not used for them */
+static int scr_sun_on, scr_sun_hid, scr_sun_x, scr_sun_y;
+static int scr_moon_on, scr_moon_hid, scr_moon_x, scr_moon_y, scr_moon_ph;
+void sun_scr_set(int x, int y, int hidden) { scr_sun_x = x; scr_sun_y = y; scr_sun_hid = hidden; scr_sun_on = 1; }   /* op 12 */
+void moon_scr_set(int x, int y, int phase, int hidden) { scr_moon_x = x; scr_moon_y = y; scr_moon_ph = phase & 7; scr_moon_hid = hidden; scr_moon_on = 1; }   /* op 13 */
+static int stamp_path(void) { return (cmd_sun_on || scr_sun_on || scr_moon_on) && !opt_oldsky; }
+static void stamp_bodies(uint8_t sky[SH][SW], double hour) {
+    int sx, sy, day = day_k > 8, maz = cmd_moon_az, mel = cmd_moon_el, mon = cmd_moon_on;
+    double mv[3];
+    stamps_make();
+    if (scr_sun_on) { if (!scr_sun_hid) stamp_draw(sky, &stamp_sun, scr_sun_x, scr_sun_y, day); }
+    else if (cmd_sun_on && body_screen_tbl(sky_camv.yaw, sky_camv.pitch, cmd_sun_az, cmd_sun_el, &sx, &sy)) stamp_draw(sky, &stamp_sun, sx, sy, day);
+    if (scr_moon_on) { if (!scr_moon_hid) stamp_draw(sky, &stamp_moon[scr_moon_ph], scr_moon_x, scr_moon_y, day); return; }
+    if (!mon) {                                      /* no moon command: its orbit, as the geometry has it (moon_vec) */
+        moon_vec(hour, mv);
+        maz = (int)lrint(atan2(mv[0], mv[2]) * 1024.0 / (2 * M_PI)) & 1023;
+        mel = (int)lrint(asin(mv[1]) * 1024.0 / (2 * M_PI));
+        mon = 1;
+    }
+    if (mon && body_screen_tbl(sky_camv.yaw, sky_camv.pitch, maz, mel, &sx, &sy)) {
+        int e = (maz - cmd_sun_az) & 1023;           /* the elongation: 0 new, 256 quarter, 512 full */
+        stamp_draw(sky, &stamp_moon[((e + 64) >> 7) & 7], sx, sy, day);
+    }
+}
+/* -projtest N: the table projection against sky_project, for N random directions that land on the screen (within 200 x
+ * 150 px of its middle); the first few mismatches are printed */
+static void projtest(int n) {
+    int i, both = 0, shown = 0;
+    double maxe = 0, sum = 0;
+    srand(1);
+    for (i = 0; i < n; i++) {
+        int yaw = rand() & 1023, pitch = rand() % 512 - 128, az = rand() & 1023, el = rand() % 400 - 100;
+        double w[3], sxd = 0, syd = 0, e;
+        int sxi = 0, syi = 0, vd, vt;
+        sky_camv.yaw = yaw; sky_camv.pitch = pitch;
+        w[0] = cos(el * 2 * M_PI / 1024) * sin(az * 2 * M_PI / 1024);
+        w[1] = sin(el * 2 * M_PI / 1024);
+        w[2] = cos(el * 2 * M_PI / 1024) * cos(az * 2 * M_PI / 1024);
+        vd = sky_project(w, &sxd, &syd);
+        if (!vd || fabs(sxd - 120) > 200 || fabs(syd - 96) > 150) continue;
+        vt = body_screen_tbl(yaw, pitch, az, el, &sxi, &syi);
+        if (!vt) continue;
+        both++;
+        e = hypot(sxd - sxi, syd - syi);
+        if (e > maxe) maxe = e;
+        sum += e;
+        if (e > 2 && shown < 6) { shown++; printf("  yaw %d pitch %d az %d el %d: sky_project (%.1f, %.1f), table (%d, %d)\n", yaw, pitch, az, el, sxd, syd, sxi, syi); }
+    }
+    printf("projection: %d of %d on-screen directions; max error %.2f px, mean %.3f px\n", both, n, maxe, both ? sum / both : 0.0);
+}
+
 static void sky_bodies(uint8_t sky[SH][SW]) {
     double hour = cam_hour(sky_camv.x), sv[3], px, py;
     double mpx = 0, mpy = 0, mtx = 0, mty = 0, mc = 0, ms = 0;
@@ -5805,6 +5944,7 @@ static void sky_bodies(uint8_t sky[SH][SW]) {
         if (x < 0 || x >= SW || y < 0 || y >= SH || !sky[y][x]) continue;
         fb_m[y][x] = (uint8_t)(opt_merge ? 14 : SUNC); fb_l[y][x] = (uint8_t)(lv > 3 ? 3 : lv);
     }
+    if (stamp_path()) { stamp_bodies(sky, hour); return; }   /* the 65816's sun and moon, as stamps */
     /* the moon: BG2's band when any of its disc is in the sky's pixels, else (or -nobg2) BG1's */
     moon_r = opt_bg2 || opt_merge ? B2_MOONR : MOON_R;   /* (BG1's moon, with its maria, at BG2's size) */
     if (opt_bg2 && moon_view(hour, &mpx, &mpy, &mtx, &mty, &mc, &ms) && b2_onscreen(mpx, mpy) && sky_count(sky, mpx, mpy, B2_MOONR) > 0) moon_bg2 = 1;
@@ -7436,8 +7576,8 @@ static void cmd_body(double *out, int az, int el) {   /* azimuth (the yaw's conv
     double a = az * 2 * M_PI / 1024, e = (el < -256 ? -256 : el > 256 ? 256 : el) * 2 * M_PI / 1024;
     out[0] = sin(a) * cos(e); out[1] = sin(e); out[2] = cos(a) * cos(e);
 }
-void sun_set(int az, int el) { cmd_body(cmd_sun, az, el); cmd_sun_on = 1; }    /* op 5 */
-void moon_set(int az, int el) { cmd_body(cmd_moon, az, el); cmd_moon_on = 1; }  /* op 6 */
+void sun_set(int az, int el) { cmd_body(cmd_sun, az, el); cmd_sun_az = az & 1023; cmd_sun_el = el < -256 ? -256 : el > 256 ? 256 : el; cmd_sun_on = 1; }    /* op 5 */
+void moon_set(int az, int el) { cmd_body(cmd_moon, az, el); cmd_moon_az = az & 1023; cmd_moon_el = el < -256 ? -256 : el > 256 ? 256 : el; cmd_moon_on = 1; }  /* op 6 */
 void star_set(int ang) { cmd_star_rot = ang & 1023; cmd_star_on = 1; }          /* op 7: the globe's angle, 1024ths */
 
 void weather_status(int *region, int *kind, int *intensity) {
@@ -8261,6 +8401,9 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-skymoon") && a + 2 < argc) { moon_set(atoi(argv[a + 1]), atoi(argv[a + 2])); a += 3; continue; }
         if (!strcmp(argv[a], "-skystar") && a + 1 < argc) { star_set(atoi(argv[a + 1])); a += 2; continue; }
         if (!strcmp(argv[a], "-linetest")) { line_test(); a++; continue; }
+        if (!strcmp(argv[a], "-oldsky")) { opt_oldsky = 1; a++; continue; }
+        if (!strcmp(argv[a], "-skyscr") && a + 2 < argc) { sun_scr_set(atoi(argv[a + 1]), atoi(argv[a + 2]), 0); a += 3; continue; }   /* (a test: the sun at a screen position, as op 12) */
+        if (!strcmp(argv[a], "-projtest") && a + 1 < argc) { init(); trig_make(); projtest(atoi(argv[a + 1])); return 0; }
         if ((!strcmp(argv[a], "-patchon") || !strcmp(argv[a], "-patchoff")) && a + 1 < argc && npch_pend < 16) {
             pch_pend[npch_pend] = atoi(argv[a + 1]); pch_pend_on[npch_pend] = argv[a][7] == 'n'; npch_pend++; a += 2; continue;
         }

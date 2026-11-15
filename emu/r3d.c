@@ -477,11 +477,11 @@ void r3d_power(void) {
 /* the 3D command block: $3CD1 the argument, $3CD2 the op (provisional: see the register map above). Ops: 1 the weather
  * (arg: kind in bits 0-2, 0 clear, 1 snow, 2 sand, 3 marble dust; intensity in bits 3-7, 0-16); 2 a terrain patch (arg: id
  * in bits 0-6, on in bit 7); 4 the sky's base colour ($3CD3-$3CD4: BGR555); 5 the sun and 6 the moon ($3CD3-$3CD4 azimuth,
- * $3CD5-$3CD6 elevation, 1024ths, up positive); 7 the star globe's angle ($3CD3-$3CD4, 1024ths); 9 push a byte of a 3D line
+ * $3CD5-$3CD6 elevation, 1024ths, up positive); 7 the star globe's angle ($3CD3-$3CD4, 1024ths); 12 the sun's screen position (x, y = $3CD3-$3CD6, signed; arg bit 0 hidden) and 13 the moon's (arg bits 0-2 the phase, bit 3 hidden), both from the 65816's projection (snes/sky_clock/sky.c); 9 push a byte of a 3D line
  * list (arg) into the buffer begun; 10 begin the list in buffer arg & 1; 11 commit it: drawn every frame until the next commit.
  * A line is 7 bytes: start x, z (cells from the camera's cell, signed), start height (cells above the ground there), the end
  * (the same three), and colour (material in bits 0-3, light in bits 4-5). The 65816 keeps the time of day and sends these;
- * the renderer has no zones, storms or clock of its own for them. Ops 1, 2, 4-7 wait until the render is idle; 9 and 10 do
+ * the renderer has no zones, storms or clock of its own for them. Ops 1, 2, 4-7, 12, 13 wait until the render is idle; 9 and 10 do
  * not (the buffer is not drawn); 11 waits. Any other op does nothing. */
 void r3d_cmd_write(uint32_t a, uint8_t d) {     /* the 3D command block: $3CD1 the argument, $3CD2 the op; $3CD3-$3CD6 a strike's cell (x, z) */
     static uint8_t arg, xl, xh, zl, zh;
@@ -499,7 +499,8 @@ void r3d_cmd_write(uint32_t a, uint8_t d) {     /* the 3D command block: $3CD1 t
         if (getenv("HX422CMDLOG")) fprintf(stderr, "cmd: lines committed: %u bytes\n", (unsigned)lpush_n);
         return;
     }
-    if (getenv("HX422CMDLOG")) fprintf(stderr, "cmd: op %u arg %u\n", (unsigned)d, (unsigned)arg);
+    if (getenv("HX422CMDLOG")) fprintf(stderr, "cmd: op %u arg %u x %d z %d\n", (unsigned)d, (unsigned)arg,
+        (int)(int16_t)((uint16_t)xl | ((uint16_t)xh << 8)), (int)(int16_t)((uint16_t)zl | ((uint16_t)zh << 8)));
     while (atomic_load(&rw_state) == 1) Sleep(1);
     if (d == 1) weather_set(arg & 7, arg >> 3);   /* the weather: arg = kind (bits 0-2) | intensity << 3 */
     else if (d == 2) patch_set(arg & 127, arg >> 7);   /* a terrain patch: arg = id | on << 7 */
@@ -507,6 +508,8 @@ void r3d_cmd_write(uint32_t a, uint8_t d) {     /* the 3D command block: $3CD1 t
     else if (d == 5) sun_set((int)xl | ((int)xh << 8), (int)(int16_t)((uint16_t)zl | ((uint16_t)zh << 8)));   /* the sun: az, el */
     else if (d == 6) moon_set((int)xl | ((int)xh << 8), (int)(int16_t)((uint16_t)zl | ((uint16_t)zh << 8)));   /* the moon: az, el */
     else if (d == 7) star_set((int)xl | ((int)xh << 8));   /* the star globe's angle */
+    else if (d == 12) sun_scr_set((int)(int16_t)((uint16_t)xl | ((uint16_t)xh << 8)), (int)(int16_t)((uint16_t)zl | ((uint16_t)zh << 8)), arg & 1);   /* the sun's screen position (sky.c): arg bit 0 hidden */
+    else if (d == 13) moon_scr_set((int)(int16_t)((uint16_t)xl | ((uint16_t)xh << 8)), (int)(int16_t)((uint16_t)zl | ((uint16_t)zh << 8)), arg & 7, (arg >> 3) & 1);   /* the moon's: arg bits 0-2 the phase, bit 3 hidden */
 }
 
 /* the render thread stops before the DLL is unloaded: bsnes calls hx422emu_shutdown, then frees the DLL. Left running,
