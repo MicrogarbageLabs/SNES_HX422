@@ -13,7 +13,9 @@
 //  write, an output, a jump: the two instructions behind a taken one
 //  dropped). E waits for a product (five clocks after MUL), for recip30
 //  (normalise 4 bits or 1 a clock, divide 2^20 by m 2 bits a clock, shift
-//  back) and for the raster (RAST); D and R hold meanwhile. The rules
+//  back) and for the raster (RAST); D and R hold meanwhile. A MIN or MAX takes two clocks: its
+//  first registers S < ACC (lt_q), its second selects with it, so the compare is off the ACC path.
+//  The rules
 //  emu/r3d_geo.h's simulator checks are the ones this pipeline needs: no
 //  RF word read in the three instructions after its write (it lands a clock
 //  after E: 96 MHz), no index used in
@@ -136,12 +138,17 @@ module hx_3d_geo (
   wire signed [47:0] S48 = S[47:0];
   // (the combinational logic as continuous assignments: an always @* doesn't run in simulation until
   // an input changes, and some start and stay at 0)
+  // MIN and MAX take two clocks: the first registers S < ACC (lt_q: the compare alone on the path), the
+  // second selects with it (S and ACC hold in between, since nothing commits). MAX's equal words are the
+  // same value, so MAX is ACC when S < ACC and S otherwise, as MIN is S when S < ACC and ACC otherwise.
+  reg  lt_q = 1'b0;
+  always @(posedge clk) lt_q <= S48 < acc;
   wire signed [47:0] alu =               // ADD, SUB, RSB, MIN, MAX (no shift)
     (e_op == OP_ADD) ? acc + S48 :
     (e_op == OP_SUB) ? acc - S48 :
     (e_op == OP_RSB) ? S48 - acc :
-    (e_op == OP_MIN) ? ((S48 < acc) ? S48 : acc) :
-                       ((S48 > acc) ? S48 : acc);
+    (e_op == OP_MIN) ? (lt_q ? S48 : acc) :
+                       (lt_q ? acc : S48);
   wire signed [47:0] shr =               // LD: S shifted
     (e_imm[2:0] == 3'd1) ? S[51:4] :
     (e_imm[2:0] == 3'd2) ? S[53:6] :
@@ -177,10 +184,13 @@ module hx_3d_geo (
   end
 
   wire e_mul = vE && e_op == OP_MUL, e_rcp = vE && e_op == OP_RCP, e_rast = vE && e_op == OP_RAST;
-  wire stall = vE && ((e_sm == 2'd3 && e_op != OP_J && e_op != OP_CALL && e_op != OP_SETX && mc != 3'd0)
-                      || (e_mul && mc != 3'd0)
-                      || (e_rcp && !rdone)
-                      || (e_rast && !rast_done));
+  wire stall_o = vE && ((e_sm == 2'd3 && e_op != OP_J && e_op != OP_CALL && e_op != OP_SETX && mc != 3'd0)
+                        || (e_mul && mc != 3'd0)
+                        || (e_rcp && !rdone)
+                        || (e_rast && !rast_done));
+  wire e_mm = vE && (e_op == OP_MIN || e_op == OP_MAX);
+  reg  mm_pend = 1'b0;                  // a MIN or MAX's first clock is done: lt_q holds its compare
+  wire stall = stall_o || (e_mm && !mm_pend);
   wire adv = busy && !stall;
   wire commit = vE && adv;
 
@@ -211,6 +221,9 @@ module hx_3d_geo (
     out_we <= 1'b0;
     iv0 <= 1'b0; ms0 <= 1'b0;                           // (a product's issue: one clock)
     if (mc != 3'd0) mc <= mc - 3'd1;
+    if (!busy) mm_pend <= 1'b0;
+    else if (e_mm && !mm_pend && !stall_o) mm_pend <= 1'b1;
+    else if (commit) mm_pend <= 1'b0;
     if (rast_done) rast_go <= 1'b0;
 
     // recip30

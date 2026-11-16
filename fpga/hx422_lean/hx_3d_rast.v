@@ -309,20 +309,9 @@ module hx_3d_rast (
 
   // ---- the raster's setup: ten products on one multiplier, pipelined (96 MHz): the operands
   // registered, the two halves of the 32-bit one multiplied apart and registered, then summed: step
-  // k's operands are product k in pr at step k + 3 ----
+  // k's operands are product k in pr (qp, below, on the planes' multiplier) at step k + 3 ----
   reg  signed [31:0] ma;                // (combinational: the step's operands)
   reg  signed [24:0] mb;
-  reg  signed [31:0] ma_q = 32'sd0;
-  reg  signed [24:0] mb_q = 25'sd0;
-  reg  signed [41:0] pp_hi = 42'sd0;    // ma[31:16] (signed) x mb
-  reg  signed [41:0] pp_lo = 42'sd0;    // ma[15:0] (unsigned) x mb
-  reg  signed [56:0] pr = 57'sd0;
-  always @(posedge clk) begin
-    ma_q <= ma; mb_q <= mb;
-    pp_hi <= $signed(ma_q[31:16]) * mb_q;
-    pp_lo <= $signed({1'b0, ma_q[15:0]}) * mb_q;
-    pr <= ($signed(pp_hi) <<< 16) + pp_lo;
-  end
   reg  [3:0] sk = 4'd0;                 // the setup step
   reg  signed [56:0] p_hold = 57'sd0;
 
@@ -393,8 +382,13 @@ module hx_3d_rast (
   reg        p_ovf = 1'b0;
   wire       q_ovf = ({1'b0, bl_n} + {1'b0, bl_r}) >= 7'd46;
   wire [3:0] f_slv = mw0[15] ? 4'd0 : (mw0 > 16'sd3840) ? 4'd15 : (mw0[11:0] + 12'd128) >> 8;   // the first corner's share
+  // the shared multiplier's operands: the setup's in its phases (R_SET, R_SSET), else the planes'
+  wire su = (rs == R_SET) || (rs == R_SSET);
+  wire signed [39:0] mx_a = su ? {{8{ma[31]}}, ma} : qa;
+  wire signed [27:0] mx_b = su ? {{3{mb[24]}}, mb} : qb;
+  wire signed [56:0] pr = qp[56:0];      // the setup's product: exact, so the low 57 bits of the 68-bit one
   always @(posedge clk) begin
-    qa_q <= qa; qb_q <= qb;
+    qa_q <= mx_a; qb_q <= mx_b;
     qh <= $signed(qa_q[39:20]) * qb_q;
     ql <= $signed({1'b0, qa_q[19:0]}) * qb_q;
     qp <= ($signed(qh) <<< 20) + ql;
